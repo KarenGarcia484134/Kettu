@@ -2,9 +2,17 @@
 // host-level actions of the Settings page. The remote host hands each call to its parent, the
 // desktop app's main process or the daemon, which runs it with the checks of the local page.
 
+import type { ThemeComponentSource } from '../theme-components/files'
 import type { ThumbnailPage, ThumbnailPart } from '../artifacts'
 import { DEFAULT_CLI_SETTINGS, resolveCliSettings, type CliSettings } from '../cli-agents'
-import { isComputerApp, isStopShortcut, type ComputerUseStatus } from '../computer-use'
+import {
+  isComputerApp,
+  isStopShortcut,
+  normalizeComputerAppId,
+  sameComputerAppId,
+  type ComputerApp,
+  type ComputerUseStatus,
+} from '../computer-use'
 import { PortRequestError } from '../port-rpc'
 import { DEFAULT_REMOTE_DESKTOP_SETTINGS, isRemoteDesktopQuality } from '../remote-desktop'
 import type { DebugStatus } from '../debug'
@@ -44,6 +52,7 @@ import type {
   SshBulkUpdatePatch,
   SshCredentialMeta,
   SshCredentialUpsertInput,
+  SshConfigDiscoveryResult,
   SshImportCandidate,
   SshKeyFileInspection,
   SshServerUpsertInput,
@@ -83,8 +92,6 @@ import type {
   ConfigSyncTakeoverBotResult,
 } from '../config-sync'
 import type {
-  ArchivedBotWorkPruneOptions,
-  ArchivedBotWorkPruneResult,
   CleanableStorageCategoryId,
   StorageCleanResult,
   StorageScanResult,
@@ -108,6 +115,8 @@ import type { DiscoveredLoopbackPort, UserForwardsStatus } from './user-forwards
 export const HOST_SETTING_KEYS = {
   general: [
     'defaultAgent',
+    'defaultAgentUnset',
+    'lastUsedAgent',
     'sessionTitles',
     'promptSuggestions',
     'continueAfterLimit',
@@ -115,18 +124,23 @@ export const HOST_SETTING_KEYS = {
     'autoSwitchAccountOnLimit',
     'autoArchiveFinishedSessions',
     'autoArchiveFinishedBotWork',
+    'archiveInactiveDays',
+    'archiveInactiveConfirmedDays',
     'agentPasswords',
     'strictPermissions',
     'documentProjectFiles',
+    'replyCards',
     'lightModel',
     'localizeUpstreamTitles',
     'sessionTitleConstraints',
     'thinkingTranslationModel',
     'scratchRoot',
+    'scratchSessionSubdirs',
   ],
   agents: 'all',
   addedAgents: 'all',
   disabledAgents: 'all',
+  agentOrder: 'all',
   proxy: 'all',
   agentProxies: 'all',
   terminal: ['shellPath'],
@@ -140,9 +154,9 @@ export const HOST_SETTING_KEYS = {
   bots: 'all',
   updates: 'all',
   diagnostics: 'all',
-  computerUse: ['enabled', 'allowedApps', 'pauseOnUse', 'stopShortcut'],
+  computerUse: ['enabled', 'allowedApps', 'blockedApps', 'pauseOnUse', 'stopShortcut'],
   remoteDesktop: 'all',
-  notifications: ['botWork'],
+  notifications: ['subSessions', 'botWork'],
   usage: ['fromComputer', 'disabledLogAgents', 'customLogPaths'],
   remote: ['name', 'relayRegions', 'allowUserForwards', 'allowLanForwards', 'inbox'],
 } as const satisfies Partial<Record<keyof SettingsFile, 'all' | readonly string[]>>
@@ -208,14 +222,20 @@ export interface HostSettingsPart {
     documentProjectFiles?: SettingsFile['general']['documentProjectFiles']
     /** Default agent for new sessions on this host; absent from older hosts, which ask each time. */
     defaultAgent?: SettingsFile['general']['defaultAgent']
+    /** What new sessions start with while no default agent is chosen; absent from older hosts, which ask. */
+    defaultAgentUnset?: SettingsFile['general']['defaultAgentUnset']
+    /** The agent the user last used on this host; absent from older hosts. */
+    lastUsedAgent?: SettingsFile['general']['lastUsedAgent']
     /** Whether to localize upstream English titles for non-English UI; absent from older hosts. */
     localizeUpstreamTitles?: SettingsFile['general']['localizeUpstreamTitles']
     /** Optional custom naming constraints appended to session title prompts; absent from older hosts. */
     sessionTitleConstraints?: SettingsFile['general']['sessionTitleConstraints']
     /** Dedicated model override for thinking translations; absent from older hosts, which follow lightModel. */
     thinkingTranslationModel?: SettingsFile['general']['thinkingTranslationModel']
-    /** 无项目（Scratch）会话默认根目录；旧版主机缺省时按默认目录处理。 */
+    /** Custom default root directory for no-project sessions; absent from older hosts (defaults to null). */
     scratchRoot?: SettingsFile['general']['scratchRoot']
+    /** Whether new no-project sessions create isolated `scratch-*` subfolders under a custom root; absent from older hosts (defaults to true). */
+    scratchSessionSubdirs?: SettingsFile['general']['scratchSessionSubdirs']
     /** Whether to auto-resume interrupted sessions after an update restart; absent from older hosts. */
     autoResumeAfterUpdate?: SettingsFile['general']['autoResumeAfterUpdate']
     /** 遇限额时自动切换至同 Harness 同模型就绪备用账号；旧版主机缺省时关闭。 */
@@ -224,10 +244,17 @@ export interface HostSettingsPart {
     autoArchiveFinishedSessions?: SettingsFile['general']['autoArchiveFinishedSessions']
     /** 允许自动归档已完成的 Bot 工作会话；旧版主机缺省时关闭。 */
     autoArchiveFinishedBotWork?: SettingsFile['general']['autoArchiveFinishedBotWork']
+    /** Days without activity after which sessions are archived; absent from older hosts, which never do. */
+    archiveInactiveDays?: SettingsFile['general']['archiveInactiveDays']
+    archiveInactiveConfirmedDays?: SettingsFile['general']['archiveInactiveConfirmedDays']
+    /** Whether agents draw cards in their replies; absent from older hosts, which know none. */
+    replyCards?: SettingsFile['general']['replyCards']
   }
   agents: SettingsFile['agents']
   addedAgents: SettingsFile['addedAgents']
   disabledAgents: SettingsFile['disabledAgents']
+  /** User-defined display order of agents on this host; absent from older hosts (defaults to []). */
+  agentOrder?: SettingsFile['agentOrder']
   proxy: SettingsFile['proxy']
   /** Per-agent proxy overrides; absent from older hosts, which follow global. */
   agentProxies?: SettingsFile['agentProxies']
@@ -318,7 +345,7 @@ export interface HostSettingsPart {
   /** Remote desktop host settings; absent from older hosts or headless daemons without desktop support. */
   remoteDesktop?: SettingsFile['remoteDesktop']
   /** Host-side notification filtering switches; absent from older hosts (defaults to false). */
-  notifications?: Partial<Pick<SettingsFile['notifications'], 'botWork'>>
+  notifications?: Partial<Pick<SettingsFile['notifications'], 'subSessions' | 'botWork'>>
   /** Local CLI opt-in settings; read-only for paired devices, off by default. */
   cli?: CliSettings
 }
@@ -510,6 +537,29 @@ function cloudOf(part: HostSettingsPart['cloud'] | undefined): SettingsFile['clo
     : structuredClone(DEFAULT_SETTINGS.cloud)
 }
 
+function sanitizeAllowedApps(raw: unknown): ComputerApp[] {
+  if (!Array.isArray(raw)) return []
+  const out: ComputerApp[] = []
+  for (const app of raw) {
+    if (!isComputerApp(app)) continue
+    if (out.some((known) => sameComputerAppId(known.id, app.id))) continue
+    out.push({ id: app.id, name: app.name })
+  }
+  return out
+}
+
+function sanitizeBlockedApps(raw: unknown): ComputerApp[] {
+  if (!Array.isArray(raw)) return []
+  const out: ComputerApp[] = []
+  for (const app of raw) {
+    if (!isComputerApp(app)) continue
+    const id = normalizeComputerAppId(app.id)
+    if (!id || out.some((known) => sameComputerAppId(known.id, id))) continue
+    out.push({ id, name: app.name.trim() || id })
+  }
+  return out
+}
+
 /** The host's computer use section as a client keeps it, from a host of any version. */
 function computerUseOf(
   part: HostSettingsPart['computerUse'] | undefined,
@@ -523,9 +573,8 @@ function computerUseOf(
       typeof part.allowRemoteAgentAutomation === 'boolean'
         ? part.allowRemoteAgentAutomation
         : DEFAULT_SETTINGS.computerUse.allowRemoteAgentAutomation,
-    allowedApps: Array.isArray(part.allowedApps)
-      ? part.allowedApps.filter(isComputerApp).map((app) => ({ id: app.id, name: app.name }))
-      : [],
+    allowedApps: sanitizeAllowedApps(part.allowedApps),
+    blockedApps: sanitizeBlockedApps(part.blockedApps),
     pauseOnUse:
       typeof part.pauseOnUse === 'boolean'
         ? part.pauseOnUse
@@ -558,6 +607,10 @@ function remoteDesktopOf(
       typeof part.smartModifierMap === 'boolean'
         ? part.smartModifierMap
         : DEFAULT_REMOTE_DESKTOP_SETTINGS.smartModifierMap,
+    shareClipboard:
+      typeof part.shareClipboard === 'boolean'
+        ? part.shareClipboard
+        : DEFAULT_REMOTE_DESKTOP_SETTINGS.shareClipboard,
   }
 }
 
@@ -681,6 +734,8 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
         autoArchiveFinishedBotWork:
           hostGeneral.autoArchiveFinishedBotWork ??
           DEFAULT_SETTINGS.general.autoArchiveFinishedBotWork,
+        archiveInactiveDays: hostGeneral.archiveInactiveDays ?? null,
+        archiveInactiveConfirmedDays: hostGeneral.archiveInactiveConfirmedDays ?? null,
         localizeUpstreamTitles:
           hostGeneral.localizeUpstreamTitles ?? DEFAULT_SETTINGS.general.localizeUpstreamTitles,
         sessionTitleConstraints:
@@ -692,6 +747,8 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
           hostGeneral.scratchRoot !== undefined
             ? hostGeneral.scratchRoot
             : DEFAULT_SETTINGS.general.scratchRoot,
+        scratchSessionSubdirs:
+          hostGeneral.scratchSessionSubdirs ?? DEFAULT_SETTINGS.general.scratchSessionSubdirs,
       }
       continue
     }
@@ -699,6 +756,7 @@ export function withHostSettings(file: SettingsFile, part: HostSettingsPart): Se
       const hostNotifications = (value as HostSettingsPart['notifications'] | undefined) ?? {}
       next.notifications = {
         ...own,
+        subSessions: hostNotifications.subSessions ?? DEFAULT_SETTINGS.notifications.subSessions,
         botWork: hostNotifications.botWork ?? DEFAULT_SETTINGS.notifications.botWork,
       }
       continue
@@ -893,8 +951,21 @@ export interface HostInfo extends AppInfo {
    * before it.
    */
   pinnedModels?: boolean
+  /** Reading an agent's models by hand, with `agents.refreshOptions`; absent from older hosts. */
+  refreshOptions?: boolean
+  /** The most models an agent may have pinned; hosts before it take four. */
+  maxPinnedModels?: number
+  /**
+   * Session Import 2.0 host engine (`sessions.discoverImportable`, `sessions.previewImportable`,
+   * `sessions.importBatch`, `sessions.registerImportConfigDir`); absent from older hosts.
+   */
+  sessionImportV2?: boolean
+  /** External workbench migration engine (`migration.*`); absent from older hosts. */
+  migration?: boolean
   /** Listing a Windows host's drives, with `paths.drives`; absent from hosts before it. */
   drives?: boolean
+  /** Listing the home folder and data disks with `paths.places`; absent from hosts before it. */
+  places?: boolean
   /** Creating a folder on the host with `paths.mkdir`; absent from hosts before it. */
   mkdir?: boolean
   /**
@@ -960,6 +1031,7 @@ export const ARTIFACT_RECORDS = [
   'repin',
   'deleteComment',
   'deleteCommentMessage',
+  'commentBatches',
   'projectFiles',
   'officeFiles',
 ] as const
@@ -1067,7 +1139,9 @@ export interface HostAdminContract {
   'remote.pendingDiscovery': { params: undefined; result: DiscoveryRequestEvent | null }
   /**
    * Answers a pending same-account discovery request from a paired native mobile client
-   * (`ios`, `android`, or `harmonyos`); web and desktop clients receive `forbidden`.
+   * (`ios`, `android`, or `harmonyos`) or desktop app; web clients receive `forbidden`. A no from
+   * the client whose yes counted takes that back until the device is stored; older hosts say
+   * `gone` to it and may still add the device.
    */
   'remote.answerDiscovery': {
     params: { requestId: number; add: boolean; name: string }
@@ -1081,6 +1155,8 @@ export interface HostAdminContract {
   'remote.renameDevice': { params: { id: string; name: string }; result: 'not_renamed' | null }
   /** A paired device may only remove itself (`id === calling deviceId`); other ids are forbidden. */
   'remote.removeDevice': { params: { id: string }; result: 'not_removed' | null }
+  /** Host-only: forbidden for every paired device over host-admin RPC, itself included. */
+  'remote.disconnectDevice': { params: { id: string }; result: 'not_disconnected' | null }
   'remote.activity': { params: { id: string }; result: DeviceActivity[] }
   /** Host-only: forbidden for paired devices over host-admin RPC. */
   'remote.reset': { params: undefined; result: null }
@@ -1105,16 +1181,29 @@ export interface HostAdminContract {
   }
   'sharing.remove': { params: undefined; result: SharingStatus }
   'sharing.publish': {
-    params: { id: string; version: number; target: SharingTarget; access: ShareAccess }
+    params: {
+      id: string
+      version: number
+      target: SharingTarget
+      access: ShareAccess
+      code?: string | null
+    }
     result: SharingResult
   }
   'sharing.update': { params: { id: string; version: number }; result: SharingResult }
-  'sharing.setAccess': { params: { id: string; access: ShareAccess }; result: SharingResult }
+  'sharing.setAccess': {
+    params: { id: string; access: ShareAccess; code?: string | null }
+    result: SharingResult
+  }
+  'sharing.setCode': { params: { id: string; code: string }; result: SharingResult }
   'sharing.newCode': { params: { id: string }; result: SharingResult }
   'sharing.openLink': { params: { id: string }; result: SharingOpenResult }
   /** How many people look at the artifact's page on Kettu now; null when nobody can say. */
   'sharing.visitors': { params: { id: string }; result: number | null }
   'sharing.unpublish': { params: { id: string }; result: SharingResult }
+  /** Since 0.1.102, with `unlinked` in the status: a page no artifact is known to have. */
+  'sharing.openPage': { params: { ref: string }; result: SharingOpenResult }
+  'sharing.stopPage': { params: { ref: string }; result: SharingResult }
   'sharing.setAuto': { params: { enabled: boolean }; result: SharingResult }
   'updates.status': { params: undefined; result: UpdateStatus }
   /** 查询当前宿主上受重启/更新影响的活跃会话、活跃内置终端与后台进程摘要。 */
@@ -1128,6 +1217,8 @@ export interface HostAdminContract {
     result: UpdateStatus
   }
   'updates.dismiss': { params: undefined; result: null }
+  /** Skips a version on this computer, or with null stops; `UpdateStatus.skipped` says it can. */
+  'updates.skip': { params: { version: string | null }; result: UpdateStatus }
   'updates.releaseNotes': {
     params: { version: string; revalidate?: boolean }
     result: ReleaseNotes
@@ -1160,7 +1251,7 @@ export interface HostAdminContract {
    * debug mode.
    */
   'diagnostics.restartNormally': { params: undefined; result: null }
-  'themes.get': { params: undefined; result: HostThemes }
+  'themes.get': { params: { force?: boolean } | undefined; result: HostThemes }
   /** Installs a theme file or zip package the device read, named `file`, or names what it replaces. */
   'themes.add': {
     params: { file: string; text?: string; zipBase64?: string }
@@ -1176,6 +1267,7 @@ export interface HostAdminContract {
   }
   /** Validated `theme.css` text (base + tweak) for an installed or tweaked theme on the host. */
   'themes.css': { params: { id: string }; result: string | null }
+  'themes.components': { params: { id: string }; result: ThemeComponentSource[] }
   /** User's tweak `theme.css` text for `id` on the host, or empty string when absent. */
   'themes.readTweakCss': { params: { id: string }; result: string }
   /** Validated package or tweak asset bytes (base64) and MIME type for a theme on the host. */
@@ -1255,7 +1347,7 @@ export interface HostAdminContract {
   'sshVault.deleteCredential': { params: { id: string }; result: SshVaultSnapshot }
   'sshVault.discoverConfig': {
     params: undefined
-    result: { state: 'ok'; candidates: SshImportCandidate[] } | { state: 'failed'; reason: string }
+    result: SshConfigDiscoveryResult
   }
   'sshVault.importServers': {
     params: { candidates: SshImportCandidate[]; options?: SshBatchImportOptions }
@@ -1294,14 +1386,16 @@ export interface HostAdminContract {
     params: { categories: CleanableStorageCategoryId[] }
     result: StorageCleanResult
   }
-  'storage.pruneArchivedBotWork': {
-    params: ArchivedBotWorkPruneOptions | undefined
-    result: ArchivedBotWorkPruneResult
-  }
 }
 
 export type HostAdminMethod = keyof HostAdminContract
 export type HostAdminParams<M extends HostAdminMethod> = HostAdminContract[M]['params']
+export type HostAdminArgs<M extends HostAdminMethod> =
+  HostAdminParams<M> extends undefined
+    ? []
+    : undefined extends HostAdminParams<M>
+      ? [params?: HostAdminParams<M>]
+      : [params: HostAdminParams<M>]
 export type HostAdminResult<M extends HostAdminMethod> = HostAdminContract[M]['result']
 
 const METHODS: Record<HostAdminMethod, true> = {
@@ -1325,6 +1419,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'remote.addReverseHost': true,
   'remote.renameDevice': true,
   'remote.removeDevice': true,
+  'remote.disconnectDevice': true,
   'remote.activity': true,
   'remote.reset': true,
   'remote.retryDirect': true,
@@ -1345,8 +1440,11 @@ const METHODS: Record<HostAdminMethod, true> = {
   'sharing.publish': true,
   'sharing.update': true,
   'sharing.unpublish': true,
+  'sharing.openPage': true,
+  'sharing.stopPage': true,
   'sharing.setAuto': true,
   'sharing.setAccess': true,
+  'sharing.setCode': true,
   'sharing.newCode': true,
   'sharing.openLink': true,
   'sharing.visitors': true,
@@ -1358,6 +1456,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'updates.restart': true,
   'updates.confirm': true,
   'updates.dismiss': true,
+  'updates.skip': true,
   'updates.releaseNotes': true,
   'updates.releaseNotesRange': true,
   'updates.releaseNotesHighlight': true,
@@ -1374,6 +1473,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'themes.path': true,
   'themes.installMarketplace': true,
   'themes.css': true,
+  'themes.components': true,
   'themes.readTweakCss': true,
   'themes.asset': true,
   'themes.setTweak': true,
@@ -1418,7 +1518,6 @@ const METHODS: Record<HostAdminMethod, true> = {
   'sync.handoff': true,
   'storage.scan': true,
   'storage.clean': true,
-  'storage.pruneArchivedBotWork': true,
 }
 
 export function isHostAdminMethod(method: string): method is HostAdminMethod {
@@ -1489,6 +1588,18 @@ export interface PathCompletion {
    * `folder` was listed cleanly or on older hosts.
    */
   error?: 'denied' | 'missing' | 'unreadable'
+}
+
+/** A mounted data disk of a host, or a drive of a Windows host. */
+export interface PathVolume {
+  name: string
+  path: string
+}
+
+/** What `paths.places` lists. */
+export interface PathPlaces {
+  home: string
+  volumes: PathVolume[]
 }
 
 const VIAS: readonly string[] = ['code', 'account', 'ssh', 'reverse']

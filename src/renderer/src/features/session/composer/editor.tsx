@@ -11,7 +11,15 @@ import {
   type CSSProperties,
   type Ref,
 } from 'react'
-import { history, redo, standardKeymap, undo, undoDepth } from '@codemirror/commands'
+import {
+  history,
+  historyField,
+  isolateHistory,
+  redo,
+  standardKeymap,
+  undo,
+  undoDepth,
+} from '@codemirror/commands'
 import {
   Annotation,
   Compartment,
@@ -19,11 +27,14 @@ import {
   Facet,
   Prec,
   type Extension,
+  type Transaction,
 } from '@codemirror/state'
 import { EditorView, keymap, placeholder as placeholderText } from '@codemirror/view'
 import { COMPOSER_PLACEHOLDER_THEME } from '@shared/composer-placeholder-style'
+import { useSideChat } from '@renderer/features/side-window/side-context'
 import { composerBoxHeightStyle, useComposerHeight } from '@renderer/stores/composer-height'
 import { cjkWordKeymap, cjkWordMouseSelection } from './cjk-words'
+import { PICTURE_DRAG_TYPE } from '../media/picture-source'
 import { ARTIFACT_DRAG_TYPE } from './artifact-attachments'
 import { chipHooks, chips, keepLinkAsTextSpec, type ChipHooks } from './editor-chips'
 import { focusOnContextMenu } from './editor-context-menu'
@@ -49,6 +60,23 @@ export interface ComposerEditorHandle {
   insert(text: string): void
   /** Replaces the whole text and puts the caret at `caret`, the end by default. */
   setText(text: string, caret?: number): void
+  /** Shows another draft's text, with nothing to undo or redo from the one before it. */
+  openDraft(text: string): void
+  /**
+   * Shows a sent message in place of the draft, or of the last one when `again`. What could be
+   * undone and redone is kept for `endRecall`; once the message is edited, undo goes from it
+   * straight back to the draft.
+   */
+  recall(text: string, again: boolean): void
+  /** Puts the draft back after `recall`, with what could be undone and redone before it. */
+  endRecall(draft: string, caret: number): void
+  /** Moves the caret to `pos` without changing the document text. */
+  setSelection(pos: number): void
+  /**
+   * How many text edits can be undone, closing the last one so a later edit counts on its own.
+   * It dates an undoable change made outside the text.
+   */
+  undoMark(): number
   /** Keeps the link from `from` to `to` as text rather than a chip. */
   keepAsText(from: number, to: number): void
   /** The chip that starts at `pos`, as drawn. */
@@ -73,6 +101,18 @@ export interface PopoverAria {
 // Changes the box makes itself, which it does not report back as typing.
 const fromBox = Annotation.define<boolean>()
 
+// The box's changes that show a sent message or put the draft back.
+const recalling = Annotation.define<boolean>()
+
+/** The draft a sent message replaced, with its undo history. */
+interface BeforeRecall {
+  draft: string
+  caret: number
+  undoHistory: unknown
+}
+
+const NOTHING_TO_UNDO: unknown = EditorState.create({ extensions: history() }).field(historyField)
+
 // The guess at the next message an empty box offers.
 const suggestionOf = Facet.define<string, string | null>({ combine: (values) => values[0] ?? null })
 
@@ -90,9 +130,10 @@ function emptyBox(placeholder: string, suggestion: string | null): Extension {
   text.className = 'cm-suggestion-text'
   text.textContent = suggestionPreviewText(suggestion)
   const key = document.createElement('kbd')
-  // Keep border inside the 18px box without upward offset so the 4-line clamp never clips it.
+  // Keep border inside the 18px box and lift 1px above align-middle's x-height midpoint so it
+  // centers optically with CJK and Latin caps while staying inside the 4-line clamp without clipping.
   key.className =
-    'cm-suggestion-key mr-0.5 ml-2 inline-flex h-4.5 min-w-4.5 flex-none items-center justify-center rounded-tile border border-default bg-card px-1.5 align-middle font-sans text-key leading-none font-medium text-secondary shadow-xs'
+    'cm-suggestion-key relative -top-px mr-0.5 ml-2 inline-flex h-4.5 min-w-4.5 flex-none items-center justify-center rounded-tile border border-default bg-card px-1.5 align-middle font-sans text-key leading-none font-medium text-secondary shadow-xs'
   key.textContent = 'Tab'
   wrap.append(text, key)
   return [suggestionOf.of(suggestion), placeholderText(wrap)]
@@ -176,7 +217,7 @@ const theme = EditorView.theme({
     color: 'var(--code-inline)',
     padding: '0.1em 0.35em',
     fontFamily: 'var(--font-mono)',
-    fontVariantLigatures: 'none',
+    fontVariantLigatures: 'var(--code-ligatures)',
     fontSize: '0.8em',
     // Lift the scaled inline-code run so glyph and pill centers align with surrounding prose.
     verticalAlign: '0.08em',
@@ -220,6 +261,7 @@ export function ComposerEditor({
   onChange,
   onCaret,
   onKeyDown,
+  onUndo,
   onPaste,
   onFocus,
   onBlur,
@@ -244,6 +286,8 @@ export function ComposerEditor({
   onCaret: (caret: number | null) => void
   /** True when the key was handled, which keeps it from the editor. */
   onKeyDown: (event: KeyboardEvent) => boolean
+  /** Undoes a change outside the text that is newer than its last `depth` edits; true if one was. */
+  onUndo: (depth: number) => boolean
   /** True when the paste was handled. */
   onPaste: (event: ClipboardEvent) => boolean
   onFocus: () => void
@@ -258,7 +302,9 @@ export function ComposerEditor({
     editable: new Compartment(),
     attributes: new Compartment(),
     chips: new Compartment(),
+    undoHistory: new Compartment(),
   }))
+  const beforeRecall = useRef<BeforeRecall | null>(null)
   // What the first render had, which the editor starts with.
   const initial = useRef({
     initialText,
@@ -282,6 +328,7 @@ export function ComposerEditor({
   const changed = useEffectEvent(onChange)
   const moved = useEffectEvent(onCaret)
   const keyDown = useEffectEvent(onKeyDown)
+  const undone = useEffectEvent(onUndo)
   const pasted = useEffectEvent(onPaste)
   const focused = useEffectEvent(onFocus)
   const blurred = useEffectEvent(onBlur)
@@ -301,11 +348,20 @@ export function ComposerEditor({
             EditorView.domEventHandlers({
               keydown: (event) => keyDown(event),
               paste: (event) => pasted(event),
-              // Files dropped on the box are attachments, which the column's drop handler adds;
+              // Undo from a menu, which presses no key.
+              beforeinput: (event, view) => {
+                if (event.inputType !== 'historyUndo' || !undone(undoDepth(view.state))) {
+                  return false
+                }
+                event.preventDefault()
+                return true
+              },
+              // Files and message pictures dropped on the box are attachments, which the column's drop handler adds;
               // board references are inserted at the active caret by the composer's drop handler,
               // and artifact rows become references through the box's.
               drop: (event) =>
                 !!event.dataTransfer?.types.includes('Files') ||
+                !!event.dataTransfer?.types.includes(PICTURE_DRAG_TYPE) ||
                 !!event.dataTransfer?.types.includes('application/x-kettu-board-ref') ||
                 !!event.dataTransfer?.types.includes(ARTIFACT_DRAG_TYPE),
               focus: () => {
@@ -328,6 +384,7 @@ export function ComposerEditor({
           ),
           orderedListContinuationObserver,
           history(),
+          parts.undoHistory.of([]),
           keymap.of([
             // A text field's newline: continues or exits Markdown ordered lists, otherwise inserts
             // a plain newline with no indentation carried from the line above.
@@ -338,7 +395,7 @@ export function ComposerEditor({
             {
               key: 'Mod-z',
               run: (view) => {
-                if (undo(view)) return true
+                if (undone(undoDepth(view.state)) || undo(view)) return true
                 // After removing the last queued item, focus returns to an empty composer; allow
                 // Mod+Z to undo the queued removal when the editor itself has no undo history.
                 return undoDepth(view.state) === 0 && view.state.doc.length === 0
@@ -363,6 +420,9 @@ export function ComposerEditor({
           chips(),
           parts.chips.of(chipHooks.of(first.chipContext)),
           EditorView.updateListener.of((update) => {
+            if (update.docChanged && !update.transactions.some((tr) => tr.annotation(recalling))) {
+              beforeRecall.current = null
+            }
             if (update.transactions.some((tr) => tr.annotation(fromBox))) return
             if (update.docChanged) {
               const main = update.state.selection.main
@@ -432,9 +492,27 @@ export function ComposerEditor({
     view.current?.dispatch({ effects: parts.attributes.reconfigure(attributes(label, aria)) })
   }, [parts, label, listId, activeId])
 
-  useImperativeHandle(
-    ref,
-    () => ({
+  useImperativeHandle(ref, () => {
+    const annotations = [fromBox.of(true), recalling.of(true)]
+    /** The transactions that put back the draft, then its undo history, which the first changed. */
+    const putBack = (
+      state: EditorState,
+      draft: string,
+      caret: number,
+      undoHistory: unknown,
+    ): [Transaction, Transaction] => {
+      const text = state.update({
+        ...composerReplaceSpec(state, draft, caret),
+        annotations,
+        scrollIntoView: true,
+      })
+      const undoable = text.state.update({
+        effects: parts.undoHistory.reconfigure(historyField.init(() => undoHistory)),
+        annotations,
+      })
+      return [text, undoable]
+    }
+    return {
       focus: () => view.current?.focus(),
       text: () => view.current?.state.doc.toString() ?? '',
       selection: () => {
@@ -467,6 +545,56 @@ export function ComposerEditor({
           annotations: fromBox.of(true),
           scrollIntoView: true,
         })
+      },
+      openDraft: (text) => {
+        const editor = view.current
+        if (!editor) return
+        beforeRecall.current = null
+        editor.dispatch(putBack(editor.state, text, text.length, NOTHING_TO_UNDO))
+      },
+      recall: (text, again) => {
+        const editor = view.current
+        if (!editor) return
+        const { state } = editor
+        if (!again) beforeRecall.current = null
+        const before = beforeRecall.current
+        const back = before
+          ? putBack(state, before.draft, before.caret, before.undoHistory)
+          : undefined
+        beforeRecall.current ??= {
+          draft: state.doc.toString(),
+          caret: state.selection.main.head,
+          undoHistory: state.field(historyField),
+        }
+        const from = back ? back[1].state : state
+        const shown = from.update({
+          ...composerReplaceSpec(from, text),
+          annotations: [...annotations, isolateHistory.of('full')],
+          scrollIntoView: true,
+        })
+        editor.dispatch([...(back ?? []), shown])
+      },
+      endRecall: (draft, caret) => {
+        const editor = view.current
+        const before = beforeRecall.current
+        if (!editor || !before) return
+        beforeRecall.current = null
+        editor.dispatch(putBack(editor.state, draft, caret, before.undoHistory))
+      },
+      setSelection: (pos) => {
+        const editor = view.current
+        if (!editor) return
+        const clamped = clampSelectionOffset(pos, editor.state.doc.length)
+        editor.dispatch({
+          selection: { anchor: clamped },
+          scrollIntoView: true,
+        })
+      },
+      undoMark: () => {
+        const editor = view.current
+        if (!editor) return 0
+        editor.dispatch({ annotations: isolateHistory.of('full') })
+        return undoDepth(editor.state)
       },
       keepAsText: (from, to) => {
         const editor = view.current
@@ -502,10 +630,11 @@ export function ComposerEditor({
         probe.remove()
         return { height: view.current?.dom.offsetHeight ?? 0, least }
       },
-    }),
-    [],
-  )
-  const fixed = useComposerHeight((s) => s.height)
+    }
+  }, [parts])
+  // A side chat's small window keeps its own.
+  const inSide = useSideChat() !== null
+  const fixed = useComposerHeight((s) => (inSide ? null : s.height))
 
   return (
     <div

@@ -6,11 +6,13 @@ import {
   ArrowRight01Icon,
   PauseIcon,
   PlayIcon,
+  Shield01Icon,
   WifiDisconnected01Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { harnessOf } from '@shared/agents'
 import { rawBotIdFromKey, scopedBotIdForHost } from '@shared/bot-sidebar-dedupe'
+import { botGrantHoldPage } from '@shared/bot-settings-sections'
 import type { BotView } from '@shared/bots'
 import type { ConfigSyncBotTakeoverFallback } from '@shared/config-sync'
 import {
@@ -24,6 +26,7 @@ import {
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
 import { Button } from '@renderer/components/ui/button'
+import { DialogLedger, DialogSub } from '@renderer/components/ui/dialog-parts'
 import { InputGroup, InputGroupTextarea } from '@renderer/components/ui/input-group'
 import { toast } from '@renderer/components/ui/toast'
 import { useHostInfo } from '@renderer/features/session/composer/host-info'
@@ -34,7 +37,7 @@ import { errorMessage } from '@renderer/lib/host'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useConfigSyncStore } from '@renderer/stores/config-sync'
 import { isAway, useOtherHost, type OtherHost } from '@renderer/stores/hosts'
-import { openBot } from '@renderer/stores/view'
+import { openBot, openBotManage } from '@renderer/stores/view'
 
 function buildTakeoverFallback(bot: BotView): ConfigSyncBotTakeoverFallback {
   const safeAvatar =
@@ -90,10 +93,10 @@ export function BotStateBanner({
 
   const handleTakeover = async () => {
     if (takingOver) return
+    setTakeoverOpen(false)
     setTakingOver(true)
     try {
       const takenId = await takeoverBot(rawId, buildTakeoverFallback(bot))
-      setTakeoverOpen(false)
       openBot(takenId)
       toast(t('state.takeoverDone', { name: bot.name }), undefined, { tone: 'success' })
     } catch (error) {
@@ -113,7 +116,13 @@ export function BotStateBanner({
             {' · '}
             {t('state.offlineBody', { host: hostName, name: bot.name })}
           </span>
-          <Button type="button" size="sm" variant="outline" onClick={() => setTakeoverOpen(true)}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={takingOver}
+            onClick={() => setTakeoverOpen(true)}
+          >
             <HostIcon platform={here.platform} className="size-3.5" />
             {t('state.takeoverHere')}
           </Button>
@@ -132,16 +141,27 @@ export function BotStateBanner({
               <AlertDialogDescription>
                 {t('state.takeoverBody', { name: bot.name, host: hostName })}
               </AlertDialogDescription>
+              <DialogSub>{t('state.takeoverSub', { host: hostName })}</DialogSub>
             </AlertDialogHeader>
+            <DialogLedger
+              rows={[
+                {
+                  label: t('state.takeoverLedgerRestore'),
+                  items: [t('state.takeoverLedgerRestoreItem')],
+                },
+                {
+                  label: t('delete.stays'),
+                  items: [t('state.takeoverLedgerStaysItem', { host: hostName })],
+                },
+                {
+                  label: t('state.takeoverLedgerReconnect'),
+                  items: [t('state.takeoverLedgerReconnectItem')],
+                },
+              ]}
+            />
             <AlertDialogFooter>
-              <AlertDialogCancel disabled={takingOver}>{t('create.cancel')}</AlertDialogCancel>
-              <AlertDialogAction
-                disabled={takingOver}
-                onClick={(event) => {
-                  event.preventDefault()
-                  void handleTakeover()
-                }}
-              >
+              <AlertDialogCancel>{t('create.cancel')}</AlertDialogCancel>
+              <AlertDialogAction onClick={() => void handleTakeover()}>
                 {t('state.takeoverConfirm')}
               </AlertDialogAction>
             </AlertDialogFooter>
@@ -176,6 +196,29 @@ export function BotStateBanner({
     )
   }
 
+  const held = bot.grantHolds ?? []
+  if (!bot.paused && held[0]) {
+    const page = botGrantHoldPage(held[0])
+    return (
+      <div role="status" className="kbb-banner" data-tone="warn">
+        <Glyph icon={Shield01Icon} size={16} />
+        <span className="kbb-banner__text">
+          <b>{t('held.bannerTitle', { name: bot.name })}</b>
+          {' · '}
+          {t('held.bannerBody', { count: held.length })}
+        </span>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => openBotManage(bot.id, page)}
+        >
+          {t('held.review')}
+        </Button>
+      </div>
+    )
+  }
+
   if (!bot.paused) return null
   return (
     <div role="status" className="kbb-banner">
@@ -183,9 +226,11 @@ export function BotStateBanner({
       <span className="kbb-banner__text">
         <b>{t('state.pausedTitle', { name: bot.name })}</b>
         {' · '}
-        {bot.activeCount > 0
-          ? t('state.pausedBodyActive', { count: bot.activeCount })
-          : t('state.pausedBody')}
+        {bot.external
+          ? t('external.away.paused')
+          : bot.activeCount > 0
+            ? t('state.pausedBodyActive', { count: bot.activeCount })
+            : t('state.pausedBody')}
       </span>
       <Button
         type="button"

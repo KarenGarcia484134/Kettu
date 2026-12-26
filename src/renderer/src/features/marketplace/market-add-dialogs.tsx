@@ -1,45 +1,44 @@
-// Lazy-loaded dialogs backing the Marketplace rail's Add menu and Import flow.
+// Lazy-loaded dialogs behind the Marketplace's + (the Add dialog) and the agent import flow.
 
-import { lazy, Suspense, type ReactNode } from 'react'
+import { useMemo, type ReactNode } from 'react'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
+import { collectLocalSkillFolders } from '@shared/local-skill-batch'
 import type { BundlePlan } from '@shared/market-community'
 import type { MarketInspectItem } from '@shared/market-inspect'
+import type { SmartAddKind, SmartAddTab } from '@shared/marketplace-discover'
 import type { ThemeInstallResult } from '@shared/themes'
-import { ReplaceDialog, type Conflict } from '@renderer/features/settings/theme-section'
+import { ReplaceDialog, type Conflict } from '@renderer/features/settings/theme-replace-dialog'
 import { isWeb } from '@renderer/lib/platform'
 import { HostScopeContext, scopeOfHost, useHostScope } from '@renderer/stores/host-scope'
 import { setMarketplaceTab } from '@renderer/stores/view'
-import type { SmartAddTab } from './add-dialogs'
-import { openPublishSheet } from './publish-flow'
 import { addWorkflowFromFile } from './workflow-actions'
 
-const McpAddDialog = lazy(() =>
+const McpAddDialog = lazyPart(() =>
   import('./mcp-review').then((module) => ({ default: module.McpAddDialog })),
 )
-const LocalSkillPreviewDialog = lazy(() =>
+const LocalSkillPreviewDialog = lazyPart(() =>
   import('./local-skill-dialog').then((module) => ({ default: module.LocalSkillPreviewDialog })),
 )
-const LocalBundleInstallDialog = lazy(() =>
+const LocalBundleInstallDialog = lazyPart(() =>
   import('./bundle-install').then((module) => ({ default: module.LocalBundleInstallDialog })),
 )
-const ImportFromAgentsDialog = lazy(() =>
+const ImportFromAgentsDialog = lazyPart(() =>
   import('./import-dialog').then((module) => ({ default: module.ImportFromAgentsDialog })),
 )
-const SmartAddDialog = lazy(() =>
+const SmartAddDialog = lazyPart(() =>
   import('./add-dialogs').then((module) => ({ default: module.SmartAddDialog })),
 )
 
 export interface MarketAddDialogsProps {
-  smartAddTab: SmartAddTab | null
-  onSmartAddTabChange: (next: SmartAddTab | null) => void
-  computerLabel: string
-  importCount: number
-  importAgentsText: string
+  smartAdd: { tab: SmartAddTab; kind: SmartAddKind } | null
+  onSmartAddChange: (next: { tab: SmartAddTab; kind: SmartAddKind } | null) => void
   importHostId: string | null | undefined
   onImportHostIdChange: (next: string | null | undefined) => void
   mcpDialog: { open: boolean; initialText: string }
   onMcpDialogChange: (next: { open: boolean; initialText: string }) => void
-  localSkillFolder: string | null
-  onLocalSkillFolderChange: (next: string | null) => void
+  localSkills: readonly MarketInspectItem[]
+  onLocalSkillsClose: () => void
   localBundlePlan: BundlePlan | null
   onLocalBundlePlanChange: (next: BundlePlan | null) => void
   themeConflict: Conflict | null
@@ -51,17 +50,14 @@ export interface MarketAddDialogsProps {
 }
 
 export function MarketAddDialogs({
-  smartAddTab,
-  onSmartAddTabChange,
-  computerLabel,
-  importCount,
-  importAgentsText,
+  smartAdd,
+  onSmartAddChange,
   importHostId,
   onImportHostIdChange,
   mcpDialog,
   onMcpDialogChange,
-  localSkillFolder,
-  onLocalSkillFolderChange,
+  localSkills,
+  onLocalSkillsClose,
   localBundlePlan,
   onLocalBundlePlanChange,
   themeConflict,
@@ -72,23 +68,25 @@ export function MarketAddDialogs({
   pluginDialogs,
 }: MarketAddDialogsProps) {
   const scope = useHostScope()
+  const localSkillFolders = useMemo(() => collectLocalSkillFolders(localSkills), [localSkills])
+  const localSkillSources = useMemo(
+    () => new Map(localSkills.map((item) => [item.localPath ?? '', item.unpackedFrom])),
+    [localSkills],
+  )
 
   return (
     <>
-      {smartAddTab !== null && (
-        <Suspense fallback={null}>
+      {smartAdd !== null && (
+        <PartBoundary>
           <SmartAddDialog
             open
-            initialTab={smartAddTab}
-            onOpenChange={(open) => onSmartAddTabChange(open ? smartAddTab : null)}
-            computerName={computerLabel}
-            importCount={importCount}
-            importAgentsText={importAgentsText}
+            initialTab={smartAdd.tab}
+            initialKind={smartAdd.kind}
+            onOpenChange={(open) => onSmartAddChange(open ? smartAdd : null)}
             onInstallGithubItems={onInstallGithubItems}
             onInstallLocalItems={onInstallLocalItems}
-            onSwitchToPublishGithub={(url) => openPublishSheet({ github: url })}
             onOpenMcpPaste={(initialText) => onMcpDialogChange({ open: true, initialText })}
-            onOpenImport={() => onImportHostIdChange(scope.hostId)}
+            onServerAdded={() => setMarketplaceTab('installed', 'mcp')}
             onPickWebTheme={
               isWeb
                 ? () =>
@@ -99,11 +97,11 @@ export function MarketAddDialogs({
             }
             onPickWebWorkflow={isWeb ? () => addWorkflowFromFile(scope) : undefined}
           />
-        </Suspense>
+        </PartBoundary>
       )}
 
       {importHostId !== undefined && (
-        <Suspense fallback={null}>
+        <PartBoundary>
           <HostScopeContext.Provider value={scopeOfHost(importHostId)}>
             <ImportFromAgentsDialog
               open
@@ -112,38 +110,39 @@ export function MarketAddDialogs({
               }}
             />
           </HostScopeContext.Provider>
-        </Suspense>
+        </PartBoundary>
       )}
 
       {mcpDialog.open && (
-        <Suspense fallback={null}>
+        <PartBoundary>
           <McpAddDialog
             open
             initialText={mcpDialog.initialText}
             onOpenChange={(open) => onMcpDialogChange({ ...mcpDialog, open })}
             onAdded={() => setMarketplaceTab('installed', 'mcp')}
           />
-        </Suspense>
+        </PartBoundary>
       )}
 
-      {localSkillFolder !== null && (
-        <Suspense fallback={null}>
+      {localSkillFolders.length > 0 && (
+        <PartBoundary>
           <LocalSkillPreviewDialog
-            folder={localSkillFolder}
-            onClose={() => onLocalSkillFolderChange(null)}
+            folders={localSkillFolders}
+            sources={localSkillSources}
+            onClose={onLocalSkillsClose}
             onAdded={() => setMarketplaceTab('installed', 'skills')}
           />
-        </Suspense>
+        </PartBoundary>
       )}
 
       {localBundlePlan !== null && (
-        <Suspense fallback={null}>
+        <PartBoundary>
           <LocalBundleInstallDialog
             plan={localBundlePlan}
             onClose={() => onLocalBundlePlanChange(null)}
             onInstalled={() => setMarketplaceTab('installed', 'mcp')}
           />
-        </Suspense>
+        </PartBoundary>
       )}
 
       <ReplaceDialog

@@ -10,12 +10,9 @@ import { Diagnostics } from '../diagnostics'
 import { indexText } from '../memory/index-text'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import {
-  botMemoryOnFinish,
-  SessionManager,
-  type SessionEvents,
-  type SessionMemoryDeps,
-} from '../sessions'
+import { SessionManager } from '../sessions'
+import { botMemoryOnFinish } from './bot-sessions'
+import type { SessionEvents, SessionMemoryDeps } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 
 describe('botMemoryOnFinish', () => {
@@ -41,10 +38,10 @@ describe('botMemoryOnFinish', () => {
     expect(text).toContain('layer "project"')
     expect(text).toContain('layer "bot"')
     expect(text).toContain(
-      'This work came from outside, so each write to layer "bot" is shown to the user as a card and saved only once they accept',
+      'while it may only read, each write to layer "bot" is shown to the user as a card and saved only once they accept',
     )
     expect(text).toContain(
-      'writes to layer "project" are saved at once and can be undone from the thread.',
+      'to layer "project", writes are saved at once and can be undone from the thread.',
     )
   })
 
@@ -60,7 +57,7 @@ describe('botMemoryOnFinish', () => {
     expect(external).toContain('with `remember` at layer bot')
     expect(external).not.toContain('layer "project"')
     expect(external).toContain(
-      'This work came from outside, so each write is shown to the user as a card and saved only once they accept.',
+      'while it may only read, each write is shown to the user as a card and saved only once they accept',
     )
   })
 })

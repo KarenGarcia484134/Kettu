@@ -9,6 +9,7 @@ import type { ContextBreakdown } from '@shared/context'
 import type { LastRequest } from '@shared/model-requests'
 import {
   SPEED_BASIS,
+  type FirstTokenTotals,
   type OutputSpeed,
   type SpeedReading,
   type SpeedSample,
@@ -183,7 +184,8 @@ const isSpeedSample = (value: unknown): value is SpeedSample =>
   isFinitePos(value.tokens) &&
   isFinitePos(value.ms) &&
   typeof value.approx === 'boolean' &&
-  isNullableFiniteNonNeg(value.firstTokenMs)
+  isNullableFiniteNonNeg(value.firstTokenMs) &&
+  (value.streamedTokens === undefined || isFinitePos(value.streamedTokens))
 
 const isSpeedReading = (value: unknown): value is SpeedReading =>
   isRecord(value) &&
@@ -200,6 +202,12 @@ const isSpeedTotals = (value: unknown): value is SpeedTotals =>
   isFiniteNonNeg(value.approx) &&
   Number.isSafeInteger(value.approx)
 
+const isFirstTokenTotals = (value: unknown): value is FirstTokenTotals =>
+  isRecord(value) &&
+  isFiniteNonNeg(value.ms) &&
+  isFinitePos(value.requests) &&
+  Number.isSafeInteger(value.requests)
+
 const isTurnSpeedTotals = (value: unknown): value is OutputSpeed['turn'] =>
   isRecord(value) &&
   (value.since === null || (typeof value.since === 'number' && Number.isFinite(value.since))) &&
@@ -214,7 +222,8 @@ const isOutputSpeed = (value: unknown): value is OutputSpeed =>
   value.recent.length > 0 &&
   value.recent.every(isSpeedReading) &&
   isTurnSpeedTotals(value.turn) &&
-  isSpeedTotals(value.session)
+  isSpeedTotals(value.session) &&
+  (value.firstToken === undefined || isFirstTokenTotals(value.firstToken))
 
 const isCompletedLastRequest = (value: unknown): value is LastRequest =>
   isRecord(value) &&
@@ -311,6 +320,8 @@ export interface ThreadWrite {
   keepBlobs?: string[]
   /** Requests a passive WAL checkpoint right after commit so main DB stays synced before search indexing. */
   checkpoint?: boolean
+  /** Refuses the write with `conflict` when a non-empty thread is already stored for this session. */
+  expectEmpty?: boolean
 }
 
 export interface StoredBlob {
@@ -357,6 +368,8 @@ export interface OutlineRow {
   title: string | null
   /** When the message was sent, if it was stored with a time. */
   at?: number
+  /** True when steered into a running turn rather than starting a turn of its own. */
+  steered?: true
 }
 
 export interface StoredOutline {
@@ -412,9 +425,10 @@ export interface StoredHistory {
  */
 /**
  * 将条目收敛为会话离线/恢复后的终态表示。
+ * `waits` is the folder card the session still asks with, which outlives its time in memory.
  * 传入 `now` 时，已过期的未决 `bot_target_access` 卡片会按 `expired` 结算，其余未决卡片按 `ended` 结算。
  */
-export function settled(entry: ThreadEntry, now?: number): ThreadEntry {
+export function settled(entry: ThreadEntry, now?: number, waits?: string): ThreadEntry {
   switch (entry.kind) {
     case 'user':
       return stripLegacyBotContextFromEntry(entry)
@@ -432,6 +446,10 @@ export function settled(entry: ThreadEntry, now?: number): ThreadEntry {
       // A request still waiting went unanswered: the call that asked ended with the session.
       return entry.decision === null ? { ...entry, decision: 'timeout' } : entry
     case 'project_mcp':
+      // One the host holds no question for went unanswered: the session's next start asks again.
+      return entry.decision === null && entry.id !== waits
+        ? { ...entry, decision: 'timeout' }
+        : entry
     case 'project_hooks':
       // A card still waiting went unanswered: the session's next start asks again.
       return entry.decision === null ? { ...entry, decision: 'timeout' } : entry
@@ -498,11 +516,16 @@ export function settled(entry: ThreadEntry, now?: number): ThreadEntry {
         : entry
     case 'tool': {
       const open = entry.status === 'pending' || entry.status === 'in_progress'
-      if (!open && entry.permission === null) return entry
+      const drawing = entry.drawing?.state === 'drawing' ? entry.drawing : null
+      if (!open && entry.permission === null && !drawing) return entry
       return {
         ...entry,
+        ...(drawing ? { drawing: { ...drawing, state: 'left' as const } } : {}),
         ...(open ? { status: 'cancelled' as const } : {}),
         ...(entry.permission ? { permission: null, permissionResult: 'withdrawn' as const } : {}),
+        ...(entry.permission && (entry.permission.questions || entry.question !== undefined)
+          ? { questionEnd: 'interrupted' as const }
+          : {}),
       }
     }
     default:

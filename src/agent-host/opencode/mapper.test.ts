@@ -74,7 +74,6 @@ describe('a turn', () => {
       'session.execution.succeeded',
       'session.inbox.delivered',
       'session.inbox.enqueued',
-      'session.reasoning.started',
       'session.text.started',
       'session.tool.input.ended',
     ])
@@ -135,6 +134,180 @@ describe('tool calls', () => {
       title: 'some_tool',
       toolKind: 'other',
       rawInput: '{\n  "a": 1\n}',
+    })
+  })
+
+  it('extracts target locations from patch and apply_patch inputs and fails closed on unparseable payloads (#8118)', () => {
+    const singleApply = [
+      '*** Begin Patch',
+      '*** Update File: docs/guide.md',
+      '@@',
+      '-old',
+      '+new',
+      '*** End Patch',
+    ].join('\n')
+    expect(toolFacts('apply_patch', { patchText: singleApply }, CWD)).toMatchObject({
+      title: "Edit file 'docs/guide.md'",
+      toolKind: 'edit',
+      locations: [{ path: '/work/app/docs/guide.md' }],
+      content: [{ type: 'diff', path: '/work/app/docs/guide.md', oldText: 'old', newText: 'new' }],
+    })
+
+    const multiAndMove = [
+      '*** Begin Patch',
+      '*** Update File: docs/guide.md',
+      '*** Move to: src/moved.ts',
+      '@@',
+      '-old',
+      '+new',
+      '*** Delete File: src/obsolete.ts',
+      '*** Add File: docs/new.md',
+      '+hi',
+      '*** End Patch',
+    ].join('\n')
+    expect(toolFacts('apply_patch', { input: multiAndMove }, CWD)).toMatchObject({
+      title: 'Editing files',
+      toolKind: 'edit',
+      locations: [
+        { path: '/work/app/docs/guide.md' },
+        { path: '/work/app/src/moved.ts' },
+        { path: '/work/app/src/obsolete.ts' },
+        { path: '/work/app/docs/new.md' },
+      ],
+    })
+
+    const unified = [
+      '--- a/docs/guide.md',
+      '+++ b/docs/guide.md',
+      '@@ -1 +1 @@',
+      '-before',
+      '+after',
+    ].join('\n')
+    expect(toolFacts('patch', { patch: unified }, CWD)).toMatchObject({
+      title: "Edit file 'docs/guide.md'",
+      toolKind: 'edit',
+      locations: [{ path: '/work/app/docs/guide.md' }],
+    })
+
+    expect(
+      toolFacts('apply_patch', { patchText: 'opaque unparseable payload' }, CWD),
+    ).toMatchObject({
+      title: 'Editing files',
+      toolKind: 'edit',
+      locations: [],
+    })
+  })
+
+  it('merges extra concrete permission resources onto known edit calls without rescuing unparseable patches (#8118)', () => {
+    const thread = new TestThread()
+    const mapper = new SessionMapper(CWD)
+
+    // 1. Valid patch row merges an additional concrete path reported by permission.asked.
+    thread.apply(
+      mapper.event(
+        {
+          type: 'session.tool.input.started',
+          data: { sessionID: 's', assistantMessageID: 'm1', id: 'call_p1', name: 'apply_patch' },
+        },
+        thread.context(),
+      )!,
+    )
+    thread.apply(
+      mapper.event(
+        {
+          type: 'session.tool.called',
+          data: {
+            sessionID: 's',
+            assistantMessageID: 'm1',
+            id: 'call_p1',
+            input: {
+              patchText:
+                '*** Begin Patch\n*** Update File: docs/guide.md\n@@\n-a\n+b\n*** End Patch',
+            },
+          },
+        },
+        thread.context(),
+      )!,
+    )
+    const asked1 = mapper.asked(
+      {
+        id: 'per_p1',
+        sessionID: 's',
+        action: 'edit',
+        resources: ['docs/guide.md', 'src/extra.ts'],
+        source: { type: 'tool', messageID: 'm1', id: 'call_p1' },
+      },
+      thread.context(),
+    )
+    thread.apply(asked1.output)
+    expect(thread.tool('call_p1')!.locations).toEqual([
+      { path: '/work/app/docs/guide.md' },
+      { path: '/work/app/src/extra.ts' },
+    ])
+
+    // 2. Unparseable patch stays empty even when permission.asked names a concrete path.
+    thread.apply(
+      mapper.event(
+        {
+          type: 'session.tool.input.started',
+          data: { sessionID: 's', assistantMessageID: 'm1', id: 'call_p2', name: 'apply_patch' },
+        },
+        thread.context(),
+      )!,
+    )
+    thread.apply(
+      mapper.event(
+        {
+          type: 'session.tool.called',
+          data: {
+            sessionID: 's',
+            assistantMessageID: 'm1',
+            id: 'call_p2',
+            input: { patchText: 'unparseable' },
+          },
+        },
+        thread.context(),
+      )!,
+    )
+    const asked2 = mapper.asked(
+      {
+        id: 'per_p2',
+        sessionID: 's',
+        action: 'edit',
+        resources: ['docs/guide.md'],
+        source: { type: 'tool', messageID: 'm1', id: 'call_p2' },
+      },
+      thread.context(),
+    )
+    thread.apply(asked2.output)
+    expect(thread.tool('call_p2')!.locations).toEqual([])
+
+    // 3. Standalone edit permission without a tracked call classifies as edit and fails closed on wildcards.
+    const standaloneWildcard = mapper.asked(
+      {
+        id: 'per_wild',
+        sessionID: 's',
+        action: 'edit',
+        resources: ['*'],
+      },
+      thread.context(),
+    )
+    thread.apply(standaloneWildcard.output)
+    expect(thread.tool('per_wild')).toMatchObject({ toolKind: 'edit', locations: [] })
+
+    const standaloneConcrete = mapper.asked(
+      {
+        id: 'per_concrete',
+        sessionID: 's',
+        action: 'edit',
+        resources: ['src/app.ts'],
+      },
+      thread.context(),
+    )
+    thread.apply(standaloneConcrete.output)
+    expect(thread.tool('per_concrete')).toMatchObject({
+      toolKind: 'edit',
+      locations: [{ path: '/work/app/src/app.ts' }],
     })
   })
 
@@ -391,6 +564,98 @@ describe('a request', () => {
     expect(timed.state.session.speed!.last.firstTokenMs).toBeGreaterThanOrEqual(4_000)
   })
 
+  it('counts what streamed after its first token', () => {
+    const last = (events: ServerEvent[], reasoning: number) => {
+      const mapper = new SessionMapper(CWD)
+      const timed = new TestThread()
+      const data = { assistantMessageID: 'msg_1' }
+      timed.now = 10_000
+      step(timed, mapper, [
+        { type: 'session.step.started', data: { ...data, model, started: 6_000 } },
+        { type: 'session.step.first-token', data },
+        ...events,
+      ])
+      timed.now = 12_000
+      step(timed, mapper, [
+        { type: 'session.step.ended', data: { ...data, tokens: { ...tokens, reasoning } } },
+      ])
+      return timed.state.session.speed!.last
+    }
+    const reasoning = {
+      type: 'session.reasoning.started',
+      data: { assistantMessageID: 'msg_1', ordinal: 0 },
+    }
+    expect(last([], 100)).toMatchObject({ tokens: 500, streamedTokens: 400 })
+    expect(last([reasoning], 100)).toMatchObject({ tokens: 500, streamedTokens: 500 })
+  })
+
+  /**
+   * Plays a recorded step on a clock of its own: 4 s to its first token, 1 s to each event the
+   * model writes after it, and 60 s to each of the rest, such as an approval or a tool's run.
+   */
+  const playStep = (name: string, index: number, change = (step: ServerEvent[]) => step) => {
+    const all = recorded(name)
+    const starts = all.flatMap((event, at) => (event.type === 'session.step.started' ? [at] : []))
+    const start = starts[index]!
+    const end = all.findIndex((event, at) => at > start && event.type === 'session.step.ended')
+    const written = /^session\.(text|reasoning|tool\.input)\.|^session\.tool\.called$/
+    const mapper = new SessionMapper(CWD)
+    const timed = new TestThread()
+    let now = 14_000
+    let lastWritten = now
+    for (const event of change(all.slice(start, end + 1))) {
+      const data = event.data as Record<string, unknown>
+      let sent = event
+      if (event.type === 'session.step.started') {
+        sent = { ...event, data: { ...data, started: 10_000 } }
+      } else if (event.type === 'session.step.ended') {
+        now += timed.state.order.some((id) => timed.state.byId[id]?.kind === 'tool') ? 60_000 : 0
+        sent = { ...event, data: { ...data, tokens } }
+      } else if (written.test(event.type)) {
+        now += 1_000
+        if (/\.delta$|\.called$/.test(event.type)) lastWritten = now
+      } else if (event.type !== 'session.step.first-token') {
+        now += 60_000
+      }
+      timed.now = now
+      step(timed, mapper, [sent])
+    }
+    const { speed, lastRequest } = timed.state.session
+    return { speed: speed!.last, lastRequest: lastRequest!, ms: lastWritten - 10_000, end: now }
+  }
+
+  it('ends before an approval and the run of its tool', () => {
+    const { speed, lastRequest, ms } = playStep('permission', 0)
+    expect(speed).toMatchObject({ tokens: 400, ms, streamedTokens: 400 })
+    expect(lastRequest).toMatchObject({ at: 10_000, ms, output: 400 })
+    expect(ms).toBeLessThan(60_000)
+  })
+
+  it('ends at the call after the text before it', () => {
+    const { speed, lastRequest, ms } = playStep('tools', 0)
+    expect(speed.ms).toBe(ms)
+    expect(lastRequest.ms).toBe(ms)
+  })
+
+  it('ends at the last of the calls it makes together', () => {
+    const { speed, lastRequest, ms } = playStep('permission', 0, (events) => {
+      const at = events.findIndex((event) => event.type === 'session.tool.called')
+      const second = events
+        .filter((event) => /tool\.(input|called)/.test(event.type))
+        .map((event) => ({ ...event, data: { ...(event.data as object), id: 'call_2' } }))
+      return [...events.slice(0, at + 1), ...second, ...events.slice(at + 1)]
+    })
+    expect(speed.ms).toBe(ms)
+    expect(lastRequest.ms).toBe(ms)
+    expect(ms).toBeLessThan(60_000)
+  })
+
+  it('ends with its step when it calls no tool', () => {
+    const { speed, lastRequest, end } = playStep('permission', 1)
+    expect(speed.ms).toBe(end - 10_000)
+    expect(lastRequest.ms).toBe(end - 10_000)
+  })
+
   it('names the model a subagent runs on in its own session', () => {
     const thread = new TestThread()
     thread.state = {
@@ -404,6 +669,17 @@ describe('a request', () => {
       { type: 'session.step.started', data: { assistantMessageID: 'msg_1', model } },
     ])
     expect(thread.state.session.subagent?.model).toBe('deepseek/deepseek-flash')
+    expect(thread.state.session.subagent?.effort).toBeUndefined()
+    step(thread, new SessionMapper(CWD), [
+      {
+        type: 'session.step.started',
+        data: { assistantMessageID: 'msg_2', model: { ...model, variant: 'high' } },
+      },
+    ])
+    expect(thread.state.session.subagent).toMatchObject({
+      model: 'deepseek/deepseek-flash',
+      effort: 'high',
+    })
   })
 
   it('keeps pending post-compaction usage across zero-token steps and cost updates until a real step ends', () => {

@@ -1,5 +1,7 @@
 // Core security boundary logic for theme-isolated trust surfaces.
 
+import { APP_SCHEME } from '@shared/app-scheme'
+
 export type ProtectedSurfaceKind =
   | 'permission'
   | 'command-approval'
@@ -26,6 +28,7 @@ export const PROTECTED_MIRRORED_ATTRS = [
   'data-client',
   'data-platform',
   'data-reduce-motion',
+  'data-ui-size',
   'data-text-size',
   'data-code-size',
 ] as const
@@ -57,6 +60,23 @@ export interface ClippedSlotGeometry {
   height: number
   clipPath: string
   visible: boolean
+}
+
+export interface ElevatedSlotSyncInput {
+  slotRect: RectBox
+  measuredHeight: number
+  lastSpacerHeight: string
+  /** Applies the updated CSS height to the flow spacer and returns the refreshed slot rect. */
+  applySpacerHeight: (heightPx: string) => RectBox
+  clips: readonly RectBox[]
+  viewport: { width: number; height: number }
+  occlusions?: readonly RectBox[]
+}
+
+export interface ElevatedSlotSyncResult {
+  spacerHeight: string
+  visibleRect: RectBox | null
+  geometry: ClippedSlotGeometry
 }
 
 function normalizedDirPrefix(pathname: string): string {
@@ -91,6 +111,9 @@ export function isTrustedBuiltinStylesheet(
     }
     if (targetUrl.protocol === 'http:' || targetUrl.protocol === 'https:') {
       return targetUrl.origin === pageUrl.origin
+    }
+    if (targetUrl.protocol === `${APP_SCHEME}:`) {
+      return pageUrl.protocol === targetUrl.protocol && targetUrl.host === pageUrl.host
     }
     if (targetUrl.protocol === 'file:' && pageUrl.protocol === 'file:') {
       if (targetUrl.pathname.includes('/..')) return false
@@ -151,7 +174,7 @@ export function rewriteBuiltinCssForShadow(css: string): string {
   return out
 }
 
-// Strips Tailwind-only directives for file:// environments where <link> CSSOM is unreadable.
+// Strips Tailwind-only directives for the built app, which clones its <link> sheets.
 export function buildBuiltinRootFallbackCss(tokensCss: string, themeCss: string): string {
   const stripTailwindAtRules = (source: string): string => {
     let out = ''
@@ -297,10 +320,10 @@ export const PROTECTED_SURFACE_BASE_CSS = `
   --user-ui-face: initial;
   --user-prose-face: initial;
   --user-code-face: initial;
-  --theme-ui-face: var(--face-inter);
-  --theme-ui-latin: 'Inter Variable';
-  --theme-prose-face: var(--face-inter);
-  --theme-prose-latin: 'Inter Variable';
+  --theme-ui-face: var(--face-system);
+  --theme-ui-latin: var(--face-system-latin);
+  --theme-prose-face: var(--face-system);
+  --theme-prose-latin: var(--face-system-latin);
   --theme-code-face: 'JetBrains Mono Variable', var(--face-system-mono);
   --theme-code-latin: 'JetBrains Mono Variable', var(--face-system-mono-latin);
   --ui-face: var(--theme-ui-face);
@@ -310,8 +333,8 @@ export const PROTECTED_SURFACE_BASE_CSS = `
   --display-face: var(--ui-face);
   --font-sans: var(--ui-face);
   --font-mono: var(--code-face);
-  --ui-features: 'cv11';
-  --prose-features: 'cv11';
+  --ui-features: normal;
+  --prose-features: normal;
   --prose-scale: 1;
   color: var(--text-primary);
   font-family: var(--font-sans);
@@ -321,8 +344,6 @@ export const PROTECTED_SURFACE_BASE_CSS = `
   font-feature-settings: var(--ui-features);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-  scrollbar-color: var(--scrollbar-thumb) transparent;
-  scrollbar-width: thin;
   user-select: none;
   -webkit-user-select: none;
   box-sizing: border-box;
@@ -519,15 +540,95 @@ export function computeClippedViewportRect(
   }
 }
 
-// Controlled Top Layer tiers enforce: Protected Modal > Modal > Toaster > Popover/Menu > ElevatedInlineSurface.
-export type TopLayerTier = 'elevated-inline' | 'popover' | 'toast' | 'modal' | 'protected-modal'
+/**
+ * Reconciles an elevated inline surface's flow spacer and clipped viewport geometry.
+ * Always writes measured spacer height changes before checking visibility and re-reads the slot
+ * rect afterward so shrinking a tall card while scrolled to the bottom clamps the scroller and
+ * brings the slot back into view instead of deadlocking on a stale off-screen rect with an
+ * oversized blank spacer.
+ */
+export function reconcileElevatedSlotGeometry({
+  slotRect,
+  measuredHeight,
+  lastSpacerHeight,
+  applySpacerHeight,
+  clips,
+  viewport,
+  occlusions = [],
+}: ElevatedSlotSyncInput): ElevatedSlotSyncResult {
+  let effectiveRect = slotRect
+  let spacerHeight = lastSpacerHeight
+  if (measuredHeight > 0) {
+    const nextSpacerHeight = `${measuredHeight}px`
+    if (lastSpacerHeight !== nextSpacerHeight) {
+      spacerHeight = nextSpacerHeight
+      effectiveRect = applySpacerHeight(nextSpacerHeight)
+    }
+  }
+  if (effectiveRect.width <= 0) {
+    return {
+      spacerHeight,
+      visibleRect: null,
+      geometry: {
+        left: effectiveRect.left,
+        top: effectiveRect.top,
+        width: effectiveRect.width,
+        height: effectiveRect.height,
+        clipPath: 'inset(100%)',
+        visible: false,
+      },
+    }
+  }
+  const height = measuredHeight > 0 ? measuredHeight : effectiveRect.height
+  const nextRect: RectBox =
+    height !== effectiveRect.height
+      ? {
+          left: effectiveRect.left,
+          top: effectiveRect.top,
+          right: effectiveRect.right,
+          bottom: effectiveRect.top + height,
+          width: effectiveRect.width,
+          height,
+        }
+      : effectiveRect
+  const visibleRect = resolveClippedVisibleRect(nextRect, clips, viewport, occlusions)
+  const geometry = computeClippedViewportRect(nextRect, clips, viewport, occlusions)
+  return { spacerHeight, visibleRect, geometry }
+}
+
+// Controlled Top Layer tiers enforce: Protected Modal > Modal > Popover/Menu > ElevatedInlineSurface > Toaster.
+// The toaster leaves the bottom only while a dialog is open, for one of the two tiers above dialogs
+// (resolveToastTier). A themed toast never ranks above a protected modal.
+export type TopLayerTier =
+  | 'toast'
+  | 'elevated-inline'
+  | 'popover'
+  | 'modal'
+  | 'modal-toast'
+  | 'protected-modal'
+  | 'protected-toast'
 
 export const TOP_LAYER_TIER_RANK: Readonly<Record<TopLayerTier, number>> = {
-  'elevated-inline': 10,
-  popover: 20,
-  toast: 30,
+  toast: 10,
+  'elevated-inline': 20,
+  popover: 30,
   modal: 40,
+  'modal-toast': 45,
   'protected-modal': 50,
+  'protected-toast': 60,
+}
+
+export type ToastTier = Extract<TopLayerTier, 'toast' | 'modal-toast' | 'protected-toast'>
+
+/**
+ * The toaster's tier among the active ones. Toasts stay readable over every dialog, and take the
+ * built-in look (`protected-toast`) over one that carries a trust surface, so themed toast CSS can
+ * never cover it. An elevated inline card is active under a dialog only when it is inside it.
+ */
+export function resolveToastTier(active: ReadonlySet<TopLayerTier>): ToastTier {
+  if (active.has('protected-modal')) return 'protected-toast'
+  if (!active.has('modal')) return 'toast'
+  return active.has('elevated-inline') ? 'protected-toast' : 'modal-toast'
 }
 
 export interface TopLayerEntrySpec<T = unknown> {
@@ -814,7 +915,8 @@ export function createToastFloorStore<Slot extends string, T>(
 }
 
 // Resolves the highest (smallest Y) bottom floor boundary across all active floor elements
-// (composer, open tray, visible scroll-to-bottom button) within the active content area.
+// (composer, open tray, visible scroll-to-bottom button) within the active content area, which
+// bottom toasts sit above when they fall back to the bottom.
 export function resolveToastFloorTop(
   areaBottom: number,
   candidates: readonly ToastFloorCandidate[],
@@ -835,18 +937,46 @@ export function resolveToastFloorTop(
   return floorTop
 }
 
+/**
+ * The box toasts are centered over. A dialog is centered in the window, so while one is open they
+ * are too; their height stays the area's, so they only move sideways. A theme that puts them at a
+ * side keeps them at that side of the area.
+ */
+export function toastAreaUnder(
+  area: RectBox,
+  tier: ToastTier,
+  align: 'left' | 'center' | 'right',
+  windowWidth: number,
+): RectBox {
+  if (tier === 'toast' || align !== 'center') return area
+  return { ...area, left: 0, right: windowWidth, width: windowWidth }
+}
+
 export interface ToastAnchorInput {
   area: RectBox
   floorTop: number
   elevatedRects: readonly RectBox[]
-  /** Offset from `area.top` to the top-center anchor strip when avoiding bottom approval cards. */
+  /**
+   * Boxes hanging below the top bar that top toasts step under when they would overlap side by
+   * side, such as the find bar.
+   */
+  ceilingRects?: readonly RectBox[]
+  /** Offset from `area.top` to the top-center anchor strip: the top bar and a gap, less the inset. */
   topAnchorOffset?: number
-  /** Approximate vertical band reserved for the bottom toast stack and close-button safety margin. */
+  /** The toaster's own inset from its anchor strip, the inline `--ui-ts-offset`. */
+  toastInset?: number
+  /** Gap kept between a ceiling box and the toast under it. */
+  ceilingGap?: number
+  /** Approximate vertical band reserved for the toast stack and close-button safety margin. */
   bottomReserve?: number
   /** Approximate horizontal footprint of the toast stack plus safety padding. */
   toastWidth?: number
   /** Extra horizontal safety margin so close `x` buttons never sit beside approval buttons. */
   safetyGap?: number
+  /** The edge a theme puts toasts at, which an elevated trust card there still turns round. */
+  prefer?: 'top' | 'bottom'
+  /** The side of the area a theme puts them at. */
+  align?: 'left' | 'center' | 'right'
 }
 
 export interface ToastAnchorLayout {
@@ -876,28 +1006,49 @@ function expandBox(box: RectBox, padX: number, padY: number): RectBox {
   }
 }
 
-// Places toasts in the bottom-center by default, shifting to a top-center safe zone whenever an
-// elevated inline trust card overlaps the bottom toast zone inside the active content area.
+// Places toasts top-center under the top bar by default, so the composer, its tray and the
+// jump-to-latest button own the bottom of the area and never move them. A toast steps under a
+// ceiling such as the find bar it would overlap, and falls back to bottom-center above the floor
+// only while an elevated inline trust card occupies the top toast zone and the bottom one is clear.
+// A theme may prefer the bottom, which then falls back to the top in the same way.
 export function resolveToastAnchorLayout({
   area,
   floorTop,
   elevatedRects,
-  topAnchorOffset = 36,
+  ceilingRects = [],
+  topAnchorOffset = 40,
+  toastInset = 20,
+  ceilingGap = 8,
   bottomReserve = 128,
   toastWidth = 356,
   safetyGap = 24,
+  prefer = 'top',
+  align = 'center',
 }: ToastAnchorInput): ToastAnchorLayout {
   const clearance = Math.max(0, area.bottom - floorTop)
   const minHeight = Math.min(area.height, 160)
   const boxHeight = Math.max(minHeight, area.height - clearance)
   const bottomAnchorTop = area.top + boxHeight
-  const clampedTopOffset = Math.min(topAnchorOffset, Math.max(0, area.height - 64))
-  const topAnchorTop = area.top + clampedTopOffset
 
   const effectiveWidth = Math.max(0, Math.min(toastWidth, area.width - 24))
-  const centerX = area.left + area.width / 2
-  const toastLeft = centerX - effectiveWidth / 2
-  const toastRight = centerX + effectiveWidth / 2
+  const spare = area.width - effectiveWidth
+  const toastLeft =
+    area.left +
+    (align === 'left'
+      ? Math.min(toastInset, spare)
+      : align === 'right'
+        ? Math.max(0, spare - toastInset)
+        : spare / 2)
+  const toastRight = toastLeft + effectiveWidth
+
+  const lowestTop = area.top + Math.max(0, area.height - 64)
+  let topAnchorTop = area.top + Math.min(topAnchorOffset, Math.max(0, area.height - 64))
+  for (const ceiling of ceilingRects) {
+    if (!(ceiling.width > 0 && ceiling.height > 0) || !Number.isFinite(ceiling.bottom)) continue
+    if (ceiling.right <= toastLeft - ceilingGap || ceiling.left >= toastRight + ceilingGap) continue
+    topAnchorTop = Math.max(topAnchorTop, ceiling.bottom + ceilingGap - toastInset)
+  }
+  topAnchorTop = Math.min(topAnchorTop, lowestTop)
 
   const bottomZone: RectBox = {
     left: toastLeft,
@@ -927,18 +1078,18 @@ export function resolveToastAnchorLayout({
     if (boxesOverlap(rect, guardedTop)) topBlocked = true
   }
 
-  if (bottomBlocked && (!topBlocked || area.height >= bottomReserve * 1.5)) {
+  if (prefer === 'bottom' ? !bottomBlocked || topBlocked : topBlocked && !bottomBlocked) {
     return {
-      placement: 'top',
-      anchorTop: topAnchorTop,
+      placement: 'bottom',
+      anchorTop: bottomAnchorTop,
       left: area.left,
       width: area.width,
     }
   }
 
   return {
-    placement: 'bottom',
-    anchorTop: bottomAnchorTop,
+    placement: 'top',
+    anchorTop: topAnchorTop,
     left: area.left,
     width: area.width,
   }

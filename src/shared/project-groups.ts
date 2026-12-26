@@ -12,6 +12,8 @@ export interface ProjectGroup {
   name: string
   /** Zero-based display order within its host; earlier groups appear first. */
   order: number
+  /** When the user pinned this group globally into Pinned; omitted when unpinned. */
+  pinnedAt?: number
 }
 
 export type ProjectGroupIndicatorKind =
@@ -84,10 +86,16 @@ export function normalizeProjectGroupNameKey(raw: string): string {
 export function parseProjectGroups(raw: unknown): ProjectGroup[] {
   if (!Array.isArray(raw)) return []
   const seen = new Set<string>()
-  const parsed: Array<{ id: string; name: string; order: number; index: number }> = []
+  const parsed: Array<{
+    id: string
+    name: string
+    order: number
+    index: number
+    pinnedAt?: number
+  }> = []
   for (const [index, entry] of raw.entries()) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) continue
-    const record = entry as { id?: unknown; name?: unknown; order?: unknown }
+    const record = entry as { id?: unknown; name?: unknown; order?: unknown; pinnedAt?: unknown }
     if (!isValidProjectGroupId(record.id) || seen.has(record.id)) continue
     const checkedName = validateProjectGroupName(record.name)
     if (!checkedName.ok) continue
@@ -95,8 +103,20 @@ export function parseProjectGroups(raw: unknown): ProjectGroup[] {
       typeof record.order === 'number' && Number.isSafeInteger(record.order) && record.order >= 0
         ? record.order
         : Number.MAX_SAFE_INTEGER
+    const pinnedAt =
+      typeof record.pinnedAt === 'number' &&
+      Number.isFinite(record.pinnedAt) &&
+      record.pinnedAt >= 0
+        ? record.pinnedAt
+        : undefined
     seen.add(record.id)
-    parsed.push({ id: record.id, name: checkedName.name, order, index })
+    parsed.push({
+      id: record.id,
+      name: checkedName.name,
+      order,
+      index,
+      ...(pinnedAt !== undefined ? { pinnedAt } : {}),
+    })
     if (parsed.length >= MAX_PROJECT_GROUPS) break
   }
   parsed.sort((a, b) => a.order - b.order || a.index - b.index)
@@ -104,6 +124,7 @@ export function parseProjectGroups(raw: unknown): ProjectGroup[] {
     id: group.id,
     name: group.name,
     order: index,
+    ...(group.pinnedAt !== undefined ? { pinnedAt: group.pinnedAt } : {}),
   }))
 }
 
@@ -124,13 +145,58 @@ export function projectGroupCollapseKey(hostId: string | null, groupId: string):
   return hostId === null ? `project-group:${groupId}` : `project-group:${hostId}:${groupId}`
 }
 
-export interface ProjectGroupSectionData<T> {
-  group: ProjectGroup
+export type ProjectGroupEmptyHintKey =
+  'projectGroup.emptyHint' | 'projectGroup.emptyHintNoDrag' | 'projectGroup.empty'
+
+export interface ProjectGroupEmptyState {
+  /** Value for `data-pg-empty-id`, omitted when project dragging is disabled or the host is away. */
+  dropTargetId: string | undefined
+  /** Value for `data-drop`, omitted when project dragging is disabled, away, or not targeted. */
+  dropState: 'into' | undefined
+  /** Sidebar locale key describing the empty project group state. */
+  hintKey: ProjectGroupEmptyHintKey
+}
+
+/**
+ * Resolves drop-target attributes and localized empty-state copy for an expanded project group
+ * with no projects. Only exposes `data-pg-empty-id` / `data-drop` and the drag-and-drop prompt
+ * when project dragging is enabled on an online host; otherwise omits drop attributes and points
+ * users to non-drag actions (or a plain empty label while the host is away).
+ */
+export function resolveProjectGroupEmptyState(params: {
+  groupId: string
+  canDragProjects: boolean
+  isDropInto: boolean
+  away?: boolean
+}): ProjectGroupEmptyState {
+  if (params.away) {
+    return {
+      dropTargetId: undefined,
+      dropState: undefined,
+      hintKey: 'projectGroup.empty',
+    }
+  }
+  if (!params.canDragProjects) {
+    return {
+      dropTargetId: undefined,
+      dropState: undefined,
+      hintKey: 'projectGroup.emptyHintNoDrag',
+    }
+  }
+  return {
+    dropTargetId: params.groupId,
+    dropState: params.isDropInto ? 'into' : undefined,
+    hintKey: 'projectGroup.emptyHint',
+  }
+}
+
+export interface ProjectGroupSectionData<T, G = ProjectGroup> {
+  group: G
   projects: T[]
 }
 
-export interface PartitionedProjects<T> {
-  grouped: ProjectGroupSectionData<T>[]
+export interface PartitionedProjects<T, G = ProjectGroup> {
+  grouped: ProjectGroupSectionData<T, G>[]
   ungrouped: T[]
 }
 
@@ -139,10 +205,10 @@ export interface PartitionedProjects<T> {
  * ungrouped projects. Projects whose `groupId` does not match any existing group fall back cleanly
  * to `ungrouped` so no project is ever hidden or lost.
  */
-export function partitionProjectsByGroup<T extends { path: string; groupId?: string | null }>(
-  projects: readonly T[],
-  groups: readonly ProjectGroup[],
-): PartitionedProjects<T> {
+export function partitionProjectsByGroup<
+  T extends { path: string; groupId?: string | null },
+  G extends ProjectGroup = ProjectGroup,
+>(projects: readonly T[], groups: readonly G[]): PartitionedProjects<T, G> {
   if (groups.length === 0) {
     return { grouped: [], ungrouped: [...projects] }
   }
@@ -232,6 +298,40 @@ export function reorderProjectGroupIds(
   without.splice(position === 'before' ? at : at + 1, 0, draggedId)
   if (without.every((id, index) => id === groupIds[index])) return null
   return without
+}
+
+/**
+ * Places `restoredId` back near its former neighbors from `previousOrder` (where it appeared as
+ * `oldId`) without disturbing the current relative order of any other item in `currentIds`.
+ */
+export function restoreOrderByNeighbors(
+  currentIds: readonly string[],
+  restoredId: string,
+  previousOrder: readonly string[],
+  oldId: string,
+): string[] {
+  const others = currentIds.filter((id) => id !== restoredId)
+  const oldIndex = previousOrder.indexOf(oldId)
+  if (oldIndex < 0) return [...others, restoredId]
+
+  for (let i = oldIndex - 1; i >= 0; i--) {
+    const at = others.indexOf(previousOrder[i]!)
+    if (at >= 0) {
+      const next = [...others]
+      next.splice(at + 1, 0, restoredId)
+      return next
+    }
+  }
+  for (let i = oldIndex + 1; i < previousOrder.length; i++) {
+    const at = others.indexOf(previousOrder[i]!)
+    if (at >= 0) {
+      const next = [...others]
+      next.splice(at, 0, restoredId)
+      return next
+    }
+  }
+  if (oldIndex === 0) return [restoredId, ...others]
+  return [...others, restoredId]
 }
 
 export type ProjectDropTarget =

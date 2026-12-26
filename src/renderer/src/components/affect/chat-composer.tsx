@@ -156,6 +156,8 @@ export type ChatComposerProps = {
   foot?: ReactNode;
   /** Your own message field in place of the text area, such as a rich editor; it sets its own height */
   field?: ReactNode;
+  /** Kettu: draws the row of controls under the message, from the controls it is handed */
+  tools?: ((row: ComposerToolRow) => ReactNode) | null;
   /** A press on the writing area outside your field: put the caret in it */
   onFieldFocus?: () => void;
   /** Your own send control in place of the built-in send and stop buttons */
@@ -167,6 +169,27 @@ export type ChatComposerProps = {
   /** A new value opens the plus menu, e.g. a counter a shortcut adds one to; closing it returns the focus to your field */
   addRequest?: number;
   labels?: Partial<ComposerLabels>;
+};
+
+/** Kettu: a control of the row under the message that opens a menu, whose menu hangs from `ref` */
+export type ComposerToolControl = {
+  label: string;
+  /** Why it can't be used right now */
+  disabled?: string;
+  open: boolean;
+  ref: RefObject<HTMLButtonElement | null>;
+  onToggle: () => void;
+  onKeyDown: (event: KeyboardEvent<HTMLElement>) => void;
+};
+/** Kettu: the row's controls, and the row as it is drawn here */
+export type ComposerToolRow = {
+  add: ComposerToolControl;
+  mode: (ComposerToolControl & Pick<ComposerMode, "id" | "icon" | "tone">) | null;
+  start: ReactNode;
+  extra: ReactNode;
+  model: ReactNode;
+  send: ReactNode;
+  row: ReactNode;
 };
 
 export const defaultFolders = ["Q3 Campaign", "Brand assets", "Hiring", "Research"];
@@ -258,6 +281,7 @@ export function ChatComposer({
   foot,
   field,
   onFieldFocus,
+  tools,
   send: ownSend,
   start,
   addDisabled,
@@ -317,7 +341,7 @@ export function ChatComposer({
     }
   }
   // Arrow Down or Up on a menu's button opens it, like Enter and Space
-  const openOnArrow = (which: Menu) => (e: KeyboardEvent<HTMLButtonElement>) => {
+  const openOnArrow = (which: Menu) => (e: KeyboardEvent<HTMLElement>) => {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
     e.preventDefault();
     setAddByRequest(false);
@@ -527,6 +551,127 @@ export function ChatComposer({
     else button.current?.focus();
   };
 
+  const toolControls: Omit<ComposerToolRow, "row"> = {
+    add: { label: labels.add, disabled: addDisabled, open: menu === "add", ref: addButton, onToggle: () => toggleMenu("add"), onKeyDown: openOnArrow("add") },
+    mode: mode ? { ...mode, disabled: undefined, open: menu === "approval", ref: approvalButton, onToggle: () => toggleMenu("approval"), onKeyDown: openOnArrow("approval") } : null,
+    start,
+    extra,
+    model: modelSlot,
+    send: ownSend,
+  };
+  const toolRow = (
+    <div className="ui-ccc__tools">
+      <div className="ui-ccc__group">
+        <button
+          ref={addButton}
+          type="button"
+          className="ui-ccc__icon-btn"
+          aria-label={labels.add}
+          title={addDisabled}
+          disabled={!!addDisabled}
+          aria-haspopup="menu"
+          aria-expanded={menu === "add"}
+          onClick={() => toggleMenu("add")}
+          onKeyDown={openOnArrow("add")}
+        >
+          <PlusIcon />
+        </button>
+        {mode && (
+        <button
+          ref={approvalButton}
+          type="button"
+          className="ui-ccc__approval"
+          data-tone={mode.tone}
+          title={mode.label}
+          aria-haspopup="listbox"
+          aria-expanded={menu === "approval"}
+          onClick={() => toggleMenu("approval")}
+          onKeyDown={openOnArrow("approval")}
+        >
+          {/* A new key per mode replays the morph-in of icon and label */}
+          <span className="ui-ccc__approval-face" key={mode.id} data-morph={approvalMorph || undefined}>
+            <span className="ui-ccc__approval-icon" aria-hidden="true">
+              {mode.icon}
+            </span>
+            <span className="ui-ccc__approval-text">{mode.label}</span>
+          </span>
+        </button>
+        )}
+        {start}
+      </div>
+
+      <div className="ui-ccc__swap">
+        <div className="ui-ccc__group ui-ccc__group--end" inert={recording}>
+          {extra}
+          {modelSlot}
+          {!modelSlot && model && (
+          <button
+            ref={modelButton}
+            type="button"
+            className="ui-ccc__model"
+            aria-haspopup="listbox"
+            aria-expanded={menu === "model"}
+            onClick={() => toggleMenu("model")}
+            onKeyDown={openOnArrow("model")}
+          >
+            {/* A new key per model replays the morph-in of logo and name */}
+            <span className="ui-ccc__model-face" key={model.id} data-morph={modelMorph || undefined}>
+              {model.Logo && model.id !== "auto" && (
+                <span className="ui-ccc__model-logo" aria-hidden="true">
+                  <model.Logo />
+                </span>
+              )}
+              {/* A long model name shortens – the full name is in the tooltip and the menu */}
+              <span className="ui-ccc__model-name" title={model.name} dir="auto">
+                {model.name}
+              </span>
+              {modelDetail && <span className="ui-ccc__model-detail">{modelDetail}</span>}
+            </span>
+            <span className="ui-ccc__chevron" aria-hidden="true">
+              <ChevronIcon />
+            </span>
+          </button>
+          )}
+          {voice && (
+            <button type="button" className="ui-ccc__icon-btn" aria-label={labels.voiceInput} onClick={startRecording}>
+              <MicIcon />
+            </button>
+          )}
+          {ownSend ?? (running && !canSend ? (
+            <button type="button" className="ui-ccc__send" data-stop="" aria-label="Stop" title="Stop  Esc" onClick={onStop}>
+              <StopIcon />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ui-ccc__send"
+              aria-label={running ? "Queue message" : "Send message"}
+              title={running ? "Queue it · ⌘↵ sends it into this turn" : undefined}
+              disabled={!canSend}
+              onClick={send}
+            >
+              <ArrowUpIcon />
+            </button>
+          ))}
+        </div>
+
+        <div className="ui-ccc__group ui-ccc__group--end ui-ccc__group--voice" inert={!recording}>
+          <span className="ui-ccc__trace" aria-hidden="true">
+            {trace.map((level, i) => (
+              <span key={i} style={{ height: Math.max(2, level * 16) }} />
+            ))}
+          </span>
+          <button type="button" className="ui-ccc__button" aria-label={labels.discardRecording} onClick={() => stopRecording(false)}>
+            <CancelIcon />
+          </button>
+          <button type="button" className="ui-ccc__send" aria-label={labels.useRecording} onClick={() => stopRecording(true)}>
+            <TickIcon />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
   return (
     <div className="ui-ccc">
       {/* React 19 hoists this into <head> once, no matter how many composers render */}
@@ -567,116 +712,7 @@ export function ChatComposer({
             </>)}
           </div>
 
-          <div className="ui-ccc__tools">
-            <div className="ui-ccc__group">
-              <button
-                ref={addButton}
-                type="button"
-                className="ui-ccc__icon-btn"
-                aria-label={labels.add}
-                title={addDisabled}
-                disabled={!!addDisabled}
-                aria-haspopup="menu"
-                aria-expanded={menu === "add"}
-                onClick={() => toggleMenu("add")}
-                onKeyDown={openOnArrow("add")}
-              >
-                <PlusIcon />
-              </button>
-              {mode && (
-              <button
-                ref={approvalButton}
-                type="button"
-                className="ui-ccc__approval"
-                data-tone={mode.tone}
-                title={mode.label}
-                aria-haspopup="listbox"
-                aria-expanded={menu === "approval"}
-                onClick={() => toggleMenu("approval")}
-                onKeyDown={openOnArrow("approval")}
-              >
-                {/* A new key per mode replays the morph-in of icon and label */}
-                <span className="ui-ccc__approval-face" key={mode.id} data-morph={approvalMorph || undefined}>
-                  <span className="ui-ccc__approval-icon" aria-hidden="true">
-                    {mode.icon}
-                  </span>
-                  <span className="ui-ccc__approval-text">{mode.label}</span>
-                </span>
-              </button>
-              )}
-              {start}
-            </div>
-
-            <div className="ui-ccc__swap">
-              <div className="ui-ccc__group ui-ccc__group--end" inert={recording}>
-                {extra}
-                {modelSlot}
-                {!modelSlot && model && (
-                <button
-                  ref={modelButton}
-                  type="button"
-                  className="ui-ccc__model"
-                  aria-haspopup="listbox"
-                  aria-expanded={menu === "model"}
-                  onClick={() => toggleMenu("model")}
-                  onKeyDown={openOnArrow("model")}
-                >
-                  {/* A new key per model replays the morph-in of logo and name */}
-                  <span className="ui-ccc__model-face" key={model.id} data-morph={modelMorph || undefined}>
-                    {model.Logo && model.id !== "auto" && (
-                      <span className="ui-ccc__model-logo" aria-hidden="true">
-                        <model.Logo />
-                      </span>
-                    )}
-                    {/* A long model name shortens – the full name is in the tooltip and the menu */}
-                    <span className="ui-ccc__model-name" title={model.name} dir="auto">
-                      {model.name}
-                    </span>
-                    {modelDetail && <span className="ui-ccc__model-detail">{modelDetail}</span>}
-                  </span>
-                  <span className="ui-ccc__chevron" aria-hidden="true">
-                    <ChevronIcon />
-                  </span>
-                </button>
-                )}
-                {voice && (
-                  <button type="button" className="ui-ccc__icon-btn" aria-label={labels.voiceInput} onClick={startRecording}>
-                    <MicIcon />
-                  </button>
-                )}
-                {ownSend ?? (running && !canSend ? (
-                  <button type="button" className="ui-ccc__send" data-stop="" aria-label="Stop" title="Stop  Esc" onClick={onStop}>
-                    <StopIcon />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="ui-ccc__send"
-                    aria-label={running ? "Queue message" : "Send message"}
-                    title={running ? "Queue it · ⌘↵ sends it into this turn" : undefined}
-                    disabled={!canSend}
-                    onClick={send}
-                  >
-                    <ArrowUpIcon />
-                  </button>
-                ))}
-              </div>
-
-              <div className="ui-ccc__group ui-ccc__group--end ui-ccc__group--voice" inert={!recording}>
-                <span className="ui-ccc__trace" aria-hidden="true">
-                  {trace.map((level, i) => (
-                    <span key={i} style={{ height: Math.max(2, level * 16) }} />
-                  ))}
-                </span>
-                <button type="button" className="ui-ccc__button" aria-label={labels.discardRecording} onClick={() => stopRecording(false)}>
-                  <CancelIcon />
-                </button>
-                <button type="button" className="ui-ccc__send" aria-label={labels.useRecording} onClick={() => stopRecording(true)}>
-                  <TickIcon />
-                </button>
-              </div>
-            </div>
-          </div>
+          {tools ? tools({ ...toolControls, row: toolRow }) : toolRow}
         </div>
 
         {/* The last row on the gray layer: your own, null to omit the tray, or the folder to work in on the left and the apps on the right */}
@@ -1723,9 +1759,9 @@ const css = /* css */ `
   border-radius: 16px;
   background: var(--ui-ccc-tray);
   box-shadow: var(--ui-ccc-shadow);
-  font-family: "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  font-size: 13px;
-  line-height: 20px;
+  font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: calc(13px * var(--ui-scale));
+  line-height: calc(20px * var(--ui-scale));
   font-weight: 400;
   color: var(--ui-ccc-text);
   -webkit-font-smoothing: antialiased;
@@ -1759,8 +1795,8 @@ const css = /* css */ `
   padding: 0;
   border: 0;
   font: inherit;
-  font-size: 13px;
-  line-height: 20px;
+  font-size: calc(13px * var(--ui-scale));
+  line-height: calc(20px * var(--ui-scale));
   color: var(--ui-ccc-strong);
   white-space: pre-wrap;
   overflow-wrap: break-word;
@@ -1814,7 +1850,7 @@ const css = /* css */ `
   display: inline-flex;
   flex: none;
   align-items: center;
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 10px 0 8px;
   overflow: clip;
   border-radius: 999px;
@@ -1842,7 +1878,7 @@ const css = /* css */ `
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   min-width: 0;
   max-width: 100%;
   padding: 0 6px 0 8px;
@@ -1857,7 +1893,7 @@ const css = /* css */ `
 .ui-ccc__model[aria-expanded="true"] { background: var(--ui-ccc-wash); color: var(--ui-ccc-ink); }
 .ui-ccc__model:active { transform: scale(0.97); }
 .ui-ccc__model-face { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
-.ui-ccc__model-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
+.ui-ccc__model-name { max-width: calc(160px * var(--ui-scale)); overflow: hidden; text-overflow: ellipsis; }
 .ui-ccc__model-face[data-morph] { animation: ui-ccc-model-in 460ms cubic-bezier(0.25, 1, 0.5, 1) both; }
 .ui-ccc__model-face[data-morph] .ui-ccc__model-logo { animation: ui-ccc-logo-in 520ms cubic-bezier(0.25, 1, 0.5, 1) both; }
 .ui-ccc__model-logo { display: grid; flex: none; place-items: center; width: 14px; height: 14px; color: var(--ui-ccc-strong); }
@@ -1871,8 +1907,8 @@ const css = /* css */ `
   display: grid;
   place-items: center;
   flex: none;
-  width: 28px;
-  height: 28px;
+  width: calc(28px * var(--ui-scale));
+  height: calc(28px * var(--ui-scale));
   margin-left: 2px;
   border-radius: 999px;
   background: var(--ui-ccc-solid) !important;
@@ -1888,14 +1924,14 @@ const css = /* css */ `
 .ui-ccc__group--voice { gap: 6px; opacity: 0; transform: translateY(6px); pointer-events: none; }
 .ui-ccc__body[data-recording="true"] .ui-ccc__group--end:not(.ui-ccc__group--voice) { opacity: 0; transform: translateY(-6px); pointer-events: none; }
 .ui-ccc__body[data-recording="true"] .ui-ccc__group--voice { opacity: 1; transform: none; pointer-events: auto; }
-.ui-ccc__trace { display: flex; align-items: center; gap: 3px; height: 20px; margin-right: 6px; }
+.ui-ccc__trace { display: flex; align-items: center; gap: 3px; height: calc(20px * var(--ui-scale)); margin-right: 6px; }
 .ui-ccc__trace > span { flex: none; width: 2px; border-radius: 1px; background: var(--ui-ccc-accent); transition: height 110ms ease-out; }
 /* Discard: the white button with the hairline shadow */
 .ui-ccc__button {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: calc(28px * var(--ui-scale));
+  height: calc(28px * var(--ui-scale));
   border-radius: 999px;
   background: var(--ui-ccc-card) !important;
   box-shadow: var(--ui-ccc-shadow);
@@ -1912,7 +1948,7 @@ const css = /* css */ `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 36px;
+  height: calc(36px * var(--ui-scale));
   padding: 0 6px;
 }
 /* Your own last row: it lays itself out */
@@ -1922,11 +1958,11 @@ const css = /* css */ `
   align-items: center;
   gap: 7px;
   min-width: 0;
-  height: 26px;
+  height: calc(26px * var(--ui-scale));
   padding: 0 8px 0 7px;
   border-radius: 999px;
-  font-size: 12px;
-  line-height: 16px;
+  font-size: calc(12px * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   white-space: nowrap;
   color: var(--ui-ccc-muted);
   transition: background-color 160ms ease, color 160ms ease, transform 160ms var(--ui-ccc-ease);
@@ -1951,7 +1987,7 @@ const css = /* css */ `
   --morph: 380ms cubic-bezier(0.32, 0.72, 0, 1);
   position: absolute;
   z-index: 5;
-  width: 260px;
+  width: calc(260px * var(--ui-scale));
   transition: visibility 0s linear 0s;
 }
 :where(.ui-ccc__menu[popover]) { inset: auto; margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; color: inherit; max-width: none; max-height: none; }
@@ -2013,10 +2049,10 @@ const css = /* css */ `
 .ui-ccc__option-logo { display: grid; place-items: center; flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--ui-ccc-icon); }
 .ui-ccc__option-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 /* Names in the body text: 13px regular in the ink gray – the picked one in medium and full black */
-.ui-ccc__option-name { overflow: hidden; text-align: start; font-size: 13px; font-weight: 400; line-height: 20px; white-space: nowrap; text-overflow: ellipsis; color: var(--ui-ccc-ink); }
+.ui-ccc__option-name { overflow: hidden; text-align: start; font-size: calc(13px * var(--ui-scale)); font-weight: 400; line-height: calc(20px * var(--ui-scale)); white-space: nowrap; text-overflow: ellipsis; color: var(--ui-ccc-ink); }
 .ui-ccc__option[aria-selected="true"] .ui-ccc__option-name { color: var(--ui-ccc-strong); }
-.ui-ccc__option-desc { text-align: start; font-size: 12px; line-height: 16px; color: var(--ui-ccc-hint); }
-.ui-ccc__option-note { overflow: hidden; font-size: 12px; line-height: 16px; white-space: nowrap; text-overflow: ellipsis; color: var(--ui-ccc-muted); }
+.ui-ccc__option-desc { text-align: start; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-ccc-hint); }
+.ui-ccc__option-note { overflow: hidden; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); white-space: nowrap; text-overflow: ellipsis; color: var(--ui-ccc-muted); }
 .ui-ccc__model-detail { flex: none; font-weight: 400; color: var(--ui-ccc-muted); }
 .ui-ccc__option[aria-disabled="true"] { opacity: 0.45; cursor: default; }
 .ui-ccc__switch { position: relative; flex: none; width: 26px; height: 16px; margin-top: 2px; border-radius: 5px; background: var(--ui-ccc-fill); box-shadow: inset 0 0 0 0.5px var(--ui-ccc-line); transition: background-color 220ms ease; }
@@ -2024,15 +2060,15 @@ const css = /* css */ `
 .ui-ccc__switch[data-on] { background: var(--ui-ccc-accent); }
 .ui-ccc__switch[data-on]::after { transform: translateX(10px); }
 .ui-ccc__seg { display: flex; gap: 2px; margin: 4px 8px 2px; padding: 2px; border-radius: 8px; background: var(--ui-ccc-fill); }
-.ui-ccc__seg button { flex: 1; height: 24px; border-radius: 6px; font-size: 12px; font-weight: 500; text-align: center !important; color: var(--ui-ccc-text); transition: background-color 160ms ease, color 160ms ease; }
+.ui-ccc__seg button { flex: 1; height: calc(24px * var(--ui-scale)); border-radius: 6px; font-size: calc(12px * var(--ui-scale)); font-weight: 500; text-align: center !important; color: var(--ui-ccc-text); transition: background-color 160ms ease, color 160ms ease; }
 .ui-ccc__seg button:hover { color: var(--ui-ccc-ink); }
 .ui-ccc__seg button[aria-checked="true"] { background: var(--ui-ccc-card); box-shadow: var(--ui-ccc-shadow); color: var(--ui-ccc-ink); }
-.ui-ccc__menu-foot { padding: 4px 8px 6px; font-size: 12px; line-height: 16px; color: var(--ui-ccc-hint); }
-.ui-ccc__menu-search { display: block; width: calc(100% - 8px); height: 30px; margin: 2px 4px 4px; padding: 0 8px; border: 0; border-radius: 6px; outline: 0; background: var(--ui-ccc-wash); box-shadow: inset 0 0 0 0.5px var(--ui-ccc-line); font: inherit; font-size: 13px; color: var(--ui-ccc-ink); }
+.ui-ccc__menu-foot { padding: 4px 8px 6px; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-ccc-hint); }
+.ui-ccc__menu-search { display: block; width: calc(100% - 8px); height: calc(30px * var(--ui-scale)); margin: 2px 4px 4px; padding: 0 8px; border: 0; border-radius: 6px; outline: 0; background: var(--ui-ccc-wash); box-shadow: inset 0 0 0 0.5px var(--ui-ccc-line); font: inherit; font-size: calc(13px * var(--ui-scale)); color: var(--ui-ccc-ink); }
 .ui-ccc__menu-search::placeholder { color: var(--ui-ccc-faint); }
 .ui-ccc__menu[data-divided] .ui-ccc__menu-panel { max-height: 560px; }
 .ui-ccc__menu[data-divided] .ui-ccc__menu-section + .ui-ccc__menu-section { border-top: 0.5px solid var(--ui-ccc-line); padding-top: 4px; }
-.ui-ccc__option-key { flex: none; min-width: 16px; margin-top: 2px; font: inherit; font-size: 11px; line-height: 16px; text-align: center; color: var(--ui-ccc-faint); }
+.ui-ccc__option-key { flex: none; min-width: 16px; margin-top: 2px; font: inherit; font-size: calc(11px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); text-align: center; color: var(--ui-ccc-faint); }
 .ui-ccc__option-check { flex: none; width: 16px; height: 16px; margin-top: 2px; color: var(--ui-ccc-ink); opacity: 0; transform: scale(0.6); transition: opacity 160ms ease-out, transform 260ms var(--ui-ccc-ease-pop); }
 .ui-ccc__option-check svg { width: 100%; height: 100%; }
 .ui-ccc__option[data-checked] .ui-ccc__option-check { opacity: 1; transform: none; }
@@ -2040,14 +2076,14 @@ const css = /* css */ `
 .ui-ccc__option[data-tone="alert"] :is(.ui-ccc__option-logo, .ui-ccc__option-name) { color: var(--ui-ccc-alert); }
 /* The plus menu: one line per row, the description beside the name */
 .ui-ccc__menu[data-inline] .ui-ccc__option-text { flex-direction: row; align-items: baseline; gap: 8px; }
-.ui-ccc__menu[data-inline] .ui-ccc__option-desc { overflow: hidden; font-size: 13px; line-height: 20px; white-space: nowrap; text-overflow: ellipsis; }
+.ui-ccc__menu[data-inline] .ui-ccc__option-desc { overflow: hidden; font-size: calc(13px * var(--ui-scale)); line-height: calc(20px * var(--ui-scale)); white-space: nowrap; text-overflow: ellipsis; }
 /* A question with a link on top, titles over the sections */
-.ui-ccc__menu-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 6px 8px 4px; font-size: 12px; line-height: 16px; color: var(--ui-ccc-hint); }
-.ui-ccc__menu-link { flex: none; font-size: 12px; color: var(--ui-ccc-muted) !important; transition: color 140ms ease; }
+.ui-ccc__menu-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 6px 8px 4px; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-ccc-hint); }
+.ui-ccc__menu-link { flex: none; font-size: calc(12px * var(--ui-scale)); color: var(--ui-ccc-muted) !important; transition: color 140ms ease; }
 .ui-ccc__menu-link:hover { color: var(--ui-ccc-ink) !important; text-decoration: underline; text-underline-offset: 3px; }
 .ui-ccc__menu-section { display: flex; flex-direction: column; }
 .ui-ccc__menu-section + .ui-ccc__menu-section { margin-top: 4px; }
-.ui-ccc__menu-title { padding: 6px 8px 2px; font-size: 12px; line-height: 16px; color: var(--ui-ccc-muted); }
+.ui-ccc__menu-title { padding: 6px 8px 2px; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-ccc-muted); }
 
 .ui-ccc__sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 
@@ -2062,9 +2098,9 @@ const css = /* css */ `
 /* Touch screens: taller hit targets */
 @media (pointer: coarse) {
   .ui-ccc__icon-btn, .ui-ccc__send, .ui-ccc__button { width: 34px; height: 34px; }
-  .ui-ccc__model, .ui-ccc__approval { height: 34px; }
-  .ui-ccc__foot { height: 42px; }
-  .ui-ccc__row { height: 32px; }
+  .ui-ccc__model, .ui-ccc__approval { height: calc(34px * var(--ui-scale)); }
+  .ui-ccc__foot { height: calc(42px * var(--ui-scale)); }
+  .ui-ccc__row { height: calc(32px * var(--ui-scale)); }
 }
 @media (pointer: coarse) {
   @container (max-width: 400px) { .ui-ccc__approval { width: 34px; } }

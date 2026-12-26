@@ -4,8 +4,10 @@ import { useTranslation } from 'react-i18next'
 import { emitAppEvent } from '@renderer/app/events'
 import { Button } from '@renderer/components/ui/button'
 import { Textarea } from '@renderer/components/ui/textarea'
+import { lineRef } from '@renderer/features/files/file-quote'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { usePane } from '@renderer/features/split/pane-context'
+import { resolveFileReviewTarget } from '@renderer/stores/file-reviews'
 import { openFile } from '@renderer/stores/files'
 import {
   editComment,
@@ -14,6 +16,9 @@ import {
   useReplyComments,
   type ReplyComment,
 } from '@renderer/stores/reply-comments'
+import { rowGlide } from '@renderer/lib/row-glide'
+
+const glideComments = rowGlide('.ks-comments__row')
 
 /**
  * The comments on passages that go with the next message, on the box's upper edge, numbered in
@@ -37,7 +42,11 @@ export function CommentList({ sessionId }: { sessionId: string }) {
           {t('comments.removeAll')}
         </Button>
       </div>
-      <ol className="ks-comments__list" onPointerLeave={() => hoverComment(null)}>
+      <ol
+        ref={glideComments}
+        className="ks-comments__list"
+        onPointerLeave={() => hoverComment(null)}
+      >
         {comments.map((comment, index) => (
           <CommentRow key={comment.id} sessionId={sessionId} comment={comment} number={index + 1} />
         ))}
@@ -79,6 +88,8 @@ function CommentRow({
     save()
   }
 
+  const fileTarget = comment.file ? resolveFileReviewTarget(comment.file) : null
+
   return (
     <li
       className="ks-comments__row"
@@ -101,14 +112,21 @@ function CommentRow({
           title={comment.file ? comment.file.text : comment.passage}
           aria-label={t('comments.show', { number })}
           onClick={() => {
-            if (comment.file) {
-              openFile(comment.file.projectPath, comment.file.path, comment.file.startLine)
+            if (fileTarget) {
+              openFile(
+                fileTarget.projectPath,
+                fileTarget.path,
+                comment.file!.startLine,
+                fileTarget.root ? { root: fileTarget.root } : undefined,
+              )
             } else {
               emitAppEvent({ kind: 'reveal-comment', sessionId, paneId, commentId: comment.id })
             }
           }}
         >
-          {comment.passage}
+          {fileTarget
+            ? lineRef(fileTarget.displayPath, [comment.file!.startLine, comment.file!.endLine])
+            : comment.passage}
         </button>
         {editing === null ? (
           <button

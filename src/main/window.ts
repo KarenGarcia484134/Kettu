@@ -1,14 +1,18 @@
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import { BaseWindow, BrowserWindow, nativeTheme, screen, shell, type WebContents } from 'electron'
 import type { AppCommand } from '@shared/ipc'
 import type { Locale } from '@shared/locale'
+import { PAGE_RECOVERY_HASH } from '@shared/page-recovery'
 import { DEFAULT_SETTINGS, type SettingsFile, type ZoomLevel } from '@shared/settings'
 import { themeVariant, type Theme } from '@shared/themes'
 import { mayOpenWindow } from './artifacts/guards'
 import { applyWindowAppIcon, currentWindowIcon } from './app-icon'
 import { attachContextMenu } from './context-menu'
 import { JsonFileWriter, readJsonFile, type JsonFileFlushOptions } from './json-file'
+import { liveContents } from './live-contents'
 import { createLogger } from './log'
+import { holdUnread } from './unread-files'
 import type { StartMode } from './login-item'
 import { revivePage, watchPage } from './page-recovery'
 import { loadRenderer, rendererPage } from './renderer'
@@ -33,6 +37,7 @@ import {
   type TitleBarOverlayOptions,
 } from './window-controls'
 import { attachWindowHistoryNavigation, type HistoryDirection } from './window-navigation'
+import { openingSteps, WindowOpening, type OpeningStep } from './window-opening'
 import {
   isWindowFocusActive,
   setWindowChildFocusHooks,
@@ -66,9 +71,34 @@ let alwaysOnTop: boolean = DEFAULT_SETTINGS.appearance.alwaysOnTop
 // The menu bar panel's window: never the one to talk to, transparent over the system's material,
 // and sized for the menu bar rather than the app's zoom.
 const panels = new WeakSet<BrowserWindow>()
+const trayPanels = new WeakSet<BrowserWindow>()
+let creatingPanel = false
 
 export function markPanel(window: BrowserWindow): void {
+  trayPanels.add(window)
   panels.add(window)
+}
+
+/**
+ * Creates the menu bar panel's window. Tracked while under construction so `browser-window-created`
+ * skips it before `new BrowserWindow(...)` returns.
+ */
+export function createPanelWindow(
+  options: Electron.BrowserWindowConstructorOptions,
+): BrowserWindow {
+  creatingPanel = true
+  try {
+    const window = new BrowserWindow(options)
+    markPanel(window)
+    return window
+  } finally {
+    creatingPanel = false
+  }
+}
+
+/** Whether `window` is the menu bar panel's window, or one being created. */
+export function isPanelWindow(window: BrowserWindow): boolean {
+  return creatingPanel || trayPanels.has(window)
 }
 
 /** Whether `contents` is the menu bar panel's page. */
@@ -190,6 +220,78 @@ export function isDevToolsContents(contents: WebContents): boolean {
   return window !== null && devtoolsWindows.has(window)
 }
 
+// Windows that show another computer's screen: the user's to move and close, but none of the main
+// windows, so quitting, sessions and the app's zoom pass over them.
+const screenWindows = new WeakSet<BaseWindow>()
+let creatingScreenWindow = false
+
+/** Creates a window for another computer's screen, in the main window's colors. */
+export function createScreenWindow(
+  windowOptions: Electron.BrowserWindowConstructorOptions,
+): BrowserWindow {
+  creatingScreenWindow = true
+  try {
+    const mode = effectiveColorMode()
+    const icon = process.platform === 'darwin' ? null : currentWindowIcon()
+    const window = new BrowserWindow({
+      show: false,
+      backgroundColor: colors(mode).background,
+      autoHideMenuBar: true,
+      ...(icon ? { icon } : {}),
+      titleBarStyle: 'hidden',
+      ...(process.platform === 'darwin'
+        ? { trafficLightPosition: trafficLightPosition(zoom) }
+        : { titleBarOverlay: titleBarOverlay(mode) }),
+      ...windowOptions,
+    })
+    screenWindows.add(window)
+    window.webContents.on('did-navigate', () => liveContents(window)?.setZoomFactor(zoom))
+    const syncFullScreen = (): void =>
+      liveContents(window)?.send('window:fullscreen', window.isFullScreen())
+    window.on('enter-full-screen', syncFullScreen)
+    window.on('leave-full-screen', syncFullScreen)
+    const followColors = (): void => {
+      if (window.isDestroyed()) return
+      const next = effectiveColorMode()
+      window.setBackgroundColor(colors(next).background)
+      if (process.platform !== 'darwin') window.setTitleBarOverlay(titleBarOverlay(next))
+    }
+    nativeTheme.on('updated', followColors)
+    window.once('closed', () => nativeTheme.off('updated', followColors))
+    return window
+  } finally {
+    creatingScreenWindow = false
+  }
+}
+
+/** Whether `window` shows another computer's screen, or is being created to. */
+export function isScreenWindow(window: BaseWindow): boolean {
+  return creatingScreenWindow || screenWindows.has(window)
+}
+
+/** Whether `contents` is the page of such a window. */
+export function isScreenContents(contents: WebContents): boolean {
+  const window = BrowserWindow.fromWebContents(contents)
+  return window !== null && screenWindows.has(window)
+}
+
+/**
+ * Whether `window` is a secondary window (menu bar tray panel, computer-use overlay, hidden browser
+ * host, detached DevTools, another computer's screen, or offscreen renderer) rather than an
+ * interactive main window.
+ */
+export function isAuxiliaryWindow(window: BrowserWindow): boolean {
+  return (
+    window.isDestroyed() ||
+    isPanelWindow(window) ||
+    isOverlayWindow(window) ||
+    isHiddenBrowserHostWindow(window) ||
+    isDevToolsWindow(window) ||
+    isScreenWindow(window) ||
+    liveContents(window)?.isOffscreen?.() === true
+  )
+}
+
 /** Whether one of the app's own windows, not a panel or overlay, has the focus. */
 export function appFocused(): boolean {
   const focused = BrowserWindow.getFocusedWindow()
@@ -209,12 +311,32 @@ export function isOverlay(contents: WebContents): boolean {
   return overlays.has(contents)
 }
 
-/** The app's own windows, without the menu bar panel or offscreen renderers. */
+/**
+ * The app's own windows, without the menu bar panel or offscreen renderers. One whose page is gone
+ * is closing, so it is none of them.
+ */
 export function appWindows(): BrowserWindow[] {
-  return BrowserWindow.getAllWindows().filter(
-    (window) =>
-      !window.isDestroyed() && !panels.has(window) && !window.webContents?.isOffscreen?.(),
-  )
+  return BrowserWindow.getAllWindows().filter((window) => {
+    const contents = liveContents(window)
+    return (
+      contents !== null &&
+      !panels.has(window) &&
+      !screenWindows.has(window) &&
+      !contents.isOffscreen?.()
+    )
+  })
+}
+
+let lastFocused: BrowserWindow | null = null
+
+/**
+ * Whether `window` is the one of the app's windows the user looks at: the one that had the focus
+ * last, of those they can see.
+ */
+export function isFrontWindow(window: BrowserWindow): boolean {
+  const seen = appWindows().filter((other) => other.isVisible() && !other.isMinimized())
+  const front = lastFocused && seen.includes(lastFocused) ? lastFocused : seen[0]
+  return front === window
 }
 
 export type WindowColorMode = 'light' | 'dark'
@@ -326,18 +448,21 @@ function windowModeForUpdate(window: BrowserWindow): WindowColorMode {
 function shouldDeferWin32ThemeOverlay(window: BrowserWindow): boolean {
   if (process.platform !== 'win32') return false
   if (window.isDestroyed() || !window.isVisible() || window.isMinimized()) return false
-  if (window.webContents.isDestroyed() || window.webContents.isLoading?.()) return false
-  return true
+  const contents = liveContents(window)
+  return contents !== null && !contents.isLoading?.()
 }
 
-/** Zooms every window and moves its window controls with the top bar. */
+/** Zooms every window and keeps its window controls centred on the title row. */
 export function applyZoom(factor: ZoomLevel): void {
   if (factor === zoom) return
   zoom = factor
   for (const window of appWindows()) {
-    window.webContents.setZoomFactor(zoom)
-    if (process.platform === 'darwin') window.setWindowButtonPosition(trafficLightPosition(zoom))
-    else window.setTitleBarOverlay(titleBarOverlay(windowModeForUpdate(window)))
+    liveContents(window)?.setZoomFactor(zoom)
+    if (process.platform === 'darwin') {
+      window.setWindowButtonPosition(trafficLightPosition(zoom))
+    } else {
+      window.setTitleBarOverlay(titleBarOverlay(windowModeForUpdate(window)))
+    }
   }
 }
 
@@ -432,13 +557,13 @@ export class WindowStateStore {
       window.isDestroyed() ||
       !window.isVisible() ||
       window.isMinimized() ||
-      window.isFullScreen() ||
+      isHiddenOnClose(window) ||
       this.restoring.has(window)
     )
   }
 
   private refreshLastNormal(window: BrowserWindow): void {
-    if (!this.canCapture(window) || window.isMaximized()) return
+    if (!this.canCapture(window) || window.isMaximized() || window.isFullScreen()) return
     this.lastNormal.set(window, roundRect(window.getBounds()))
   }
 
@@ -471,7 +596,18 @@ export class WindowStateStore {
     if (read.kind === 'unreadable' || (read.kind === 'ok' && !saved)) {
       log.warn('window-state.json is invalid; opening at the default size')
     }
-    return new WindowStateStore(saved, new JsonFileWriter(path, log))
+    const writer = new JsonFileWriter(path, log)
+    const store = new WindowStateStore(saved, writer)
+    if (read.kind === 'failed') {
+      holdUnread(path, read.reason, {
+        writer,
+        log,
+        take: (value) => {
+          store.saved = parseWindowState(value)
+        },
+      })
+    }
+    return store
   }
 
   placement(): ReturnType<typeof placeWindow> {
@@ -482,6 +618,7 @@ export class WindowStateStore {
       screen.getPrimaryDisplay().workArea,
       DEFAULT_SIZE,
       MIN_SIZE,
+      screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea,
     )
   }
 
@@ -506,7 +643,8 @@ export class WindowStateStore {
     if (!this.canCapture(window)) {
       return
     }
-    if (hadPending && !window.isMaximized()) {
+    const fullScreen = window.isFullScreen()
+    if (hadPending && !window.isMaximized() && !fullScreen) {
       this.lastNormal.set(window, roundRect(window.getBounds()))
     }
     const workAreas = screen.getAllDisplays().map((display) => display.workArea)
@@ -515,6 +653,7 @@ export class WindowStateStore {
       normalBounds: window.getNormalBounds(),
       lastNormalBounds: this.lastNormal.get(window) ?? null,
       maximized: window.isMaximized(),
+      fullScreen,
       workAreas,
       platform: process.platform,
       min: MIN_SIZE,
@@ -538,6 +677,8 @@ export class WindowStateStore {
     window.on('move', saveThrottled)
     window.on('maximize', saveNow)
     window.on('unmaximize', saveNow)
+    window.on('enter-full-screen', saveNow)
+    window.on('leave-full-screen', saveNow)
     // Capture visible bounds before QuitFlow's close listener hides the window on exit.
     window.prependListener('close', saveNow)
     window.once('closed', () => {
@@ -558,6 +699,7 @@ export class WindowStateStore {
 export interface WindowOptions {
   state: WindowStateStore
   systemLocale: Locale
+  consumeInitialPageRecovery?: () => boolean
   onThemeSafeShortcut?: () => void
   onWindowThemeIncident?: (kind: 'crash' | 'hang', window: BrowserWindow) => void
   onWindowThemeLoaded?: (window: BrowserWindow) => void
@@ -568,6 +710,9 @@ let options: WindowOptions | null = null
 export function configureWindows(windowOptions: WindowOptions): void {
   options = windowOptions
 }
+
+// How each main window comes up the first time.
+const openings = new WeakMap<BrowserWindow, WindowOpening>()
 
 export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
   if (!options) throw new Error('configureWindows must run before a window is created')
@@ -603,6 +748,8 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
+      // Over the app's scheme, keeps the compiled code from a version's first load on, not its second.
+      v8CacheOptions: 'bypassHeatCheck',
       // The page resolves Settings › General › Language itself; only the system's choice is
       // main's to know.
       additionalArguments: [`--kettu-system-locale=${options.systemLocale}`],
@@ -636,12 +783,15 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
   if (isMac) {
     // 同步 macOS 原生全屏态至渲染进程，系统隐藏交通灯时收回顶栏左侧占位。
     const syncFullScreen = (fullScreen: boolean): void => {
-      if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-        window.webContents.send('window:fullscreen', fullScreen)
-      }
+      liveContents(window)?.send('window:fullscreen', fullScreen)
     }
     window.on('enter-full-screen', () => syncFullScreen(true))
-    window.on('leave-full-screen', () => syncFullScreen(false))
+    window.on('leave-full-screen', () => {
+      syncFullScreen(false)
+      if (!window.isDestroyed()) {
+        window.setWindowButtonPosition(trafficLightPosition(zoom))
+      }
+    })
     window.webContents.on('did-finish-load', () => syncFullScreen(window.isFullScreen()))
   }
   // 统一同步主窗口的隐藏/最小化/恢复态到渲染进程，确保 ⌘+M、⌘+H 与红叉关闭隐藏行为一致。
@@ -659,6 +809,7 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
     focusTracker.onWindowRestore(window)
   })
   window.on('focus', () => {
+    lastFocused = window
     visibilityTracker.onWindowFocus(window)
     focusTracker.onWindowFocus(window)
   })
@@ -687,48 +838,85 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
   watchPage(window, start !== 'hidden')
   // Set on every load: webPreferences.zoomFactor would come back on a reload after the user
   // chose 100%. Set here, it applies before the page's first script runs.
-  window.webContents.on('did-navigate', () => window.webContents.setZoomFactor(zoom))
-  const applyPlacementBounds = (): void => {
-    if (placement.bounds.x === undefined || placement.bounds.y === undefined) return
-    const workAreas = screen.getAllDisplays().map((display) => display.workArea)
-    if (!boundsNeedReapply(window.getBounds(), placement.bounds, workAreas)) return
-    window.setBounds(
-      {
-        x: placement.bounds.x,
-        y: placement.bounds.y,
-        width: placement.bounds.width,
-        height: placement.bounds.height,
-      },
-      false,
-    )
-  }
-  if (start === 'hidden') {
-    window.once('show', () => {
-      if (window.isDestroyed()) return
-      applyPlacementBounds()
-      if (placement.maximized && !window.isMaximized()) window.maximize()
-      options?.state.finishRestore(window)
-    })
-  }
-  window.once('ready-to-show', () => {
-    if (start === 'hidden') return
-    applyPlacementBounds()
-    if (isMac) {
-      // Show before verifying bounds or zooming on macOS so AppKit exits headless mode and binds
-      // the window to its saved monitor instead of snapping to the primary display.
-      window.show()
-      applyPlacementBounds()
-      if (placement.maximized) window.maximize()
-    } else {
-      if (placement.maximized) window.maximize()
-      window.show()
+  window.webContents.on('did-navigate', () => liveContents(window)?.setZoomFactor(zoom))
+  const state = options.state
+  let { bounds, maximized, fullScreen } = placement
+  let restoreFullScreenTimer: ReturnType<typeof setTimeout> | null = null
+  const finishRestoreAfterFullScreen = (): void => {
+    // Entering native full screen on macOS is asynchronous: hold restoring until the transition
+    // completes (with a bounded fallback) so intermediate resize events do not overwrite normal bounds.
+    const finish = (): void => {
+      if (restoreFullScreenTimer !== null) {
+        clearTimeout(restoreFullScreenTimer)
+        restoreFullScreenTimer = null
+      }
+      if (!window.isDestroyed()) {
+        window.off('enter-full-screen', finish)
+        window.off('closed', finish)
+      }
+      state.finishRestore(window)
     }
-    if (start === 'minimized') window.minimize()
-    options?.state.finishRestore(window)
+    window.prependOnceListener('enter-full-screen', finish)
+    window.once('closed', finish)
+    restoreFullScreenTimer = setTimeout(finish, 2_000)
+  }
+  const place = (): void => {
+    if (bounds.x === undefined || bounds.y === undefined) return
+    const workAreas = screen.getAllDisplays().map((display) => display.workArea)
+    if (!boundsNeedReapply(window.getBounds(), bounds, workAreas)) return
+    window.setBounds(bounds, false)
+  }
+  // The displays may have changed while the window waited in the background.
+  const refreshPlacement = (): void => {
+    const next = state.placement()
+    if (isDeepStrictEqual(next, { bounds, maximized, fullScreen })) return
+    ;({ bounds, maximized, fullScreen } = next)
+    state.beginRestore(window, bounds)
+    window.setBounds(bounds, false)
+  }
+  const steps: Record<OpeningStep, () => void> = {
+    place,
+    show: () => window.show(),
+    maximize: () => window.maximize(),
+    fullScreen: () => window.setFullScreen(true),
+    minimize: () => window.minimize(),
+    focus: () => window.focus(),
+  }
+  const opening = new WindowOpening(start, (look) => {
+    refreshPlacement()
+    const plan = openingSteps(process.platform, {
+      ...look,
+      maximized,
+      fullScreen,
+    })
+    // Arm the restore guard before running steps so synchronous and asynchronous transitions both
+    // finish cleanly without letting intermediate events overwrite the saved full-screen state.
+    const enteringFullScreen = plan.includes('fullScreen')
+    if (enteringFullScreen) finishRestoreAfterFullScreen()
+    for (const step of plan) steps[step]()
+    if (!enteringFullScreen) state.finishRestore(window)
+  })
+  openings.set(window, opening)
+  // Shown some other way, such as from the taskbar, it still takes its place.
+  window.once('show', () => {
+    if (window.isDestroyed() || !opening.shown()) return
+    refreshPlacement()
+    place()
+    if (fullScreen && !window.isFullScreen()) {
+      finishRestoreAfterFullScreen()
+      window.setFullScreen(true)
+    } else {
+      if (maximized && !window.isMaximized()) window.maximize()
+      state.finishRestore(window)
+    }
+  })
+  window.once('ready-to-show', () => {
+    if (!window.isDestroyed()) opening.pageDrawn()
   })
 
-  window.webContents.setWindowOpenHandler(({ url }) => {
-    if (mayOpenWindow(window.webContents, url)) openIfExternal(url)
+  const contents = window.webContents
+  contents.setWindowOpenHandler(({ url }) => {
+    if (mayOpenWindow(contents, url)) openIfExternal(url)
     return { action: 'deny' }
   })
 
@@ -738,9 +926,10 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
     openIfExternal(url)
   })
 
-  attachContextMenu(window.webContents)
+  attachContextMenu(contents)
 
-  void loadRenderer(window).catch((error: unknown) =>
+  const recoveryHash = options.consumeInitialPageRecovery?.() ? PAGE_RECOVERY_HASH : undefined
+  void loadRenderer(window, 'index', recoveryHash).catch((error: unknown) =>
     log.error('Could not load the renderer', error),
   )
   return window
@@ -749,7 +938,9 @@ export function createMainWindow(start: StartMode = 'window'): BrowserWindow {
 /** The window to talk to: the focused one, else the first open one. */
 export function currentWindow(): BrowserWindow | null {
   const focused = BrowserWindow.getFocusedWindow()
-  if (focused && !focused.isDestroyed() && !panels.has(focused)) return focused
+  if (focused && liveContents(focused) && !panels.has(focused) && !screenWindows.has(focused)) {
+    return focused
+  }
   return appWindows()[0] ?? null
 }
 
@@ -794,7 +985,7 @@ export function hideOnClose(window: BrowserWindow): void {
 
 // events.ts's sendEvent, which imports this module.
 function tell(window: BrowserWindow, command: AppCommand): void {
-  if (!window.webContents.isDestroyed()) window.webContents.send('app:command', command)
+  liveContents(window)?.send('app:command', command)
 }
 
 let appHiddenReader: () => boolean = () => false
@@ -812,9 +1003,7 @@ const visibilityTracker = new WindowVisibilityTracker<BrowserWindow>({
 const focusTracker = new WindowFocusTracker<BrowserWindow>({
   getWindows: appWindows,
   sendFocus: (window, focused) => {
-    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-      window.webContents.send('window:focus', focused)
-    }
+    liveContents(window)?.send('window:focus', focused)
   },
 })
 
@@ -904,15 +1093,42 @@ export function setWindowHistoryHandler(
   windowHistoryHandler = handler
 }
 
-/** Brings the main window forward, creating it if every window was closed. */
+/**
+ * Brings the main window forward, creating it if every window was closed. One that has not been up
+ * yet shows once its page has drawn, never empty.
+ */
 export function showMainWindow(): BrowserWindow {
   const window = currentWindow() ?? createMainWindow()
-  if (revivePage(window)) return window
+  const opening = openings.get(window)
+  if (revivePage(window, opening && (() => opening.showNow()))) return window
   beforeShowWindowListener?.(window)
+  if (opening?.request()) return window
   if (window.isMinimized()) window.restore()
   window.show()
   window.focus()
   return window
+}
+
+/**
+ * Puts a window that only the tray icon could bring back on the taskbar, once that icon is gone.
+ * The macOS Dock brings one back by itself.
+ */
+function showHiddenInTaskbar(): void {
+  if (process.platform === 'darwin') return
+  const window = currentWindow()
+  if (!window) createMainWindow('minimized')
+  else if (!window.isVisible()) window.minimize()
+}
+
+/** Shows or removes the tray icon as the setting says, and keeps a hidden window within reach. */
+export function setTrayIcon(
+  tray: { readonly visible: boolean; setVisible(visible: boolean): void },
+  shown: boolean,
+  quitting: boolean,
+): void {
+  const had = tray.visible
+  tray.setVisible(shown)
+  if (had && !shown && !quitting) showHiddenInTaskbar()
 }
 
 /**
@@ -923,18 +1139,18 @@ export function reloadMainWindow(
   window: BrowserWindow | null,
   onBeforeReload?: (window: BrowserWindow) => void,
 ): boolean {
-  if (!window || window.isDestroyed() || window.webContents.isDestroyed() || panels.has(window)) {
-    return false
-  }
+  if (!window || !liveContents(window) || panels.has(window)) return false
   onBeforeReload?.(window)
-  const url = typeof window.webContents.getURL === 'function' ? window.webContents.getURL() : ''
-  const crashed =
-    typeof window.webContents.isCrashed === 'function' && window.webContents.isCrashed()
+  // Read after the callback, which may do anything to the window.
+  const contents = liveContents(window)
+  if (!contents) return false
+  const url = typeof contents.getURL === 'function' ? contents.getURL() : ''
+  const crashed = typeof contents.isCrashed === 'function' && contents.isCrashed()
   if (rendererPage(url) === 'index' && !crashed) {
-    window.webContents.reload()
+    contents.reload()
   } else {
-    void loadRenderer(window).catch((error: unknown) =>
-      log.error('Could not reload the renderer', error),
+    void loadRenderer(window, 'index', crashed ? PAGE_RECOVERY_HASH : undefined).catch(
+      (error: unknown) => log.error('Could not reload the renderer', error),
     )
   }
   return true

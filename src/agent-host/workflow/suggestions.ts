@@ -64,6 +64,8 @@ type First = {
   maxDurationMinutes?: number | null
   worktree?: TaskWorktreeChoice
   language?: string
+  /** The port Start was pressed at. */
+  portId?: string
 }
 
 export interface DraftRecord {
@@ -71,6 +73,8 @@ export interface DraftRecord {
   agentId: AgentId
   hash: string
   createdAt: number
+  /** Written in a turn that someone else's text set off. */
+  outside?: true
 }
 
 export interface SuggestionRecord {
@@ -95,6 +99,13 @@ export interface SuggestionRecord {
   passedAt?: number
   device?: Device
   createdAt: number
+  /**
+   * Whether it, or its draft, was made in a turn that someone else's text set off, which its task
+   * keeps whoever answers the card; absent before 0.1.97.
+   */
+  outside?: boolean
+  /** Whether its session had come through a channel then, which the task's steps keep. */
+  channel?: true
 }
 
 export interface SuggestionsFile {
@@ -296,6 +307,8 @@ function suggestionOf(raw: unknown): SuggestionRecord | null {
       : {}),
     ...device,
     createdAt: raw.createdAt,
+    ...(typeof raw.outside === 'boolean' ? { outside: raw.outside } : {}),
+    ...(raw.channel === true ? { channel: true as const } : {}),
   }
 }
 
@@ -320,6 +333,7 @@ export function parseSuggestionsFile(data: Record<string, unknown>): Suggestions
         agentId: raw.agentId,
         hash: raw.hash,
         createdAt: raw.createdAt,
+        ...(raw.outside === true ? { outside: true as const } : {}),
       }
     }
   }
@@ -378,9 +392,11 @@ export interface SuggestionsDeps {
   tasks: {
     start(
       params: TaskStart,
-      from: { sessionId: string },
+      from: { sessionId: string; outside: boolean; channel: boolean },
       given?: ResolvedWorkflow,
     ): Promise<TaskView>
+    /** The user started the task from the app at `portId`. */
+    started?(taskId: string, portId: string): void
     pastRuns(workflowId: string): { runs: number; medianMs: number | null }
     /** The drafts tasks ran on, which are kept with their texts as long as those tasks. */
     draftIds?(): ReadonlySet<string>
@@ -388,6 +404,10 @@ export interface SuggestionsDeps {
   sessions: {
     agentOf(sessionId: string): AgentId | null
     projectOf(sessionId: string): string | null
+    /** Whether someone else's text set off the session's turn. */
+    fromOutside?(sessionId: string): boolean
+    /** Whether the session came through a channel, itself or through those that started it. */
+    cameThroughChannel?(sessionId: string): boolean
     /**
      * The model and reasoning-effort options inherited from `sessionId` for `agentId`, checked
      * for compatibility with `agentId`.
@@ -464,6 +484,8 @@ export class WorkflowSuggestions {
   private data: SuggestionsFile = emptySuggestionsFile()
   /** Cards whose Start or Save is under way. */
   private readonly running = new Set<string>()
+  /** Hashes written during this host run, protected from concurrent post-ready sweep. */
+  private readonly keptHashes = new Set<string>()
   private readonly now: () => number
   private readonly random: () => string
 
@@ -536,7 +558,13 @@ export class WorkflowSuggestions {
   ): Promise<string> {
     await this.keepText(hash, text)
     const draftId = `${DRAFT_PREFIX}${this.random()}`
-    this.data.drafts[draftId] = { sessionId, agentId, hash, createdAt: this.now() }
+    this.data.drafts[draftId] = {
+      sessionId,
+      agentId,
+      hash,
+      createdAt: this.now(),
+      ...(this.deps.sessions.fromOutside?.(sessionId) ? { outside: true as const } : {}),
+    }
     return draftId
   }
 
@@ -549,6 +577,8 @@ export class WorkflowSuggestions {
   async suggest(sessionId: string, input: SuggestInput): Promise<WorkflowSuggestion> {
     const agentId = this.deps.sessions.agentOf(sessionId)
     if (!agentId) throw notFound(t('workflow.cardNotFound'))
+    const outside = this.deps.sessions.fromOutside?.(sessionId) === true
+    const channel = this.deps.sessions.cameThroughChannel?.(sessionId) === true
     const { source, text, name, libraryId } = await this.sourceFor(sessionId, input.workflowId)
     const key = sourceKey(source)
     const declined = Object.values(this.data.suggestions).some(
@@ -600,6 +630,8 @@ export class WorkflowSuggestions {
       answer: { kind: 'waiting' },
       added: null,
       createdAt: now,
+      outside: outside || (source.kind === 'draft' && this.draftFromOutside(source.draftId)),
+      ...(channel ? { channel: true as const } : {}),
     }
     this.trim()
     this.persist()
@@ -609,6 +641,10 @@ export class WorkflowSuggestions {
       }
     }
     return this.publish(id)
+  }
+
+  private draftFromOutside(draftId: string): boolean {
+    return this.data.drafts[draftId]?.outside === true
   }
 
   private async sourceFor(
@@ -625,7 +661,7 @@ export class WorkflowSuggestions {
       }
       const text = await this.text(draft.hash)
       if (text === null) throw new SuggestionRefused('not_found', `${workflowId} is gone.`)
-      const name = parseWorkflow(text).workflow?.name ?? workflowId
+      const name = parseWorkflow(text, this.deps.log).workflow?.name ?? workflowId
       return { source: { kind: 'draft', draftId: workflowId }, text, name, libraryId: null }
     }
     const library = await this.deps.library.list()
@@ -697,7 +733,7 @@ export class WorkflowSuggestions {
   ): Promise<
     { workflow: Workflow; hash: string; tools: SuggestedTool[] } | { problems: WorkflowProblem[] }
   > {
-    const read = parseWorkflow(text)
+    const read = parseWorkflow(text, this.deps.log)
     if (!read.workflow) return { problems: read.problems }
     const kept = this.deps.tools.kept()
     const known = {
@@ -858,7 +894,7 @@ export class WorkflowSuggestions {
 
   private async workflowOf(record: SuggestionRecord): Promise<Workflow> {
     const text = await this.text(record.hash)
-    const workflow = text === null ? null : parseWorkflow(text).workflow
+    const workflow = text === null ? null : parseWorkflow(text, this.deps.log).workflow
     if (!workflow) throw notFound(t('workflow.cardNotFound'))
     return workflow
   }
@@ -1158,6 +1194,10 @@ export class WorkflowSuggestions {
           },
           text,
         )
+        // The version waits beside a file the user may have edited: which to use is theirs to say.
+        if (entry.hash !== record.hash && entry.pending?.edited !== false) {
+          throw new HostError('conflict', t('workflow.editedChoose', { name: entry.name }))
+        }
         record.added = entry.id
         this.persist()
         return null
@@ -1206,7 +1246,13 @@ export class WorkflowSuggestions {
       ...(first.worktree !== undefined ? { worktree: first.worktree } : {}),
       ...(first.language ? { language: first.language } : {}),
     }
-    const from = { sessionId: record.sessionId }
+    const from = {
+      sessionId: record.sessionId,
+      outside: record.outside ?? this.deps.sessions.fromOutside?.(record.sessionId) === true,
+      channel:
+        record.channel === true ||
+        this.deps.sessions.cameThroughChannel?.(record.sessionId) === true,
+    }
     const source = record.source
     let view: TaskView
     if (source.kind === 'draft') {
@@ -1225,6 +1271,7 @@ export class WorkflowSuggestions {
       await this.deps.library.approve(workflowId, record.hash)
       view = await this.deps.tasks.start({ ...params, workflowId }, from)
     }
+    if (first.portId !== undefined) this.deps.tasks.started?.(view.id, first.portId)
     this.deps.log('info', `Workflow card ${id} started task ${view.id}`)
     return view.id
   }
@@ -1268,6 +1315,31 @@ export class WorkflowSuggestions {
     return this.data.drafts[draftId]?.agentId ?? null
   }
 
+  /**
+   * Read-only inspection of a draft workflow, strictly scoped to drafts written in `sessionId`
+   * (or when `allowAnySession` is true, e.g. for a task already authorized for the caller).
+   */
+  async inspectDraft(
+    sessionId: string,
+    draftId: string,
+    options?: { allowAnySession?: boolean },
+  ): Promise<{ id: string; workflow: Workflow; hash: string; createdAt: number } | null> {
+    if (!DRAFT_ID.test(draftId)) return null
+    const draft = this.data.drafts[draftId]
+    if (!draft) return null
+    if (!options?.allowAnySession && draft.sessionId !== sessionId) return null
+    const text = await this.text(draft.hash)
+    if (text === null) return null
+    const parsed = parseWorkflow(text, this.deps.log)
+    if (!parsed.workflow) return null
+    return {
+      id: draftId,
+      workflow: parsed.workflow,
+      hash: draft.hash,
+      createdAt: draft.createdAt,
+    }
+  }
+
   // Keeping.
 
   private record(id: string): SuggestionRecord {
@@ -1293,6 +1365,7 @@ export class WorkflowSuggestions {
   }
 
   private async keepText(hash: string, text: string): Promise<void> {
+    this.keptHashes.add(hash)
     await mkdir(this.deps.dir, { recursive: true })
     await writeFileAtomic(this.textFile(hash), text)
   }
@@ -1343,6 +1416,7 @@ export class WorkflowSuggestions {
     const used = new Set([
       ...Object.values(this.data.suggestions).map((s) => s.hash),
       ...Object.values(this.data.drafts).map((d) => d.hash),
+      ...this.keptHashes,
     ])
     await Promise.all(
       names

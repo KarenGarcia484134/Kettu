@@ -36,8 +36,8 @@
     "confirm": "结束进程"
   },
   "closeAll": {
-    "title_other": "结束正在运行的终端？",
-    "body_other": "关闭所有终端会结束以下正在运行的进程：",
+    "title_other": "关闭全部终端？",
+    "body_other": "其中 {{count}} 个还在运行，关闭会结束这些进程：",
     "confirm": "全部关闭",
     "closed_other": "已关闭 {{count}} 个终端"
   },
@@ -45,9 +45,11 @@
     "askAgent": "询问 {{agent}}",
     "askGeneric": "询问智能体",
     "paste": "粘贴",
+    "pasteFailed": "未能粘贴到终端",
     "find": "查找",
     "selectAll": "全选",
     "clear": "清屏",
+    "reconnecting": "正在重新连接",
     "stopped": "终端意外停止",
     "exited": "已退出，退出码 {{code}}",
     "restart": "重启"

@@ -146,7 +146,11 @@
     "islandShort": "Island",
     "retryShort": "Retry",
     "sizeBars": "Bars",
-    "openSetting": "Open {{name}} settings"
+    "openSetting": "Open {{name}} settings",
+    "plugin": "Plugin",
+    "pluginFailed": "Didn't answer",
+    "pluginGone": "Off or removed",
+    "fromPlugin": "From {{plugin}}"
   },
   "catalog": {
     "new-session": {
@@ -230,6 +234,8 @@
     "tokens": "Tokens",
     "usage": "Usage",
     "unlimited": "Unlimited",
+    "resource_pack": "Resource pack",
+    "org_resource_pack": "Org resource pack",
     "scoped": "{{window}} · {{scope}}"
   },
   "windowCompact": {
@@ -250,6 +256,8 @@
     "tokens": "Tokens",
     "usage": "Usage",
     "unlimited": "Unlimited",
+    "resource_pack": "Add-on",
+    "org_resource_pack": "Org",
     "scoped": "{{window}}·{{scope}}"
   },
   "duration": {
@@ -267,6 +275,8 @@
     "restart": "Restart"
   },
   "settings": "Settings…",
+  "restart": "Restart Kettu",
+  "restartShort": "Restart",
   "quit": "Quit Kettu",
   "quitShort": "Quit"
 }

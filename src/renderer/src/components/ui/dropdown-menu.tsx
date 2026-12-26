@@ -11,6 +11,10 @@ import { menuCollisionPadding } from '@renderer/lib/platform'
 import { useOverlayControl } from '@renderer/stores/back-layers'
 import { useOverlayRoot } from '@renderer/stores/overlays'
 import { GlideHighlight } from '@renderer/components/glide-highlight'
+import { MenuScrollThumb, useMenuLook } from '@renderer/components/ui/menu-look'
+import { ThemedMenuItem } from '@renderer/components/ui/themed-menu-item'
+import { THEMED_GLIDE, ThemedPopup } from '@renderer/components/ui/themed-popup'
+import { useThemedSurface } from '@renderer/components/ui/themed-surface'
 
 function DropdownMenu({ open, defaultOpen, onOpenChange, ...props }: MenuPrimitive.Root.Props) {
   const ctrl = useOverlayControl(open, defaultOpen, onOpenChange)
@@ -50,6 +54,7 @@ function DropdownMenuContent({
   sideOffset = 4,
   anchor,
   restOnChecked,
+  submenu = false,
   className,
   ...props
 }: MenuPrimitive.Popup.Props &
@@ -59,8 +64,29 @@ function DropdownMenuContent({
   > & {
     /** The highlight rests on the checked radio item while no item is highlighted. */
     restOnChecked?: boolean
+    /** Whether another menu's entry opens it. */
+    submenu?: boolean
   }) {
   const protectedContainer = useProtectedContainer()
+  const look = useMenuLook()
+  const themed = useThemedSurface('menu.frame')
+  const own = (
+    <MenuPrimitive.Popup
+      data-slot="dropdown-menu-content"
+      data-kettu-slot="popover"
+      data-menu-look={look === 'kettu' ? 'kettu' : undefined}
+      data-overlay-layer=""
+      className={cn(
+        'relative z-50 max-h-(--available-height) min-w-40 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-xl bg-popover p-1.25 text-popover-foreground shadow-menu transition-[opacity,transform] duration-(--duration-fast) ease-standard outline-none data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:overflow-hidden data-closed:fade-out-0 data-closed:zoom-out-95',
+        className,
+      )}
+      {...props}
+    >
+      <GlideHighlight rest={restOnChecked ? '[data-checked]' : undefined} />
+      {children}
+      {look === 'kettu' && <MenuScrollThumb />}
+    </MenuPrimitive.Popup>
+  )
   return (
     <MenuPrimitive.Portal container={protectedContainer ?? undefined}>
       <HostPopoverTopLayer>
@@ -75,19 +101,33 @@ function DropdownMenuContent({
           sideOffset={sideOffset}
           collisionPadding={menuCollisionPadding}
         >
-          <MenuPrimitive.Popup
-            data-slot="dropdown-menu-content"
-            data-kettu-slot="popover"
-            data-overlay-layer=""
-            className={cn(
-              'relative z-50 max-h-(--available-height) min-w-40 origin-(--transform-origin) overflow-x-hidden overflow-y-auto rounded-xl bg-popover p-1.25 text-popover-foreground shadow-menu transition-[opacity,transform] duration-(--duration-fast) ease-standard outline-none data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:overflow-hidden data-closed:fade-out-0 data-closed:zoom-out-95',
-              className,
-            )}
-            {...props}
-          >
-            <GlideHighlight rest={restOnChecked ? '[data-checked]' : undefined} />
-            {children}
-          </MenuPrimitive.Popup>
+          {themed ? (
+            <ThemedPopup
+              of={themed}
+              kind={submenu ? 'submenu' : 'menu'}
+              popup={
+                <MenuPrimitive.Popup
+                  data-slot="dropdown-menu-content"
+                  data-kettu-slot="popover"
+                  data-overlay-layer=""
+                  {...props}
+                />
+              }
+              className={cn(
+                'relative max-h-[calc(var(--available-height)-24px)] min-w-40 overflow-x-hidden overflow-y-auto p-1.25',
+                className,
+              )}
+              fallback={own}
+            >
+              <GlideHighlight
+                rest={restOnChecked ? '[data-checked]' : undefined}
+                className={THEMED_GLIDE}
+              />
+              {children}
+            </ThemedPopup>
+          ) : (
+            own
+          )}
         </MenuPrimitive.Positioner>
       </HostPopoverTopLayer>
     </MenuPrimitive.Portal>
@@ -132,9 +172,11 @@ function DropdownMenuItem({
   inset?: boolean
   variant?: 'default' | 'destructive'
 }) {
-  return (
+  const themed = useThemedSurface('menu.item')
+  const own = (
     <MenuPrimitive.Item
       data-slot="dropdown-menu-item"
+      data-kettu-slot="menu-item"
       data-inset={inset}
       data-variant={variant}
       className={cn(
@@ -143,6 +185,31 @@ function DropdownMenuItem({
       )}
       {...props}
     />
+  )
+  if (!themed) return own
+  return (
+    <ThemedMenuItem
+      of={themed}
+      kind="action"
+      item={
+        <MenuPrimitive.Item
+          data-slot="dropdown-menu-item"
+          data-kettu-slot="menu-item"
+          data-inset={inset}
+          data-variant={variant}
+          {...props}
+        />
+      }
+      group="group/dropdown-menu-item"
+      className={className}
+      disabled={props.disabled}
+      danger={variant === 'destructive'}
+      inset={inset}
+      shortcut={DropdownMenuShortcut}
+      fallback={own}
+    >
+      {props.children}
+    </ThemedMenuItem>
   )
 }
 
@@ -158,9 +225,11 @@ function DropdownMenuSubTrigger({
 }: MenuPrimitive.SubmenuTrigger.Props & {
   inset?: boolean
 }) {
-  return (
+  const themed = useThemedSurface('menu.item')
+  const own = (
     <MenuPrimitive.SubmenuTrigger
       data-slot="dropdown-menu-sub-trigger"
+      data-kettu-slot="menu-item"
       data-inset={inset}
       className={cn(
         "relative flex min-h-row cursor-default items-center gap-2.5 rounded-lg px-2 py-1 text-menu outline-hidden select-none focus:text-accent-foreground data-inset:pl-8.25 data-disabled:pointer-events-none data-disabled:opacity-40 [&>svg:not([class*='text-'])]:text-icon [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.75 data-popup-open:bg-selected data-popup-open:text-accent-foreground data-open:bg-selected data-open:text-accent-foreground",
@@ -177,6 +246,28 @@ function DropdownMenuSubTrigger({
       />
     </MenuPrimitive.SubmenuTrigger>
   )
+  if (!themed) return own
+  return (
+    <ThemedMenuItem
+      of={themed}
+      kind="submenu"
+      item={
+        <MenuPrimitive.SubmenuTrigger
+          data-slot="dropdown-menu-sub-trigger"
+          data-kettu-slot="menu-item"
+          data-inset={inset}
+          {...props}
+        />
+      }
+      className={className}
+      disabled={props.disabled}
+      inset={inset}
+      shortcut={DropdownMenuShortcut}
+      fallback={own}
+    >
+      {children}
+    </ThemedMenuItem>
+  )
 }
 
 // The first item lines up with the parent item, and the submenu clears the menu's edge by 2 px.
@@ -190,6 +281,7 @@ function DropdownMenuSubContent({
 }: React.ComponentProps<typeof DropdownMenuContent>) {
   return (
     <DropdownMenuContent
+      submenu
       data-slot="dropdown-menu-sub-content"
       className={cn(
         'w-auto min-w-36 rounded-xl bg-popover p-1.25 text-popover-foreground shadow-menu transition-[opacity,transform] duration-(--duration-fast) ease-standard data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95',
@@ -213,9 +305,11 @@ function DropdownMenuCheckboxItem({
 }: MenuPrimitive.CheckboxItem.Props & {
   inset?: boolean
 }) {
-  return (
+  const themed = useThemedSurface('menu.item')
+  const own = (
     <MenuPrimitive.CheckboxItem
       data-slot="dropdown-menu-checkbox-item"
+      data-kettu-slot="menu-item"
       data-inset={inset}
       className={cn(
         "relative flex min-h-row cursor-default items-center gap-2.5 rounded-lg px-2 py-1 text-menu outline-hidden select-none focus:text-accent-foreground data-inset:pl-8.25 data-disabled:pointer-events-none data-disabled:opacity-40 [&>svg:not([class*='text-'])]:text-icon [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.75 pr-8",
@@ -235,6 +329,34 @@ function DropdownMenuCheckboxItem({
       {children}
     </MenuPrimitive.CheckboxItem>
   )
+  if (!themed) return own
+  return (
+    <ThemedMenuItem
+      of={themed}
+      kind="check"
+      item={
+        <MenuPrimitive.CheckboxItem
+          data-slot="dropdown-menu-checkbox-item"
+          data-kettu-slot="menu-item"
+          data-inset={inset}
+          checked={checked}
+          {...props}
+        />
+      }
+      className={className}
+      disabled={props.disabled}
+      inset={inset}
+      shortcut={DropdownMenuShortcut}
+      check={
+        <MenuPrimitive.CheckboxItemIndicator>
+          <HugeiconsIcon icon={Tick02Icon} size={14} strokeWidth={1.9} aria-hidden />
+        </MenuPrimitive.CheckboxItemIndicator>
+      }
+      fallback={own}
+    >
+      {children}
+    </ThemedMenuItem>
+  )
 }
 
 function DropdownMenuRadioGroup({ ...props }: MenuPrimitive.RadioGroup.Props) {
@@ -252,9 +374,11 @@ function DropdownMenuRadioItem({
   /** False in a menu whose highlight rests on the checked item (`restOnChecked`). */
   check?: boolean
 }) {
-  return (
+  const themed = useThemedSurface('menu.item')
+  const own = (
     <MenuPrimitive.RadioItem
       data-slot="dropdown-menu-radio-item"
+      data-kettu-slot="menu-item"
       data-inset={inset}
       className={cn(
         "relative flex min-h-row cursor-default items-center gap-2.5 rounded-lg px-2 py-1 text-menu outline-hidden select-none focus:text-accent-foreground data-inset:pl-8.25 data-disabled:pointer-events-none data-disabled:opacity-40 [&>svg:not([class*='text-'])]:text-icon [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-3.75",
@@ -275,6 +399,33 @@ function DropdownMenuRadioItem({
       )}
       {children}
     </MenuPrimitive.RadioItem>
+  )
+  if (!themed) return own
+  return (
+    <ThemedMenuItem
+      of={themed}
+      kind="radio"
+      item={
+        <MenuPrimitive.RadioItem
+          data-slot="dropdown-menu-radio-item"
+          data-kettu-slot="menu-item"
+          data-inset={inset}
+          {...props}
+        />
+      }
+      className={className}
+      disabled={props.disabled}
+      inset={inset}
+      shortcut={DropdownMenuShortcut}
+      check={
+        <MenuPrimitive.RadioItemIndicator>
+          <HugeiconsIcon icon={Tick02Icon} size={14} strokeWidth={1.9} aria-hidden />
+        </MenuPrimitive.RadioItemIndicator>
+      }
+      fallback={own}
+    >
+      {children}
+    </ThemedMenuItem>
   )
 }
 

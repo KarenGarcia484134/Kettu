@@ -11,6 +11,7 @@ import {
   isBetaVotingOpen,
 } from '@shared/updates'
 import { Icon } from '@renderer/components/affect/app-shell'
+import { Bar } from '@renderer/components/ui/bar'
 import { Checkbox } from '@renderer/components/ui/checkbox'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
@@ -32,7 +33,7 @@ export function BetaChannelPill() {
 export function BetaMiniPill() {
   const { t } = useTranslation('updates')
   return (
-    <span className="inline-flex h-4.25 shrink-0 items-center rounded-full bg-(--primary-from) px-1.5 text-[10.5px] leading-none font-medium text-(--primary-foreground)">
+    <span className="inline-flex h-4.25 shrink-0 items-center rounded-full bg-(--primary-from) px-1.5 text-[calc(10.5px*var(--ui-scale))] leading-none font-medium text-(--primary-foreground)">
       {t('beta.shortBadge')}
     </span>
   )
@@ -300,16 +301,11 @@ export function BetaVerificationWell() {
           : t('updates:beta.communityCount', { approves: summary.approves })}
       </span>
       {summary.minVoters > 0 && (
-        <span className="k-beta-track" aria-hidden="true">
-          <span
-            className={
-              summary.gateMet || myVote?.verdict === 'approve'
-                ? 'k-beta-fill is-done'
-                : 'k-beta-fill'
-            }
-            style={{ width: `${voterPct}%` }}
-          />
-        </span>
+        <Bar
+          className="k-beta-track"
+          data-done={summary.gateMet || myVote?.verdict === 'approve' || undefined}
+          value={voterPct}
+        />
       )}
     </>
   )
@@ -407,9 +403,9 @@ export function BetaVerificationWell() {
                 <span className="k-dot" data-tone="new" aria-hidden="true" />
                 <span>{t('updates:beta.wellTitle', { version })}</span>
                 {maxPoints > 0 && (
-                  <span className="ui-ss-badge k-beta-points-pill">
+                  <Pill className="k-beta-points-pill">
                     {t('updates:beta.maxPointsPill', { points: maxPoints })}
-                  </span>
+                  </Pill>
                 )}
               </div>
               <div className="k-beta-well__meta">
@@ -427,9 +423,7 @@ export function BetaVerificationWell() {
                         min: minActiveMinutes,
                       })}
                     </span>
-                    <span className="k-beta-track" aria-hidden="true">
-                      <span className="k-beta-fill" style={{ width: `${experiencePct}%` }} />
-                    </span>
+                    <Bar className="k-beta-track" value={experiencePct} />
                     <span aria-hidden="true">·</span>
                     {communityMeta}
                   </>
@@ -442,10 +436,10 @@ export function BetaVerificationWell() {
         <div className="k-beta-well__actions">
           {myVote?.verdict === 'approve' ? (
             <>
-              <span className="ui-ss-badge k-beta-confirmed-pill">
+              <Pill className="k-beta-confirmed-pill">
                 <Icon icon={Tick02Icon} size={12} />
                 {t('updates:beta.confirmedPill')}
-              </span>
+              </Pill>
               {canVote && (
                 <SetButton
                   variant="ghost"

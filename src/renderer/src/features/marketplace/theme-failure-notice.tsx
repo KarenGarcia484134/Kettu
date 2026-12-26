@@ -20,6 +20,7 @@ export function ThemeFailureNotice() {
   const failed = useThemesStore((s) => s.state.failed)
   const main = useViewStore((s) => s.main)
   const settingsOpen = useViewStore((s) => s.settings.open)
+  // The drawer opens over the page and its notices; the notice is back once it closes.
   const [dismissedKeys, setDismissedKeys] = useState<string[]>([])
 
   const failureKey = failed ? `${failed.id}:${failed.failure.code}` : null

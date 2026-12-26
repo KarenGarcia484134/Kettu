@@ -1,5 +1,7 @@
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -7,14 +9,22 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react'
-import { EditorContent, useEditor, type Editor } from '@tiptap/react'
+import {
+  EditorContent,
+  NodeViewWrapper,
+  ReactNodeViewRenderer,
+  useEditor,
+  type Editor,
+  type NodeViewProps,
+} from '@tiptap/react'
 import { Placeholder } from '@tiptap/extensions'
-import { Extension } from '@tiptap/core'
+import { Extension, type NodeViewRenderer } from '@tiptap/core'
 import { DOMSerializer, type DOMOutputSpec, type Node as PMNode } from '@tiptap/pm/model'
-import type { Transaction } from '@tiptap/pm/state'
+import { TextSelection, type Transaction } from '@tiptap/pm/state'
 import {
   Alert02Icon,
   AlertDiamondIcon,
+  FlowchartIcon,
   Idea01Icon,
   InformationCircleIcon,
   StarIcon,
@@ -24,7 +34,7 @@ import { useTranslation } from 'react-i18next'
 import { blockTag, blockWords, plainWords } from '@shared/artifact-document-anchors'
 import { imagePathOf, isImagePath } from '@shared/artifact-document'
 import { documentSections } from '@shared/artifact-changes'
-import { MESSAGE_BYTES } from '@shared/artifact-runtime/page-messages'
+import { parseArtifactLink } from '@shared/artifact-links'
 import {
   applyDocKept,
   DOC_DIAGRAM_CHARS,
@@ -40,14 +50,26 @@ import {
   type DocReport,
   type DocSaveState,
 } from '@shared/artifact-runtime/document-sheet'
+import { attachFollowTracker } from '@shared/artifact-runtime/follow-track'
+import {
+  EMBEDDED_DIAGRAMS_PATH,
+  MAX_EMBEDDED_DIAGRAMS,
+  diagramRefKey,
+  uniqueMarkdownDiagramRefs,
+  type EmbeddedDiagramSnapshots,
+} from '@shared/diagram-embed'
+import { PNG_SCALE } from '@shared/diagram/svg'
 import type { ViewerConfig, ViewerView } from '@shared/artifact-types'
 import { Empty, EmptyDescription, EmptyHeader } from '@renderer/components/ui/empty'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { createCodePlugin } from '@renderer/features/session/markdown/code-plugin'
+import { copyFormulas } from '@renderer/features/session/markdown/formula-copy'
 import { kettuCodeTheme } from '@renderer/features/session/markdown/kettu-code-theme'
 import { cn } from '@renderer/lib/utils'
 import { markReady, readSection, settled } from '../common/boot'
+import { EmbeddedDiagramFigure } from '../common/embedded-diagram'
 import { drawMark } from './agent-cursor'
+import { createSaveReports, REPORT_BYTES } from '../common/save-reports'
 import { useSource } from '../common/use-source'
 import { caretBlock, caretMarks, runCommand, type CommandUi } from './commands'
 import {
@@ -75,7 +97,230 @@ import { CALLOUT_KINDS, documentExtensions, hydrateRawMath, type CalloutKind } f
 import { slashMenu, slashOpen, type BlockCommand } from './slash'
 import { SlashMenu } from './slash-menu'
 import { TableBar } from './table-bar'
-import { copyThroughWindow, report, useDrive } from './use-drive'
+import { copyThroughWindow, report, useDiagrams, useDrive } from './use-drive'
+
+// The document viewer runs inside its own frame document; copy drawn formulas as raw LaTeX there too.
+document.addEventListener('copy', copyFormulas)
+
+interface DocDiagramCtx {
+  snapshots: EmbeddedDiagramSnapshots
+  mode: 'view' | 'comment' | 'edit'
+  driven: boolean
+}
+
+const DocDiagramsContext = createContext<DocDiagramCtx>({
+  snapshots: {},
+  mode: 'view',
+  driven: false,
+})
+
+function DiagramEmbedNodeView({ node, deleteNode }: NodeViewProps) {
+  const { snapshots, mode, driven } = useContext(DocDiagramsContext)
+  const id = String(node.attrs.id ?? '')
+  const page = String(node.attrs.page ?? '')
+  const alt = String(node.attrs.alt ?? '')
+  const key = diagramRefKey({ id, ...(page ? { page } : {}) })
+  return (
+    <NodeViewWrapper as="figure" className="kd-embed-dg-wrap" contentEditable={false}>
+      <EmbeddedDiagramFigure
+        variant="document"
+        id={id}
+        pageId={page || undefined}
+        alt={alt}
+        snapshot={snapshots[key]}
+        mode={mode}
+        driven={driven}
+        onOpen={(diagramId, pageId) =>
+          report({ t: 'open-diagram', id: diagramId, ...(pageId ? { page: pageId } : {}) })
+        }
+        onExpand={(diagramId, pageId) =>
+          report({ t: 'expand-diagram', id: diagramId, ...(pageId ? { page: pageId } : {}) })
+        }
+        onCopyMermaid={copyThroughWindow}
+        onRestore={(diagramId) => report({ t: 'restore-diagram', id: diagramId })}
+        onRetry={(diagramId) => report({ t: 'retry-diagram', id: diagramId })}
+        onRemove={() => deleteNode()}
+      />
+    </NodeViewWrapper>
+  )
+}
+
+const diagramNodeView = ReactNodeViewRenderer(DiagramEmbedNodeView)
+
+const BAKED_DIAGRAM_SRC = /(?:^|\/)kettu-diagram-\d+\.png(?:[?#]|$)/
+const BAKED_WIDE_PX = 720
+
+function createIconSvg(icon: IconSvgElement, size: number, className?: string): SVGSVGElement {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  svg.setAttribute('viewBox', '0 0 24 24')
+  svg.setAttribute('width', String(size))
+  svg.setAttribute('height', String(size))
+  svg.setAttribute('fill', 'none')
+  svg.setAttribute('aria-hidden', 'true')
+  if (className) svg.setAttribute('class', className)
+  for (const [tag, attrs] of icon as unknown as [string, Record<string, string>][]) {
+    const child = document.createElementNS('http://www.w3.org/2000/svg', tag)
+    for (const [key, value] of Object.entries(attrs)) {
+      if (key === 'key') continue
+      child.setAttribute(
+        key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`),
+        String(value),
+      )
+    }
+    child.setAttribute('stroke', 'currentColor')
+    child.setAttribute('stroke-width', '1.9')
+    svg.append(child)
+  }
+  return svg
+}
+
+/**
+ * Renders baked diagram images in published documents with the same wide breakout on desktop and
+ * touch-scrollable inner stage on narrow phones as live embedded diagrams, while leaving ordinary
+ * document images untouched.
+ */
+const bakedDiagramImageNodeView: NodeViewRenderer = ({ node }) => {
+  const src = String(node.attrs.src ?? '')
+  const alt = String(node.attrs.alt ?? '')
+  const title = String(node.attrs.title ?? '')
+  if (!BAKED_DIAGRAM_SRC.test(src)) {
+    const img = document.createElement('img')
+    img.src = src
+    if (alt) img.alt = alt
+    if (title) img.title = title
+    return {
+      dom: img,
+      update: (updated) => {
+        if (updated.type !== node.type) return false
+        const nextSrc = String(updated.attrs.src ?? '')
+        if (BAKED_DIAGRAM_SRC.test(nextSrc)) return false
+        img.src = nextSrc
+        img.alt = String(updated.attrs.alt ?? '')
+        if (updated.attrs.title) img.title = String(updated.attrs.title)
+        else img.removeAttribute('title')
+        return true
+      },
+    }
+  }
+
+  const wrap = document.createElement('div')
+  wrap.className = 'kd-embed-dg-wrap'
+  const card = document.createElement('div')
+  card.className = 'kd-embed-dg kd-embed-dg--baked'
+
+  const head = document.createElement('div')
+  head.className = 'kd-embed-dg__head'
+  const titleBox = document.createElement('div')
+  titleBox.className = 'kd-embed-dg__title'
+  titleBox.append(createIconSvg(FlowchartIcon, 16, 'kd-embed-dg__icon'))
+  const name = document.createElement('span')
+  name.className = 'kd-embed-dg__name'
+  name.textContent = alt
+  if (alt) name.title = alt
+  titleBox.append(name)
+  head.append(titleBox)
+
+  const stage = document.createElement('div')
+  stage.className = 'kd-embed-dg__stage'
+  const canvas = document.createElement('div')
+  canvas.className = 'kd-embed-dg__canvas'
+  const img = document.createElement('img')
+  img.src = src
+  img.alt = alt
+  img.draggable = false
+  if (title) img.title = title
+
+  const applyDimensions = () => {
+    if (img.naturalWidth <= 0) return
+    // Baked diagram PNGs are rasterized at PNG_SCALE (2x); recover logical CSS width.
+    const naturalWidth = Math.round(img.naturalWidth / PNG_SCALE)
+    const isWide = naturalWidth > BAKED_WIDE_PX
+    if (isWide) {
+      card.dataset.wide = ''
+      const minScroll = Math.min(naturalWidth, Math.max(Math.round(naturalWidth * 0.65), 620))
+      canvas.style.width = '100%'
+      canvas.style.maxWidth = `${naturalWidth}px`
+      canvas.style.minWidth = `${minScroll}px`
+    } else {
+      delete card.dataset.wide
+      canvas.style.width = '100%'
+      canvas.style.maxWidth = `${naturalWidth}px`
+      canvas.style.minWidth = ''
+    }
+  }
+  img.addEventListener('load', applyDimensions)
+  if (img.complete && img.naturalWidth > 0) applyDimensions()
+
+  canvas.append(img)
+  stage.append(canvas)
+  card.append(head, stage)
+  wrap.append(card)
+  return {
+    dom: wrap,
+    update: (updated) => {
+      if (updated.type !== node.type) return false
+      const nextSrc = String(updated.attrs.src ?? '')
+      if (!BAKED_DIAGRAM_SRC.test(nextSrc)) return false
+      if (img.src !== nextSrc) img.src = nextSrc
+      const nextAlt = String(updated.attrs.alt ?? '')
+      img.alt = nextAlt
+      name.textContent = nextAlt
+      if (nextAlt) name.title = nextAlt
+      else name.removeAttribute('title')
+      return true
+    },
+    destroy: () => {
+      img.removeEventListener('load', applyDimensions)
+    },
+  }
+}
+
+/**
+ * Inserts a diagram block cleanly: replaces an empty top-level paragraph (such as after `/diagram`)
+ * instead of leaving an empty line above it, ensures a paragraph follows so typing can continue,
+ * and returns the document position of the inserted diagram node for scroll-into-view.
+ */
+function insertDiagramAtSelection(
+  editor: Editor,
+  ask: { id: string; page?: string; alt: string },
+): number | null {
+  const { state, view } = editor
+  const diagramType = state.schema.nodes.diagramEmbed
+  const paraType = state.schema.nodes.paragraph
+  if (!diagramType || !paraType) return null
+
+  const diagramNode = diagramType.create({
+    id: ask.id,
+    page: ask.page ?? '',
+    alt: ask.alt,
+  })
+  const tr = state.tr
+  const { $from } = tr.selection
+  const emptyTopParagraph =
+    $from.depth === 1 && $from.parent.type === paraType && $from.parent.content.size === 0
+
+  let diagramPos: number
+  if (emptyTopParagraph) {
+    const start = $from.before(1)
+    const end = $from.after(1)
+    const afterNode = tr.doc.nodeAt(end)
+    const hasEmptyNext = afterNode?.type === paraType && afterNode.content.size === 0
+    tr.replaceWith(start, end, hasEmptyNext ? [diagramNode] : [diagramNode, paraType.create()])
+    diagramPos = start
+  } else {
+    const insertAt = $from.depth >= 1 ? $from.after(1) : tr.doc.content.size
+    const afterNode = tr.doc.nodeAt(insertAt)
+    const hasEmptyNext = afterNode?.type === paraType && afterNode.content.size === 0
+    tr.insert(insertAt, hasEmptyNext ? [diagramNode] : [diagramNode, paraType.create()])
+    diagramPos = insertAt
+  }
+
+  const caretTarget = Math.min(diagramPos + diagramNode.nodeSize + 1, tr.doc.content.size)
+  tr.setSelection(TextSelection.near(tr.doc.resolve(caretTarget)))
+  view.dispatch(tr)
+  view.focus()
+  return diagramPos
+}
 
 // One codec for the page: its Markdown parser is set up once.
 const codec = new DocumentCodec()
@@ -90,8 +335,13 @@ const RAW_HIDDEN = new Set([
 
 /** How long typing rests before it is saved as a version. */
 const SAVE_AFTER_MS = 1200
-/** What a report may take of a message, leaving room for the message around it. */
-const REPORT_BYTES = MESSAGE_BYTES - 2_048
+/** How many versions after the one an edit was made on are searched for it. */
+const LANDED_VERSIONS = 10
+
+const sendSave = createSaveReports<
+  { state: DocSaveState; version: number | null; undo: boolean },
+  DocKept
+>(report, (seq, kept) => report({ t: 'kept', seq, kept }))
 
 const SVG = 'http://www.w3.org/2000/svg'
 /** The room a section's thumbnail leaves above its heading, in CSS pixels. */
@@ -263,7 +513,8 @@ interface Run {
   pendingText: string | null
   pendingBase: Base | null
   queuedWrite: { text: string; base: Base } | null
-  hadReportedKept: boolean
+  /** What an earlier frame typed on a version that could not be read, so it is not shown. */
+  stranded: DocKept | null
   state: DocSaveState | null
   last: number | null
 }
@@ -332,6 +583,9 @@ const ui: CommandUi = {
       block: node.type.name === 'blockMath',
     })
   },
+  diagram: () => {
+    if (live.driven) report({ t: 'pick-diagram' })
+  },
 }
 
 /** The text the editor started from, which what is shown is written against. */
@@ -345,12 +599,89 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
   const { t } = useTranslation('viewers')
   const asks = useRef<(ask: DocAsk) => void>(() => {})
   const state = useDrive((ask) => asks.current(ask))
-  const source = useSource(config, state?.version ?? null)
+  const drivenDiagrams = useDiagrams()
+  const source = useSource(config, state?.version ?? null, state?.client)
   const sourceRef = useRef(source)
   useEffect(() => {
     sourceRef.current = source
   })
   const loaded = source.loaded
+  const docDiagramRefs = useMemo(
+    () => (loaded ? uniqueMarkdownDiagramRefs(loaded.text) : []),
+    [loaded],
+  )
+  const hasEmbeddedDiagrams = docDiagramRefs.length > 0
+  const [servedDiagrams, setServedDiagrams] = useState<{
+    version: number
+    snapshots: EmbeddedDiagramSnapshots
+  } | null>(null)
+  const needsServedDiagrams = !state && hasEmbeddedDiagrams && loaded !== null
+  useEffect(() => {
+    if (!needsServedDiagrams || !loaded) return
+    let active = true
+    const url =
+      loaded.version === config.version
+        ? EMBEDDED_DIAGRAMS_PATH
+        : `../${loaded.version}/${EMBEDDED_DIAGRAMS_PATH}`
+    void fetch(url)
+      .then(async (res): Promise<EmbeddedDiagramSnapshots> => {
+        if (res.status === 501) {
+          return Object.fromEntries(
+            docDiagramRefs.map((ref) => {
+              const key = diagramRefKey(ref)
+              return [
+                key,
+                {
+                  key,
+                  id: ref.id,
+                  ...(ref.page ? { pageId: ref.page } : {}),
+                  status: 'host_outdated',
+                },
+              ]
+            }),
+          )
+        }
+        return res.ok ? ((await res.json()) as EmbeddedDiagramSnapshots) : {}
+      })
+      .then((snapshots) => {
+        if (!active) return
+        const next: EmbeddedDiagramSnapshots = { ...snapshots }
+        for (const ref of docDiagramRefs.slice(MAX_EMBEDDED_DIAGRAMS)) {
+          const key = diagramRefKey(ref)
+          if (next[key]) continue
+          next[key] = {
+            key,
+            id: ref.id,
+            ...(ref.page ? { pageId: ref.page } : {}),
+            status: 'too_many',
+          }
+        }
+        setServedDiagrams({ version: loaded.version, snapshots: next })
+      })
+      .catch(() => {
+        if (!active) return
+        const fallback: EmbeddedDiagramSnapshots = {}
+        for (const ref of docDiagramRefs.slice(MAX_EMBEDDED_DIAGRAMS)) {
+          const key = diagramRefKey(ref)
+          fallback[key] = {
+            key,
+            id: ref.id,
+            ...(ref.page ? { pageId: ref.page } : {}),
+            status: 'too_many',
+          }
+        }
+        setServedDiagrams({ version: loaded.version, snapshots: fallback })
+      })
+    return () => {
+      active = false
+    }
+  }, [needsServedDiagrams, loaded, config.version, docDiagramRefs])
+  const servedReady =
+    !needsServedDiagrams || (loaded !== null && servedDiagrams?.version === loaded.version)
+  const diagramSnapshots = useMemo(
+    () => (state ? drivenDiagrams : (servedDiagrams?.snapshots ?? {})),
+    [state, drivenDiagrams, servedDiagrams],
+  )
   const mode = state?.mode ?? 'view'
   const embed = state?.embed ?? false
   const latest = !!loaded && source.head !== null && loaded.version === source.head
@@ -369,7 +700,7 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
     pendingText: null,
     pendingBase: null,
     queuedWrite: null,
-    hadReportedKept: false,
+    stranded: null,
     state: null,
     last: null,
   })
@@ -405,6 +736,8 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
         onMaths: (_node, pos) => {
           if (live.typable) ui.maths(pos)
         },
+        diagramNodeView,
+        imageNodeView: bakedDiagramImageNodeView,
         drawRaw: (source, kind) => {
           // Raw HTML is not shown; any other block the editor cannot write back is drawn as read.
           if (RAW_HIDDEN.has(kind) || !live.editor) return null
@@ -424,7 +757,11 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
         placeholder: ({ node }) =>
           node.type.name === 'paragraph' ? t('document.placeholder') : '',
       }),
-      DocMarks,
+      DocMarks.configure({
+        onHeld: () => {
+          if (live.driven) report({ t: 'held' })
+        },
+      }),
       codeHighlight(highlight),
       codeBlockHeads({
         label: t('document.code.copy'),
@@ -497,29 +834,33 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
   /** `kept` is what did not save, for the window to keep; null once nothing waits. */
   const tell = useCallback(
     (next: DocSaveState, saved: number | null = run.current.last, kept?: DocKept | null) => {
+      const { stranded } = run.current
+      if (stranded) {
+        kept = stranded
+        if (next === 'saved') next = 'conflict'
+      }
       run.current.state = next
-      if (kept !== undefined) run.current.hadReportedKept = kept !== null
       if (run.current.disposed) return
-      report({
-        t: 'save',
-        state: next,
-        version: saved,
-        undo: !!live.editor?.can().undo(),
-        ...(kept !== undefined && { kept }),
-      })
+      sendSave({ state: next, version: saved, undo: !!live.editor?.can().undo() }, kept)
     },
     [],
   )
 
-  const saveRef = useRef<(options?: { urgent?: boolean; silent?: boolean }) => Promise<void>>(
-    async () => {},
-  )
+  const restoreRef = useRef<(retry: boolean) => void>(() => {})
+  const saveRef = useRef<
+    (options?: { urgent?: boolean; silent?: boolean; retry?: boolean }) => Promise<void>
+  >(async () => {})
   const save = useCallback(
-    async (options: { urgent?: boolean; silent?: boolean } = {}): Promise<void> => {
+    async (
+      options: { urgent?: boolean; silent?: boolean; retry?: boolean } = {},
+    ): Promise<void> => {
       const r = run.current
       const editor = live.editor
       clearTimeout(r.timer)
-      if (!r.base || r.saved === null) return
+      if (!r.base || r.saved === null) {
+        if (options.retry) tell('failed')
+        return
+      }
       if (!options.urgent && slashOpen()) {
         r.scheduled = true
         r.timer = window.setTimeout(() => live.save(), SAVE_AFTER_MS)
@@ -545,18 +886,28 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
       }
       const now = readNow()
       r.scheduled = false
-      if (!now) return
+      if (!now) {
+        if (options.retry) tell('failed')
+        return
+      }
       if (now.text === r.saved) {
         r.pendingText = null
         r.pendingBase = null
-        if (r.state === 'editing' || r.state === 'failed' || r.state === 'conflict') {
+        if (options.retry && r.stranded) return restoreRef.current(true)
+        if (
+          r.state === 'editing' ||
+          r.state === 'failed' ||
+          r.state === 'conflict' ||
+          r.state === 'refused'
+        ) {
           tell('saved', r.last, null)
         }
         return
       }
       const src = sourceRef.current
-      const kept = docKeptOf(r.saved, now.text, r.version, false)
-      if (src.head === null) return tell('failed', undefined, kept)
+      const keptOf = (text: string, autoSave: boolean) =>
+        docKeptOf(r.saved ?? '', text, r.version, autoSave, true) ?? undefined
+      if (src.head === null) return tell('failed', undefined, keptOf(now.text, false))
       r.busy = true
       r.inFlightText = now.text
       if (!options.silent) tell('saving')
@@ -592,7 +943,8 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
               ? 'conflict'
               : 'failed',
           undefined,
-          kept,
+          // Words typed while it was being written are newer than what it carried.
+          keptOf(readNow()?.text ?? now.text, false),
         )
       } else {
         if (editor && !r.disposed) setBase(r, editor, base)
@@ -604,6 +956,8 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
           r.pendingBase = null
         }
         tell('saved', result.version, null)
+        const typed = r.scheduled && editor && !r.disposed ? readNow() : null
+        if (typed && typed.text !== r.saved) tell('editing', r.last, keptOf(typed.text, true))
       }
       const followUp = r.queuedWrite
       if (result.ok && followUp) {
@@ -646,11 +1000,8 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
       r.scheduled = true
       r.pendingText = current.text
       r.pendingBase = current.base
-      const pendingKept = docKeptOf(r.saved, current.text, r.version, true)
-      const nextKept = pendingKept !== null ? pendingKept : r.hadReportedKept ? null : undefined
-      if (r.state !== 'editing' || nextKept !== undefined) {
-        tell('editing', r.last, nextKept)
-      }
+      const kept = docKeptOf(r.saved, current.text, r.version, true, true)
+      if (r.state !== 'editing' || kept) tell('editing', r.last, kept ?? undefined)
       r.timer = window.setTimeout(() => void save(), SAVE_AFTER_MS)
     }
   }, [save, tell])
@@ -671,17 +1022,61 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
     }
   }, [save])
 
+  const pendingRevealRef = useRef<{ key: string; pos: number; until: number } | null>(null)
+  const revealDiagramAt = useCallback((editor: Editor, pos: number) => {
+    requestAnimationFrame(() => {
+      const dom = editor.view.nodeDOM(pos)
+      const card =
+        dom instanceof HTMLElement ? (dom.querySelector<HTMLElement>('.kd-embed-dg') ?? dom) : null
+      if (!card) return
+      const rect = card.getBoundingClientRect()
+      if (rect.height <= 0) return
+      if (live.driven) {
+        report({ t: 'reveal', box: docBox(rect) })
+      } else {
+        card.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+      }
+    })
+  }, [])
+
+  // Once a newly inserted diagram transitions from loading to ready, reveal its final height.
+  useEffect(() => {
+    const pending = pendingRevealRef.current
+    if (!pending) return
+    if (Date.now() > pending.until) {
+      pendingRevealRef.current = null
+      return
+    }
+    const snap = diagramSnapshots[pending.key]
+    const ed = live.editor
+    if (snap && snap.status !== 'loading' && ed) {
+      revealDiagramAt(ed, pending.pos)
+      pendingRevealRef.current = null
+    }
+  }, [diagramSnapshots, revealDiagramAt])
+
   useEffect(() => {
     asks.current = (ask) => {
       const editor = live.editor
+      if (ask === 'retry') return void save({ urgent: true, retry: true })
       if (!editor) return
-      if (ask === 'retry') return void save()
       if (!live.typable) return
+      if (typeof ask === 'object') {
+        if (ask.op === 'insert-diagram') {
+          const insertedPos = insertDiagramAtSelection(editor, ask)
+          if (insertedPos !== null) {
+            const key = diagramRefKey({ id: ask.id, ...(ask.page ? { page: ask.page } : {}) })
+            pendingRevealRef.current = { key, pos: insertedPos, until: Date.now() + 2500 }
+            revealDiagramAt(editor, insertedPos)
+          }
+        }
+        return
+      }
       if (ask === 'undo') editor.chain().focus().undo().run()
       else if (ask === 'redo') editor.chain().focus().redo().run()
       else runCommand(editor, ask, ui)
     }
-  }, [save])
+  }, [save, revealDiagramAt])
 
   // The version shown: the first as it loads, then each one the window asks for or an agent
   // writes, changing only the blocks that differ, merged with what was typed and not saved yet.
@@ -717,12 +1112,12 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
   // A thumbnail of one section is ready once it is brought to the top.
   const [thumbSection] = useState(() => (view === 'thumbnail' ? readSection() : null))
   useLayoutEffect(() => {
-    if (loaded && view !== 'print' && !thumbSection) void markReady()
-  }, [loaded, view, thumbSection])
+    if (loaded && servedReady && view !== 'print' && !thumbSection) void markReady()
+  }, [loaded, servedReady, view, thumbSection])
 
   // A print waits for its fonts, pictures and diagrams.
   useEffect(() => {
-    if (view !== 'print' || !loaded) return
+    if (view !== 'print' || !loaded || !servedReady) return
     let done = false
     const check = () => {
       if (done || drawing > 0) return
@@ -735,7 +1130,7 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
       drawn.delete(check)
       clearTimeout(timer)
     }
-  }, [view, loaded])
+  }, [view, loaded, servedReady])
 
   // The window's theme and the sheet it lays the document out on.
   const theme = state?.theme
@@ -807,7 +1202,9 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
     if (!keptAsked.autoSave && !typable) return
     restoredKey.current = key
     if (resolved.kind === 'conflict') {
-      tell('conflict', undefined, { ...keptAsked, autoSave: false })
+      r.stranded = { ...keptAsked, autoSave: false }
+      tell('conflict')
+      restoreRef.current(false)
       return
     }
     showText(editor, resolved.text)
@@ -818,13 +1215,47 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
     }
   }, [keptAsked, editor, latest, typable, save, tell, tick])
 
+  // An edit made on a version before the one shown is merged into it, as one typed here would be,
+  // once that version is read; until then the window keeps it.
+  useEffect(() => {
+    restoreRef.current = (retry) => {
+      const r = run.current
+      const kept = r.stranded
+      if (!kept) return
+      const waits = (): boolean => r.stranded === kept && !r.busy && !r.scheduled
+      void (async () => {
+        const { textOf } = sourceRef.current
+        const from = kept.version
+        const base = from === undefined ? null : await textOf(from)
+        const mine = base === null ? null : applyDocKept({ version: from!, text: base }, kept)
+        const last = Math.min(r.version ?? 0, (from ?? 0) + LANDED_VERSIONS)
+        let landed = false
+        for (let v = (from ?? last) + 1; mine?.kind === 'patched' && v <= last && !landed; v++) {
+          landed = (await textOf(v)) === mine.text
+        }
+        const editor = live.editor
+        if (!editor || r.disposed || r.saved === null || !waits()) return
+        if (base === null || mine?.kind !== 'patched') {
+          if (retry) tell('conflict')
+          return
+        }
+        r.stranded = null
+        const text = landed ? r.saved : mergeText(base, mine.text, r.saved)
+        if (text === r.saved) return tell('saved', r.version, null)
+        setBase(r, editor, showText(editor, text))
+        if (retry) return void save({ urgent: true })
+        tell('failed', undefined, docKeptOf(r.saved, text, r.version, false, true) ?? undefined)
+      })()
+    }
+  }, [save, tell])
+
   // The text and where each node starts in it, for the window's marks and places.
   const now = useSyncExternalStore(subscribeShown, () => shown)
   const sections = useMemo(() => (now ? documentSections(now.text) : []), [now])
   const blocks = useMemo(() => (now ? documentBlocks(now.text) : []), [now])
 
   useEffect(() => {
-    if (!thumbSection || !loaded || !editor || !now) return
+    if (!thumbSection || !loaded || !servedReady || !editor || !now) return
     let live = true
     void settled().then(() => {
       if (!live) return
@@ -840,7 +1271,7 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
     return () => {
       live = false
     }
-  }, [thumbSection, loaded, editor, now, sections])
+  }, [thumbSection, loaded, servedReady, editor, now, sections])
 
   // What the shown version changed, and its earlier words while Changes is on.
   const version = loaded?.version ?? config.version
@@ -910,15 +1341,17 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
             live: given.live,
           }
         : null
+      const agentId = writing.agent ?? given?.agent ?? null
+      const mark = agentId ? (into: HTMLElement) => drawMark(agentId, into) : null
       if (writing.section === null) {
-        held = { from: 0, to: offsets.length, tag: writing.tag, cursor }
+        held = { from: 0, to: offsets.length, tag: writing.tag, mark, cursor }
       } else {
         const section = sections.find((s) => s.slug === writing.section)
         if (section) {
           const from = indexAt(offsets, section.from)
           let to = offsets.findIndex((o) => o >= section.to)
           if (to < 0) to = offsets.length
-          if (from >= 0) held = { from, to, tag: writing.tag, cursor }
+          if (from >= 0) held = { from, to, tag: writing.tag, mark, cursor }
         }
       }
     }
@@ -1025,7 +1458,7 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
       const block = offset === undefined ? undefined : blocks.find((b) => b.from === offset)
       if (!now || !block) return null
       const source = now.text.slice(block.from, block.to)
-      return { at: block.from, tag: blockTag(block.kind), text: blockWords(source) }
+      return { at: block.from, tag: blockTag(block.kind, source), text: blockWords(source) }
     },
     [now, blocks],
   )
@@ -1096,8 +1529,10 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
       ...block,
       quote: Array.from(quote).slice(0, DOC_QUOTE_CHARS).join(''),
       box: docBox(rect),
+      ...(pointerDown.current ? {} : { final: true }),
     })
   }, [state, editor, typable, blockAt])
+  const pointerDown = useRef(false)
   const readRef = useRef(readSelection)
   useEffect(() => {
     readRef.current = readSelection
@@ -1109,18 +1544,39 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
       cancelAnimationFrame(frame)
       frame = requestAnimationFrame(() => readRef.current())
     }
+    const onDown = () => {
+      pointerDown.current = true
+    }
+    const onUp = () => {
+      pointerDown.current = false
+      later()
+    }
     // Only what moves the words or the caret is read again: the window's marks change neither.
     const changed = ({ transaction }: { transaction: Transaction }) => {
       if (transaction.docChanged || transaction.selectionSet) later()
     }
     editor.on('transaction', changed)
-    document.addEventListener('mouseup', later)
+    document.addEventListener('mousedown', onDown)
+    document.addEventListener('mouseup', onUp)
+    document.addEventListener('dblclick', onUp)
+    const detachFollow = attachFollowTracker(
+      () => report({ t: 'moved' }),
+      () => true,
+    )
     return () => {
       cancelAnimationFrame(frame)
+      detachFollow()
       editor.off('transaction', changed)
-      document.removeEventListener('mouseup', later)
+      document.removeEventListener('mousedown', onDown)
+      document.removeEventListener('mouseup', onUp)
+      document.removeEventListener('dblclick', onUp)
     }
   }, [editor])
+
+  const diagramCtx = useMemo<DocDiagramCtx>(
+    () => ({ snapshots: diagramSnapshots, mode: state ? mode : 'view', driven }),
+    [diagramSnapshots, state, mode, driven],
+  )
 
   if (source.failed) {
     return (
@@ -1132,13 +1588,38 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
     )
   }
 
-  // An older window still picks blocks to comment on.
+  // Open internal `kettu://artifact/...` links in the host viewer, and pick blocks in Comment mode.
   const onClick = (event: React.MouseEvent): void => {
-    if (!state || mode !== 'comment' || !editor) return
+    if (!state || !editor) return
     const target = event.target as Element
+    const domSelection = window.getSelection()
+    const hasSelection =
+      !!domSelection && !domSelection.isCollapsed && domSelection.toString().trim() !== ''
+    const anchor = target.closest('a[href]')
+    if (anchor) {
+      const href = anchor.getAttribute('href') ?? ''
+      if (parseArtifactLink(href) !== null) {
+        event.preventDefault()
+        if (
+          mode !== 'comment' &&
+          event.button === 0 &&
+          !event.shiftKey &&
+          !event.altKey &&
+          !hasSelection
+        ) {
+          report({ t: 'open-artifact', href })
+          return
+        }
+      }
+    }
+    if (mode !== 'comment') return
     // A code block's copy button and diagram actions handle their own clicks; they do not pick the block.
-    if (target.closest('.kd-code-copy, .kd-diagram-btn')) return
-    if (target.closest('a')) event.preventDefault()
+    if (target.closest('.kd-code-copy, .kd-diagram-btn, .kd-embed-dg__btn, .kd-embed-dg__action')) {
+      return
+    }
+    // A double-click or drag selection opens a quote comment via `select` rather than picking the whole block.
+    if (hasSelection) return
+    if (anchor) event.preventDefault()
     let index: number
     try {
       index = topIndex(editor, editor.view.posAtDOM(target, 0))
@@ -1152,59 +1633,67 @@ export function DocumentViewer({ config, view }: { config: ViewerConfig; view: V
   }
 
   return (
-    <main
-      ref={page}
-      className={cn('kd-page', view === 'thumbnail' && 'document-thumbnail')}
-      data-driven={state ? '' : undefined}
-    >
-      <article
-        className="kd-doc"
-        data-mode={state ? mode : 'view'}
-        data-compact={state?.compact || undefined}
-        data-changes={showChanges || undefined}
-        data-still={state?.still || undefined}
-        aria-busy={!loaded}
-        style={{ '--doc-scale': (state?.size ?? 100) / 100 } as React.CSSProperties}
-        onClick={onClick}
+    <DocDiagramsContext.Provider value={diagramCtx}>
+      <main
+        ref={page}
+        className={cn('kd-page', view === 'thumbnail' && 'document-thumbnail')}
+        data-driven={state ? '' : undefined}
       >
-        {!loaded && (
-          <div className="flex flex-col gap-3">
-            <Skeleton className="h-8 w-2/3" />
-            <Skeleton className="h-4 w-full" />
-            <Skeleton className="h-4 w-5/6" />
-          </div>
+        <article
+          className="kd-doc"
+          data-mode={state ? mode : 'view'}
+          data-compact={state?.compact || undefined}
+          data-changes={showChanges || undefined}
+          data-still={state?.still || undefined}
+          aria-busy={!loaded}
+          style={
+            {
+              '--doc-scale': (state?.size ?? 100) / 100,
+              ...(state && { '--doc-pad': `${state.pad}px` }),
+            } as React.CSSProperties
+          }
+          onClick={onClick}
+        >
+          {!loaded && (
+            <div className="flex flex-col gap-3">
+              <Skeleton className="h-8 w-2/3" />
+              <Skeleton className="h-4 w-full" />
+              <Skeleton className="h-4 w-5/6" />
+            </div>
+          )}
+          <EditorContent editor={editor} hidden={!loaded} />
+        </article>
+        {typable && <SlashMenu label={label} />}
+        {typable && editor && <TableBar editor={editor} />}
+        {field && editor && (
+          <FieldPop
+            field={field}
+            onClose={() => {
+              setField(null)
+              editor.view.focus()
+            }}
+            onApply={(value) => {
+              const chain = editor.chain().focus()
+              if (field.kind === 'maths' && field.pos !== undefined) {
+                if (field.block)
+                  chain.updateBlockMath({ pos: field.pos, latex: value || 'x' }).run()
+                else chain.updateInlineMath({ pos: field.pos, latex: value || 'x' }).run()
+              } else if (!value) chain.extendMarkRange('link').unsetLink().run()
+              else if (editor.state.selection.empty && !editor.isActive('link')) {
+                chain
+                  .insertContent({
+                    type: 'text',
+                    text: value,
+                    marks: [{ type: 'link', attrs: { href: value } }],
+                  })
+                  .run()
+              } else chain.extendMarkRange('link').setLink({ href: value }).run()
+              setField(null)
+            }}
+          />
         )}
-        <EditorContent editor={editor} hidden={!loaded} />
-      </article>
-      {typable && <SlashMenu label={label} />}
-      {typable && editor && <TableBar editor={editor} />}
-      {field && editor && (
-        <FieldPop
-          field={field}
-          onClose={() => {
-            setField(null)
-            editor.view.focus()
-          }}
-          onApply={(value) => {
-            const chain = editor.chain().focus()
-            if (field.kind === 'maths' && field.pos !== undefined) {
-              if (field.block) chain.updateBlockMath({ pos: field.pos, latex: value || 'x' }).run()
-              else chain.updateInlineMath({ pos: field.pos, latex: value || 'x' }).run()
-            } else if (!value) chain.extendMarkRange('link').unsetLink().run()
-            else if (editor.state.selection.empty && !editor.isActive('link')) {
-              chain
-                .insertContent({
-                  type: 'text',
-                  text: value,
-                  marks: [{ type: 'link', attrs: { href: value } }],
-                })
-                .run()
-            } else chain.extendMarkRange('link').setLink({ href: value }).run()
-            setField(null)
-          }}
-        />
-      )}
-    </main>
+      </main>
+    </DocDiagramsContext.Provider>
   )
 }
 

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
 import {
   PLUGIN_MESSAGE_LIMIT_CHARS,
   PLUGIN_SYNC_MESSAGE_LIMIT_CHARS,
@@ -8,6 +8,7 @@ import {
   type PluginScript,
   type PluginStatus,
 } from '@shared/plugin-host'
+import type { PluginAsked } from '@shared/plugin-asked'
 import { PLUGIN_SYNC_LIMITS, syncBackendTrigger } from '@shared/plugin-sync'
 import { PLUGIN_CRYPTO_MAX_BYTES } from '@shared/plugins'
 import { loadEngine, type Engine } from './engine'
@@ -41,21 +42,25 @@ interface Setup {
   logs: { pluginId: string; level: string; text: string }[]
   statuses: PluginStatus[][]
   forwarded: { pluginId: string; name: string; args: unknown[] }[]
+  /** The sessions each call of `agent.double` was for, by its number. */
+  askedFor: Record<number, string[]>
   clock: { now: number }
   wake(id: string, source: string): Promise<void>
 }
 
-function setup(extraFunctions: HostFunctions = {}): Setup {
+function setup(extraFunctions: HostFunctions = {}, limits: Partial<EnvironmentLimits> = {}): Setup {
   const scripts = new Map<string, string>()
   const logs: Setup['logs'] = []
   const statuses: PluginStatus[][] = []
   const forwarded: Setup['forwarded'] = []
+  const askedFor: Setup['askedFor'] = {}
   const clock = { now: 1_000_000 }
   const manager = new PluginManager({
     engine,
     functions: Object.freeze({ ...HOST_FUNCTIONS, ...extraFunctions }),
-    forward: async (pluginId, name, args) => {
+    forward: async (pluginId, name, args, asked) => {
       forwarded.push({ pluginId, name, args })
+      askedFor[args[0] as number] = asked.map(({ session }) => session).sort()
       if (name !== 'agent.double') throw new Error(`No host function "${name}"`)
       return (args[0] as number) * 2
     },
@@ -63,7 +68,7 @@ function setup(extraFunctions: HostFunctions = {}): Setup {
     log: (pluginId, level, text) => logs.push({ pluginId, level, text }),
     onStatus: (plugins) => statuses.push(plugins),
     now: () => clock.now,
-    limits: LIMITS,
+    limits: { ...LIMITS, ...limits },
   })
   const plugin = (id: string): PluginScript => ({
     id,
@@ -75,6 +80,7 @@ function setup(extraFunctions: HostFunctions = {}): Setup {
     logs,
     statuses,
     forwarded,
+    askedFor,
     clock,
     wake: (id, source) => {
       scripts.set(`/${id}.js`, source)
@@ -382,6 +388,104 @@ describe('calls and events', () => {
   })
 })
 
+describe('the sessions a host call is for', () => {
+  const by = (session: string): PluginAsked[] => [
+    { session, hold: { outside: true, level: 'read' } },
+  ]
+  const SCRIPT = `
+    const double = (n) => kettu.call('agent.double', n)
+    const sleep = (ms) => new Promise((done) => setTimeout(done, ms))
+    const queue = []
+    const gates = {}
+    const queued = (n) => new Promise((done) => queue.push(() => double(n).then(done)))
+    exports.steps = async (n) => {
+      await double(n)
+      await sleep(5)
+      await Promise.resolve()
+      await double(n + 1)
+      setTimeout(() => double(n + 2), 20)
+    }
+    exports.waits = (gate) => new Promise((done) => (gates[gate] = done))
+    exports.open = (gate) => gates[gate]()
+    exports.queued = queued
+    exports.raced = (n) => Promise.race([queued(n), sleep(900)])
+    exports.polled = async (n) => {
+      let done = false
+      void queued(n).then(() => (done = true))
+      while (!done) await sleep(5)
+    }
+    exports.work = async () => { for (const job of queue.splice(0)) await job() }
+    exports.throws = (n) => { Promise.resolve().then(() => double(n)); throw new Error('no') }
+    exports.rejects = async () => { await sleep(5); throw new Error('no') }
+    exports.large = () => 'x'.repeat(2 * 1024 * 1024)
+    exports.never = () => new Promise(() => {})
+    exports.polls = async () => { for (;;) await sleep(5) }
+    exports.double = double
+  `
+
+  it('are those of the call it follows from, through answers and timers', async () => {
+    const { manager, askedFor, wake } = setup()
+    await wake('one', SCRIPT)
+    // The last timer of each goes off once the next one runs.
+    await manager.call('one', 'steps', [10], 'call', by('a'))
+    await manager.call('one', 'steps', [20], 'call')
+    await manager.call('one', 'steps', [30], 'call', by('b'))
+    await expect.poll(() => Object.keys(askedFor)).toHaveLength(9)
+    for (const n of [10, 11]) expect(askedFor[n]).toEqual(['a'])
+    expect(askedFor[12]).toContain('a')
+    for (const n of [20, 21]) expect(askedFor[n]).toEqual([])
+    for (const n of [30, 31, 32]) expect(askedFor[n]).toEqual(['b'])
+  })
+
+  it.each(['queued', 'raced', 'polled'])(
+    'are also those of a call that has not ended, which is %s',
+    async (kind) => {
+      const { manager, askedFor, wake } = setup()
+      await wake('one', SCRIPT)
+      const waiting = manager.call('one', kind, [1], 'call', by('a'))
+      await manager.call('one', 'double', [2], 'call')
+      await manager.call('one', 'work', [], 'call')
+      await waiting
+      await manager.call('one', 'double', [3], 'call')
+      expect(askedFor).toEqual({ 1: ['a'], 2: ['a'], 3: [] })
+    },
+  )
+
+  it('are those of the calls still left when one of them ends', async () => {
+    const { manager, askedFor, wake } = setup()
+    await wake('one', SCRIPT)
+    const first = manager.call('one', 'waits', ['a'], 'call', by('a'))
+    const second = manager.call('one', 'waits', ['b'], 'call', by('b'))
+    await manager.call('one', 'double', [1], 'call')
+    await manager.call('one', 'open', ['b'], 'call')
+    await second
+    await manager.call('one', 'double', [2], 'call')
+    await manager.call('one', 'open', ['a'], 'call')
+    await first
+    await manager.call('one', 'double', [3], 'call')
+    expect(askedFor).toEqual({ 1: ['a', 'b'], 2: ['a'], 3: [] })
+  })
+
+  it('leave nothing behind once a call failed or ran out of time', async () => {
+    const { manager, askedFor, wake } = setup({}, { answerMs: 50 })
+    await wake('one', SCRIPT)
+    expect(await code(manager.call('one', 'throws', [1], 'call', by('a')))).toBe('failed')
+    let n = 2
+    for (const [name, ended] of [
+      ['rejects', 'failed'],
+      ['large', 'too_large'],
+      ['none', 'failed'],
+      ['never', 'timeout'],
+      ['polls', 'timeout'],
+    ] as const) {
+      expect(await code(manager.call('one', name, [], 'call', by('b'))), name).toBe(ended)
+      await manager.call('one', 'double', [n], 'call')
+      expect(askedFor[n++], name).toEqual([])
+    }
+    expect(askedFor[1]).toEqual(['a'])
+  })
+})
+
 describe('zero-permission crypto and encoding primitives', () => {
   it('does not expose uncontracted echo or log host functions by default', async () => {
     expect(Object.hasOwn(HOST_FUNCTIONS, 'echo')).toBe(false)
@@ -519,8 +623,9 @@ describe('limits', () => {
        exports.regex = () => /^(a+)+$/.test('a'.repeat(40) + '!')`,
     )
     await manager.call('timer', 'arm', [], 'call')
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    expect(state(manager, 'timer')).toMatchObject({ state: 'idle', crashes: 1 })
+    await vi.waitFor(() =>
+      expect(state(manager, 'timer')).toMatchObject({ state: 'idle', crashes: 1 }),
+    )
     await wake('timer', `exports.job = () => Promise.resolve().then(() => { for (;;) {} })`)
     expect(await code(manager.call('timer', 'job', [], 'call'))).toBe('crashed')
     expect(await code(wake('load', `for (;;) {}`))).toBe('crashed')
@@ -542,6 +647,20 @@ describe('limits', () => {
       pong: 'still here',
     })
     expect(await manager.call('calm', 'fill', [], 'call')).toBe(100000)
+  })
+
+  it('gives an answer time while one of Kettu’s own tools runs, and for nothing else', async () => {
+    const slow = () => new Promise((resolve) => setTimeout(() => resolve(null), 300))
+    const { manager, wake } = setup({ 'tools.call': slow, 'other.call': slow }, { answerMs: 100 })
+    await wake(
+      'patient',
+      `exports.tool = () => kettu.call('tools.call', 'terminal_wait').then(() => 'done')
+       exports.other = () => kettu.call('other.call').then(() => 'done')
+       exports.hang = () => kettu.call('tools.call', 'terminal_wait').then(() => new Promise(() => {}))`,
+    )
+    expect(await manager.call('patient', 'tool', [], 'call')).toBe('done')
+    expect(await code(manager.call('patient', 'other', [], 'call'))).toBe('timeout')
+    expect(await code(manager.call('patient', 'hang', [], 'call'))).toBe('timeout')
   })
 
   it('treats deep recursion as an error of the plugin, not a crash', async () => {
@@ -593,6 +712,24 @@ describe('crashes', () => {
     manager.restore([{ id: 'old', reason: 'memory' }])
     expect(await code(wake('old', HELPERS))).toBe('disabled')
     expect(state(manager, 'old')).toMatchObject({ state: 'disabled', reason: 'memory' })
+  })
+
+  it('keeps crashes on deactivate, and drops entry and disabled flag when forgotten', async () => {
+    const { manager, wake } = setup()
+    for (let crash = 0; crash < 3; crash++) {
+      await wake('flaky', HELPERS)
+      expect(await code(manager.call('flaky', 'loop', [], 'call'))).toBe('crashed')
+    }
+    expect(state(manager, 'flaky')).toMatchObject({ state: 'disabled', crashes: 3 })
+
+    manager.deactivate('flaky')
+    expect(state(manager, 'flaky')).toMatchObject({ state: 'disabled', crashes: 3 })
+    expect(await code(wake('flaky', HELPERS))).toBe('disabled')
+
+    manager.deactivate('flaky', true)
+    expect(state(manager, 'flaky')).toBeUndefined()
+    await wake('flaky', HELPERS)
+    expect(await manager.call('flaky', 'ping', [7], 'call')).toEqual({ pong: 7 })
   })
 })
 
@@ -681,5 +818,155 @@ describe('botChannel.send QuickJS hook contract (#7500)', () => {
     )
     expect(errored.answers).toEqual([])
     expect(errored.errors).toEqual(['Error: upstream 502'])
+  })
+})
+
+describe('load failure backoff', () => {
+  it('backs off repeated load errors from 5s up to 60s without disabling, and clears on enable, deactivate, or script change', async () => {
+    let source = `throw new Error('boom at load')`
+    let reads = 0
+    let stamp: { mtimeMs: number; size: number } | null = { mtimeMs: 1000, size: 30 }
+    const clock = { now: 1_000_000 }
+    const logs: { pluginId: string; level: string; text: string }[] = []
+    const manager = new PluginManager({
+      engine,
+      functions: HOST_FUNCTIONS,
+      forward: async () => null,
+      readScript: async () => {
+        reads++
+        return source
+      },
+      statScript: async () => (stamp ? { ...stamp } : null),
+      log: (pluginId, level, text) => logs.push({ pluginId, level, text }),
+      now: () => clock.now,
+      limits: LIMITS,
+    })
+    const plugin: PluginScript = {
+      id: 'broken',
+      scriptPath: '/broken.js',
+      activation: ['event:test'],
+    }
+
+    // Failure 1 -> 5s backoff.
+    const firstErr = await manager.activate(plugin, 'event:test').catch((e: unknown) => e)
+    expect(firstErr).toBeInstanceOf(PluginRequestError)
+    expect((firstErr as PluginRequestError).code).toBe('failed')
+    expect((firstErr as PluginRequestError).message).toContain('boom at load')
+    expect(reads).toBe(1)
+    expect(state(manager, 'broken')).toMatchObject({ state: 'idle', crashes: 0, reason: null })
+
+    // Calls inside the 5s window reject immediately with the same error without re-reading.
+    clock.now += 4_999
+    const cachedErr = await manager.activate(plugin, 'event:test').catch((e: unknown) => e)
+    expect(cachedErr).toBeInstanceOf(PluginRequestError)
+    expect((cachedErr as PluginRequestError).code).toBe((firstErr as PluginRequestError).code)
+    expect((cachedErr as PluginRequestError).message).toBe((firstErr as PluginRequestError).message)
+    expect(reads).toBe(1)
+    expect(logs).toHaveLength(1)
+
+    // Advance 1ms to exit the 5s window, then verify doubling: 10s -> 20s -> 40s -> 60s -> 60s.
+    let expectedReads = 1
+    let currentWindow = 1
+    for (const nextWindow of [10_000, 20_000, 40_000, 60_000, 60_000]) {
+      clock.now += currentWindow
+      await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+      expectedReads++
+      expect(reads).toBe(expectedReads)
+      // Still blocked 1ms before the new window expires.
+      clock.now += nextWindow - 1
+      await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+      expect(reads).toBe(expectedReads)
+      // Never auto-disabled by load errors.
+      expect(state(manager, 'broken')).toMatchObject({ state: 'idle', crashes: 0, reason: null })
+      currentWindow = 1
+    }
+
+    // Script file mtime change clears backoff immediately.
+    stamp = { mtimeMs: 2000, size: 30 }
+    await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+    expectedReads++
+    expect(reads).toBe(expectedReads)
+    // Backoff restarted at 5s (not 60s) because the script file changed.
+    clock.now += 4_999
+    await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+    expect(reads).toBe(expectedReads)
+    clock.now += 1
+    await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+    expectedReads++
+    expect(reads).toBe(expectedReads)
+
+    // Script file size change clears backoff immediately even with identical mtime.
+    stamp = { mtimeMs: 2000, size: 35 }
+    await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+    expectedReads++
+    expect(reads).toBe(expectedReads)
+
+    // enable() clears backoff immediately.
+    manager.enable('broken')
+    await expect(manager.activate(plugin, 'event:test')).rejects.toThrow('boom at load')
+    expectedReads++
+    expect(reads).toBe(expectedReads)
+
+    // deactivate(id, true) (plugin update/reinstall) clears backoff immediately and loads fixed script.
+    source = `exports.ok = () => 'fixed'`
+    manager.deactivate('broken', true)
+    await manager.activate(plugin, 'event:test')
+    expectedReads++
+    expect(reads).toBe(expectedReads)
+    expect(await manager.call('broken', 'ok', [], 'call')).toBe('fixed')
+  })
+
+  it('backs off unreadable and oversized scripts and clears as soon as the file appears or changes', async () => {
+    let missing = true
+    let reads = 0
+    const clock = { now: 2_000_000 }
+    const manager = new PluginManager({
+      engine,
+      functions: HOST_FUNCTIONS,
+      forward: async () => null,
+      readScript: async () => {
+        reads++
+        if (missing) throw new Error('ENOENT')
+        return 'x'.repeat(9 * 1024 * 1024)
+      },
+      statScript: async () => (missing ? null : { mtimeMs: 5000, size: 9 * 1024 * 1024 }),
+      log: () => {},
+      now: () => clock.now,
+      limits: LIMITS,
+    })
+    const plugin: PluginScript = {
+      id: 'missing',
+      scriptPath: '/missing.js',
+      activation: ['event:test'],
+    }
+
+    expect(await code(manager.activate(plugin, 'event:test'))).toBe('failed')
+    expect(reads).toBe(1)
+    // Still missing inside 5s backoff: rejected without re-reading.
+    expect(await code(manager.activate(plugin, 'event:test'))).toBe('failed')
+    expect(reads).toBe(1)
+
+    // File appears on disk: stamp changes from null -> non-null, clearing backoff immediately.
+    missing = false
+    expect(await code(manager.activate(plugin, 'event:test'))).toBe('too_large')
+    expect(reads).toBe(2)
+    // Oversized script also backs off without re-reading while unchanged.
+    expect(await code(manager.activate(plugin, 'event:test'))).toBe('too_large')
+    expect(reads).toBe(2)
+    expect(state(manager, 'missing')).toMatchObject({ state: 'idle', crashes: 0, reason: null })
+  })
+
+  it('keeps deadline crash counting at load unchanged', async () => {
+    const { manager, wake, clock } = setup()
+    for (let crash = 1; crash <= 3; crash++) {
+      expect(await code(wake('spin-load', `for (;;) {}`))).toBe('crashed')
+      clock.now += 100
+      expect(state(manager, 'spin-load')?.crashes).toBe(crash)
+    }
+    expect(state(manager, 'spin-load')).toMatchObject({
+      state: 'disabled',
+      crashes: 3,
+      reason: 'deadline',
+    })
   })
 })

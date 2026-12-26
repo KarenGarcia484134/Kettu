@@ -3,15 +3,41 @@
 // never leaves them.
 
 import {
+  AVATAR_PACK_IMAGE_MIMES,
+  AVATAR_PACK_MAX_BYTES,
+  AVATAR_PACK_MAX_IMAGE_BYTES,
+  AVATAR_PACK_MODES,
+  AVATAR_PACK_STATES,
+  isAvatarPackImageMime,
+  type AvatarPackMode,
+  type AvatarPackState,
+  type MarketAvatarPackAsset,
+  type MarketAvatarPackSample,
+  type MarketAvatarPackSummary,
+} from '@shared/avatar-packs'
+import { CARD_LIMITS, readCardSummary, type MarketCardSummary } from '@shared/market-cards'
+import { BOT_AVATAR_PALETTES, type BotAvatarPalette } from '@shared/bots'
+import {
   DIRECTORY_CURSOR,
   HANDLE,
+  CATEGORY_SLUG,
+  LICENSE_ID,
+  LISTING_CATEGORIES_MAX,
   LISTING_ID,
+  LISTING_NOTES_CHARS,
+  LISTING_SCREENSHOTS,
+  LOCALE_CODE,
   MARKET_ICON_LIMITS,
   MARKET_ICON_TYPES,
   MARKET_PREVIEW_LIMITS,
   MARKET_THEME_PARTS,
+  PIN_PATH,
+  PUBLISH_LIMITS,
   VERSION,
+  type GithubAccess,
+  type GithubSource,
   type ListingChange,
+  type ListingTextWrite,
   type ListingVisibility,
   type MarketCall,
   type MarketCallAnswer,
@@ -25,7 +51,9 @@ import {
   type MarketMine,
   type MarketProblem,
   type MarketPublisher,
+  type MarketRecalls,
   type MarketRuntimeTier,
+  type MarketSharedListing,
   type MarketStandingRecord,
   type MarketThemePart,
   type MarketThemeSummary,
@@ -38,6 +66,7 @@ import {
   type PublishManifest,
   type PublishResult,
   type PublishableKind,
+  type SourceDraft,
   type VersionCheck,
   type VersionFile,
   type VersionFinding,
@@ -45,17 +74,41 @@ import {
   type VersionStatus,
 } from '@shared/market-publish'
 import {
+  askPeople,
+  PUBLIC_PEOPLE_CALLS,
+  readAuthors,
+  readIssueSum,
+  readPublisherCard,
+  readTipSum,
+} from './market-people-api'
+import { marketplaceAddress, marketplaceShareUrl } from '@shared/marketplace-links'
+import { reportEntriesOf, type PluginReportEntry } from '@shared/plugin-activity'
+import { marketPeopleCallOf, type MarketPeopleCall } from '@shared/market-people'
+import {
+  FINGERPRINT,
+  isPluginReportCategory,
+  repositoryAddress,
+  type PluginReportBody,
+  type PluginReportCategory,
+} from '@shared/plugin-recalls'
+import {
   isThemeBackgroundToken,
   parseColor,
   parseGradient,
+  LISTING_PREVIEW_TOKENS,
   PREVIEW_TOKENS,
   THEME_MODES,
+  THEME_PACKAGE_MAX_BYTES,
   type ThemeMode,
 } from '@shared/themes'
+import { languageTag } from '@shared/listing-locale'
 import { locale, t } from './i18n'
+import { parseListedNative } from './market-native'
 import { readBody } from './read-body'
 
 const TIMEOUT_MS = 120_000
+/** The programs a plugin's new version names are read and checked before the answer comes. */
+const PUBLISH_TIMEOUT_MS = 20 * 60_000
 const ICON_TIMEOUT_MS = 20_000
 const API = '/api/v1/marketplace'
 const SHA256 = /^[0-9a-f]{64}$/
@@ -63,6 +116,13 @@ const MAX_MESSAGE = 500
 const MAX_PROBLEMS = 100
 const MAX_CHECKS = 50
 const MAX_FINDINGS = 30
+/** Largest byte cap for any listing file across all Marketplace kinds. */
+export const MAX_MARKET_FILE_BYTES = Math.max(
+  PUBLISH_LIMITS.bytes,
+  THEME_PACKAGE_MAX_BYTES,
+  AVATAR_PACK_MAX_BYTES,
+  CARD_LIMITS.bytes,
+)
 
 export type Fetch = (url: string, init: RequestInit) => Promise<Response>
 
@@ -112,11 +172,13 @@ const KINDS: readonly PublishKind[] = [
   'mcp-server',
   'agent-plugin',
   'theme',
+  'avatar-pack',
+  'card',
 ]
 const THEME_PARTS: ReadonlySet<string> = new Set(MARKET_THEME_PARTS)
 const MAX_PREVIEW_COLOR = 100
 const MAX_PREVIEW_GRADIENT = 512
-const VISIBILITIES: readonly ListingVisibility[] = ['public', 'private', 'unlisted']
+const VISIBILITIES: readonly ListingVisibility[] = ['public', 'link', 'private', 'unlisted']
 
 function kindOf(value: unknown): PublishKind | null {
   return KINDS.includes(value as PublishKind) ? (value as PublishKind) : null
@@ -290,13 +352,128 @@ function parseFindings(value: unknown): { findings?: VersionFinding[] } {
   return findings.length > 0 ? { findings } : {}
 }
 
-function parseRefusal(value: unknown): { refusal?: { reason: string; at: string } } {
+/** A field path a refusal or a check names, such as `locales.zh-CN.description`. */
+const FIELD_PATH = /^[A-Za-z][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+){0,2}$/
+
+function parseRefusal(value: unknown): {
+  refusal?: { reason: string; at: string; field?: string }
+} {
   const fields = record(value)
   const reason = text(fields?.reason)
   const at = text(fields?.at)
+  const field = text(fields?.field)
   return reason === null || at === null
     ? {}
-    : { refusal: { reason: reason.slice(0, MAX_MESSAGE), at } }
+    : {
+        refusal: {
+          reason: reason.slice(0, MAX_MESSAGE),
+          at,
+          ...(field !== null && FIELD_PATH.test(field) ? { field } : {}),
+        },
+      }
+}
+
+/** A listing's refusal of its newest version, as its publisher sees it. */
+function parseListingRefusal(value: unknown): Pick<MineListing, 'refusal'> {
+  const version = text(record(value)?.version)
+  const { refusal } = parseRefusal(value)
+  return refusal && version !== null && VERSION.test(version)
+    ? { refusal: { version, ...refusal } }
+    : {}
+}
+
+/**
+ * The listing text a service that stores it with the listing gives, field by field; an older
+ * service gives none of them, and each stays absent.
+ */
+function parseMineListingText(fields: Record<string, unknown>): Partial<MineListing> {
+  const out: Partial<MineListing> = {}
+  if ('language' in fields) Object.assign(out, parseLanguage(fields.language))
+  if (Array.isArray(fields.examples)) out.examples = parseExamples(fields.examples) ?? []
+  if (Array.isArray(fields.categories)) {
+    out.categories = fields.categories
+      .filter((item): item is string => typeof item === 'string' && CATEGORY_SLUG.test(item))
+      .slice(0, LISTING_CATEGORIES_MAX)
+  }
+  const https = (value: unknown) => {
+    const url = text(value)
+    return url !== null && /^https:\/\/[^\s]+$/.test(url) && url.length <= 2048 ? url : null
+  }
+  if ('homepage' in fields) out.homepage = https(fields.homepage)
+  if ('license' in fields) {
+    const license = text(fields.license)
+    out.license = license !== null && LICENSE_ID.test(license) ? license : null
+  }
+  if ('source' in fields) {
+    const source = record(fields.source)
+    out.source = source
+      ? {
+          ...(https(source.url) ? { url: https(source.url)! } : {}),
+          ...(typeof source.repository === 'string' ? { repository: source.repository } : {}),
+          ...(typeof source.folder === 'string' ? { folder: source.folder } : {}),
+          ...(source.private === true ? { private: true as const } : {}),
+          ...(source.follow === 'release' || source.follow === 'branch'
+            ? { follow: source.follow }
+            : {}),
+          ...(source.authorization === 'revoked' ? { authorization: 'revoked' as const } : {}),
+        }
+      : null
+  }
+  if (Array.isArray(fields.pins)) {
+    out.pins = fields.pins.filter((pin): pin is string => typeof pin === 'string')
+  }
+  if (Array.isArray(fields.drafts)) out.drafts = parseDrafts(fields.drafts)
+  if (Array.isArray(fields.screenshots)) {
+    out.screenshots = fields.screenshots
+      .map(parseIcon)
+      .filter((shot): shot is MarketIcon => shot !== null)
+      .slice(0, LISTING_SCREENSHOTS.max)
+  }
+  return out
+}
+
+const COMMIT = /^[0-9a-f]{40}$/
+const DRAFT_ID = /^[A-Za-z0-9_-]{1,64}$/
+const MAX_DRAFTS = 50
+
+function parseDrafts(value: unknown): SourceDraft[] {
+  if (!Array.isArray(value)) throw unexpected('listing')
+  return value.slice(0, MAX_DRAFTS).flatMap((item: unknown) => {
+    const fields = record(item)
+    const id = text(fields?.id)
+    if (!fields || id === null || !DRAFT_ID.test(id)) return []
+    const commit = text(fields.commit)
+    const tag = nonEmpty(fields.tag, 200)
+    const notes = nonEmpty(fields.notes, 100_000)
+    return [
+      {
+        id,
+        reason: fields.reason === 'release' ? ('release' as const) : ('request' as const),
+        ...(tag !== null ? { tag } : {}),
+        ...(commit !== null && COMMIT.test(commit) ? { commit } : {}),
+        ...(notes !== null ? { notes: notes.slice(0, LISTING_NOTES_CHARS) } : {}),
+        createdAt: text(fields.createdAt) ?? '',
+      },
+    ]
+  })
+}
+
+const GITHUB_REPOSITORY = /^[\w.-]{1,100}\/[\w.-]{1,100}$/
+
+function parseVersionSource(value: unknown): Pick<MineVersion, 'source'> {
+  const fields = record(value)
+  const commit = text(fields?.commit)
+  if (!fields || commit === null || !COMMIT.test(commit)) return {}
+  const repository = text(fields.repository)
+  const tag = text(fields.tag)
+  return {
+    source: {
+      ...(repository !== null && GITHUB_REPOSITORY.test(repository) ? { repository } : {}),
+      folder: (text(fields.folder) ?? '').slice(0, 300),
+      ...(tag !== null && tag !== '' ? { tag: tag.slice(0, 200) } : {}),
+      commit,
+    },
+  }
 }
 
 function parseVersion(value: unknown): MineVersion {
@@ -321,8 +498,14 @@ function parseVersion(value: unknown): MineVersion {
     ...(status === 'held' ? parseHoldReason(fields.holdReason) : {}),
     ...parseFindings(fields.findings),
     ...(status === 'refused' ? parseRefusal(fields.refusal) : {}),
+    ...parseVersionSource(fields.source),
     publishedAt,
   }
+}
+
+function parseMinKettuVersion(value: unknown): { minKettuVersion?: string } {
+  const wanted = text(value)
+  return wanted !== null && VERSION.test(wanted) ? { minKettuVersion: wanted } : {}
 }
 
 export function parseMineListing(value: unknown): MineListing {
@@ -334,6 +517,14 @@ export function parseMineListing(value: unknown): MineListing {
     ...base,
     current: text(fields.current),
     icon: parseIcon(fields.icon),
+    ...parseCategory(fields.category),
+    ...parseLocales(fields.locales),
+    ...parseMineListingText(fields),
+    ...parseListingRefusal(fields.refusal),
+    ...parseMinKettuVersion(fields.minKettuVersion),
+    ...(base.kind === 'theme' ? parseThemeSummary(fields.theme) : {}),
+    ...(base.kind === 'avatar-pack' ? parseAvatarPackSummary(fields.avatarPack) : {}),
+    ...(base.kind === 'card' ? parseCardSummary(fields.card) : {}),
     versions: Array.isArray(fields.versions) ? fields.versions.map(parseVersion) : [],
     installs: {
       total: isCount(installs?.total) ? installs.total : 0,
@@ -345,6 +536,7 @@ export function parseMineListing(value: unknown): MineListing {
       : null,
     createdAt: text(fields.createdAt) ?? '',
     updatedAt: text(fields.updatedAt) ?? '',
+    shareUrl: marketplaceShareUrl(fields.shareUrl),
   }
 }
 
@@ -356,30 +548,143 @@ function parseTags(value: unknown): { tags?: string[] } {
   return tags.length > 0 ? { tags } : {}
 }
 
+/** How far a text's origin is trusted: the author's first, an unreviewed translation last. */
+function originRank(entry: MarketLocaleText): number {
+  if (entry.origin === 'author') return 0
+  if (entry.origin === undefined) return 1
+  return entry.reviewed ? 2 : 3
+}
+
+interface ReadLocale {
+  /** Whether the service wrote the key in its canonical case. */
+  canonical: boolean
+  entry: MarketLocaleText
+}
+
+/**
+ * One entry from two spellings of the same language. `origin` speaks for a whole entry, so the
+ * more trusted one is taken alone; only entries of the same origin fill each other's gaps, the
+ * canonical spelling first.
+ */
+function mergeLocale(held: ReadLocale, next: ReadLocale): ReadLocale {
+  const rank = originRank(next.entry) - originRank(held.entry)
+  if (rank !== 0) return rank < 0 ? next : held
+  const [first, second] = next.canonical && !held.canonical ? [next, held] : [held, next]
+  return { canonical: first.canonical, entry: { ...second.entry, ...first.entry } }
+}
+
+/**
+ * A listing's text by language, each under its canonical tag (`zh-CN`) once, so no reader has to
+ * match spellings. A key that is no language tag, `__proto__` included, is left out.
+ */
 function parseLocales(value: unknown): { locales?: Record<string, MarketLocaleText> } {
   const fields = record(value)
   if (!fields) return {}
-  const locales: Record<string, MarketLocaleText> = {}
+  const locales = new Map<string, ReadLocale>()
   for (const [lang, raw] of Object.entries(fields)) {
+    const tag = languageTag(lang)
     const entry = record(raw)
-    if (!entry) continue
-    const rawTitle = text(entry.title)
-    const rawName = text(entry.name)
-    const title =
-      (rawTitle !== null && rawTitle.trim() !== '' ? rawTitle : null) ??
-      (rawName !== null && rawName.trim() !== '' ? rawName : null) ??
-      undefined
-    const description = text(entry.description) ?? undefined
-    const about = text(entry.about) ?? undefined
-    if (title !== undefined || description !== undefined || about !== undefined) {
-      locales[lang] = {
-        ...(title !== undefined ? { title } : {}),
-        ...(description !== undefined ? { description } : {}),
-        ...(about !== undefined ? { about } : {}),
-      }
+    if (!tag || !entry) continue
+    // The service sends `name` and the same as `title` for older clients; older services `title`.
+    const name = filled(entry.title) ?? filled(entry.name)
+    const description = filled(entry.description)
+    const about = filled(entry.about)
+    const readme = filled(entry.readme)
+    const examples = parseExamples(entry.examples)
+    const origin =
+      entry.origin === 'author' || entry.origin === 'machine' ? entry.origin : undefined
+    if (!name && !description && !about && !readme && !examples) continue
+    const found: MarketLocaleText = {
+      ...(name !== undefined ? { name, title: name } : {}),
+      ...(description !== undefined ? { description } : {}),
+      ...(about !== undefined ? { about } : {}),
+      ...(readme !== undefined ? { readme } : {}),
+      ...(examples ? { examples } : {}),
+      ...(origin ? { origin } : {}),
+      ...(entry.reviewed === true ? { reviewed: true as const } : {}),
     }
+    const next = { canonical: lang === tag, entry: found }
+    const held = locales.get(tag)
+    locales.set(tag, held ? mergeLocale(held, next) : next)
   }
-  return Object.keys(locales).length > 0 ? { locales } : {}
+  if (locales.size === 0) return {}
+  return { locales: Object.fromEntries([...locales].map(([tag, { entry }]) => [tag, entry])) }
+}
+
+/** A string with something besides spaces in it; undefined for anything else. */
+function filled(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined
+}
+
+function parseExamples(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const examples = value.filter(
+    (item): item is string => typeof item === 'string' && item.trim() !== '',
+  )
+  return examples.length > 0 ? examples : undefined
+}
+
+function parseLanguage(value: unknown): { language?: string | null } {
+  if (value === null) return { language: null }
+  const tag = languageTag(typeof value === 'string' ? value : null)
+  return tag ? { language: tag } : {}
+}
+
+function nonEmpty(value: unknown, max: number): string | null {
+  const found = text(value)
+  return found !== null && found.trim() !== '' && found.length <= max ? found : null
+}
+
+/** An https address the page may link to; null for anything else. */
+function httpsUrl(value: unknown): string | null {
+  const found = text(value)
+  if (found === null || found.length > 2048) return null
+  try {
+    return new URL(found).protocol === 'https:' ? found : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * What a listing says of itself beyond its text: links, license, source, screenshots and
+ * categories.
+ */
+function parseListingText(fields: Fields): Partial<MarketListing> {
+  const homepage = httpsUrl(fields.homepage)
+  const license = nonEmpty(fields.license, 128)
+  const source = record(fields.source)
+  const sourceUrl = source ? httpsUrl(source.url) : null
+  const repository = source ? nonEmpty(source.repository, 200) : null
+  const screenshots = Array.isArray(fields.screenshots)
+    ? fields.screenshots
+        .map(parseIcon)
+        .filter((shot): shot is MarketIcon => shot !== null)
+        .slice(0, 8)
+    : []
+  const categories = Array.isArray(fields.categories)
+    ? [
+        ...new Set(
+          fields.categories
+            .map((slug) => nonEmpty(slug, 64))
+            .filter((slug): slug is string => slug !== null),
+        ),
+      ].slice(0, 2)
+    : []
+  return {
+    ...(homepage !== null ? { homepage } : {}),
+    ...(license !== null ? { license } : {}),
+    ...(sourceUrl !== null || repository !== null
+      ? {
+          source: {
+            ...(sourceUrl !== null ? { url: sourceUrl } : {}),
+            ...(repository !== null ? { repository } : {}),
+          },
+        }
+      : {}),
+    ...(screenshots.length > 0 ? { screenshots } : {}),
+    ...(categories.length > 0 ? { categories } : {}),
+  }
 }
 
 function parseRuntimeTier(value: unknown): { runtimeTier?: MarketRuntimeTier } {
@@ -407,7 +712,7 @@ function parseThemeSummary(value: unknown): { theme?: MarketThemeSummary } {
       const rawColors = record(rawPreview[mode])
       if (!rawColors) continue
       const colors: Record<string, string> = {}
-      for (const token of PREVIEW_TOKENS) {
+      for (const token of [...PREVIEW_TOKENS, ...LISTING_PREVIEW_TOKENS]) {
         const rawColor = rawColors[token]
         if (typeof rawColor !== 'string') continue
         const validColor = rawColor.length <= MAX_PREVIEW_COLOR && parseColor(rawColor) !== null
@@ -452,6 +757,95 @@ function parseThemeSummary(value: unknown): { theme?: MarketThemeSummary } {
   }
 }
 
+function parseAvatarPackAsset(value: unknown): MarketAvatarPackAsset | null {
+  const fields = record(value)
+  const url = text(fields?.url)
+  const sha256 = text(fields?.sha256)?.toLowerCase() ?? null
+  const type = fields?.type
+  if (
+    url === null ||
+    iconPath(url) === null ||
+    sha256 === null ||
+    !SHA256.test(sha256) ||
+    !isAvatarPackImageMime(type)
+  ) {
+    return null
+  }
+  return { url, sha256, type }
+}
+
+function parseCardSummary(value: unknown): { card?: MarketCardSummary } {
+  const card = readCardSummary(value)
+  return card ? { card } : {}
+}
+
+function parseAvatarPackSummary(value: unknown): { avatarPack?: MarketAvatarPackSummary } {
+  const fields = record(value)
+  if (!fields || !isCount(fields.count)) return {}
+  const states: AvatarPackState[] = []
+  if (Array.isArray(fields.states)) {
+    for (const raw of fields.states) {
+      if (
+        typeof raw === 'string' &&
+        (AVATAR_PACK_STATES as readonly string[]).includes(raw) &&
+        !states.includes(raw as AvatarPackState)
+      ) {
+        states.push(raw as AvatarPackState)
+      }
+    }
+  }
+  const modes: AvatarPackMode[] = []
+  if (Array.isArray(fields.modes)) {
+    for (const raw of fields.modes) {
+      if (
+        typeof raw === 'string' &&
+        (AVATAR_PACK_MODES as readonly string[]).includes(raw) &&
+        !modes.includes(raw as AvatarPackMode)
+      ) {
+        modes.push(raw as AvatarPackMode)
+      }
+    }
+  }
+  const sample: MarketAvatarPackSample[] = []
+  if (Array.isArray(fields.sample)) {
+    for (const raw of fields.sample.slice(0, 4)) {
+      const entry = record(raw)
+      const id = text(entry?.id)
+      const name = text(entry?.name)
+      const mode = AVATAR_PACK_MODES.find((m) => m === entry?.mode)
+      if (!entry || !id || !name || !mode) continue
+      const palette = BOT_AVATAR_PALETTES.find((p) => p === entry.palette) as
+        BotAvatarPalette | undefined
+      const rawStates = record(entry.states)
+      const sampleStates: Partial<Record<AvatarPackState, MarketAvatarPackAsset>> = {}
+      if (rawStates) {
+        for (const st of AVATAR_PACK_STATES) {
+          const parsed = parseAvatarPackAsset(rawStates[st])
+          if (parsed) sampleStates[st] = parsed
+        }
+      }
+      sample.push({
+        id,
+        name,
+        mode,
+        ...(palette ? { palette } : {}),
+        states: sampleStates,
+      })
+    }
+  }
+  return {
+    avatarPack: {
+      count: fields.count,
+      states: states.length > 0 ? states : ['idle'],
+      modes,
+      sample,
+    },
+  }
+}
+
+/** The most Featured picks the Discover page shows. */
+const MAX_FEATURED = 12
+
 function parseListing(value: unknown): MarketListing {
   const { fields, base } = listingBase(value, 'listing')
   const version = text(fields.version)
@@ -461,18 +855,51 @@ function parseListing(value: unknown): MarketListing {
     ...parseCategory(fields.category),
     ...parseTags(fields.tags),
     ...parseLocales(fields.locales),
+    ...parseLanguage(fields.language),
+    ...(parseExamples(fields.examples) ? { examples: parseExamples(fields.examples) } : {}),
     ...parseRuntimeTier(fields.runtimeTier),
+    ...parseListingText(fields),
     version,
     versions: Array.isArray(fields.versions)
       ? fields.versions.filter((v): v is string => typeof v === 'string')
       : [version],
     icon: parseIcon(fields.icon),
     ...(base.kind === 'theme' ? parseThemeSummary(fields.theme) : {}),
+    ...(base.kind === 'avatar-pack' ? parseAvatarPackSummary(fields.avatarPack) : {}),
+    ...(base.kind === 'card' ? parseCardSummary(fields.card) : {}),
     ...parseAdds(fields.adds),
+    ...(base.kind === 'agent-plugin' ? parseListedNative(fields.native) : {}),
     ...parseServer(fields.server),
     installs: isCount(fields.installs) ? fields.installs : 0,
     updatedAt: text(fields.updatedAt) ?? '',
     mine: fields.mine === true,
+    shareUrl: marketplaceShareUrl(fields.shareUrl),
+    ...parseMinKettuVersion(fields.minKettuVersion),
+    ...readPublisherCard(fields.publisher),
+    ...readTipSum(fields.tips),
+    ...readIssueSum(fields.issues),
+  }
+}
+
+/** What a shared address names, as the service answers anyone who asks; gone when it reads as none. */
+function parseShared(value: unknown): MarketSharedListing {
+  const fields = record(value)
+  const id = text(fields?.id)
+  const kind = text(fields?.kind)
+  const name = text(fields?.name)
+  const handle = text(fields?.handle)
+  const version = text(fields?.version)
+  if (!fields || id === null || !LISTING_ID.test(id) || kind === null) return { state: 'gone' }
+  if (kindOf(kind) !== null) return { state: 'found', id }
+  if (name === null || handle === null || !HANDLE.test(handle)) return { state: 'gone' }
+  return {
+    state: 'newer',
+    name: name.slice(0, MAX_MESSAGE),
+    handle,
+    official: fields.official === true,
+    description: (text(fields.description) ?? '').slice(0, MAX_MESSAGE),
+    version: version !== null && VERSION.test(version) ? version : '',
+    shareUrl: marketplaceShareUrl(fields.shareUrl),
   }
 }
 
@@ -581,6 +1008,26 @@ function failureText(
       return t('market.failure.scriptNotAllowed')
     case 'kind_closed':
       return t('market.failure.kindClosed')
+    case 'github_unavailable':
+      return t('market.failure.githubUnavailable')
+    case 'github_app_not_installed':
+      return t('market.failure.githubApp')
+    case 'github_not_linked':
+      return t('market.failure.githubNotLinked')
+    case 'github_permission':
+      return t('market.failure.githubPermission')
+    case 'github_revoked':
+      return t('market.failure.githubRevoked')
+    case 'github_ref':
+      return t('market.failure.githubRef')
+    case 'source_taken':
+      return t('market.failure.sourceTaken')
+    case 'source_changed':
+      return t('market.failure.sourceChanged')
+    case 'slug_taken':
+      return t('market.failure.slugTaken')
+    case 'already_yours':
+      return t('market.failure.alreadyYours')
     default:
       return null
   }
@@ -607,6 +1054,32 @@ function failureOf(status: number, body: Fields | null, sent: Sent = {}): Market
     ...(problems ? { problems } : {}),
     ...(bytes !== undefined ? { bytes } : {}),
     ...(limit !== undefined ? { limit } : {}),
+    ...parseGithubFailure(body),
+  }
+}
+
+/** Where the App is installed: GitHub's own pages alone, since the interface opens it. */
+const INSTALL_URL = /^https:\/\/github\.com\/apps\/[A-Za-z0-9-]+\/installations\/[\w/?=&-]{1,200}$/
+
+/** What a refused publish from GitHub says of the way on. */
+function parseGithubFailure(body: Fields | null): Partial<MarketFailure> {
+  const installUrl = text(body?.installUrl)
+  const role = text(body?.role)
+  const own = text(body?.listing)
+  const other = record(body?.claim)
+  const [listing, handle, slug] = [text(other?.listing), text(other?.handle), text(other?.slug)]
+  return {
+    ...(installUrl !== null && INSTALL_URL.test(installUrl) ? { installUrl } : {}),
+    ...(role !== null && /^[a-z]{1,20}$/.test(role) ? { role } : {}),
+    ...(own !== null && LISTING_ID.test(own) ? { listing: own } : {}),
+    ...(listing !== null &&
+    LISTING_ID.test(listing) &&
+    handle !== null &&
+    HANDLE.test(handle) &&
+    slug !== null &&
+    HANDLE.test(slug)
+      ? { claim: { listing, handle, slug } }
+      : {}),
   }
 }
 
@@ -629,6 +1102,22 @@ function version(value: string): string {
     throw new MarketApiError({ code: 'invalid', status: null, message: 'Not a version.' })
   }
   return value
+}
+
+function draft(id: string): string {
+  if (!DRAFT_ID.test(id)) {
+    throw new MarketApiError({ code: 'invalid', status: null, message: 'Not a draft id.' })
+  }
+  return id
+}
+
+/** The listing a publish answers, and the version it holds for review when it does. */
+function publishedOf(status: number, body: Fields | null): PublishResult {
+  const listing = parseMineListing(body?.listing)
+  if (status !== 202) return listing
+  const held = text(body?.held)
+  if (held === null || !VERSION.test(held)) throw unexpected('listing')
+  return { ...listing, held, ...parseHoldReason(body?.holdReason) }
 }
 
 export interface MarketApiDeps {
@@ -679,16 +1168,110 @@ export class MarketApi {
         body: bodyBytes,
       },
       { version: manifest.version },
+      PUBLISH_TIMEOUT_MS,
     )
-    const listing = parseMineListing(body?.listing)
-    if (status !== 202) return listing
-    const held = text(body?.held)
-    if (held === null || !VERSION.test(held)) throw unexpected('listing')
-    return { ...listing, held, ...parseHoldReason(body?.holdReason) }
+    return publishedOf(status, body)
+  }
+
+  /** The same, of a repository folder the service reads by itself at the commit `source` names. */
+  async publishGithub(manifest: PublishManifest, source: GithubSource): Promise<PublishResult> {
+    const { status, body } = await this.answer(
+      '/versions/github',
+      { method: 'POST', json: { manifest, source } },
+      { version: manifest.version },
+      PUBLISH_TIMEOUT_MS,
+    )
+    return publishedOf(status, body)
+  }
+
+  /**
+   * Whether the account may publish `repository`. The service has no call that only says so, so
+   * this sends a version with no number, which it refuses after every check of the repository.
+   */
+  async githubAccess(repository: string): Promise<GithubAccess> {
+    try {
+      const source: GithubSource = { repository, ref: 'HEAD' }
+      await this.answer('/versions/github', { method: 'POST', json: { manifest: {}, source } })
+    } catch (error) {
+      if (!(error instanceof MarketApiError) || error instanceof MarketUnauthorized) throw error
+      const { code, status, installUrl } = error.failure
+      if (status === 503 || status === 404) return { state: 'unsupported' }
+      if (code === 'check_failed') return { state: 'ok' }
+      if (code === 'github_app_not_installed') {
+        return { state: 'install', ...(installUrl ? { installUrl } : {}) }
+      }
+      if (code === 'github_not_linked') return { state: 'connect' }
+      if (code === 'github_permission') return { state: 'only-you' }
+    }
+    return { state: 'unknown' }
+  }
+
+  /** Takes over a listing of a repository the account manages, with its versions and installs. */
+  async claim(id: string): Promise<MineListing> {
+    const body = await this.json(`/listings/${listing(id)}/claim`, { method: 'POST' })
+    return parseMineListing(body?.listing)
+  }
+
+  /** Makes a draft of the branch a listing follows as it is now; answers every one waiting. */
+  async createDraft(id: string): Promise<SourceDraft[]> {
+    const body = await this.json(`/listings/${listing(id)}/drafts`, { method: 'POST' })
+    return parseDrafts(body?.drafts)
+  }
+
+  async publishDraft(id: string, of: string, manifest: PublishManifest): Promise<PublishResult> {
+    const { status, body } = await this.answer(
+      `/listings/${listing(id)}/drafts/${draft(of)}/publish`,
+      { method: 'POST', json: { manifest } },
+      { version: manifest.version },
+      PUBLISH_TIMEOUT_MS,
+    )
+    return publishedOf(status, body)
+  }
+
+  async dismissDraft(id: string, of: string): Promise<SourceDraft[]> {
+    const path = `/listings/${listing(id)}/drafts/${draft(of)}`
+    return parseDrafts((await this.json(path, { method: 'DELETE' }))?.drafts)
+  }
+
+  /** Has a field its publisher changed follow the repository again, from its current version on. */
+  async unpin(id: string, path: string): Promise<MineListing> {
+    if (!PIN_PATH.test(path)) {
+      throw new MarketApiError({ code: 'invalid', status: null, message: 'Not a field.' })
+    }
+    const at = `/listings/${listing(id)}/pins/${encodeURIComponent(path)}`
+    return parseMineListing((await this.json(at, { method: 'DELETE' }))?.listing)
   }
 
   async update(id: string, change: ListingChange): Promise<MineListing> {
     const body = await this.json(`/listings/${listing(id)}`, { method: 'PATCH', json: change })
+    return parseMineListing(body?.listing)
+  }
+
+  /** Adds a screenshot to a listing, after the ones it has. */
+  async uploadScreenshot(id: string, type: string, bytes: Uint8Array): Promise<MineListing> {
+    const data = new FormData()
+    const name = `screenshot.${type === 'image/jpeg' ? 'jpg' : type.slice('image/'.length)}`
+    data.append('file', new Blob([bytes as Uint8Array<ArrayBuffer>], { type }), name)
+    // Encoded up front with a fixed length, as a version's files are.
+    const encoded = new Response(data)
+    const contentType = encoded.headers.get('content-type')
+    const { body } = await this.answer(`/listings/${listing(id)}/screenshots`, {
+      method: 'POST',
+      headers: contentType ? { 'content-type': contentType } : undefined,
+      body: new Uint8Array(await encoded.arrayBuffer()),
+    })
+    return parseMineListing(body?.listing)
+  }
+
+  /** Writes one language's text of a listing, which takes effect at once with no new version. */
+  async writeText(id: string, locale: string, text: ListingTextWrite): Promise<MineListing> {
+    if (!LOCALE_CODE.test(locale)) {
+      throw new MarketApiError({ code: 'invalid', status: null, message: 'Not a language code.' })
+    }
+    const body = await this.json(`/listings/${listing(id)}/text/${encodeURIComponent(locale)}`, {
+      method: 'PUT',
+      json: text,
+    })
     return parseMineListing(body?.listing)
   }
 
@@ -707,6 +1290,7 @@ export class MarketApi {
     const body = await this.json('/mine', { method: 'GET' })
     const storage = record(body?.storage)
     if (!Array.isArray(body?.listings) || !storage) throw unexpected('mine')
+    const listingText = record(body.features)?.listingText
     return {
       publisher: body.publisher == null ? null : parsePublisher(body.publisher),
       listings: body.listings.map(parseMineListing),
@@ -714,6 +1298,7 @@ export class MarketApi {
         bytes: isCount(storage.bytes) ? storage.bytes : 0,
         limit: isCount(storage.limit) ? storage.limit : 0,
       },
+      ...(typeof listingText === 'boolean' ? { savesListingText: listingText } : {}),
     }
   }
 
@@ -737,12 +1322,71 @@ export class MarketApi {
     const search = params.toString()
     const body = await this.json(`/directory${search ? `?${search}` : ''}`, { method: 'GET' })
     if (!Array.isArray(body?.items)) throw unexpected('directory')
-    return { items: body.items.map(parseListing), next: text(body.next) }
+    const total = isCount(body.total) ? body.total : undefined
+    const authors = readAuthors(body.authors)
+    return {
+      items: body.items.map(parseListing),
+      next: text(body.next),
+      ...(total !== undefined ? { total } : {}),
+      ...(authors.length > 0 ? { authors } : {}),
+    }
+  }
+
+  /** Publishers, feedback, counts and tips. */
+  people(call: MarketPeopleCall): Promise<unknown> {
+    return askPeople(
+      {
+        json: (path, init) => this.json(path, init),
+        bytes: async (path, accept, maxBytes) => {
+          const response = await this.send(path, { method: 'GET', headers: { accept } })
+          if (!response.ok) await this.refused(response)
+          const bytes = await readBody(response, maxBytes)
+          if (bytes === null) throw unexpected('request')
+          const type = response.headers.get('content-type')?.split(';')[0]?.trim() ?? ''
+          return { bytes, type }
+        },
+        listing: (item) => {
+          try {
+            return parseListing(item)
+          } catch {
+            return null
+          }
+        },
+        unexpected: () => unexpected('request'),
+      },
+      call,
+    )
   }
 
   async listing(id: string): Promise<MarketListing> {
     const body = await this.json(`/listings/${listing(id)}`, { method: 'GET' })
     return parseListing(body?.listing)
+  }
+
+  /**
+   * What a person at Kettu picked for Featured, in order. Empty when nobody did, and from a
+   * service without the list; a pick that does not read as a listing is left out.
+   */
+  async featured(): Promise<MarketListing[]> {
+    let body: Fields | null
+    try {
+      body = await this.json('/featured', { method: 'GET' })
+    } catch (error) {
+      if (error instanceof MarketApiError && error.failure.status === 404) return []
+      throw error
+    }
+    if (!Array.isArray(body?.items)) return []
+    return body.items
+      .flatMap((item: unknown) => {
+        const fields = record(item)
+        if (fields?.type !== 'listing') return []
+        try {
+          return [parseListing(fields.listing)]
+        } catch {
+          return []
+        }
+      })
+      .slice(0, MAX_FEATURED)
   }
 
   /** Batch-fetches listing standings and latest versions to avoid N+1 requests. */
@@ -782,20 +1426,35 @@ export class MarketApi {
     )
   }
 
-  /** A file's bytes, with the SHA-256 the service says it has; the caller checks it. */
+  /**
+   * A file's bytes, with the SHA-256 the service says it has; the caller checks it.
+   * Streams up to `maxBytes` (clamped to `MAX_MARKET_FILE_BYTES`) and cancels oversize responses.
+   */
   async file(
     id: string,
     at: string,
     path: string,
+    maxBytes: number = MAX_MARKET_FILE_BYTES,
   ): Promise<{ bytes: Uint8Array; sha256: string | null }> {
     const parts = path.split('/').map((part) => segment(part, 'file path'))
+    const limit =
+      typeof maxBytes === 'number' && Number.isFinite(maxBytes)
+        ? Math.max(0, Math.min(Math.trunc(maxBytes), MAX_MARKET_FILE_BYTES))
+        : MAX_MARKET_FILE_BYTES
     const response = await this.send(
       `/listings/${listing(id)}/versions/${version(at)}/files/${parts.join('/')}`,
       { method: 'GET' },
     )
     if (!response.ok) await this.refused(response)
-    const bytes = new Uint8Array(await response.arrayBuffer())
-    return { bytes, sha256: response.headers.get('x-content-sha256') }
+    const bytes = await readBody(response, limit)
+    if (bytes === null) {
+      throw new MarketApiError({
+        code: 'too_large',
+        status: null,
+        message: 'The file is too large.',
+      })
+    }
+    return { bytes: new Uint8Array(bytes), sha256: response.headers.get('x-content-sha256') }
   }
 
   /**
@@ -805,16 +1464,13 @@ export class MarketApi {
   async icon(
     url: string,
     maxBytes: number = MARKET_ICON_LIMITS.bytes,
+    accept: string = MARKET_ICON_TYPES.join(', '),
   ): Promise<{ bytes: Uint8Array; sha256: string | null }> {
     const path = iconPath(url)
     if (path === null) {
       throw new MarketApiError({ code: 'invalid', status: null, message: 'Not an icon address.' })
     }
-    const response = await this.send(
-      path,
-      { method: 'GET', headers: { accept: MARKET_ICON_TYPES.join(', ') } },
-      ICON_TIMEOUT_MS,
-    )
+    const response = await this.send(path, { method: 'GET', headers: { accept } }, ICON_TIMEOUT_MS)
     if (!response.ok) await this.refused(response)
     const bytes = await readBody(response, maxBytes)
     if (bytes === null) {
@@ -834,8 +1490,75 @@ export class MarketApi {
     })
   }
 
-  async report(id: string, message: string): Promise<void> {
-    await this.json(`/listings/${listing(id)}/reports`, { method: 'POST', json: { message } })
+  /** A service older than the reasons and the activity reads only the message. */
+  async report(
+    id: string,
+    report: { message: string; category?: PluginReportCategory; activity?: PluginReportEntry[] },
+  ): Promise<void> {
+    await this.json(`/listings/${listing(id)}/reports`, { method: 'POST', json: report })
+  }
+
+  /** A report of a plugin that no listing names. */
+  async reportPlugin(report: PluginReportBody): Promise<void> {
+    try {
+      await this.json('/plugin-reports', { method: 'POST', json: report })
+    } catch (error) {
+      const status = error instanceof MarketApiError ? error.failure.status : null
+      if (status !== 404 && status !== 405) throw error
+      throw new MarketApiError({
+        code: 'not_found',
+        status,
+        message: t('market.failure.noPluginReports'),
+      })
+    }
+  }
+
+  /** The recalls of malicious plugins, unless they are still the ones `etag` names. */
+  /**
+   * The listing a shared address names. A service without shared addresses refuses the path one way
+   * or another, which reads as nothing being there; only being busy or down is a failure.
+   */
+  async shared(address: string): Promise<MarketSharedListing> {
+    const valid = marketplaceAddress(address)
+    if (valid === null) return { state: 'gone' }
+    const response = await this.send(`/share/${valid}`, {
+      method: 'GET',
+      credentials: 'omit',
+      headers: { accept: 'application/json' },
+    })
+    if (response.status === 410) return { state: 'taken-down' }
+    if (response.status === 429 || response.status >= 500) return this.refused(response)
+    if (!response.ok) return { state: 'gone' }
+    const body: unknown = await response.json().catch(() => null)
+    return parseShared(record(body)?.listing)
+  }
+
+  async recalls(etag: string | null): Promise<MarketRecalls> {
+    const response = await this.send(
+      '/plugin-recalls',
+      {
+        method: 'GET',
+        credentials: 'omit',
+        headers: { accept: 'application/json', ...(etag ? { 'if-none-match': etag } : {}) },
+      },
+      RECALLS_TIMEOUT_MS,
+    )
+    if (response.status === 304) return { changed: false }
+    if (!response.ok) await this.refused(response)
+    const bytes = await readBody(response, RECALLS_MAX_BYTES)
+    if (bytes === null) {
+      throw new MarketApiError({
+        code: 'too_large',
+        status: null,
+        message: 'The list of recalls is too large.',
+      })
+    }
+    try {
+      const list: unknown = JSON.parse(new TextDecoder().decode(bytes))
+      return { changed: true, list, etag: response.headers.get('etag')?.slice(0, 256) ?? null }
+    } catch {
+      throw unexpected('request')
+    }
   }
 
   private async send(path: string, init: RequestInit, timeout = TIMEOUT_MS): Promise<Response> {
@@ -889,17 +1612,15 @@ export class MarketApi {
     path: string,
     { json, ...init }: RequestInit & { json?: unknown },
     sent: Sent = {},
+    timeout = TIMEOUT_MS,
   ): Promise<{ status: number; body: Fields | null }> {
     const headers: Record<string, string> = {
       ...Object.fromEntries(new Headers(init.headers)),
       accept: 'application/json',
     }
     if (json !== undefined) headers['content-type'] = 'application/json'
-    const response = await this.send(path, {
-      ...init,
-      headers,
-      ...(json !== undefined ? { body: JSON.stringify(json) } : {}),
-    })
+    const content = json !== undefined ? { body: JSON.stringify(json) } : {}
+    const response = await this.send(path, { ...init, headers, ...content }, timeout)
     if (!response.ok) return this.refused(response, sent)
     const raw = await response.text().catch(() => '')
     if (!raw) return { status: response.status, body: null }
@@ -929,6 +1650,9 @@ export interface MarketCallsDeps {
   allowAnonymous?: () => boolean
 }
 
+const RECALLS_TIMEOUT_MS = 15_000
+const RECALLS_MAX_BYTES = 8 * 1024 * 1024
+
 const PUBLIC_MARKET_CALLS = new Set<MarketCall['kind']>([
   'directory',
   'listing',
@@ -938,10 +1662,46 @@ const PUBLIC_MARKET_CALLS = new Set<MarketCall['kind']>([
   'icon',
 ])
 
-const SORTS: readonly MarketDirectorySort[] = ['popular', 'recent', 'official']
+const SORTS: readonly MarketDirectorySort[] = ['popular', 'recent', 'official', 'tips']
 
 const isText = (value: unknown, max: number): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= max
+
+/** A repository or a release of one, always at a full commit, so what was checked is published. */
+function isGithubSource(value: unknown): boolean {
+  const source = record(value)
+  const optional = (item: unknown, max: number) => item === undefined || isText(item, max)
+  return (
+    source !== null &&
+    isText(source.repository, 512) &&
+    /^(?:https:\/\/github\.com\/)?[\w.-]{1,100}\/[\w.-]{1,100}(?:\/releases\/tag\/\S+)?$/.test(
+      source.repository,
+    ) &&
+    typeof source.ref === 'string' &&
+    COMMIT.test(source.ref) &&
+    optional(source.folder, 512) &&
+    optional(source.branch, 255) &&
+    (source.follow === undefined || source.follow === 'release' || source.follow === 'branch')
+  )
+}
+
+function isPluginReport(value: unknown): boolean {
+  const report = record(value)
+  return (
+    report !== null &&
+    (report.source === 'github' || report.source === 'local') &&
+    (report.repository === undefined ||
+      (typeof report.repository === 'string' &&
+        repositoryAddress(report.repository) === report.repository)) &&
+    typeof report.fingerprint === 'string' &&
+    FINGERPRINT.test(report.fingerprint) &&
+    isText(report.name, 200) &&
+    (report.version === null || isText(report.version, 200)) &&
+    isPluginReportCategory(report.category) &&
+    isText(report.reason, 4000) &&
+    (report.activity === undefined || reportEntriesOf(report.activity) !== null)
+  )
+}
 
 /**
  * A call as the agent host sent it, with each argument of the type its kind takes; null for any
@@ -966,14 +1726,42 @@ export function marketCallOf(value: unknown): MarketCall | null {
         )
         ? (call as MarketCall)
         : null
+    case 'publish-github':
+      return record(call.manifest) && isGithubSource(call.source) ? (call as MarketCall) : null
+    case 'github-access':
+      return typeof call.repository === 'string' && GITHUB_REPOSITORY.test(call.repository)
+        ? (call as MarketCall)
+        : null
+    case 'claim':
+    case 'create-draft':
+      return id() ? (call as MarketCall) : null
+    case 'publish-draft':
+      return id() && isText(call.draft, 64) && record(call.manifest) ? (call as MarketCall) : null
+    case 'dismiss-draft':
+      return id() && isText(call.draft, 64) ? (call as MarketCall) : null
+    case 'unpin':
+      return id() && isText(call.path, 64) ? (call as MarketCall) : null
     case 'update':
       return id() && record(call.change) ? (call as MarketCall) : null
+    case 'text':
+      return id() && isText(call.locale, 35) && record(call.text) ? (call as MarketCall) : null
+    case 'screenshot':
+      return id() &&
+        MARKET_ICON_TYPES.includes(call.type as MarketIconType) &&
+        typeof call.data === 'string' &&
+        call.data.length <= Math.ceil((LISTING_SCREENSHOTS.bytes * 4) / 3) + 4
+        ? (call as MarketCall)
+        : null
     case 'withdraw':
     case 'version':
       return id() && at() ? (call as MarketCall) : null
     case 'delete':
     case 'listing':
       return id() ? (call as MarketCall) : null
+    case 'shared':
+      return marketplaceAddress(call.address) !== null ? (call as MarketCall) : null
+    case 'featured':
+      return call as MarketCall
     case 'standings':
       return Array.isArray(call.ids) &&
         call.ids.length <= 100 &&
@@ -995,10 +1783,20 @@ export function marketCallOf(value: unknown): MarketCall | null {
         ? (call as MarketCall)
         : null
     case 'file':
-      return id() && at() && isText(call.path, 1024) ? (call as MarketCall) : null
+      return id() &&
+        at() &&
+        isText(call.path, 1024) &&
+        (call.maxBytes === undefined ||
+          (typeof call.maxBytes === 'number' &&
+            Number.isInteger(call.maxBytes) &&
+            call.maxBytes >= 0 &&
+            call.maxBytes <= MAX_MARKET_FILE_BYTES))
+        ? (call as MarketCall)
+        : null
     case 'icon':
       return isText(call.url, 1024) &&
-        (call.preview === undefined || typeof call.preview === 'boolean')
+        (call.preview === undefined || typeof call.preview === 'boolean') &&
+        (call.avatar === undefined || typeof call.avatar === 'boolean')
         ? (call as MarketCall)
         : null
     case 'install':
@@ -1006,7 +1804,18 @@ export function marketCallOf(value: unknown): MarketCall | null {
         ? (call as MarketCall)
         : null
     case 'report':
-      return id() && isText(call.message, 4000) ? (call as MarketCall) : null
+      return id() &&
+        isText(call.message, 4000) &&
+        (call.category === undefined || isPluginReportCategory(call.category)) &&
+        (call.activity === undefined || reportEntriesOf(call.activity) !== null)
+        ? (call as MarketCall)
+        : null
+    case 'plugin-report':
+      return isPluginReport(call.report) ? (call as MarketCall) : null
+    case 'recalls':
+      return call.etag === null || isText(call.etag, 256) ? (call as MarketCall) : null
+    case 'people':
+      return marketPeopleCallOf(call.call) ? (call as MarketCall) : null
     default:
       return null
   }
@@ -1025,6 +1834,8 @@ export async function runMarketCall(
   call: MarketCall,
   deps: MarketCallsDeps,
 ): Promise<MarketCallAnswer> {
+  if (call.kind === 'recalls') return readPublic((api) => api.recalls(call.etag), deps)
+  if (call.kind === 'shared') return readPublic((api) => api.shared(call.address), deps)
   try {
     const result = await deps.withToken((token) =>
       perform(new MarketApi({ base: deps.base, token, fetch: deps.fetch }), call),
@@ -1034,7 +1845,7 @@ export async function runMarketCall(
     if (error instanceof MarketApiError) return { error: error.failure }
     if (deps.signedOut(error)) {
       // Fall back to anonymous access for public read-only endpoints when signed out.
-      if (PUBLIC_MARKET_CALLS.has(call.kind) && (deps.allowAnonymous?.() ?? true)) {
+      if (isPublicCall(call) && (deps.allowAnonymous?.() ?? true)) {
         try {
           const result = await perform(
             new MarketApi({
@@ -1073,6 +1884,26 @@ export async function runMarketCall(
   }
 }
 
+const isPublicCall = (call: MarketCall): boolean =>
+  call.kind === 'people'
+    ? PUBLIC_PEOPLE_CALLS.has(call.call.do)
+    : PUBLIC_MARKET_CALLS.has(call.kind)
+
+/** What is the same for everyone is asked for without the account, always. */
+async function readPublic(
+  read: (api: MarketApi) => Promise<unknown>,
+  deps: MarketCallsDeps,
+): Promise<MarketCallAnswer> {
+  try {
+    if (!(deps.allowAnonymous?.() ?? true)) throw new Error('The Marketplace catalog is off')
+    const fetch = deps.anonymousFetch ?? deps.fetch
+    return { result: await read(new MarketApi({ base: deps.base, token: null, fetch })) }
+  } catch (error) {
+    if (error instanceof MarketApiError) return { error: error.failure }
+    return { error: { code: 'failed', status: null, message: (error as Error).message } }
+  }
+}
+
 async function perform(api: MarketApi, call: MarketCall): Promise<unknown> {
   switch (call.kind) {
     case 'publisher':
@@ -1086,8 +1917,26 @@ async function perform(api: MarketApi, call: MarketCall): Promise<unknown> {
         call.manifest,
         call.files.map((file) => ({ path: file.path, bytes: bytesOf(file.data) })),
       )
+    case 'publish-github':
+      return api.publishGithub(call.manifest, call.source)
+    case 'github-access':
+      return api.githubAccess(call.repository)
+    case 'claim':
+      return api.claim(call.id)
+    case 'create-draft':
+      return api.createDraft(call.id)
+    case 'publish-draft':
+      return api.publishDraft(call.id, call.draft, call.manifest)
+    case 'dismiss-draft':
+      return api.dismissDraft(call.id, call.draft)
+    case 'unpin':
+      return api.unpin(call.id, call.path)
     case 'update':
       return api.update(call.id, call.change)
+    case 'text':
+      return api.writeText(call.id, call.locale, call.text)
+    case 'screenshot':
+      return api.uploadScreenshot(call.id, call.type, bytesOf(call.data))
     case 'withdraw':
       return api.withdraw(call.id, call.version)
     case 'delete':
@@ -1105,18 +1954,25 @@ async function perform(api: MarketApi, call: MarketCall): Promise<unknown> {
       })
     case 'listing':
       return api.listing(call.id)
+    case 'featured':
+      return api.featured()
     case 'standings':
       return api.standings(call.ids)
     case 'version':
       return api.version(call.id, call.version)
     case 'file': {
-      const { bytes, sha256 } = await api.file(call.id, call.version, call.path)
+      const { bytes, sha256 } = await api.file(call.id, call.version, call.path, call.maxBytes)
       return { data: Buffer.from(bytes).toString('base64'), sha256 }
     }
     case 'icon': {
       const { bytes, sha256 } = await api.icon(
         call.url,
-        call.preview ? MARKET_PREVIEW_LIMITS.bytes : MARKET_ICON_LIMITS.bytes,
+        call.avatar
+          ? AVATAR_PACK_MAX_IMAGE_BYTES
+          : call.preview
+            ? MARKET_PREVIEW_LIMITS.bytes
+            : MARKET_ICON_LIMITS.bytes,
+        call.avatar ? AVATAR_PACK_IMAGE_MIMES.join(', ') : MARKET_ICON_TYPES.join(', '),
       )
       return { data: Buffer.from(bytes).toString('base64'), sha256 }
     }
@@ -1124,8 +1980,17 @@ async function perform(api: MarketApi, call: MarketCall): Promise<unknown> {
       await api.countInstall(call.id, call.version, call.reason)
       return null
     case 'report':
-      await api.report(call.id, call.message)
+      await api.report(call.id, {
+        message: call.message,
+        ...(call.category ? { category: call.category } : {}),
+        ...(call.activity ? { activity: call.activity } : {}),
+      })
       return null
+    case 'plugin-report':
+      await api.reportPlugin(call.report)
+      return null
+    case 'people':
+      return api.people(call.call)
     default:
       throw new MarketApiError({ code: 'invalid', status: null, message: 'Unknown call.' })
   }

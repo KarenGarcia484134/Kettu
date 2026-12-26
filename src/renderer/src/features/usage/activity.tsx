@@ -20,9 +20,9 @@ import {
   metricKind,
   metricValue,
   streaks,
+  wholeDays,
   type DayTotal,
   type Metric,
-  type RangeChoice,
 } from './model'
 import { dayText, useMetricText, useRangeText, wholePercent } from './text'
 
@@ -66,7 +66,10 @@ export function Activity({
     [heatDays, metric, scope],
   )
   const inRange = useCallback(
-    (day: number) => day >= page.range.from && day < page.range.to,
+    (day: number) => {
+      const range = wholeDays(page.range)
+      return day >= range.from && day < range.to
+    },
     [page.range],
   )
   const grayed = starts.some((day, i) => values[i]! > 0 && !inRange(day))
@@ -111,15 +114,19 @@ export function Activity({
       tail: weekday && wholePercent(weekday.share),
     },
   ]
+  const { kind: rangeKind } = page.filters.range
+  const shownDays = wholeDays(page.range)
   const rangeName =
-    page.filters.range.kind === 'custom'
-      ? rangeText(page.range.from, page.range.to)
-      : t(
-          `activity.ranges.${(page.filters.range as Exclude<RangeChoice, { kind: 'custom' }>).kind}`,
-        )
+    rangeKind === 'custom' || rangeKind === 'window'
+      ? rangeText(shownDays.from, shownDays.to)
+      : t(`activity.ranges.${rangeKind}`)
 
   return (
-    <section className={`k-u-card k-u-act ${className ?? ''}`} aria-labelledby="activity-title">
+    <section
+      data-kettu-slot="usage-chart"
+      className={`k-u-card k-u-act ${className ?? ''}`}
+      aria-labelledby="activity-title"
+    >
       <header className="k-u-card__head">
         <h3 id="activity-title">{t('activity.title')}</h3>
         <span className="k-u-meta">

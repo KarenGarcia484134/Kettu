@@ -5,8 +5,18 @@
 //   Prompt Stash（草稿箱）并支持一键互换；若用户只是连续切换顺路经过该目标，离开时自动
 //   将原草稿归位，做到零覆盖、零丢失、零残留。
 
+import {
+  rebaseSessionMentions,
+  referencedSessionMentions,
+  restoreWithheldSessionMentions,
+  toClientHostId,
+  withholdSessionMentions,
+  type SessionMentionRef,
+  type WithheldSessionMentions,
+} from '@shared/bot-session-mentions'
 import { browserAnnotationKey } from '@shared/browser'
 import type { Project } from '@shared/agent-host'
+import { resolveBotHomeHost } from '@shared/new-session-targets'
 import type { ToastId } from '@renderer/components/affect/toaster'
 import { dismissToast } from '@renderer/components/ui/toast'
 import { newSessionPane, type PaneView } from '@renderer/features/split/layout'
@@ -19,6 +29,7 @@ import {
   useAttachmentsStore,
   type DraftAttachment,
 } from '@renderer/stores/attachments'
+import { useBotsStore } from '@renderer/stores/bots'
 import { useProjectsStore } from '@renderer/stores/projects'
 import {
   partitionAttachmentsForHost,
@@ -54,6 +65,7 @@ import {
   readDraftMentions,
   readDraftModelMentions,
   readDraftQuotes,
+  readDraftSessionMentions,
   writeDraft,
   writeDraftAttachments,
   type DraftQuote,
@@ -61,6 +73,18 @@ import {
 } from '../composer/drafts'
 import { normalizeLineBreaks } from '../composer/editor-selection'
 import { setDraftMentions } from '../composer/plugin-mentions'
+import { moveReturnedMessages } from '../composer/returned-messages'
+import {
+  composerHostPerspective,
+  setDraftSessionMentions,
+  ungrantedSessionMentionIds,
+} from '../composer/session-mentions'
+
+/**
+ * References taken out of a draft when it moved to a Bot that is not granted them, by that draft's
+ * key. They go back in when the draft leaves the Bot, and are checked again if it goes to another.
+ */
+const withheldByDraft = new Map<string, WithheldSessionMentions>()
 
 /** 记录一次因目标冲突被临时移入草稿箱的原目标草稿，用于连续切换顺路离开时自动归位。 */
 export interface DisplacedTargetDraft {
@@ -76,11 +100,12 @@ export interface NewSessionDraftTargetInfo {
   hostId: string | null
 }
 
-/** 对应 `chooseNewSessionProject` / `chooseNewSessionHost` 的目标变更描述。 */
+/** 对应 `chooseNewSessionProject` / `chooseNewSessionHost` / `chooseNewSessionBot` 的目标变更描述。 */
 export interface NewSessionTargetChange {
   hostId: string | null
   noProject: boolean
   projectPath: string | null
+  botId?: string | null
 }
 
 export interface TransferNewSessionDraftParams {
@@ -88,6 +113,8 @@ export interface TransferNewSessionDraftParams {
   fromHostId: string | null
   toDraftKey: string
   toHostId: string | null
+  /** The Bot the draft moves to: session references it is not granted stay behind. */
+  toBotId?: string | null
   /** 编辑器中尚未防抖落盘的实时文本；省略时从草稿存储读取。 */
   liveText?: string
   /** 上一次切换顺路暂存的目标草稿记录，用于在当前目标腾空后自动归位。 */
@@ -107,6 +134,8 @@ export interface TransferNewSessionDraftResult {
   skippedOtherHostCount: number
   /** 为 true 时表示原草稿仅有跨电脑不兼容项、无可迁移内容，因此已完整保留在原草稿。 */
   keptInOriginForOtherHost: boolean
+  /** The session references removed because the target Bot is not granted them. */
+  withheldMentions: WithheldSessionMentions | null
 }
 
 interface FullDraftSnapshot {
@@ -117,6 +146,7 @@ interface FullDraftSnapshot {
   artifacts: AttachedArtifact[]
   mentions: ReturnType<typeof readDraftMentions>
   quotes: DraftQuote[]
+  sessionMentions: SessionMentionRef[]
   modelMentions: ModelMentionRef[]
   browserAnnotations: ReturnType<typeof readDraftBrowserAnnotations>
   hasContent: boolean
@@ -140,6 +170,7 @@ function readFullDraftSnapshot(draftKey: string, liveText?: string): FullDraftSn
   const artifacts = visibleArtifacts(readDraftArtifacts(draftKey))
   const mentions = readDraftMentions(draftKey)
   const quotes = referencedDraftQuotes(text, readDraftQuotes(draftKey))
+  const sessionMentions = referencedSessionMentions(text, readDraftSessionMentions(draftKey))
   const modelMentions = referencedModelMentions(text, readDraftModelMentions(draftKey))
   const browserAnnotations = readDraftBrowserAnnotations(draftKey)
   const effectiveAttachments = liveAttachments ?? savedAttachments
@@ -150,6 +181,7 @@ function readFullDraftSnapshot(draftKey: string, liveText?: string): FullDraftSn
     artifacts,
     mentions,
     quotes,
+    sessionMentions,
     modelMentions,
     browserAnnotations,
     hasContent: hasMessage(text, effectiveAttachments, artifacts, browserAnnotations),
@@ -161,6 +193,7 @@ function toStashInput(snapshot: {
   savedAttachments: readonly SavedAttachment[]
   mentions: readonly ReturnType<typeof readDraftMentions>[number][]
   quotes: readonly DraftQuote[]
+  sessionMentions?: readonly SessionMentionRef[]
   modelMentions?: readonly ModelMentionRef[]
   artifacts: readonly AttachedArtifact[]
   browserAnnotations: readonly ReturnType<typeof readDraftBrowserAnnotations>[number][]
@@ -170,6 +203,7 @@ function toStashInput(snapshot: {
     attachments: snapshot.savedAttachments,
     mentions: snapshot.mentions,
     quotes: referencedDraftQuotes(snapshot.text, snapshot.quotes),
+    sessionMentions: referencedSessionMentions(snapshot.text, snapshot.sessionMentions ?? []),
     modelMentions: referencedModelMentions(snapshot.text, snapshot.modelMentions ?? []),
     artifacts: snapshot.artifacts,
     browserAnnotations: snapshot.browserAnnotations,
@@ -218,11 +252,13 @@ function isSameDraftContent(a: StashedPromptInput, b: StashedPromptInput): boole
 }
 
 /** 清除草稿及所有辅助 store，绝不删除主机端仍被迁移或暂存引用的附件记录。 */
-function clearDraftEverywhere(draftKey: string): void {
+export function clearNewSessionDraft(draftKey: string): void {
+  withheldByDraft.delete(draftKey)
   // 须先清空所有辅助 store 再 clearDraft，防止 store 订阅回调写出尾部防抖定时任务。
   setDraftAttachments(draftKey, [])
   setDraftMentions(draftKey, [])
   setDraftQuotes(draftKey, [])
+  setDraftSessionMentions(draftKey, [])
   setDraftModelMentions(draftKey, [])
   setDraftArtifactAttachments(draftKey, [])
   setDraftBrowserAnnotations(draftKey, [])
@@ -241,11 +277,13 @@ function writeFullDraftToKey(
     artifacts: readonly AttachedArtifact[]
     mentions: readonly ReturnType<typeof readDraftMentions>[number][]
     quotes: readonly DraftQuote[]
+    sessionMentions?: readonly SessionMentionRef[]
     modelMentions?: readonly ModelMentionRef[]
     browserAnnotations: readonly ReturnType<typeof readDraftBrowserAnnotations>[number][]
   },
 ): void {
   setDraftQuotes(draftKey, payload.quotes)
+  setDraftSessionMentions(draftKey, payload.sessionMentions ?? [])
   setDraftModelMentions(draftKey, payload.modelMentions ?? [])
   setDraftMentions(draftKey, payload.mentions)
   setDraftArtifactAttachments(draftKey, payload.artifacts)
@@ -277,6 +315,7 @@ function restoreStashedEntryToDraft(
     artifacts: entry.artifacts,
     mentions: entry.mentions,
     quotes: entry.quotes,
+    sessionMentions: entry.sessionMentions ?? [],
     modelMentions: entry.modelMentions ?? [],
     browserAnnotations: entry.browserAnnotations,
   })
@@ -288,6 +327,12 @@ function targetFromNewSessionView(
   projects: readonly Project[],
 ): NewSessionDraftTargetInfo | null {
   if (view.parentId) return null
+  if (view.botId && useBotsStore.getState().byId[view.botId]) {
+    return {
+      draftKey: newSessionDraftId({ botId: view.botId }),
+      hostId: resolveBotHomeHost(view.botId, useBotsStore.getState().homes),
+    }
+  }
   const project = newSessionProject(view, selected, projects)
   const folder = newSessionFolder(view, selected, project)
   const startPath = view.noProject ? null : (folder ?? project?.path ?? null)
@@ -295,6 +340,7 @@ function targetFromNewSessionView(
   const draftKey = newSessionDraftId({
     projectPath: startPath,
     noProject: view.noProject,
+    scratchFolder: view.scratchFolder,
     hostId,
     parentId: null,
   })
@@ -324,6 +370,12 @@ export function predictNextNewSessionTarget(
     ...pane.view,
     ...change,
   }
+  // Which project a folder was chosen in does not change the draft it has.
+  delete nextView.projectOwner
+  if (!change.botId) {
+    delete nextView.botId
+    delete nextView.scratchFolder
+  }
   const focused = pane.id === state.layout.focus
   const nextSelected =
     focused && sessionsShown(state.main) && state.main.kind === 'new'
@@ -342,6 +394,7 @@ export function buildProjectTargetChange(
     hostId: projectPath === null ? (hostId ?? null) : hostOfPath(projectPath),
     noProject: projectPath === null,
     projectPath: projectPath ?? (pane?.view.kind === 'new' ? pane.view.projectPath : null),
+    botId: null,
   }
 }
 
@@ -350,7 +403,18 @@ export function buildHostTargetChange(
   hostId: string | null,
   projectPath: string | null,
 ): NewSessionTargetChange {
-  return { hostId, noProject: false, projectPath }
+  return { hostId, noProject: false, projectPath, botId: null }
+}
+
+/** 根据 Bot 选择参数构造与 `chooseNewSessionBot` 一致的变更对象。 */
+export function buildBotTargetChange(botId: string): NewSessionTargetChange {
+  const pane = newSessionPane(useViewStore.getState().layout)
+  return {
+    hostId: pane?.view.kind === 'new' ? (pane.view.hostId ?? null) : null,
+    noProject: pane?.view.kind === 'new' ? pane.view.noProject : false,
+    projectPath: pane?.view.kind === 'new' ? pane.view.projectPath : null,
+    botId,
+  }
 }
 
 /**
@@ -361,6 +425,7 @@ export function transferNewSessionDraft(
   params: TransferNewSessionDraftParams,
 ): TransferNewSessionDraftResult {
   const { fromDraftKey, fromHostId, toDraftKey, toHostId, liveText, displaced = null } = params
+  const toBotId = params.toBotId ?? null
 
   const noOp: TransferNewSessionDraftResult = {
     transferred: false,
@@ -369,12 +434,38 @@ export function transferNewSessionDraft(
     stashedTargetPersisted: true,
     skippedOtherHostCount: 0,
     keptInOriginForOtherHost: false,
+    withheldMentions: null,
   }
 
   if (fromDraftKey === toDraftKey) return noOp
 
   const from = readFullDraftSnapshot(fromDraftKey, liveText)
+  const returning = withheldByDraft.get(fromDraftKey)
+  if (returning) {
+    const restored = restoreWithheldSessionMentions(from.text, from.sessionMentions, returning)
+    from.text = restored.text
+    from.sessionMentions = restored.refs
+    from.hasContent ||= restored.text.trim().length > 0
+  }
   if (!from.hasContent) return noOp
+
+  // Checked before host ids are translated, which may turn a reference into its plain title.
+  const ungranted =
+    toBotId === null ? null : ungrantedSessionMentionIds(from.sessionMentions, toBotId)
+  const allowed = withholdSessionMentions(
+    from.text,
+    from.sessionMentions,
+    (ref) => ungranted?.has(ref.sessionId) ?? false,
+  )
+  if (allowed.withheld) {
+    const perspective = composerHostPerspective(fromHostId)
+    for (const token of allowed.withheld.tokens) {
+      const { ref } = token
+      if (ref.clientHostId === undefined) {
+        token.ref = { ...ref, clientHostId: toClientHostId(ref.hostId, perspective) }
+      }
+    }
+  }
 
   const sameHost = fromHostId === toHostId
 
@@ -440,8 +531,20 @@ export function transferNewSessionDraft(
     }
   }
 
+  // 引用里的主机 ID 以输入框所在主机为准，换主机时须重新换算。
+  // Returning references were named for the host the draft had before it went to the Bot.
+  const moved =
+    sameHost && !returning
+      ? { text: allowed.text, refs: allowed.refs }
+      : rebaseSessionMentions(
+          allowed.text,
+          allowed.refs,
+          composerHostPerspective(fromHostId),
+          composerHostPerspective(toHostId),
+        )
+
   const incomingStashView = toStashInput({
-    text: from.text,
+    text: moved.text,
     savedAttachments: moveSavedAttachments,
     mentions: from.mentions,
     quotes: from.quotes,
@@ -452,6 +555,20 @@ export function transferNewSessionDraft(
   const to = readFullDraftSnapshot(toDraftKey)
   const toStashView = toStashInput(to)
   const hasTargetConflict = to.hasContent && !isSameDraftContent(toStashView, incomingStashView)
+
+  // Nothing is left to show in place of the target's own draft, so this one waits where it is.
+  if (
+    to.hasContent &&
+    allowed.withheld &&
+    !hasMessage(
+      moved.text,
+      moveLiveAttachments ?? moveSavedAttachments,
+      moveArtifacts,
+      from.browserAnnotations,
+    )
+  ) {
+    return { ...noOp, withheldMentions: allowed.withheld }
+  }
 
   // 目标草稿若正处于附件上传中，避免覆盖正在上传的目标草稿。
   if (hasTargetConflict && to.liveAttachments?.some((item) => item.status === 'adding')) {
@@ -487,22 +604,28 @@ export function transferNewSessionDraft(
     }
   }
 
+  moveReturnedMessages(fromDraftKey, toDraftKey)
   // 先写入新目标再清理旧目标，保证同主机进行中的附件始终可被 `findAttachmentDraft` 追踪。
   writeFullDraftToKey(toDraftKey, toHostId, {
-    text: from.text,
+    text: moved.text,
     liveAttachments: moveLiveAttachments,
     savedAttachments: moveSavedAttachments,
     artifacts: moveArtifacts,
     mentions: from.mentions,
     quotes: from.quotes,
+    sessionMentions: moved.refs,
     modelMentions: from.modelMentions,
     browserAnnotations: from.browserAnnotations,
   })
+  withheldByDraft.delete(fromDraftKey)
+  if (allowed.withheld) withheldByDraft.set(toDraftKey, allowed.withheld)
+  else withheldByDraft.delete(toDraftKey)
 
   if (keepAddingOnOrigin.length > 0) {
     // 跨主机时仍有正在传往原主机的附件，仅清空其他字段，保留上传中条目等待其安全落位。
     setDraftMentions(fromDraftKey, [])
     setDraftQuotes(fromDraftKey, [])
+    setDraftSessionMentions(fromDraftKey, [])
     setDraftModelMentions(fromDraftKey, [])
     setDraftArtifactAttachments(fromDraftKey, [])
     setDraftBrowserAnnotations(fromDraftKey, [])
@@ -511,7 +634,7 @@ export function transferNewSessionDraft(
     writeDraft(fromDraftKey, '')
     flushDraft(fromDraftKey)
   } else {
-    clearDraftEverywhere(fromDraftKey)
+    clearNewSessionDraft(fromDraftKey)
   }
 
   // 若用户只是连续切换顺路经过上一次有冲突的目标，且刚刚已把该目标腾空，则自动将原草稿归位。
@@ -530,6 +653,7 @@ export function transferNewSessionDraft(
     stashedTargetPersisted,
     skippedOtherHostCount,
     keptInOriginForOtherHost: false,
+    withheldMentions: allowed.withheld,
   }
 }
 

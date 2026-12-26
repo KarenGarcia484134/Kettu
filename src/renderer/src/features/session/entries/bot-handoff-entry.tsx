@@ -5,16 +5,18 @@ import { memo } from 'react'
 import { ArrowRight01Icon, ArrowRight02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
-import { botChatOfSession } from '@shared/bots'
 import { Button } from '@renderer/components/ui/button'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { Glyph } from '@renderer/features/shell/glyph'
-import { onHost } from '@renderer/lib/host-paths'
+import { botHost, resolveRecordTargetHost, sessionKeyForHost } from '@renderer/lib/host'
+import { hostPath, onHost } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
+import { useBotOfChatSession } from '@renderer/stores/bot-pages'
 import { useBotsStore } from '@renderer/stores/bots'
 import { openBot, openSession } from '@renderer/stores/view'
 import { useEntry, useEntryAnimation } from '../use-thread'
 import { RequestStatusBadge } from './bot-job'
+import { glideJobs } from './bot-row-glide'
 import { HandoffSentCard } from './handoff-cards'
 import './bot-cards.css'
 
@@ -29,9 +31,10 @@ export const BotHandoffEntry = memo(function BotHandoffEntry({
   const entry = useEntry(sessionId, entryId, 'bot_handoff')
   const animation = useEntryAnimation(sessionId, entryId)
   const bot = useBotsStore((s) => (entry ? s.byId[entry.botId] : undefined))
-  const isBotMainSession = useBotsStore((s) =>
-    Object.values(s.byId).some((item) => botChatOfSession(item, sessionId) !== null),
-  )
+  const botHome =
+    useBotsStore((s) => (entry ? (s.homes[entry.botId] ?? null) : null)) ??
+    (entry ? botHost(entry.botId) : null)
+  const isBotMainSession = useBotOfChatSession(sessionId) !== undefined
 
   if (!entry) return null
   if (entry.title) {
@@ -91,7 +94,7 @@ export const BotHandoffEntry = memo(function BotHandoffEntry({
     ((entry.status === 'completed' || entry.status === 'failed') && Boolean(entry.summary))
 
   return (
-    <div data-entry-id={entry.id} className={cn('ks-botcard', animation)}>
+    <div ref={glideJobs} data-entry-id={entry.id} className={cn('ks-botcard', animation)}>
       <div className="ks-botrow">
         <BotAvatar
           avatar={avatar}
@@ -125,14 +128,16 @@ export const BotHandoffEntry = memo(function BotHandoffEntry({
         </div>
       )}
 
-      {dispatches.map((item) =>
-        item.sessionId ? (
+      {dispatches.map((item) => {
+        const itemHostId = resolveRecordTargetHost(botHome, item.targetHostId)
+        const itemSessionId = sessionKeyForHost(item.sessionId, itemHostId)
+        return itemSessionId ? (
           <button
             key={item.requestId}
             type="button"
             className="ks-botrow"
             onClick={() =>
-              openSession(item.sessionId!, onHost(item.targetHostId, item.projectPath))
+              openSession(itemSessionId, onHost(itemHostId, hostPath(item.projectPath)))
             }
           >
             <RequestStatusBadge status={item.status} />
@@ -151,8 +156,8 @@ export const BotHandoffEntry = memo(function BotHandoffEntry({
               <span className="ks-botrow__title">{item.title}</span>
             </span>
           </div>
-        ),
-      )}
+        )
+      })}
     </div>
   )
 })

@@ -15,6 +15,7 @@ import {
   piModelName,
   sessionIdFromPiFile,
 } from '../../pi/usage'
+import { FailedReads } from '../failed-reads'
 import { eachLine, openLog, resumeOffset, tailHash, unchanged } from '../lines'
 import {
   normalizeModel,
@@ -23,6 +24,7 @@ import {
   type ScanContext,
   type UsageRow,
 } from '../model'
+import { logPathKey, ompSessionsFolder, opensWithOmpTitleSlot, peerListing } from './omp'
 
 const AGENT_ID = 'pi'
 const STATE_VERSION = 1
@@ -134,6 +136,7 @@ async function changedLogs(
   files: readonly string[],
   context: ScanContext,
   agentId: AgentId,
+  failed: FailedReads,
 ): Promise<Pending[]> {
   const pending = await Promise.all(
     files.map(async (file): Promise<Pending | null> => {
@@ -151,6 +154,7 @@ async function changedLogs(
       const rawCursor = context.cursor(file)
       const cursor = rawCursor && rawCursor.agentId === agentId ? rawCursor : null
       if (unchanged(cursor, size, info.mtimeNs)) return null
+      if (failed.waits(file, info)) return null
       const bytes = cursor && cursor.offset <= size ? size - cursor.offset : size
       return { file, cursor, bytes }
     }),
@@ -315,6 +319,7 @@ function resolveExtraPiRoot(raw: string, home: string, platform: Platform): stri
 }
 
 export function createPiReader(agentId: AgentId = AGENT_ID): LogReader {
+  const failed = new FailedReads()
   return {
     agentId,
 
@@ -329,6 +334,10 @@ export function createPiReader(agentId: AgentId = AGENT_ID): LogReader {
 
     forAgent: (id) => createPiReader(id),
 
+    async rowKeys(file, signal) {
+      return (await readLog(file, null, signal, agentId)).rows.map((row) => row.key)
+    },
+
     async scan(context) {
       const primary = await piSessionsDir(context.env, context.home, context.platform)
       const roots = [primary]
@@ -336,25 +345,30 @@ export function createPiReader(agentId: AgentId = AGENT_ID): LogReader {
         const resolved = resolveExtraPiRoot(extra, context.home, context.platform)
         if (resolved && !roots.includes(resolved)) roots.push(resolved)
       }
+      const ompPrimary = ompSessionsFolder(context.env, context.home, context.platform)
+      const listedByOmp = await peerListing(context, ompPrimary)
       let foundAny = false
       const seenFiles = new Set<string>()
       const files: string[] = []
-      const keyOf = (file: string): string =>
-        context.platform === 'win32' ? file.toLowerCase() : file
+      const keyOf = (file: string): string => logPathKey(file, context.platform)
       for (const root of roots) {
         const listed = await listLogs(root, context.log)
         if (!listed) continue
         foundAny = true
+        const rootReal = await realpath(root).catch(() => path.resolve(root))
         for (const file of listed) {
           const real = await realpath(file).catch(() => path.resolve(file))
           const key = keyOf(real)
+          const listedKey = keyOf(path.join(rootReal, path.relative(root, file)))
+          // Where a folder is shared with Oh My Pi, title-slot files are left to it.
+          if ((listedByOmp(key) || listedByOmp(listedKey)) && opensWithOmpTitleSlot(file)) continue
           if (seenFiles.has(key)) continue
           seenFiles.add(key)
           files.push(file)
         }
       }
       if (!foundAny) return false
-      const pending = await changedLogs(files, context, agentId)
+      const pending = await changedLogs(files, context, agentId, failed)
       context.plan(
         pending.length,
         pending.reduce((sum, item) => sum + item.bytes, 0),
@@ -366,6 +380,7 @@ export function createPiReader(agentId: AgentId = AGENT_ID): LogReader {
           read = await readLog(item.file, item.cursor, context.signal, agentId)
         } catch (error) {
           if (context.signal.aborted) throw error
+          await failed.add(item.file, error)
           context.log('warn', `Could not read ${item.file}: ${(error as Error).message}`)
         }
         if (read) context.commit(read.rows, read.cursor)

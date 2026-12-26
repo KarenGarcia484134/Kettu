@@ -2,10 +2,12 @@ import type { ReactNode } from 'react'
 import { Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { AgentId } from '@shared/thread'
-import { RELEASES_URL } from '@shared/updates'
+import { RELEASES_URL, resolveAppNoticeReleaseNotesTarget, skippableVersion } from '@shared/updates'
 import { Button } from '@renderer/components/ui/button'
 import { PopoverTitle } from '@renderer/components/ui/popover'
 import { RingSpinner } from '@renderer/components/ui/spinner'
+import { openProxySettings } from '@renderer/features/settings/proxy-action'
+import { i18n } from '@renderer/lib/i18n'
 import { cn } from '@renderer/lib/utils'
 import {
   dismissBrowserExtensionUpdate,
@@ -28,6 +30,7 @@ import {
   skipHarnessUpdates,
   unskipHarnessUpdate,
 } from './harness-updates'
+import { skipVersionOn } from './skip-version'
 import { CARD_BUTTON } from './update-actions'
 import { AppAction, BrowserExtensionMark, UpdateMark } from './update-parts'
 
@@ -39,6 +42,7 @@ export function UpdateReview({ items, batch }: { items: UpdateItem[]; batch: Bat
   const { t } = useTranslation('updates')
   const current = useUpdatesStore((s) => s.status?.current)
   const app = items.find((item) => item.kind === 'app')
+  const canSkip = useUpdatesStore((s) => skippableVersion(s.status) !== null)
   const latest = app?.notice.version ?? current
   const harnesses = items.filter((item): item is HarnessItem => item.kind === 'harness')
   const browserExtension =
@@ -56,21 +60,18 @@ export function UpdateReview({ items, batch }: { items: UpdateItem[]; batch: Bat
           <button
             type="button"
             onClick={() =>
-              openReleaseNotes({
-                version: latest,
-                fromVersion:
-                  app?.notice.kind === 'updated'
-                    ? app.notice.from
-                    : app && current && current !== latest
-                      ? current
-                      : null,
-                context:
-                  app?.notice.kind === 'ready'
-                    ? 'pending'
-                    : app?.notice.kind === 'updated'
-                      ? 'updated'
-                      : 'about',
-              })
+              openReleaseNotes(
+                app
+                  ? resolveAppNoticeReleaseNotesTarget({
+                      notice: app.notice,
+                      currentVersion: current ?? null,
+                    })
+                  : {
+                      version: latest,
+                      fromVersion: null,
+                      context: 'about',
+                    },
+              )
             }
             className="cursor-pointer rounded-xs border-0 bg-transparent p-0 text-small text-tertiary outline-none hover:text-secondary focus-visible:focus-ring"
           >
@@ -94,7 +95,25 @@ export function UpdateReview({ items, batch }: { items: UpdateItem[]; batch: Bat
             name="Kettu"
             versions={appVersions(app.notice, current)}
             note={appUpdateText(app.notice).rowNote}
-            action={<AppAction notice={app.notice} />}
+            action={
+              <>
+                {canSkip && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    title={t('version.skip')}
+                    onClick={() => void skipVersionOn([null])}
+                    className={cn(
+                      CARD_BUTTON,
+                      'opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 no-hover:opacity-100',
+                    )}
+                  >
+                    {t('review.skip')}
+                  </Button>
+                )}
+                <AppAction notice={app.notice} />
+              </>
+            }
           />
         )}
         {batch.map((item) => (
@@ -228,6 +247,16 @@ function BatchRow({ item, offer }: { item: BatchItem; offer: HarnessItem | undef
       action = (
         <>
           <RowState className="text-danger">{t('review.failed')}</RowState>
+          {failure?.network && (
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() => openProxySettings(null)}
+              className={CARD_BUTTON}
+            >
+              {i18n.t('settings:agents.task.proxySettings')}
+            </Button>
+          )}
           {failure && (
             <Button
               size="xs"
@@ -235,7 +264,7 @@ function BatchRow({ item, offer }: { item: BatchItem; offer: HarnessItem | undef
               onClick={() => retryHarnessUpdate(failure.agentId, failure.retry)}
               className={CARD_BUTTON}
             >
-              {t('harness.retry')}
+              {failure.network ? i18n.t('settings:agents.task.tryAgain') : t('harness.retry')}
             </Button>
           )}
         </>

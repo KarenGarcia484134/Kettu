@@ -3,9 +3,9 @@
 // 本地快照回滚、重置加密库、Free/SignedOut 降级、非法 IPC 参数拦截与远程主机只读安全边界。
 
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { AccountStatus } from '@shared/account'
 import {
@@ -715,7 +715,14 @@ describe('ConfigSyncService 与 registerConfigSyncIpc', () => {
     await serviceB.start()
     await serviceB.restoreWithRecoveryCode(recovery.recoveryCode)
 
-    // A、B 两端同时修改 /ship.md 触发并发冲突
+    const setBase = (content: string) =>
+      adapterA.commandsRoles.set('base', { id: 'base', kind: 'command', name: 'base', content })
+    setBase('v1')
+    await serviceA.syncNow()
+    await serviceB.syncNow()
+
+    // A、B 两端同时修改 /ship.md 触发并发冲突；/base.md 只在 A 上改过，B 覆盖它之前建快照
+    setBase('v2')
     adapterA.commandsRoles.set('ship', {
       id: 'ship',
       kind: 'command',
@@ -1362,7 +1369,11 @@ describe('ConfigSyncService 与 registerConfigSyncIpc', () => {
       await svc.getState()
       await svc.syncNow()
       expect(backendTwoListCalls[0]).toBe(0)
-      expect(local.commandsRoles.get('sample')?.content).toBe('Endpoint two value')
+      // The new endpoint never had the local item, so its different one must not replace it.
+      expect(local.commandsRoles.get('sample')?.content).toBe('Endpoint one value')
+      expect((await svc.getState()).conflicts).toMatchObject([
+        { domain: 'commands-roles', itemId: 'command:sample' },
+      ])
 
       // Switching back to the first endpoint preserves its own cursor without resetting to 0.
       activeBackend = backendOne
@@ -1559,8 +1570,11 @@ describe('ConfigSyncService 与 registerConfigSyncIpc', () => {
       await listEntered
 
       // Replace the active manager via setBackend() while old manager is mid-sync.
+      const dispose = vi.spyOn(ConfigSyncManager.prototype, 'dispose')
       const replacePromise = serviceB.setBackend('plugin-alt')
-      await new Promise((resolve) => setTimeout(resolve, 20))
+      // The backend is saved to disk first, which a busy computer takes its time for.
+      await vi.waitFor(() => expect(dispose).toHaveBeenCalled(), { timeout: 10_000 })
+      dispose.mockRestore()
       // Replacement manager must not be instantiated until the old manager finishes draining.
       expect(events).toEqual(['old-sync:list-enter'])
 
@@ -2136,8 +2150,8 @@ describe('ConfigSyncService 与 registerConfigSyncIpc', () => {
       await serviceB.enableFresh()
 
       const configPathB = join(dirB, 'sync', 'config.json')
-      const blockingTmpDir = `${configPathB}.tmp`
-      await mkdir(blockingTmpDir)
+      const readOnly = dirname(configPathB)
+      await chmod(readOnly, 0o555)
       broadcastedB.length = 0
 
       await expect(serviceB.resetCloudVault()).rejects.toThrow(/Cloud vault was erased/)
@@ -2156,7 +2170,7 @@ describe('ConfigSyncService 与 registerConfigSyncIpc', () => {
       }
       expect(diskBeforeRetry.enabled).toBe(true)
 
-      await rm(blockingTmpDir, { recursive: true, force: true })
+      await chmod(readOnly, 0o755)
       const finishedB = await serviceB.resetCloudVault()
       expect(finishedB.enabled).toBe(false)
       expect(finishedB.status).toBe('disabled')

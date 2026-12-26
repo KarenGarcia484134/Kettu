@@ -343,6 +343,8 @@ function Head({
   pill: ReactNode
   when: string | null
 }) {
+  // A transferred issue is named by where it lives now, not by the link that led to it.
+  const place = data?.kind === 'issue' ? data.issue : reference
   return (
     <div className="flex min-w-0 items-center gap-2">
       {pill ?? (
@@ -353,7 +355,7 @@ function Head({
       <span className="min-w-0 truncate text-xs text-tertiary">
         {reference.kind === 'stack'
           ? `${reference.owner}/${reference.repo} · Stack #${reference.number}`
-          : `${reference.owner}/${reference.repo} #${reference.number}`}
+          : `${place.owner}/${place.repo} #${place.number}`}
       </span>
       {when && (
         <span className="ml-auto shrink-0 text-xs whitespace-nowrap text-tertiary tabular">
@@ -933,7 +935,8 @@ export function ReferenceCard({
   )
 }
 
-export const REFERENCE_CARD_CLASS = 'flex w-[340px] flex-col gap-2.5 px-3.5 pt-3.5 pb-3.25'
+export const REFERENCE_CARD_CLASS =
+  'flex w-[calc(340px*var(--ui-scale))] flex-col gap-2.5 px-3.5 pt-3.5 pb-3.25'
 
 /** A trigger of the app's own, such as a sidebar badge, that shows a reference's card on hover. */
 export function ReferenceHoverCard({

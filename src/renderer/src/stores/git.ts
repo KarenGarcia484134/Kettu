@@ -11,13 +11,17 @@ import {
   isReferenceCacheStale,
   isReferenceErrorKind,
   REFERENCE_NETWORK_ERROR_RETRY_MS,
+  type ChangedFile,
   type ChangeSelection,
   type GitLabRepository,
   type GitOperation,
   type GitStatus,
   type GitHubReference,
+  type GhTokenVariable,
   type GitTools,
   type Issue,
+  type MergeFailure,
+  type MergeMethod,
   type PullRequest,
   type PullRequestStack,
   type PushTag,
@@ -29,16 +33,20 @@ import {
   type StackUnavailableReason,
   type StashEntry,
 } from '@shared/git'
+import type { PartialFileCommit } from '@shared/diff-change'
+import type { CommitAction } from '@shared/git-commit'
+import type { SwitchBranchOptions } from '@shared/git-switch'
 import { errorCode, errorMessage, host, hostAt } from '@renderer/lib/host'
 import { i18n } from '@renderer/lib/i18n'
+import { KeepTrying, timedOut } from '@renderer/lib/keep-trying'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useProjectsStore } from './projects'
 import {
-  findProjectForRepoPath,
   isPathWithinRepo,
   isSingleRootRepoProject,
   needsRepositorySummaries,
   normalizeRepoPathKey,
+  projectsWithRepoPath,
 } from './project-repos'
 import { applyFetchedStatusesToSummaries, isNoRemoteFetchError } from './board-git'
 
@@ -50,11 +58,18 @@ export type GitOperationKind =
   | 'publishRepo'
   | 'switch'
   | 'commit'
+  | 'amend'
+  | 'init'
   | 'discard'
   | 'stashPush'
   | 'stashApply'
   | 'stashPop'
   | 'stashDrop'
+  | 'createTag'
+  | 'cherryPick'
+  | 'revert'
+  | 'continueOperation'
+  | 'abortOperation'
 
 export interface RunningOperation {
   kind: GitOperationKind
@@ -66,6 +81,8 @@ export interface FailedOperation {
   /** git's or gh's output, or the host's message. */
   log: string
   busy: boolean
+  /** The commit the branch was at, so a refused push is not told of once the branch has moved. */
+  head?: string | null
 }
 
 /** A write to the repository, with what the host needs to run it. */
@@ -75,13 +92,45 @@ export type GitOperationRequest =
   | { kind: 'push'; remote: string; branch: string; tags?: string[] }
   | { kind: 'publishBranch'; remote: string; tags?: string[] }
   | { kind: 'publishRepo'; name: string; visibility: RepositoryVisibility }
-  | { kind: 'switch'; branch: string; create: boolean }
-  | { kind: 'commit'; message: string; paths: string[] }
+  | ({ kind: 'switch'; branch: string; create: boolean } & SwitchBranchOptions)
+  | { kind: 'commit'; message: string; paths: string[]; partialFiles?: PartialFileCommit[] }
+  | {
+      kind: 'amend'
+      message: string
+      paths: string[]
+      expectedHead: string
+      partialFiles?: PartialFileCommit[]
+    }
+  | { kind: 'init' }
   | { kind: 'discard'; paths?: string[]; entries?: ChangeSelection[] }
-  | { kind: 'stashPush'; message?: string; includeUntracked?: boolean }
+  | {
+      kind: 'stashPush'
+      message?: string
+      includeUntracked?: boolean
+      paths?: string[]
+      fileCount?: number
+    }
   | { kind: 'stashApply'; ref: string; oid?: string }
   | { kind: 'stashPop'; ref: string; oid?: string }
   | { kind: 'stashDrop'; ref: string; oid?: string }
+
+/** The merge of a pull request as the user saw it. */
+export interface MergeRequest {
+  url: string
+  headOid: string
+  base: string
+  method: MergeMethod
+  deleteBranch?: boolean
+}
+
+/** The last merge the user asked for in a project: running, or why it failed. */
+export interface MergeAttempt {
+  url: string
+  /** The head the failure is about; a later push leaves it behind. */
+  headOid: string | null
+  startedAt: number
+  problem: string | null
+}
 
 /** A dialog the branch popover, the Git pane or the Files pane opens; it lives outside them. */
 export type GitDialog =
@@ -97,17 +146,35 @@ export type GitDialog =
       tags: PushTag[]
     }
   | { kind: 'discard'; paths?: string[]; entries?: ChangeSelection[] }
+  | {
+      kind: 'saveStash'
+      files?: readonly ChangedFile[] | null
+      changesError?: string | null
+      paths?: string[]
+      selectedFiles?: readonly ChangedFile[]
+    }
   | { kind: 'dropStash'; entry: StashEntry }
+  | { kind: 'merge'; pr: PullRequest; request: MergeRequest }
   | {
       kind: 'dirtyConflict'
       operation: Extract<GitOperationRequest, { kind: 'switch' | 'pull' }>
       log: string
     }
+  | { kind: 'createTag'; oid: string; shortOid: string; subject: string }
+  | {
+      kind: 'commitOverwrite'
+      operation: 'cherryPick' | 'revert' | 'abortOperation'
+      shortOid?: string
+      files: string[]
+      log: string
+    }
+  | { kind: 'init' }
+  | { kind: 'switchBranch' }
   | { kind: 'newBranch' }
   | { kind: 'log' }
 
 /** The Git pane's pages. */
-export type GitPaneTab = 'changes' | 'commits' | 'pr'
+export type GitPaneTab = 'changes' | 'history' | 'pr'
 
 /** A project's commit box, which keeps what is typed while the pane shows another page. */
 export interface CommitBox {
@@ -116,8 +183,8 @@ export interface CommitBox {
   edited: boolean
   /** A message was asked for since the last commit, so the box does not ask by itself again. */
   drafted: boolean
-  /** Mod+Enter commits and pushes, as the box was opened by Commit and push. */
-  andPush: boolean
+  /** HEAD OID whose message was auto-loaded for Amend, so switching away clears an unedited fill. */
+  amendHead: string | null
   /** A message is being written, which the box shows whichever page the pane is on. */
   writing: boolean
   /** Why the last draft or commit failed. */
@@ -128,18 +195,18 @@ export const EMPTY_BOX: CommitBox = {
   message: '',
   edited: false,
   drafted: false,
-  andPush: false,
+  amendHead: null,
   writing: false,
   problem: null,
 }
 
-/** What opened the commit box: the files it is for, or all of them, and what Mod+Enter does. */
+/** What opened the commit box: the files it is for, or all of them, and the chosen action. */
 export interface CommitAsk {
   only: string[] | null
-  andPush: boolean
+  action: CommitAction
 }
 
-/** A project's new pull request, which keeps what is typed while the pane shows another page. */
+/** A branch's new pull request, which keeps what is typed while the pane shows another page. */
 export interface PullRequestForm {
   title: string
   body: string
@@ -149,7 +216,7 @@ export interface PullRequestForm {
   /** The user typed in the field, so a drafted text never replaces it. */
   titleEdited: boolean
   bodyEdited: boolean
-  /** The base a draft was asked for, so the form does not ask again for the same one. */
+  /** The (head, base) pair a draft was asked for, so the form does not ask again for the same pair. */
   draftedFor: string | null
   drafting: boolean
   draftError: string | null
@@ -228,6 +295,7 @@ export interface GitStore {
   /** By project, the last operation that failed, until the next one starts. */
   failed: Record<string, FailedOperation>
   dialogs: Record<string, GitDialog>
+  merges: Record<string, MergeAttempt>
   /** By panel, the page the Git pane shows. */
   paneTab: Record<string, GitPaneTab>
   /** By project, the changed files the user left out of the next commit; the rest are ticked. */
@@ -236,7 +304,7 @@ export interface GitStore {
   box: Record<string, CommitBox>
   /** By project, an opener's wish for the commit box, until the Changes page takes it. */
   commitAsk: Record<string, CommitAsk>
-  /** By project, the new pull request's form. */
+  /** By host-qualified repository path and head branch (`pullRequestFormKey`), the new PR form. */
   pullRequestForm: Record<string, PullRequestForm>
   /** By project primary path, lightweight summaries of each discovered/added Git repository. */
   repositories: Record<string, RepositorySummary[]>
@@ -250,10 +318,10 @@ export interface GitStore {
   deepScan: Record<string, ProjectDeepScanProgress>
   /** By project primary path, the repository root explicitly selected in the Git pane. */
   selectedRepo: Record<string, string>
-  /** By panel, the repository root targeted by the Branch Graph tab. */
-  paneGraphRepo: Record<string, string>
   /** By project, monotonically incremented after stash writes so open views reload the stash stack. */
   stashRevision: Record<string, number>
+  /** By project, monotonically incremented after commit actions so History refreshes refs/tags. */
+  graphRevision: Record<string, number>
 }
 
 export const useGitStore = create<GitStore>()(() => ({
@@ -264,6 +332,7 @@ export const useGitStore = create<GitStore>()(() => ({
   checkingPush: {},
   failed: {},
   dialogs: {},
+  merges: {},
   paneTab: {},
   leftOut: {},
   box: {},
@@ -275,8 +344,8 @@ export const useGitStore = create<GitStore>()(() => ({
   repositoriesError: {},
   deepScan: {},
   selectedRepo: {},
-  paneGraphRepo: {},
   stashRevision: {},
+  graphRevision: {},
 }))
 
 /** The GitHub reference cache and tool status of `hostId` (null for this computer). */
@@ -295,6 +364,14 @@ export function ghStateOf(
   hostId: string | null,
 ): GitTools['gh']['state'] | null {
   return hostGitOf(s, hostId).tools?.gh.state ?? null
+}
+
+/** The variable whose invalid token keeps gh on `hostId` from the account it stores, if any. */
+export function ghInvalidTokenOf(
+  s: Pick<GitStore, 'byHost'>,
+  hostId: string | null,
+): GhTokenVariable | null {
+  return hostGitOf(s, hostId).tools?.gh.invalidTokenVariable ?? null
 }
 
 /**
@@ -432,6 +509,11 @@ function updateHostGit(
 
 export function receiveGitStatus(status: GitStatus): void {
   useGitStore.setState((s) => ({ status: { ...s.status, [status.projectPath]: status } }))
+  const repoKey = normalizeRepoPathKey(status.projectPath)
+  const active = activePullRequestDrafts.get(repoKey)
+  if (active && active.headBranch !== pullRequestDraftBranch(status)) {
+    invalidateInFlightPullRequestDraft(repoKey)
+  }
 }
 
 export function receiveCurrentPr(projectPath: string, pr: PullRequest | null): void {
@@ -441,6 +523,9 @@ export function receiveCurrentPr(projectPath: string, pr: PullRequest | null): v
 
 // The projects a pane in view shows, which keep their repository live.
 let livePaths: string[] = []
+// Reading a project's status is also what has its host watch it.
+const watches = new KeepTrying()
+const referencesKey = (hostId: string | null): string => `references:${gitHostKey(hostId)}`
 
 /** Keeps each shown project's repository live, and lets go of one no pane shows. */
 export function showProjects(paths: readonly string[]): void {
@@ -449,13 +534,20 @@ export function showProjects(paths: readonly string[]): void {
   const previous = livePaths
   livePaths = next
   for (const path of previous) {
-    if (!next.includes(path)) void host('git.unwatch', { projectPath: path }).catch(() => {})
+    if (next.includes(path)) continue
+    watches.stop(path)
+    void host('git.unwatch', { projectPath: path }).catch(() => {})
   }
   for (const projectPath of next) {
     if (previous.includes(projectPath)) continue
-    void host('git.status', { projectPath })
-      .then(receiveGitStatus)
-      .catch(() => {})
+    void watches.start(
+      projectPath,
+      async (current) => {
+        const status = await host('git.status', { projectPath })
+        if (current()) receiveGitStatus(status)
+      },
+      { again: timedOut },
+    )
     void host('git.currentPullRequest', { projectPath })
       .then((pr) => receiveCurrentPr(projectPath, pr))
       .catch(() => {})
@@ -476,9 +568,10 @@ export function refreshShownProject(): void {
   const loadedSummaries = useGitStore.getState().repositories
   const shownSummaryKeys = new Set<string>()
   for (const livePath of livePaths) {
-    const owner = findProjectForRepoPath(projects, livePath)
-    if (owner && needsRepositorySummaries(owner) && owner.path in loadedSummaries) {
-      shownSummaryKeys.add(owner.path)
+    for (const project of projectsWithRepoPath(projects, livePath)) {
+      if (needsRepositorySummaries(project) && project.path in loadedSummaries) {
+        shownSummaryKeys.add(project.path)
+      }
     }
     for (const summaryKey of Object.keys(loadedSummaries)) {
       if (!isPathWithinRepo(livePath, summaryKey)) continue
@@ -507,6 +600,7 @@ export function rewatchGit(hostId: string | null = null): void {
 
 /** Clears sent-watch tracking when a remote host connection closes, so reconnect re-subscribes. */
 export function gitHostClosed(hostId: string): void {
+  watches.stop(referencesKey(hostId))
   sentReferencesByHost.delete(hostId)
 }
 
@@ -544,6 +638,9 @@ export function forgetHostGit(hostId: string): void {
       repoRefreshTimers.delete(path)
     }
   }
+  for (const key of activePullRequestDrafts.keys()) {
+    if (key.startsWith(prefix)) activePullRequestDrafts.delete(key)
+  }
   useGitStore.setState((s) => {
     const key = gitHostKey(hostId)
     const dropHost = <T>(record: Record<string, T>): Record<string, T> => {
@@ -555,12 +652,22 @@ export function forgetHostGit(hostId: string): void {
       }
       return changed ? next : record
     }
+    const dropPrefixed = <T>(record: Record<string, T>): Record<string, T> => {
+      let changed = false
+      const next: Record<string, T> = {}
+      for (const [entryKey, value] of Object.entries(record)) {
+        if (entryKey.startsWith(prefix)) changed = true
+        else next[entryKey] = value
+      }
+      return changed ? next : record
+    }
     const repositories = dropHost(s.repositories)
     const repositoriesLoading = dropHost(s.repositoriesLoading)
     const refreshingAllRepos = dropHost(s.refreshingAllRepos)
     const repositoriesError = dropHost(s.repositoriesError)
     const deepScan = dropHost(s.deepScan)
     const selectedRepo = dropHost(s.selectedRepo)
+    const pullRequestForm = dropPrefixed(s.pullRequestForm)
     const byHost = key in s.byHost ? without(s.byHost, key) : s.byHost
     if (
       byHost === s.byHost &&
@@ -569,7 +676,8 @@ export function forgetHostGit(hostId: string): void {
       refreshingAllRepos === s.refreshingAllRepos &&
       repositoriesError === s.repositoriesError &&
       deepScan === s.deepScan &&
-      selectedRepo === s.selectedRepo
+      selectedRepo === s.selectedRepo &&
+      pullRequestForm === s.pullRequestForm
     ) {
       return s
     }
@@ -581,6 +689,7 @@ export function forgetHostGit(hostId: string): void {
       repositoriesError,
       deepScan,
       selectedRepo,
+      pullRequestForm,
     }
   })
 }
@@ -958,15 +1067,6 @@ export async function addProjectRepository(
   await loadProjectRepositories(projectPath, { force: true })
   selectProjectRepository(projectPath, result.repositoryPath)
   return result
-}
-
-/** Records which repository root a panel's Branch Graph tab should display. */
-export function setPaneGraphRepo(panel: string, repoRoot: string | null): void {
-  useGitStore.setState((s) => ({
-    paneGraphRepo: repoRoot
-      ? { ...s.paneGraphRepo, [panel]: repoRoot }
-      : without(s.paneGraphRepo, panel),
-  }))
 }
 
 const RETRY_MS = 60_000
@@ -1415,10 +1515,14 @@ function syncHostReferences(hostId: string | null, again: boolean): void {
     ...(boardUrls.length > 0 ? { boardUrls } : {}),
     ...(again && urls.length > 0 ? { refresh: true } : {}),
   }
-  void hostAt(hostId, 'git.watchReferences', payload).catch(() => {
-    if (key !== '' && sentReferencesByHost.get(hostId) === key) {
-      sentReferencesByHost.delete(hostId)
-    }
+  void watches.start(referencesKey(hostId), () => hostAt(hostId, 'git.watchReferences', payload), {
+    again: timedOut,
+    done: () => {
+      if (key !== '') sentReferencesByHost.set(hostId, key)
+    },
+    failed: () => {
+      if (key !== '') sentReferencesByHost.delete(hostId)
+    },
   })
 }
 
@@ -1619,7 +1723,12 @@ export async function runGitOperation(
     useGitStore.setState((s) => ({
       failed: {
         ...s.failed,
-        [projectPath]: { kind, log: errorMessage(error), busy: errorCode(error) === 'busy' },
+        [projectPath]: {
+          kind,
+          log: errorMessage(error),
+          busy: errorCode(error) === 'busy',
+          head: s.status[projectPath]?.head.oid ?? null,
+        },
       },
     }))
     return null
@@ -1680,13 +1789,32 @@ function send(projectPath: string, request: GitOperationRequest): Promise<GitOpe
         projectPath,
         branch: request.branch,
         create: request.create,
+        ...(request.remote !== undefined ? { remote: request.remote } : {}),
+        ...(request.remoteBranch !== undefined ? { remoteBranch: request.remoteBranch } : {}),
+        ...(request.stash !== undefined ? { stash: request.stash } : {}),
+        ...(request.includeUntracked !== undefined
+          ? { includeUntracked: request.includeUntracked }
+          : {}),
+        ...(request.stashMessage !== undefined ? { stashMessage: request.stashMessage } : {}),
+        ...(request.bringChanges !== undefined ? { bringChanges: request.bringChanges } : {}),
       })
     case 'commit':
       return host('git.commitChanges', {
         projectPath,
         message: request.message,
         paths: request.paths,
+        ...(request.partialFiles?.length ? { partialFiles: request.partialFiles } : {}),
       })
+    case 'amend':
+      return host('git.amendCommit', {
+        projectPath,
+        message: request.message,
+        paths: request.paths,
+        expectedHead: request.expectedHead,
+        ...(request.partialFiles?.length ? { partialFiles: request.partialFiles } : {}),
+      })
+    case 'init':
+      return host('git.init', { projectPath })
     case 'discard':
       return host('git.discardChanges', {
         projectPath,
@@ -1699,6 +1827,9 @@ function send(projectPath: string, request: GitOperationRequest): Promise<GitOpe
         ...(request.message !== undefined ? { message: request.message } : {}),
         ...(request.includeUntracked !== undefined
           ? { includeUntracked: request.includeUntracked }
+          : {}),
+        ...(request.paths !== undefined && request.paths.length > 0
+          ? { paths: request.paths }
           : {}),
       })
     case 'stashApply':
@@ -1722,15 +1853,53 @@ function send(projectPath: string, request: GitOperationRequest): Promise<GitOpe
   }
 }
 
-/** Opens a pull request with gh; it shows in the popover and the top bar at once. */
+/**
+ * Opens a pull request with gh, or takes the one already open; it shows in the popover and the
+ * top bar at once.
+ */
 export async function createPullRequest(
   projectPath: string,
   draft: { title: string; body: string; base: string; draft: boolean },
-): Promise<PullRequest> {
-  const pr = await host('git.createPullRequest', { projectPath, ...draft })
+): Promise<{ pr: PullRequest; existing: boolean }> {
+  const { existing = false, ...pr } = await host('git.createPullRequest', { projectPath, ...draft })
   receiveCurrentPr(projectPath, pr)
   receivePullRequest(pr, pr.url, hostOfPath(projectPath))
-  return pr
+  return { pr, existing }
+}
+
+function mergeProblem(error: unknown): string {
+  const { data } = error as { data?: MergeFailure }
+  return data?.reason === 'blocked' && data.blocker
+    ? i18n.t(`git:merge.blocker.${data.blocker}`)
+    : errorMessage(error)
+}
+
+/** Merges the pull request the user confirmed; returns why it failed, or null once merged. */
+export async function mergePullRequest(
+  projectPath: string,
+  request: MergeRequest,
+): Promise<string | null> {
+  const { url, headOid } = request
+  const running = useGitStore.getState().merges[projectPath]
+  if (running && running.problem === null) return i18n.t('git:failure.busy')
+  const attempt: MergeAttempt = { url, headOid, startedAt: Date.now(), problem: null }
+  useGitStore.setState((s) => ({ merges: { ...s.merges, [projectPath]: attempt } }))
+  try {
+    const pr = await host('git.mergePullRequest', { projectPath, ...request })
+    receiveCurrentPr(projectPath, pr)
+    useGitStore.setState((s) => ({ merges: without(s.merges, projectPath) }))
+    return null
+  } catch (error) {
+    const problem = mergeProblem(error)
+    // A refusal over a new commit comes with the pull request as it is now.
+    const shown = useGitStore.getState().currentPr[projectPath]
+    const now = shown?.url === url ? (shown.headOid ?? null) : headOid
+    useGitStore.setState((s) => ({
+      merges: { ...s.merges, [projectPath]: { ...attempt, headOid: now, problem } },
+    }))
+    refreshGitProject(projectPath)
+    return problem
+  }
 }
 
 /** Reads the project's repository and pull request again, as opening the popover or pane does. */
@@ -1772,56 +1941,226 @@ export function editCommitBoxMessage(projectPath: string, message: string): void
   updateCommitBox(projectPath, { message, edited: true, problem: null })
 }
 
+export {
+  generateCommitMessage,
+  getCommitAction,
+  loadAmendMessage,
+  setCommitAction,
+  useCommitAction,
+  useCommitActionStore,
+} from './git-commit-action'
+
+interface ActivePullRequestDraft {
+  seq: number
+  formKey: string
+  headBranch: string
+  draftTarget: string
+}
+
+let pullRequestDraftSeq = 0
+// Latest in-flight PR draft per host-normalized repository path. Switching branches, changing
+// base, clearing the form, or removing a host invalidates older in-flight responses immediately.
+const activePullRequestDrafts = new Map<string, ActivePullRequestDraft>()
+
 /**
- * 仅在用户显式点击生成按钮时调用，为已勾选的变更文件生成提交信息。
- * 打开 Git 面板或切换仓库时不会自动调用此函数；生成过程中先复核当前工作区变更。
+ * Stable branch scope for a repository's Create PR draft. Uses the checked-out branch, and
+ * disambiguates when push targets a differently named remote branch (e.g. `push.default=upstream`).
  */
-export async function generateCommitMessage(
+export function pullRequestDraftBranch(status: Pick<GitStatus, 'head' | 'push'>): string {
+  const local = status.head.branch?.trim() ?? ''
+  const target = status.push?.kind === 'remote' ? status.push.branch.trim() : ''
+  if (local !== '' && target !== '' && local !== target) return `${local}\0${target}`
+  return target || local
+}
+
+/**
+ * Store key for a branch's Create PR form, scoped by host, normalized repository path, and head branch.
+ */
+export function pullRequestFormKey(projectPath: string, headBranch: string): string {
+  return `${normalizeRepoPathKey(projectPath)}\0${headBranch}`
+}
+
+/**
+ * Marker pairing head branch and base branch in `PullRequestForm.draftedFor`, so changing either
+ * branch triggers a fresh draft.
+ */
+export function pullRequestDraftTarget(headBranch: string, base: string): string {
+  return `${headBranch}\0${base.trim()}`
+}
+
+/** Returns the Create PR form state for `(projectPath, headBranch)`, or the shared empty default. */
+export function pullRequestFormOf(
+  s: Pick<GitStore, 'pullRequestForm'>,
   projectPath: string,
-  tickedPaths: readonly string[],
-  options?: { isVisible?: () => boolean },
-): Promise<boolean> {
-  const asked = useGitStore.getState().box[projectPath] ?? EMPTY_BOX
-  if (asked.writing || tickedPaths.length === 0) return false
-  updateCommitBox(projectPath, { drafted: true, writing: true, problem: null })
-  try {
-    // 列表可能仍停留在上一次提交前，先过滤出当前确实仍有变更的文件路径。
-    const here = new Set((await host('git.changes', { projectPath })).map((file) => file.path))
-    const paths = tickedPaths.filter((path) => here.has(path))
-    if (paths.length === 0) {
-      updateCommitBox(projectPath, { drafted: false, writing: false })
-      return false
+  headBranch: string,
+): PullRequestForm {
+  return s.pullRequestForm[pullRequestFormKey(projectPath, headBranch)] ?? EMPTY_PULL_REQUEST_FORM
+}
+
+function isPristinePullRequestForm(form: PullRequestForm): boolean {
+  return (
+    form.title === '' &&
+    form.body === '' &&
+    form.base === null &&
+    !form.draft &&
+    !form.titleEdited &&
+    !form.bodyEdited &&
+    form.draftedFor === null &&
+    !form.drafting &&
+    form.draftError === null &&
+    (form.draftFallback ?? null) === null
+  )
+}
+
+function findGitStatus(
+  statusMap: Record<string, GitStatus>,
+  projectPath: string,
+  repoKey: string,
+): GitStatus | undefined {
+  const direct = statusMap[projectPath]
+  if (direct) return direct
+  for (const [path, status] of Object.entries(statusMap)) {
+    if (normalizeRepoPathKey(path) === repoKey) return status
+  }
+  return undefined
+}
+
+function clearInFlightDraftMarker(formKey: string, expectedDraftTarget: string): void {
+  useGitStore.setState((s) => {
+    const current = s.pullRequestForm[formKey]
+    if (!current || !current.drafting || current.draftedFor !== expectedDraftTarget) return s
+    const reset: PullRequestForm = {
+      ...current,
+      drafting: false,
+      draftedFor: null,
     }
-    const written = await host('git.commitMessage', { projectPath, paths })
-    updateCommitBox(projectPath, {
-      message: written,
-      edited: false,
-      writing: false,
-      problem: null,
-    })
-    return true
-  } catch (failure) {
-    // 若面板在请求返回前已卸载，仅结束生成态而不把无人看到的报错残留到下次打开。
-    const visible = options?.isVisible ? options.isVisible() : true
-    updateCommitBox(projectPath, {
-      writing: false,
-      problem: visible ? errorMessage(failure) : null,
-    })
-    return false
+    return {
+      pullRequestForm: isPristinePullRequestForm(reset)
+        ? without(s.pullRequestForm, formKey)
+        : { ...s.pullRequestForm, [formKey]: reset },
+    }
+  })
+}
+
+function invalidateInFlightPullRequestDraft(repoKey: string, skipFormKey?: string): void {
+  const previous = activePullRequestDrafts.get(repoKey)
+  if (!previous) return
+  activePullRequestDrafts.delete(repoKey)
+  if (previous.formKey !== skipFormKey) {
+    clearInFlightDraftMarker(previous.formKey, previous.draftTarget)
   }
 }
 
-export function updatePullRequestForm(projectPath: string, change: Partial<PullRequestForm>): void {
+/** Clears tracked in-flight PR draft tokens; intended for tests. */
+export function clearPullRequestDraftRequests(): void {
+  activePullRequestDrafts.clear()
+}
+
+export function updatePullRequestForm(
+  projectPath: string,
+  headBranch: string,
+  change: Partial<PullRequestForm>,
+): void {
+  const key = pullRequestFormKey(projectPath, headBranch)
   useGitStore.setState((s) => ({
     pullRequestForm: {
       ...s.pullRequestForm,
-      [projectPath]: { ...(s.pullRequestForm[projectPath] ?? EMPTY_PULL_REQUEST_FORM), ...change },
+      [key]: { ...(s.pullRequestForm[key] ?? EMPTY_PULL_REQUEST_FORM), ...change },
     },
   }))
 }
 
-export function clearPullRequestForm(projectPath: string): void {
-  useGitStore.setState((s) => ({ pullRequestForm: without(s.pullRequestForm, projectPath) }))
+export function clearPullRequestForm(projectPath: string, headBranch: string): void {
+  const repoKey = normalizeRepoPathKey(projectPath)
+  const key = pullRequestFormKey(projectPath, headBranch)
+  const active = activePullRequestDrafts.get(repoKey)
+  if (active && active.formKey === key) {
+    activePullRequestDrafts.delete(repoKey)
+  }
+  useGitStore.setState((s) =>
+    key in s.pullRequestForm ? { pullRequestForm: without(s.pullRequestForm, key) } : s,
+  )
+}
+
+/**
+ * Requests an automatic PR draft for `(projectPath, headBranch, base)` once per `(head, base)` pair.
+ * Discards late responses if the repository switches branches, the base changes, or the form is cleared.
+ */
+export async function requestPullRequestDraft(
+  projectPath: string,
+  headBranch: string,
+  base: string,
+  options?: { force?: boolean },
+): Promise<boolean> {
+  const trimmedBase = base.trim()
+  if (headBranch.trim() === '' || trimmedBase === '') return false
+
+  const repoKey = normalizeRepoPathKey(projectPath)
+  const formKey = pullRequestFormKey(projectPath, headBranch)
+  const draftTarget = pullRequestDraftTarget(headBranch, trimmedBase)
+  const now = useGitStore.getState().pullRequestForm[formKey] ?? EMPTY_PULL_REQUEST_FORM
+  if (!options?.force && now.draftedFor === draftTarget) return false
+
+  invalidateInFlightPullRequestDraft(repoKey, formKey)
+
+  const seq = ++pullRequestDraftSeq
+  activePullRequestDrafts.set(repoKey, { seq, formKey, headBranch, draftTarget })
+  updatePullRequestForm(projectPath, headBranch, {
+    ...(options?.force ? { titleEdited: false, bodyEdited: false } : {}),
+    draftedFor: draftTarget,
+    drafting: true,
+    draftError: null,
+    draftFallback: null,
+  })
+
+  // The form lives in the store, so a draft that lands after leaving the PR tab still shows
+  // as long as the repository stays on the same head branch and the same (head, base) target.
+  const isStillCurrent = (): PullRequestForm | null => {
+    const active = activePullRequestDrafts.get(repoKey)
+    if (!active || active.seq !== seq) return null
+    const latestStatus = findGitStatus(useGitStore.getState().status, projectPath, repoKey)
+    if (latestStatus && pullRequestDraftBranch(latestStatus) !== headBranch) return null
+    const stored = useGitStore.getState().pullRequestForm[formKey]
+    return stored && stored.draftedFor === draftTarget ? stored : null
+  }
+
+  const discardIfOwner = (): void => {
+    if (activePullRequestDrafts.get(repoKey)?.seq === seq) {
+      activePullRequestDrafts.delete(repoKey)
+      clearInFlightDraftMarker(formKey, draftTarget)
+    }
+  }
+
+  try {
+    const draft = await host('git.pullRequestDraft', { projectPath, base: trimmedBase })
+    const typed = isStillCurrent()
+    if (!typed) {
+      discardIfOwner()
+      return false
+    }
+    activePullRequestDrafts.delete(repoKey)
+    updatePullRequestForm(projectPath, headBranch, {
+      ...(typed.titleEdited ? {} : { title: draft.title }),
+      ...(typed.bodyEdited ? {} : { body: draft.body }),
+      drafting: false,
+      draftError: null,
+      draftFallback:
+        draft.fallbackFrom && draft.agent ? { agent: draft.agent, from: draft.fallbackFrom } : null,
+    })
+    return true
+  } catch (failure: unknown) {
+    const typed = isStillCurrent()
+    if (!typed) {
+      discardIfOwner()
+      return false
+    }
+    activePullRequestDrafts.delete(repoKey)
+    updatePullRequestForm(projectPath, headBranch, {
+      drafting: false,
+      draftError: errorMessage(failure),
+    })
+    return false
+  }
 }
 
 /** Takes the opener's wish for the commit box, if there is one. */

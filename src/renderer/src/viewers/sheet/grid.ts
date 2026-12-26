@@ -2,6 +2,7 @@
 // hidden, since the window draws Kettu's own. Loaded only when a sheet opens.
 
 import {
+  CellValueType,
   CommandType,
   createUniver,
   LocaleType,
@@ -11,8 +12,15 @@ import {
   type IDisposable,
   type Univer,
 } from '@univerjs/presets'
-import type { FRange, FWorkbook, FWorksheet } from '@univerjs/preset-sheets-core'
 import {
+  CopyCommand,
+  CutCommand,
+  type FRange,
+  type FWorkbook,
+  type FWorksheet,
+} from '@univerjs/preset-sheets-core'
+import {
+  shownSheetIndex,
   cellName,
   chartData,
   parseCell,
@@ -31,16 +39,29 @@ import {
   type SheetResults,
   type ChartData,
   type ChartType,
+  type HiddenLines,
   type SheetChart,
   type Workbook,
 } from '@shared/artifact-sheet'
-import type {
-  BookBox,
-  BookFormat,
-  BookSelection,
-  BookStats,
+import { typedNumber } from '@shared/cell-edit'
+import {
+  sameBookCell,
+  type BookBox,
+  type BookFormat,
+  type BookSelection,
+  type BookStats,
 } from '@shared/artifact-runtime/workbook-sheet'
-import { sheetId, univerData, workbookOf } from './univer-data'
+import { limitCells, overlongTyping, type Overlong } from './cell-limit'
+import { copyOutside } from './copy'
+import { deferLongCells } from './long-cell'
+import {
+  keptOfSheet,
+  richText,
+  sheetId,
+  univerData,
+  workbookOf,
+  type KeptOfSheet,
+} from './univer-data'
 
 /** The most cells a selection's sum, average and count read. */
 const STATS_CELLS = 20_000
@@ -54,10 +75,18 @@ export interface GridEvents {
   moved: () => void
   /** The user changed the workbook. */
   edited: () => void
+  /** The user typed in a cell that is still open, or that cell closed. */
+  typing: (open: boolean) => void
   /** A pointer let go over the cells, as a comment's pick takes it. */
   released: () => void
   /** The pointer came to rest on a cell, or left the cells. */
   hovered: (at: CellAt | null) => void
+  /** A long cell's text is about to be laid out for an edit, which blocks the page, or was. */
+  opening: (now: boolean) => void
+  /** Text too long for a cell was typed or pasted; null once what is typed fits or is dropped. */
+  overlong: (over: Overlong | null) => void
+  /** The user copied or cut cells; false leaves them to the grid to write to the clipboard. */
+  copied: (text: string, html: string) => boolean
 }
 
 /** A chart where it shows: its place in the page, in CSS pixels, and what it draws. */
@@ -70,23 +99,36 @@ export interface ShownChart {
 
 type Api = FUniver
 
-/** The font the grid gives cells that name none: the interface face. */
+/**
+ * The font the grid gives cells that name none: the interface face, as every name before the
+ * Chinese ones, since the platform's font goes by another name on each system.
+ */
 function interfaceFace(): string {
-  const family = getComputedStyle(document.body).fontFamily.split(',')[0] ?? ''
-  return family.replace(/["']/g, '').trim() || 'Inter'
+  const names = getComputedStyle(document.body)
+    .fontFamily.split(',')
+    .map((name) => name.replace(/["']/g, '').trim())
+  const chinese = names.indexOf('Platform Chinese')
+  return names.slice(0, chinese > 0 ? chinese : 1).join(', ') || 'system-ui'
 }
 
 export class Grid {
   readonly face = interfaceFace()
   private book: FWorkbook | null = null
-  private title: string | undefined
+  /** What of the workbook the grid has no place for, and by its id of each sheet. */
+  private kept: Pick<Workbook, 'title' | 'protection'> = {}
+  private sheetsKept = new Map<string, KeptOfSheet>()
   private loading = 0
+  private editable = false
+  private longCells: IDisposable | null = null
+  private limit: IDisposable | null = null
+  /** Edit was left with too much typed in a cell: a read-only grid would drop it on closing. */
+  private keptOpen = false
   private disposed = false
   private highlights: IDisposable[] = []
-  /** Each sheet's charts by its id, which the grid keeps no record of. */
-  private charts = new Map<string, SheetChart[]>()
   /** Who redraws what lies over the grid when it scrolls, switches sheet or recalculates. */
   private readonly watchers = new Set<() => void>()
+  /** Takes what the grid copies while a menu's command is answered. */
+  private taking: ((text: string, html: string) => void) | null = null
   private readonly listeners: IDisposable[] = []
 
   private constructor(
@@ -150,6 +192,15 @@ export class Grid {
       this.events.moved()
       this.notify()
     })
+    on('SheetEditChanging', () => {
+      this.events.typing(true)
+      this.events.overlong(overlongTyping(this.univer))
+    })
+    on('SheetEditEnded', () => {
+      this.keptOpen = false
+      this.events.typing(false)
+      this.events.overlong(null)
+    })
     on('CellPointerUp', () => this.events.released())
     const hover = (api.Event as unknown as Record<string, string>).CellHover
     if (hover) {
@@ -174,6 +225,29 @@ export class Grid {
     )
   }
 
+  /** Enters what is typed in a cell that is still open, as Enter does. */
+  async finishTyping(): Promise<void> {
+    if (this.book?.isCellEditing()) await this.book.endEditingAsync(true)
+  }
+
+  /**
+   * Copies or cuts the selected cells into the event of a menu's command; false when that is not
+   * the grid's to do, as while a cell is open for typing.
+   */
+  copySelection(cut: boolean, into: DataTransfer): boolean {
+    if (!this.book || this.book.isCellEditing()) return false
+    let copied = false
+    this.taking = (text, html) => {
+      into.setData('text/plain', text)
+      into.setData('text/html', html)
+      copied = true
+    }
+    // The grid gets to its writing before this returns.
+    void this.api.executeCommand(cut ? CutCommand.id : CopyCommand.id)
+    this.taking = null
+    return copied
+  }
+
   /** Calls `fn` when what lies over the grid should be drawn again; returns the stop. */
   watch(fn: () => void): () => void {
     this.watchers.add(fn)
@@ -188,14 +262,30 @@ export class Grid {
   load(book: Workbook, sheet: number, keep: { selection: string | null } | null): void {
     this.loading++
     try {
-      this.title = book.title
+      this.kept = { title: book.title, protection: book.protection }
       this.clearHighlights()
       // Disposing the facade leaves the unit, whose id the next workbook takes.
       if (this.book) this.api.disposeUnit(this.book.getId())
       this.book = this.api.createWorkbook(univerData(book, this.face)) as FWorkbook
-      this.charts = new Map(
-        book.sheets.flatMap((s, i) => (s.charts?.length ? [[sheetId(i), s.charts] as const] : [])),
+      // The services it uses are there once the engine has made its first workbook.
+      if (!this.longCells) {
+        copyOutside(this.univer, (text, html) => {
+          if (!this.taking) return this.events.copied(text, html)
+          this.taking(text, html)
+          return true
+        })
+      }
+      this.longCells ??= deferLongCells(
+        this.univer,
+        () => this.editable,
+        (now) => this.events.opening(now),
       )
+      this.limit ??= limitCells(
+        this.univer,
+        () => this.keptOpen,
+        (over) => this.events.overlong(over),
+      )
+      this.sheetsKept = new Map(book.sheets.map((s, i) => [sheetId(i), keptOfSheet(s)] as const))
       this.showSheet(sheet)
       if (keep?.selection) this.select(keep.selection, false)
       this.notify()
@@ -217,6 +307,8 @@ export class Grid {
       }
     }
     this.listeners.length = 0
+    this.longCells?.dispose()
+    this.limit?.dispose()
     this.clearHighlights()
     this.univer.dispose()
   }
@@ -226,12 +318,14 @@ export class Grid {
   }
 
   setEditable(editable: boolean): void {
+    this.keptOpen = !editable && (this.keptOpen || overlongTyping(this.univer) !== null)
+    this.editable = editable
     this.book?.setEditable(editable)
   }
 
   /** The workbook as the grid holds it now. */
   snapshot(): Workbook | null {
-    return this.book ? workbookOf(this.book.save(), this.title, this.face, this.charts) : null
+    return this.book ? workbookOf(this.book.save(), this.kept, this.face, this.sheetsKept) : null
   }
 
   sheetNames(): string[] {
@@ -247,9 +341,16 @@ export class Grid {
     return this.book?.getActiveSheet() ?? null
   }
 
+  /** Which sheets, from 0, have no tab. */
+  hiddenSheets(): number[] {
+    return (this.book?.getSheets() ?? []).flatMap((sheet, i) => (sheet.isSheetHidden() ? [i] : []))
+  }
+
+  /** Shows the sheet at `index`, or the nearest one that is not hidden. */
   showSheet(index: number): void {
     const sheets = this.book?.getSheets() ?? []
-    const target = sheets[Math.min(Math.max(0, index), sheets.length - 1)]
+    const hidden = sheets.map((sheet) => ({ hidden: sheet.isSheetHidden() }))
+    const target = sheets[shownSheetIndex(hidden, index)]
     if (target && target.getSheetId() !== this.sheet()?.getSheetId()) {
       this.book?.setActiveSheet(target)
       this.notify()
@@ -269,16 +370,22 @@ export class Grid {
     return this.sheetNames().length - 1
   }
 
+  /** Which rows and columns the grid does not show, hidden by hand or by the filter. */
+  private hiddenIn(sheet: FWorksheet): HiddenLines {
+    const lines = sheet.getSheet()
+    return {
+      row: (row) => !lines.getRowVisible(row),
+      column: (col) => !lines.getColVisible(col),
+    }
+  }
+
   /** The charts of the sheet shown and where each lies in the page, whether in view or not. */
   shownCharts(): ShownChart[] {
     const sheet = this.sheet()
     if (!sheet) return []
-    const charts = this.charts.get(sheet.getSheetId()) ?? []
+    const charts = this.sheetsKept.get(sheet.getSheetId())?.charts ?? []
     if (charts.length === 0) return []
-    const filter = (
-      sheet as unknown as { getFilter(): { getFilteredOutRows(): number[] } | null }
-    ).getFilter()
-    const hidden = new Set(filter?.getFilteredOutRows() ?? [])
+    const hidden = this.hiddenIn(sheet)
     return charts.flatMap((chart, index) => {
       const at = parseCell(chart.at)
       if (!at) return []
@@ -299,6 +406,47 @@ export class Grid {
         },
       ]
     })
+  }
+
+  /** The A1 address of the visible cell containing iframe point `(x, y)`, or null if none. */
+  cellAt(x: number, y: number): string | null {
+    const sheet = this.sheet()
+    if (!sheet) return null
+    const scroll = this.scrollOf(sheet)
+    const frozenRows = Math.max(0, sheet.getFrozenRows())
+    const frozenCols = Math.max(0, sheet.getFrozenColumns())
+    const maxRows = Math.min(SHEET_LIMITS.rows, Math.max(80, sheet.getMaxRows()))
+    const maxCols = Math.min(SHEET_LIMITS.columns, Math.max(30, sheet.getMaxColumns()))
+    const startRow = scroll?.sheetViewStartRow ?? 0
+    const startCol = scroll?.sheetViewStartColumn ?? 0
+    const rows: number[] = []
+    for (let r = 0; r < Math.min(frozenRows, maxRows); r++) rows.push(r)
+    for (let r = Math.max(frozenRows, startRow); r < Math.min(maxRows, startRow + 60); r++) {
+      rows.push(r)
+    }
+    const cols: number[] = []
+    for (let c = 0; c < Math.min(frozenCols, maxCols); c++) cols.push(c)
+    for (let c = Math.max(frozenCols, startCol); c < Math.min(maxCols, startCol + 30); c++) {
+      cols.push(c)
+    }
+    let hitRow = -1
+    for (const r of rows) {
+      const rect = this.cellRect(sheet, r, cols[0] ?? 0)
+      if (!rect) continue
+      if (y >= rect.top && y <= rect.bottom) {
+        hitRow = r
+        break
+      }
+      if (r >= frozenRows && rect.top > y) break
+    }
+    if (hitRow < 0) return null
+    for (const c of cols) {
+      const rect = this.cellRect(sheet, hitRow, c)
+      if (!rect) continue
+      if (x >= rect.left && x <= rect.right) return cellName({ row: hitRow, col: c })
+      if (c >= frozenCols && rect.left > x) break
+    }
+    return null
   }
 
   /**
@@ -383,7 +531,8 @@ export class Grid {
   }
 
   private valueAt(sheet: FWorksheet, at: CellAt): string | number | boolean | null {
-    const value = sheet.getRange(at.row, at.col).getValue()
+    const cell = sheet.getRange(at.row, at.col)
+    const value = richText(cell.getCellData()) ?? cell.getValue()
     if (value === null || value === undefined) return null
     return typeof value === 'number' || typeof value === 'boolean' ? value : String(value)
   }
@@ -394,7 +543,7 @@ export class Grid {
     const range = this.book?.getActiveRange()?.getRange()
     if (!sheet || !range) return false
     const id = sheet.getSheetId()
-    const charts = this.charts.get(id) ?? []
+    const charts = this.sheetsKept.get(id)?.charts ?? []
     if (charts.length >= SHEET_LIMITS.charts) return false
     let data: CellRange = {
       r1: range.startRow,
@@ -432,18 +581,22 @@ export class Grid {
     }
     if (row >= SHEET_LIMITS.rows) return false
     const chart: SheetChart = { type, data: rangeName(data), at: cellName({ row, col }) }
-    this.charts.set(id, [...charts, chart])
+    this.setCharts(id, [...charts, chart])
     this.notify()
     this.events.edited()
     return true
   }
 
+  private setCharts(id: string, charts: SheetChart[]): void {
+    this.sheetsKept.set(id, { ...this.sheetsKept.get(id), charts })
+  }
+
   /** Takes a chart off the sheet shown. */
   removeChart(index: number): void {
     const id = this.sheet()?.getSheetId()
-    const charts = id ? this.charts.get(id) : undefined
+    const charts = id ? this.sheetsKept.get(id)?.charts : undefined
     if (!id || !charts?.[index]) return
-    this.charts.set(
+    this.setCharts(
       id,
       charts.filter((_, i) => i !== index),
     )
@@ -488,10 +641,7 @@ export class Grid {
       r2: active.startRow,
       c2: active.startColumn,
     })
-    const target = cell ?? range
-    const formula = target.getFormula()
-    const raw = target.getValue()
-    const input = formula || (raw === null || raw === undefined ? '' : String(raw))
+    const input = this.held(cell ?? range)
     return { range: name, cell: cellAddress, input, stats: this.stats(range, area) }
   }
 
@@ -604,14 +754,41 @@ export class Grid {
     this.highlights = []
   }
 
-  /** Types into the active cell what the formula bar holds, a formula when it starts with `=`. */
-  input(text: string): void {
-    const cell = this.book?.getActiveCell()
-    if (!cell) return
-    if (text.startsWith('=') && text.length > 1) cell.setFormula(text)
-    else if (text !== '' && Number.isFinite(Number(text)) && /^\s*[+-]?[\d.]/.test(text))
-      cell.setValue(Number(text))
-    else cell.setValue(text)
+  /** What a cell holds as typed: its formula, else its value. */
+  private held(cell: FRange): string {
+    const raw = richText(cell.getCellData()) ?? cell.getValue()
+    return cell.getFormula() || (raw === null || raw === undefined ? '' : String(raw))
+  }
+
+  /**
+   * Types what the formula bar holds into the cell at `address`, or the active one: a formula when
+   * it starts with `=`, and nothing when the cell holds it already. False when that cell is no
+   * longer the one the bar showed, which is left as it is.
+   */
+  input(
+    text: string,
+    address: string | null,
+    shown: { sheet: string | null; was: string | null },
+  ): boolean {
+    const cell = address ? this.sheet()?.getRange(address) : this.book?.getActiveCell()
+    if (!cell) return false
+    const held = this.held(cell)
+    // One typed in place shows its lines without wrapping, which plain text does not.
+    const settled = held.includes('\n') && richText(cell.getCellData()) === null
+    const sheet = this.sheetNames()[this.sheetIndex()] ?? ''
+    if (!sameBookCell(shown, { sheet, held })) return false
+    if (held === text) return true
+    const number = typedNumber(text)
+    if (text.startsWith('=') && text.length > 1) {
+      cell.setValue({ f: text, v: null, p: null, si: null })
+    } else if (number !== null) cell.setValue(number)
+    // The grid would read these as numbers or dates and drop the spaces, breaks and zeros.
+    else if (text !== text.trim() || text.includes('\n') || Number.isFinite(Number(text || NaN))) {
+      cell.setValue({ v: text, t: CellValueType.STRING, f: null, p: null, si: null })
+      // A cell's first line break has it wrap, or it would show one line; later ones leave it be.
+      if (text.includes('\n') && !settled) cell.setWrap(true)
+    } else cell.setValue(text)
+    return true
   }
 
   format(format: BookFormat, color: string | null): void {
@@ -746,32 +923,38 @@ export class Grid {
     })
   }
 
-  /** Every sheet's shown text by cell, for a print; `used` the cells with content. */
+  /** The text of the cells that show, on every sheet that does, for a print. */
   shownSheets(book: Workbook): {
+    /** Its place among all of the workbook's sheets. */
+    index: number
     name: string
-    rows: string[][]
-    range: CellRange | null
+    rows: { row: number; cells: { col: number; text: string }[] }[]
     charts: { chart: SheetChart; data: ChartData }[]
   }[] {
-    return book.sheets.map((sheet, index) => {
+    return book.sheets.flatMap((sheet, index) => {
+      if (sheet.hidden) return []
       const fsheet = this.book?.getSheetBySheetId(sheetId(index)) ?? null
+      const hidden = fsheet ? this.hiddenIn(fsheet) : undefined
       const charts = fsheet
         ? (sheet.charts ?? []).flatMap((chart) => {
-            const data = chartData(chart, (cell) => this.valueAt(fsheet, cell), new Set())
+            const data = chartData(chart, (cell) => this.valueAt(fsheet, cell), hidden)
             return data ? [{ chart, data }] : []
           })
         : []
       const lastRow = fsheet?.getLastRow() ?? -1
       const lastColumn = fsheet?.getLastColumn() ?? -1
-      if (!fsheet || lastRow < 0 || lastColumn < 0)
-        return { name: sheet.name, rows: [], range: null, charts }
-      const values = fsheet.getRange(0, 0, lastRow + 1, lastColumn + 1).getDisplayValues()
-      return {
-        name: sheet.name,
-        rows: values.map((row) => row.map((value) => String(value ?? ''))),
-        range: { r1: 0, c1: 0, r2: lastRow, c2: lastColumn },
-        charts,
+      if (!fsheet || lastRow < 0 || lastColumn < 0) {
+        return [{ index, name: sheet.name, rows: [], charts }]
       }
+      const values = fsheet.getRange(0, 0, lastRow + 1, lastColumn + 1).getDisplayValues()
+      const rows = values.flatMap((cells, row) => {
+        if (hidden?.row(row)) return []
+        const shown = cells.flatMap((value, col) =>
+          hidden?.column(col) ? [] : [{ col, text: String(value ?? '') }],
+        )
+        return [{ row, cells: shown }]
+      })
+      return [{ index, name: sheet.name, rows, charts }]
     })
   }
 }

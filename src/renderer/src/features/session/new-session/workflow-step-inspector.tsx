@@ -16,6 +16,7 @@ import {
 import type { AgentId } from '@shared/thread'
 import { isLocalHostAlias, type StepPick, type WorkflowStep } from '@shared/workflow'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { ModelWords } from '@renderer/features/agents/model-words'
 import { pinOf, pinValues } from '@renderer/features/marketplace/workflow-model'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { cn } from '@renderer/lib/utils'
@@ -28,8 +29,10 @@ import {
 import { useHostModelProviders } from '@renderer/stores/agent-providers'
 import { agentName } from '@renderer/stores/agents'
 import { useLocalHostLabel, useOtherHosts } from '@renderer/stores/hosts'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { AgentMenu } from './agent-menu'
 import { applyMenuModelChoice } from './start-options'
+import { StepSpeedNote } from './step-speed-note'
 import { setDraftStepPin } from './workflow-choice'
 import { pickNames, runsSteps } from './workflow-picks'
 
@@ -85,6 +88,7 @@ export function WorkflowStepInspector({
   compact?: boolean
   onClose?: () => void
 }) {
+  const levelName = useLevelName()
   const { t } = useTranslation(['session', 'tasks', 'common'])
   const otherHosts = useOtherHosts()
   const localHostLabel = useLocalHostLabel(t('tasks:pin.thisComputer'))
@@ -183,7 +187,7 @@ export function WorkflowStepInspector({
           <div className="truncate text-meta font-semibold text-primary">
             {t('newSession.workflow.inspectorStepTitle', {
               index: stepIndex + 1,
-              step: stepTitle,
+              title: stepTitle,
             })}
           </div>
           {step.reviewOf.length > 0 && (
@@ -249,12 +253,16 @@ export function WorkflowStepInspector({
                 {sessionNames?.model && (
                   <>
                     <span className="text-tertiary">·</span>
-                    <span className="truncate text-secondary">{sessionNames.model}</span>
+                    <ModelWords
+                      origin={sessionNames.origin}
+                      name={sessionNames.model}
+                      className="text-secondary"
+                    />
                   </>
                 )}
                 {sessionNames?.effort && (
                   <span className="ml-auto shrink-0 text-small text-tertiary">
-                    {sessionNames.effort}
+                    {levelName(sessionPick?.effort ?? sessionNames.effort, sessionNames.effort)}
                   </span>
                 )}
               </div>
@@ -294,6 +302,7 @@ export function WorkflowStepInspector({
                 }}
               />
             </div>
+            <StepSpeedNote pick={currentPin} taskHostId={hostId} hostId={effectiveHostId} />
           </div>
         )}
 

@@ -1,6 +1,6 @@
 // Which of an agent's plan-limit windows hold back one of its models, and how full one is.
 
-import type { PlanLimit } from './agent-host'
+import type { AgentAccount, PlanLimit } from './agent-host'
 import type { ConfigOption } from './thread'
 
 type ModelFamily = 'gemini' | 'claude' | 'gpt'
@@ -236,6 +236,37 @@ export function limitsForModel(
     .map((entry) => entry.limit)
 }
 
+/**
+ * Whether the agent itself says using its current model takes nothing from the plan, as Devin's
+ * model selector does with "Free" in a model's description. Which models are free depends on the
+ * plan and on promotions, so no names are listed here; without such a word the answer is no, and
+ * only a turn the limit really stopped tells.
+ */
+export function modelOutsidePlan(model: ConfigOption | undefined): boolean {
+  const value = typeof model?.value === 'string' ? model.value.trim() : ''
+  if (!value) return false
+  const choice = model?.choices?.find((c) => c.value === value)
+  return (choice?.description ?? '')
+    .split(/[\n|,;()\u00b7\u2022]/)
+    .some((part) => part.trim().toLowerCase() === 'free')
+}
+
+/**
+ * The windows of `limitsForModel` that can stop the model: a plan-wide window cannot stop one the
+ * plan does not count, while a window of the model's own still can. For showing how full a plan
+ * is, use `limitsForModel`.
+ */
+export function limitsHoldingModel(
+  limits: readonly PlanLimit[],
+  model: ConfigOption | undefined,
+): PlanLimit[] {
+  const applicable = limitsForModel(limits, model)
+  if (!model || !modelOutsidePlan(model)) return applicable
+  // Without a chosen model only the plan-wide windows apply.
+  const planWide = new Set(limitsForModel(limits, { ...model, value: '' }))
+  return applicable.filter((limit) => !planWide.has(limit))
+}
+
 /** Explicit network, transport, proxy, DNS, timeout, or EOF errors that are never plan limits. */
 const NON_LIMIT_NETWORK_ERROR_RE =
   /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ECONNABORTED|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|EPIPE|ERR_SOCKET_CLOSED|ERR_SSL|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET)\b|\b(?:unexpected\s+eof|eof)\b|network\s+(?:error|is\s+unreachable|unreachable|changed|offline|timeout)|host\s+is\s+unreachable|no\s+route\s+to\s+host|no\s+such\s+host|temporary\s+failure\s+in\s+name\s+resolution|getaddrinfo|dns\s+(?:lookup|resolution|error|fail)|dial\s+tcp|connection\s+(?:reset|refused|closed|aborted|timed\s*out|dropped|lost|failed|terminated)|socket\s+(?:hang\s+up|closed|reset|timeout)|broken\s+pipe|fetch\s+failed|error\s+connecting\s+to|timed\s+out|i\/o\s+timeout|tls\s+handshake\s+timeout|context\s+deadline\s+exceeded|client\.timeout|request\s+timeout|gateway\s+timeout|proxyconnect|proxy\s+(?:error|connection|timeout)|tunneling\s+socket\s+could\s+not\s+be\s+established|unable\s+to\s+verify\s+the\s+first\s+certificate|self[- ]signed\s+certificate|certificate\s+has\s+expired|internet\s+connection|网络连接|网络异常|网络错误|网络不可达|连接超时|请求超时|连接中断|连接已断开|连接被拒绝|无法连接|代理连接|没有在\s*\d+\s*秒内给出回复/i
@@ -285,7 +316,7 @@ const QUOTA_EXHAUSTED_CODE_RE =
   /^(?:.*_quota_(?:exceeded|exhausted|reached)|quota_(?:exceeded|exhausted|reached)|insufficient_quota|.*_usage_limit_(?:reached|exceeded)|usage_limit_(?:reached|exceeded)|usageLimitExceeded|plan_limit_(?:reached|exceeded)|sessionBudgetExceeded|projectSpendLimitExceeded|organizationSpendLimitExceeded)$/i
 
 const EXPLICIT_QUOTA_EXHAUSTED_RE =
-  /\b(?:individual|third[- ]party|model|plan|weekly|daily|monthly|5[- ]?hour|usage|api\s*key)?\s*quota\s+(?:reached|exhausted|exceeded|depleted|limit\s+(?:reached|exceeded))\b|\b(?:you(?:'ve| have)\s+)?(?:hit|reached|exceeded)\s+(?:your\s+)?(?:(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage|current)\s+)?(?:usage\s+)?(?:limit|quota)\b|\b(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage)\s+limit\s+(?:reached|exceeded|hit|exhausted)\b|(?:API\s*key|账号|套餐|模型|周期|今日|本周|本月|5\s*小时|五小时)?(?:额度|配额|用量限额|套餐限额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|超限|用尽)|已达(?:到)?(?:套餐|使用|用量|周期|5\s*小时|每周)?限额/i
+  /\b(?:individual|third[- ]party|model|plan|weekly|daily|monthly|5[- ]?hour|usage|api\s*key)?\s*quota\s+(?:reached|exhausted|exceeded|depleted|limit\s+(?:reached|exceeded))\b|\b(?:you(?:'ve| have)\s+)?(?:hit|reached|exceeded)\s+(?:your\s+)?(?:(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage|current)\s+)?(?:usage\s+)?(?:limit|quota)\b|\b(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage)\s+limit\s+(?:(?:has\s+been|is|was)\s+)?(?:reached|exceeded|hit|exhausted)\b|(?:API\s*key|账号|套餐|模型|周期|今日|本周|本月|5\s*小时|五小时)?(?:额度|配额|用量限额|套餐限额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|超限|用尽)|已达(?:到)?(?:套餐|使用|用量|周期|5\s*小时|每周)?限额/i
 
 const ACCOUNT_DISABLED_CODE_RE =
   /^(?:account_disabled|account_suspended|account_deactivated|account_banned|account_terminated|account_closed|user_disabled|organization_disabled|api_key_disabled)$/i
@@ -305,7 +336,7 @@ const AGY_OUT_OF_CREDIT_RE =
   /ai\s+credits?\s+balance\s+is\s+too\s+low|credit\s+balance\s+is\s+too\s+low|insufficient\s+balance/i
 
 const AGY_QUOTA_REACHED_RE =
-  /\b(?:individual|third[- ]party|model|plan|weekly|daily|5[- ]?hour|usage)?\s*quota\s+(?:reached|exhausted|exceeded|limit\s+(?:reached|exceeded))\b|(?:API\s*key|账号|套餐|模型)?(?:额度|配额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|用尽)/i
+  /\b(?:individual|third[- ]party|model|plan|weekly|daily|5[- ]?hour|usage)?\s*quota\s+(?:reached|exhausted|exceeded|limit\s+(?:reached|exceeded))\b|\b(?:5[- ]?hour|five[- ]?hour|weekly|7[- ]?day|seven[- ]?day|daily|monthly|plan|usage)\s+limit\s+(?:(?:has\s+been|is|was)\s+)?(?:reached|exceeded|hit|exhausted)\b|(?:API\s*key|账号|套餐|模型)?(?:额度|配额)(?:已用完|已耗尽|耗尽|已达上限|达到上限|用尽)/i
 
 const AGY_RESOURCE_EXHAUSTED_RE = /\b(?:RESOURCE_EXHAUSTED|ResourceExhausted)\b/i
 const AGY_HTTP_429_RE = /\b429\b/
@@ -689,6 +720,61 @@ export type WindowKind =
   | 'tokens'
   | 'usage'
   | 'unlimited'
+  | 'resource_pack'
+  | 'org_resource_pack'
+
+/** Whether a window kind represents an additive credit resource pack rather than a periodic cap. */
+export function isResourcePackWindowKind(kind: WindowKind | null): boolean {
+  return kind === 'resource_pack' || kind === 'org_resource_pack'
+}
+
+/** Whether a plan limit represents an additive credit resource pack. */
+export function isResourcePackLimit(limit: Pick<PlanLimit, 'window' | 'label'>): boolean {
+  return isResourcePackWindowKind(windowParts(limit).kind)
+}
+
+/** The windows a compact card draws as rings, ordered from innermost to outermost. */
+export const RING_WINDOWS = [
+  'org_resource_pack',
+  'resource_pack',
+  'five_hour',
+  'seven_day',
+  'monthly',
+  'annual',
+  'budget',
+  'usage',
+  'unlimited',
+] as const
+export type RingWindow = (typeof RING_WINDOWS)[number]
+
+/** Maps window ids and recognized WindowKinds to their compact ring window slot. */
+export const RING_OF: Readonly<Record<string, RingWindow>> = {
+  org_resource_pack: 'org_resource_pack',
+  resource_pack: 'resource_pack',
+  five_hour: 'five_hour',
+  rolling: 'five_hour',
+  seven_day: 'seven_day',
+  weekly: 'seven_day',
+  monthly: 'monthly',
+  annual: 'annual',
+  budget: 'budget',
+  usage: 'usage',
+  unlimited: 'unlimited',
+}
+
+/**
+ * Formats amount footer rows on a compact plan card: a single amount row stays plain, while
+ * multiple rows prepend each window's short prefix (e.g. "30d · 2,000 / 2,000 credits").
+ */
+export function formatPlanCardAmountRows(
+  rows: readonly { id: string; prefix: string; amount: string }[],
+): { id: string; amount: string }[] {
+  const withPrefix = rows.length > 1
+  return rows.map((row) => ({
+    id: row.id,
+    amount: withPrefix && row.prefix ? `${row.prefix} · ${row.amount}` : row.amount,
+  }))
+}
 
 export interface WindowParts {
   /** The OpenCode provider a window belongs to, as it names itself; null for any other. */
@@ -726,6 +812,8 @@ const OTHER_KINDS: Readonly<Record<string, WindowKind>> = {
   tool_calls: 'tool_calls',
   usage: 'usage',
   unlimited: 'unlimited',
+  resource_pack: 'resource_pack',
+  org_resource_pack: 'org_resource_pack',
   glm: 'usage',
 }
 
@@ -791,7 +879,9 @@ export function windowParts(limit: Pick<PlanLimit, 'window' | 'label'>): WindowP
   }
 
   const ending =
-    /_(five_hour|seven_day|monthly|annual|budget|usage|unlimited|\d+_(?:minute|hour|day))$/.exec(id)
+    /_(five_hour|seven_day|monthly|annual|budget|usage|unlimited|resource_pack|org_resource_pack|\d+_(?:minute|hour|day))$/.exec(
+      id,
+    )
   const pooled =
     ending && named
       ? (lengthOf(ending[1]!) ??
@@ -810,34 +900,104 @@ export function windowParts(limit: Pick<PlanLimit, 'window' | 'label'>): WindowP
 /** From this share used, a window is nearly used up. */
 export const NEAR_PERCENT = 90
 
+function hasActiveCapacity(limit: PlanLimit): boolean {
+  if (limit.extraUsage) return false
+  if (limit.state === 'reached') return false
+  return limit.usedPercent === null || Math.round(limit.usedPercent) < 100
+}
+
+/**
+ * Orders exhausted limits when picking the headline blocking window:
+ * 1. Genuinely blocking windows (`!extraUsage`) before covered (`extraUsage: true`) windows.
+ * 2. Periodic/non-resource-pack windows (e.g. `monthly` with its reset time) before additive
+ *    resource packs (`resource_pack` / `org_resource_pack`), because monthly replenishment
+ *    restores usage even when a depleted one-time pack never resets.
+ * 3. Later reset timestamp first (unknown reset treated as Infinity).
+ */
+export function compareReachedLimits(a: PlanLimit, b: PlanLimit): number {
+  const extraDiff = Number(Boolean(a.extraUsage)) - Number(Boolean(b.extraUsage))
+  if (extraDiff !== 0) return extraDiff
+  const packDiff = Number(isResourcePackLimit(a)) - Number(isResourcePackLimit(b))
+  if (packDiff !== 0) return packDiff
+  return (b.resetsAt ?? Infinity) - (a.resetsAt ?? Infinity)
+}
+
 /**
  * The one window that tells whether an agent would stop a session on `model`: the used-up one that
  * resets last, since that is when the agent can run again, else the fullest at 90% or more, the
  * later reset on a tie. Only windows that hold the model back count, and a window past its reset
  * is skipped, since its reading is from before it. A window with no known reset is taken as the
- * last to reset. Null when none is used up or nearly.
+ * last to reset, except that periodic windows take priority over additive resource packs when both
+ * are exhausted. Null when none is used up or nearly.
  */
 export function holdingLimit(
   limits: readonly PlanLimit[],
   model: ConfigOption | undefined,
   now: number,
 ): { limit: PlanLimit; reached: boolean } | null {
-  const current = limitsForModel(limits, model).filter(
+  const current = limitsHoldingModel(limits, model).filter(
     (limit) => limit.resetsAt === null || limit.resetsAt > now,
   )
+  const anyHasCapacity = current.some(hasActiveCapacity)
+  const hasActiveNonPack = current.some(
+    (limit) => !isResourcePackLimit(limit) && hasActiveCapacity(limit),
+  )
+  const hasActiveResourcePack = current.some(
+    (limit) => isResourcePackLimit(limit) && hasActiveCapacity(limit),
+  )
+
+  const blockingReached = current
+    .filter(
+      (limit) => isLimitExhausted(limit, now) && (!isResourcePackLimit(limit) || !anyHasCapacity),
+    )
+    .sort(compareReachedLimits)[0]
+  if (blockingReached) return { limit: blockingReached, reached: true }
+
+  if (!hasActiveResourcePack) {
+    const coveredReached = current
+      .filter((limit) => limit.extraUsage === true && limit.state === 'reached')
+      .sort(compareReachedLimits)[0]
+    if (coveredReached) return { limit: coveredReached, reached: true }
+  }
+
   const resets = (limit: PlanLimit): number => limit.resetsAt ?? Infinity
-  const reached = current
-    .filter((limit) => limit.state === 'reached')
-    .sort(
-      (a, b) =>
-        Number(Boolean(a.extraUsage)) - Number(Boolean(b.extraUsage)) || resets(b) - resets(a),
-    )[0]
-  if (reached) return { limit: reached, reached: true }
   const used = (limit: PlanLimit): number => Math.round(limit.usedPercent ?? -1)
   const near = current
-    .filter((limit) => used(limit) >= NEAR_PERCENT)
+    .filter(
+      (limit) =>
+        !limit.extraUsage &&
+        (!isResourcePackLimit(limit) || (!hasActiveNonPack && hasActiveCapacity(limit))) &&
+        used(limit) >= NEAR_PERCENT,
+    )
     .sort((a, b) => used(b) - used(a) || resets(b) - resets(a))[0]
   return near ? { limit: near, reached: false } : null
+}
+
+/**
+ * The windows that keep work nobody watches, a Bot's or a routine's, from starting on `model`, the
+ * agent's own when null: `holdingLimit`'s first, then the others used up or nearly. A window the
+ * user lets extra usage cover holds nothing back. Empty when the work may start.
+ */
+export function unattendedLimits(
+  limits: readonly PlanLimit[],
+  modelOption: ConfigOption | undefined,
+  model: string | null | undefined,
+  now: number,
+): PlanLimit[] {
+  const chosen = typeof model === 'string' ? model.trim() : ''
+  const target = chosen ? modelOptionForValue(modelOption, chosen) : modelOption
+  const eligible = limits.filter((limit) => !limit.extraUsage)
+  const first = holdingLimit(eligible, target, now)?.limit
+  if (!first) return []
+  const others = limitsHoldingModel(eligible, target).filter(
+    (limit) =>
+      limit !== first &&
+      (limit.resetsAt === null || limit.resetsAt > now) &&
+      // A resource pack holds only when no other window does, and the other way around.
+      isResourcePackLimit(limit) === isResourcePackLimit(first) &&
+      (isLimitExhausted(limit, now) || Math.round(limit.usedPercent ?? -1) >= NEAR_PERCENT),
+  )
+  return [first, ...others]
 }
 
 const MINUTE = 60_000
@@ -1073,26 +1233,83 @@ function limitFamilies(limit: PlanLimit): Set<ModelFamily> {
 }
 
 function pickExhaustedLimit(limits: readonly PlanLimit[], now: number): PlanLimit | null {
-  const resets = (limit: PlanLimit): number => limit.resetsAt ?? Infinity
+  const anyHasCapacity = limits.some(hasActiveCapacity)
   let reached: PlanLimit | null = null
   for (const limit of limits) {
     if (!isLimitExhausted(limit, now)) continue
-    if (!reached || resets(limit) > resets(reached)) reached = limit
+    if (isResourcePackLimit(limit) && anyHasCapacity) continue
+    if (!reached || compareReachedLimits(limit, reached) < 0) reached = limit
   }
   return reached
 }
 
-function pickTightestLimit(limits: readonly PlanLimit[], now: number): PlanLimit | null {
+function pickTightestFromPool(
+  limits: readonly PlanLimit[],
+  now: number,
+  tieBreakByReset = false,
+): PlanLimit | null {
   if (limits.length === 0) return null
   const reached = pickExhaustedLimit(limits, now)
   if (reached) return reached
 
-  let fullest: PlanLimit | null = null
-  for (const limit of limits) {
-    if (limit.usedPercent === null) continue
-    if (!fullest || limit.usedPercent > (fullest.usedPercent ?? -1)) fullest = limit
+  const pickFullest = (pool: readonly PlanLimit[]): PlanLimit | null => {
+    let fullest: PlanLimit | null = null
+    for (const limit of pool) {
+      if (limit.usedPercent === null) continue
+      if (!fullest) {
+        fullest = limit
+        continue
+      }
+      const diff = limit.usedPercent - (fullest.usedPercent ?? -1)
+      if (
+        diff > 0 ||
+        (tieBreakByReset &&
+          diff === 0 &&
+          (limit.resetsAt ?? Infinity) < (fullest.resetsAt ?? Infinity))
+      ) {
+        fullest = limit
+      }
+    }
+    return fullest ?? pool[0] ?? null
   }
-  return fullest ?? limits[0] ?? null
+
+  const uncovered = limits.filter((limit) => !limit.extraUsage)
+  const activeNonPack = uncovered.filter((limit) => !isResourcePackLimit(limit))
+  if (activeNonPack.length > 0) return pickFullest(activeNonPack)
+
+  const activePack = uncovered.filter(
+    (limit) => isResourcePackLimit(limit) && hasActiveCapacity(limit),
+  )
+  if (activePack.length > 0) return pickFullest(activePack)
+
+  if (uncovered.length > 0) return pickFullest(uncovered)
+
+  const coveredReached = limits
+    .filter(
+      (limit) =>
+        limit.state === 'reached' ||
+        (limit.usedPercent !== null && Math.round(limit.usedPercent) >= 100),
+    )
+    .sort(compareReachedLimits)[0]
+  return coveredReached ?? pickFullest(limits)
+}
+
+function pickTightestLimit(limits: readonly PlanLimit[], now: number): PlanLimit | null {
+  return pickTightestFromPool(limits, now, false)
+}
+
+/**
+ * Selects the active plan limit for compact session surfaces (such as the Composer tray):
+ * skips expired windows, surfaces genuinely blocking limits first (preferring periodic windows
+ * over additive resource packs on dual exhaustion), and switches seamlessly to an active resource
+ * pack when the main pool is covered by `extraUsage: true`.
+ */
+export function selectActiveModelLimit(
+  limits: readonly PlanLimit[],
+  now: number,
+): PlanLimit | null {
+  const active = limits.filter((limit) => limit.resetsAt === null || limit.resetsAt > now)
+  return pickTightestFromPool(active, now, true)
 }
 
 function windowDurationRank(limit: Pick<PlanLimit, 'window' | 'label'>): number {
@@ -1493,4 +1710,20 @@ export function groupPlanCardModelPools<T extends { model: string | null; window
 
   if (!hasScopedFiveHour || groups.length < 2) return null
   return groups
+}
+
+/**
+ * Whether composer quota surfaces (tray pill and context popover) should render plan limits for
+ * `account`: native subscription accounts always opt in, external quota accounts opt in when they
+ * carry limits (excluding cloud proxies with no limits such as AWS Bedrock or Azure AI Foundry),
+ * API keys / gateways / unauthenticated accounts stay hidden, and unknown accounts show whatever
+ * limits the agent reports.
+ */
+export function showsPlanLimitsForAccount(
+  account: Pick<AgentAccount, 'kind'> | null,
+  limits: readonly PlanLimit[],
+): boolean {
+  if (!account) return limits.length > 0
+  if (account.kind === 'account') return true
+  return account.kind === 'external' && limits.length > 0
 }

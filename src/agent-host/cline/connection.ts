@@ -113,6 +113,8 @@ interface Session {
   cwd: string
   mapper: SessionMapper
   choices: Choices
+  /** Why Cline has no history to resume, if it has none. */
+  missing: OpenResult['missing']
   /** A turn runs, whose answer its prompt waits for. */
   running: boolean
   /** Requests that wait for the user, withdrawn once the turn they belong to ends. */
@@ -237,7 +239,7 @@ export function questionAnswer(
   options: readonly string[],
   answer: PermissionAnswer,
 ): string | null {
-  if (answer === 'cancelled' || 'values' in answer) return null
+  if (answer === 'cancelled' || 'values' in answer || 'unsupported' in answer) return null
   if ('optionId' in answer) {
     const chosen = ANSWER.exec(answer.optionId)
     return (chosen ? options[Number(chosen[1])] : undefined) ?? answer.note?.trim() ?? null
@@ -538,10 +540,12 @@ export class ClineConnection implements AgentConnection {
       cwd,
       mapper: new SessionMapper(cwd),
       choices,
+      missing: undefined,
       running: false,
       asks: new Set(),
     }
     session.choices = choices
+    session.missing = opened.missing
     session.mapper.window(currentModel(choices)?.contextWindow ?? null)
     this.sessions.set(sessionId, session)
     this.deliver(sessionId, () => ({
@@ -566,6 +570,16 @@ export class ClineConnection implements AgentConnection {
   ): Promise<SessionSetup> {
     this.assertOpen()
     const session = await this.open(sessionId, cwd, options, true)
+    if (options.folderMoved && session.missing) {
+      await this.closeSession(sessionId)
+      throw new AgentRequestError(
+        'agent_error',
+        session.missing === 'unread'
+          ? t('cline.historyUnread')
+          : t('agentRun.noSession', { id: sessionId }),
+        session.missing === 'unread' ? null : ERROR.noSession,
+      )
+    }
     return { config: configOptions(session.choices) }
   }
 

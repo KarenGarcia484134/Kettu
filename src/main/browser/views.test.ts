@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -6,8 +7,11 @@ import type { BrowserWindow } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DEFAULT_SETTINGS } from '@shared/settings'
 import {
+  BROWSER_DIALOG_LIMITS,
+  BROWSER_TOOL_NAMES,
   MAX_SESSION_TABS,
   type BrowserBounds,
+  type BrowserFindResult,
   type BrowserOriginAnswer,
   type BrowserState,
 } from '@shared/browser'
@@ -15,6 +19,7 @@ import type { SurfaceControl } from '@shared/control'
 
 class FakeDebugger extends EventEmitter {
   private attached = false
+  readonly commands: { method: string; params?: Record<string, unknown> }[] = []
   sendCommandHandler:
     ((method: string, params?: Record<string, unknown>) => Promise<unknown>) | null = null
 
@@ -31,6 +36,7 @@ class FakeDebugger extends EventEmitter {
   }
 
   async sendCommand(method: string, params?: Record<string, unknown>): Promise<unknown> {
+    this.commands.push({ method, params })
     if (this.sendCommandHandler) return this.sendCommandHandler(method, params)
     return {}
   }
@@ -47,8 +53,13 @@ class FakeWebContents extends EventEmitter {
   historyIndex = -1
   goBackCount = 0
   goBackHandler: (() => void) | null = null
+  goForwardCount = 0
   reloadCount = 0
+  reloadIgnoringCacheCount = 0
   reloadHandler: (() => void) | null = null
+  stopCount = 0
+  stopHandler: (() => void) | null = null
+  loadUrlHandler: ((url: string) => Promise<void>) | null = null
   readonly navigationHistory = {
     canGoBack: () => this.historyIndex > 0,
     canGoForward: () =>
@@ -59,9 +70,12 @@ class FakeWebContents extends EventEmitter {
       this.goBackCount += 1
       this.goBackHandler?.()
     },
-    goForward: () => {},
+    goForward: () => {
+      this.goForwardCount += 1
+    },
   }
   readonly loadedUrls: string[] = []
+  readonly loadedCalls: Array<{ url: string; options?: Electron.LoadURLOptions }> = []
   url = ''
   title = ''
   destroyed = false
@@ -83,10 +97,17 @@ class FakeWebContents extends EventEmitter {
   constructor() {
     super()
     this.ipc.handle = vi.fn()
+    // Simulate Electron's default `-run-dialog` listener installed on every new WebContents.
+    this.on('-run-dialog', () => {})
   }
 
-  async loadURL(url: string): Promise<void> {
+  async loadURL(url: string, options?: Electron.LoadURLOptions): Promise<void> {
     this.loadedUrls.push(url)
+    this.loadedCalls.push({ url, ...(options ? { options } : {}) })
+    if (this.loadUrlHandler) {
+      await this.loadUrlHandler(url)
+      return
+    }
     this.url = url
   }
 
@@ -96,6 +117,16 @@ class FakeWebContents extends EventEmitter {
 
   reload(): void {
     this.reloadCount += 1
+    this.reloadHandler?.()
+  }
+
+  stop(): void {
+    this.stopCount += 1
+    this.stopHandler?.()
+  }
+
+  reloadIgnoringCache(): void {
+    this.reloadIgnoringCacheCount += 1
     this.reloadHandler?.()
   }
 
@@ -186,6 +217,13 @@ class FakeWebContents extends EventEmitter {
   }
 
   stopFindInPage = vi.fn()
+  nextFindRequestId = 1
+  readonly findCalls: { text: string; options: Electron.FindInPageOptions }[] = []
+
+  findInPage(text: string, options: Electron.FindInPageOptions = {}): number {
+    this.findCalls.push({ text, options })
+    return this.nextFindRequestId++
+  }
 
   close(): void {
     if (!this.destroyed) {
@@ -256,6 +294,16 @@ class FakeBrowserWindow extends EventEmitter {
 }
 
 const createdViews = vi.hoisted(() => [] as FakeWebContentsView[])
+const closeAllConnectionsSpy = vi.hoisted(() => vi.fn(async () => {}))
+const webRequestHooks = vi.hoisted(() => ({
+  onBeforeRequest: null as
+    | ((
+        details: Electron.OnBeforeRequestListenerDetails,
+        callback: (response: Electron.CallbackResponse) => void,
+      ) => void)
+    | null,
+  onBeforeRedirect: null as ((details: Electron.OnBeforeRedirectListenerDetails) => void) | null,
+}))
 
 vi.mock('electron', () => ({
   BrowserWindow: FakeBrowserWindow,
@@ -271,12 +319,27 @@ vi.mock('electron', () => ({
       setUserAgent: () => {},
       webRequest: {
         onBeforeSendHeaders: () => {},
-        onBeforeRequest: () => {},
+        onBeforeRequest: (
+          listener:
+            | ((
+                details: Electron.OnBeforeRequestListenerDetails,
+                callback: (response: Electron.CallbackResponse) => void,
+              ) => void)
+            | null,
+        ) => {
+          webRequestHooks.onBeforeRequest = listener
+        },
+        onBeforeRedirect: (
+          listener: ((details: Electron.OnBeforeRedirectListenerDetails) => void) | null,
+        ) => {
+          webRequestHooks.onBeforeRedirect = listener
+        },
       },
       setPermissionRequestHandler: () => {},
       setPermissionCheckHandler: () => {},
       setDevicePermissionHandler: () => {},
       on: () => {},
+      closeAllConnections: closeAllConnectionsSpy,
       clearStorageData: async () => {},
       clearCache: async () => {},
     }),
@@ -291,12 +354,14 @@ const { BrowserOriginStore } = await import('./origins')
 const { BrowserViews, NAVIGATION_TIMEOUT_MS } = await import('./views')
 const { ExternalBrowserManager } = await import('./external')
 const { BrowserTools } = await import('./tools')
+const { createPanelWindow, markPanel } = await import('../window')
 
 describe('BrowserViews host window re-attachment across engine switches (#5852)', () => {
   const cleanups: (() => Promise<void> | void)[] = []
 
   afterEach(async () => {
     createdViews.length = 0
+    closeAllConnectionsSpy.mockClear()
     while (cleanups.length > 0) {
       await cleanups.pop()!()
     }
@@ -304,18 +369,23 @@ describe('BrowserViews host window re-attachment across engine switches (#5852)'
 
   async function setup(
     initialWindow: FakeBrowserWindow | null = null,
-    options?: { idleReleaseMs?: number },
+    options?: { idleReleaseMs?: number; linkControl?: boolean },
   ) {
     const dir = await mkdtemp(join(tmpdir(), 'kettu-views-reattach-'))
     cleanups.push(() => rm(dir, { recursive: true, force: true }))
     const origins = await BrowserOriginStore.load(dir)
     let activeWindow: FakeBrowserWindow | null = initialWindow
     let currentControl: SurfaceControl = { kind: 'idle' }
+    const injectingTabs = new Set<string>()
     const hiddenWindows: FakeBrowserWindow[] = []
     const states: BrowserState[] = []
+    const findResults: BrowserFindResult[] = []
+    const dialogsOpened: { tabId: string; type: string; accepted: boolean }[] = []
+    const navigationNotices: { tabId: string; message: string }[] = []
     const originRequests: { id: number; sessionId: string; origin: string }[] = []
     const originAnswers: { id: number; sessionId: string; decision: BrowserOriginAnswer }[] = []
 
+    const toolsRef: { current: InstanceType<typeof BrowserTools> | null } = { current: null }
     const views = new BrowserViews({
       window: () => activeWindow as unknown as BrowserWindow | null,
       ensureWindow: () => {
@@ -332,9 +402,21 @@ describe('BrowserViews host window re-attachment across engine switches (#5852)'
       originAnswered: (request) => {
         originAnswers.push(request)
       },
-      control: () => currentControl,
+      dialogOpened: (tabId, type, accepted) => {
+        dialogsOpened.push({ tabId, type, accepted })
+      },
+      navigationNotice: (tabId, message) => {
+        navigationNotices.push({ tabId, message })
+      },
+      control: (sessionId) =>
+        options?.linkControl ? toolsRef.current!.control(sessionId) : currentControl,
+      created: (tabId, contents) => toolsRef.current!.watch(tabId, contents),
+      isInjecting: (tabId) => injectingTabs.has(tabId),
       send: (state) => {
         states.push(state)
+      },
+      findResult: (result) => {
+        findResults.push(result)
       },
       ...(options?.idleReleaseMs !== undefined ? { idleReleaseMs: options.idleReleaseMs } : {}),
     })
@@ -374,10 +456,13 @@ describe('BrowserViews host window re-attachment across engine switches (#5852)'
     const tools = new BrowserTools({
       views,
       external,
-      controlChanged: () => {},
+      controlChanged: (sessionId) => {
+        if (options?.linkControl) views.controlChanged(sessionId)
+      },
       opened: () => {},
       log: () => {},
     })
+    toolsRef.current = tools
 
     cleanups.push(() => {
       external.disconnect()
@@ -389,6 +474,9 @@ describe('BrowserViews host window re-attachment across engine switches (#5852)'
       external,
       tools,
       states,
+      findResults,
+      dialogsOpened,
+      navigationNotices,
       hiddenWindows,
       originRequests,
       originAnswers,
@@ -397,6 +485,10 @@ describe('BrowserViews host window re-attachment across engine switches (#5852)'
       },
       setControl(next: SurfaceControl) {
         currentControl = next
+      },
+      setInjecting(tabId: string, active: boolean) {
+        if (active) injectingTabs.add(tabId)
+        else injectingTabs.delete(tabId)
       },
     }
   }
@@ -807,7 +899,7 @@ describe('BrowserViews host window re-attachment across engine switches (#5852)'
     const dtVisBeforePageFreeze = dtView.visibilityChanges.length
 
     // 1. An overlay covering only the top page freezes the page without hiding or touching DevTools.
-    expect(await views.freeze(sessionId)).toBe(pageStill)
+    expect(await views.freeze(sessionId)).toEqual({ still: pageStill })
     expect(pageView.visible).toBe(false)
     expect(pageView.webContents.backgroundThrottling).toBe(false)
     expect(dtView.visible).toBe(true)
@@ -848,7 +940,7 @@ describe('BrowserViews host window re-attachment across engine switches (#5852)'
       views.freeze(sessionId),
       views.freezeDevTools(sessionId),
     ])
-    expect(frozenPage).toBe(pageStill)
+    expect(frozenPage).toEqual({ still: pageStill })
     expect(frozenDt).toEqual({ still: dtStill })
     expect(pageView.visible).toBe(false)
     expect(dtView.visible).toBe(false)
@@ -1318,5 +1410,1633 @@ describe('BrowserViews host window re-attachment across engine switches (#5852)'
       expect.objectContaining({ id: nav2Req.id, sessionId, decision: 'deny' }),
     )
     expect(createdViews).toHaveLength(viewsBeforeSelfClose)
+  })
+
+  it('presents interactive alert, confirm, prompt, and beforeunload dialogs during manual browsing (#7241)', async () => {
+    const win = new FakeBrowserWindow()
+    const { views, states, dialogsOpened } = await setup(win)
+    const sessionId = 'sess-js-dialog-manual'
+    const bounds: BrowserBounds = { x: 400, y: 60, width: 720, height: 640, radius: 10 }
+
+    views.show(sessionId, null, false)
+    views.setBounds(sessionId, bounds)
+    const tabId = views.newTab(sessionId)!
+    views.navigate(sessionId, 'https://app.example.com/settings')
+
+    const view = createdViews[0]!
+    const dbg = view.webContents.debugger
+    const dialogCommands = () =>
+      dbg.commands.filter((cmd) => cmd.method === 'Page.handleJavaScriptDialog')
+
+    // Electron's default `-run-dialog` listener is removed once CDP attaches so native OS modals
+    // and synchronous prompt() cancellation cannot conflict with CDP handling.
+    expect(view.webContents.listenerCount('-run-dialog')).toBe(0)
+
+    // 1. window.alert() waits interactively, shifts focus to host window, and accepts via answerDialog.
+    win.webContents.focused = false
+    view.webContents.focused = true
+    dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'alert',
+      message: 'Saved changes',
+      url: 'https://app.example.com/settings',
+    })
+    expect(dialogCommands()).toHaveLength(0)
+    expect(dialogsOpened).toHaveLength(0)
+    expect(win.webContents.focused).toBe(true)
+    const alertDialog = states.at(-1)?.dialog
+    expect(alertDialog).toMatchObject({
+      tabId,
+      type: 'alert',
+      message: 'Saved changes',
+      defaultPrompt: '',
+      url: 'https://app.example.com/settings',
+    })
+
+    // Answering with an unknown id is a safe no-op.
+    expect(views.answerDialog(sessionId, alertDialog!.id + 99, true)).toBe(false)
+    expect(dialogCommands()).toHaveLength(0)
+
+    // Answering alert always sends accept: true and clears state; duplicate clicks are ignored.
+    expect(views.answerDialog(sessionId, alertDialog!.id, false)).toBe(true)
+    expect(views.answerDialog(sessionId, alertDialog!.id, true)).toBe(false)
+    expect(states.at(-1)?.dialog).toBeNull()
+    expect(dialogCommands()).toEqual([
+      { method: 'Page.handleJavaScriptDialog', params: { accept: true } },
+    ])
+
+    // 2. window.confirm() supports both accept (true) and cancel (false) plus long-message clamping.
+    const hugeMessage = 'x'.repeat(BROWSER_DIALOG_LIMITS.message + 200)
+    dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: hugeMessage,
+      url: 'https://app.example.com/settings',
+    })
+    const confirmAccept = states.at(-1)?.dialog
+    expect(confirmAccept?.type).toBe('confirm')
+    expect(confirmAccept?.message.length).toBe(BROWSER_DIALOG_LIMITS.message)
+    expect(views.answerDialog(sessionId, confirmAccept!.id, true)).toBe(true)
+    expect(dialogCommands().at(-1)?.params).toEqual({ accept: true })
+
+    dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Delete item?',
+      url: 'https://app.example.com/settings',
+    })
+    const confirmCancel = states.at(-1)?.dialog
+    expect(confirmCancel?.id).toBeGreaterThan(confirmAccept!.id)
+    expect(views.answerDialog(sessionId, confirmCancel!.id, false)).toBe(true)
+    expect(dialogCommands().at(-1)?.params).toEqual({ accept: false })
+
+    // 3. window.prompt() preserves defaultPrompt, forwards custom text or empty string, and cancels without promptText.
+    dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'prompt',
+      message: 'Rename workspace',
+      defaultPrompt: 'Untitled',
+      url: 'https://app.example.com/settings',
+    })
+    const promptCustom = states.at(-1)?.dialog
+    expect(promptCustom).toMatchObject({
+      type: 'prompt',
+      message: 'Rename workspace',
+      defaultPrompt: 'Untitled',
+    })
+    expect(views.answerDialog(sessionId, promptCustom!.id, true, 'Production')).toBe(true)
+    expect(dialogCommands().at(-1)?.params).toEqual({ accept: true, promptText: 'Production' })
+
+    // Empty string submitted on OK must send `promptText: ''`, NOT fall back to defaultPrompt.
+    dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'prompt',
+      message: 'Optional note',
+      defaultPrompt: 'Default note',
+      url: 'https://app.example.com/settings',
+    })
+    const promptEmpty = states.at(-1)?.dialog
+    expect(views.answerDialog(sessionId, promptEmpty!.id, true, '')).toBe(true)
+    expect(dialogCommands().at(-1)?.params).toEqual({ accept: true, promptText: '' })
+
+    // Cancelling prompt sends `{ accept: false }` with no promptText so JS receives null.
+    dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'prompt',
+      message: 'Enter token',
+      defaultPrompt: 'abc',
+      url: 'https://app.example.com/settings',
+    })
+    const promptCancel = states.at(-1)?.dialog
+    expect(views.answerDialog(sessionId, promptCancel!.id, false, 'ignored')).toBe(true)
+    expect(dialogCommands().at(-1)?.params).toEqual({ accept: false })
+
+    // 4. beforeunload presents Leave (accept: true) and Stay (accept: false) interactively,
+    // and will-prevent-unload clears any pending beforeunload prompt without trapping unload.
+    dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'beforeunload',
+      message: '',
+      url: 'https://app.example.com/settings',
+    })
+    const buStay = states.at(-1)?.dialog
+    expect(buStay?.type).toBe('beforeunload')
+    expect(views.answerDialog(sessionId, buStay!.id, false)).toBe(true)
+    expect(dialogCommands().at(-1)?.params).toEqual({ accept: false })
+
+    dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'beforeunload',
+      message: '',
+      url: 'https://app.example.com/settings',
+    })
+    const buLeave = states.at(-1)?.dialog
+    expect(views.answerDialog(sessionId, buLeave!.id, true)).toBe(true)
+    expect(dialogCommands().at(-1)?.params).toEqual({ accept: true })
+
+    dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'beforeunload',
+      message: '',
+      url: 'https://app.example.com/settings',
+    })
+    expect(states.at(-1)?.dialog?.type).toBe('beforeunload')
+    const unloadEvent = { preventDefault: vi.fn() }
+    view.webContents.emit('will-prevent-unload', unloadEvent)
+    expect(unloadEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(states.at(-1)?.dialog).toBeNull()
+
+    // 5. Chained dialogs triggered synchronously inside handleJavaScriptDialog stay intact.
+    dbg.sendCommandHandler = async (method) => {
+      if (method === 'Page.handleJavaScriptDialog') {
+        dbg.sendCommandHandler = null
+        dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+          type: 'alert',
+          message: 'Step 2',
+          url: 'https://app.example.com/settings',
+        })
+      }
+      return {}
+    }
+    dbg.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Step 1?',
+      url: 'https://app.example.com/settings',
+    })
+    const step1 = states.at(-1)?.dialog
+    expect(views.answerDialog(sessionId, step1!.id, true)).toBe(true)
+    const step2 = states.at(-1)?.dialog
+    expect(step2).toMatchObject({ type: 'alert', message: 'Step 2' })
+    expect(views.answerDialog(sessionId, step2!.id, true)).toBe(true)
+    expect(states.at(-1)?.dialog).toBeNull()
+  })
+
+  it('auto-handles dialogs for agent-controlled, headless, and read-only tabs while keeping takeover and user tabs interactive (#7241)', async () => {
+    const win = new FakeBrowserWindow()
+    const { views, states, dialogsOpened, setControl, setInjecting, setVisibleWindow } =
+      await setup(win)
+    const sessionId = 'sess-js-dialog-modes'
+    views.show(sessionId, null, false)
+    views.setBounds(sessionId, { x: 400, y: 60, width: 720, height: 640, radius: 10 })
+
+    // Create an agent tab (tabA) and a separate manual user tab (tabB).
+    const tabA = views.agentNewTab(sessionId)!
+    views.navigate(sessionId, 'http://127.0.0.1:3000/agent')
+    const viewA = createdViews.at(-1)!
+    const tabB = views.newTab(sessionId)!
+    views.navigate(sessionId, 'http://127.0.0.1:3000/user')
+    const viewB = createdViews.at(-1)!
+
+    const dialogCommandsOf = (view: FakeWebContentsView) =>
+      view.webContents.debugger.commands.filter(
+        (cmd) => cmd.method === 'Page.handleJavaScriptDialog',
+      )
+
+    // 1. While agent actively controls tabA, dialogs on tabA auto-handle immediately,
+    // while manual tabB in the same session still presents an interactive dialog.
+    setControl({ kind: 'agent', acting: true })
+    viewA.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'alert',
+      message: 'Agent alert',
+    })
+    viewA.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Agent confirm',
+    })
+    viewA.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'prompt',
+      message: 'Agent prompt',
+      defaultPrompt: 'x',
+    })
+    viewA.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'beforeunload',
+      message: '',
+    })
+
+    expect(dialogCommandsOf(viewA).map((c) => c.params)).toEqual([
+      { accept: true },
+      { accept: false },
+      { accept: false },
+      { accept: true },
+    ])
+    expect(dialogsOpened).toEqual([
+      { tabId: tabA, type: 'alert', accepted: true },
+      { tabId: tabA, type: 'confirm', accepted: false },
+      { tabId: tabA, type: 'prompt', accepted: false },
+      { tabId: tabA, type: 'beforeunload', accepted: true },
+    ])
+
+    // tabB is selected and NOT the agent tab -> interactive dialog stays pending.
+    viewB.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Manual tabB confirm?',
+    })
+    expect(dialogCommandsOf(viewB)).toHaveLength(0)
+    expect(states.at(-1)?.dialog).toMatchObject({ tabId: tabB, message: 'Manual tabB confirm?' })
+
+    // Switching tabs hides tabB's dialog bar and shows tabA (null), switching back restores tabB's dialog.
+    views.selectTab(sessionId, tabA)
+    expect(states.at(-1)?.dialog).toBeNull()
+    views.selectTab(sessionId, tabB)
+    expect(states.at(-1)?.dialog).toMatchObject({ tabId: tabB, message: 'Manual tabB confirm?' })
+    expect(views.answerDialog(sessionId, states.at(-1)!.dialog!.id, true)).toBe(true)
+
+    // 2. When the user takes over (`you`) or answers `browser_ask_user` (`asks`), tabA becomes interactive!
+    views.selectTab(sessionId, tabA)
+    setControl({ kind: 'you', since: Date.now() })
+    views.controlChanged(sessionId)
+    const beforeTakeoverCount = dialogCommandsOf(viewA).length
+    viewA.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Confirm while taken over?',
+    })
+    expect(dialogCommandsOf(viewA)).toHaveLength(beforeTakeoverCount)
+    expect(states.at(-1)?.dialog).toMatchObject({
+      tabId: tabA,
+      message: 'Confirm while taken over?',
+    })
+
+    // Handing control back to the agent auto-dismisses the pending manual dialog so the agent never hangs!
+    setControl({ kind: 'agent', acting: false })
+    views.controlChanged(sessionId)
+    expect(states.at(-1)?.dialog).toBeNull()
+    expect(dialogCommandsOf(viewA).at(-1)?.params).toEqual({ accept: false })
+    expect(dialogsOpened.at(-1)).toEqual({ tabId: tabA, type: 'confirm', accepted: false })
+
+    // `asks` state also lets the user answer dialogs interactively.
+    setControl({
+      kind: 'asks',
+      ask: { id: 1, step: 'sign_in', target: '127.0.0.1:3000', reason: 'Sign in' },
+    })
+    views.controlChanged(sessionId)
+    const beforeAskCount = dialogCommandsOf(viewA).length
+    viewA.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'prompt',
+      message: '2FA code',
+      defaultPrompt: '',
+    })
+    expect(dialogCommandsOf(viewA)).toHaveLength(beforeAskCount)
+    const askDialog = states.at(-1)?.dialog
+    expect(askDialog).toMatchObject({ tabId: tabA, type: 'prompt', message: '2FA code' })
+    expect(views.answerDialog(sessionId, askDialog!.id, true, '123456')).toBe(true)
+    expect(dialogCommandsOf(viewA).at(-1)?.params).toEqual({ accept: true, promptText: '123456' })
+
+    // 3. Active input injection (`isInjecting`) auto-handles even when session control is idle.
+    setControl({ kind: 'idle' })
+    views.controlChanged(sessionId)
+    setInjecting(tabB, true)
+    const beforeInjectCount = dialogCommandsOf(viewB).length
+    viewB.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Injected click confirm',
+    })
+    expect(dialogCommandsOf(viewB)).toHaveLength(beforeInjectCount + 1)
+    expect(dialogCommandsOf(viewB).at(-1)?.params).toEqual({ accept: false })
+    setInjecting(tabB, false)
+
+    // 4. Read-only Bot work session auto-handles immediately and dismisses any prior dialog.
+    views.show(sessionId, null, true)
+    const beforeRoCount = dialogCommandsOf(viewA).length
+    viewA.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Read-only confirm',
+    })
+    expect(dialogCommandsOf(viewA)).toHaveLength(beforeRoCount + 1)
+    expect(dialogCommandsOf(viewA).at(-1)?.params).toEqual({ accept: false })
+    expect(states.at(-1)?.dialog).toBeNull()
+
+    // 5. Headless / no visible window auto-handles immediately so background tabs never stall.
+    views.show(sessionId, null, false)
+    setVisibleWindow(null)
+    const beforeHeadlessCount = dialogCommandsOf(viewB).length
+    viewB.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'prompt',
+      message: 'Headless prompt',
+    })
+    expect(dialogCommandsOf(viewB)).toHaveLength(beforeHeadlessCount + 1)
+    expect(dialogCommandsOf(viewB).at(-1)?.params).toEqual({ accept: false })
+  })
+
+  it('cleans up pending JS dialogs on tab close, navigation, reload, history step, window close, CDP close, and crash (#7241)', async () => {
+    const win = new FakeBrowserWindow()
+    const { views, states } = await setup(win, { idleReleaseMs: 50 })
+    const sessionId = 'sess-js-dialog-cleanup'
+    views.show(sessionId, null, false)
+    views.setBounds(sessionId, { x: 400, y: 60, width: 720, height: 640, radius: 10 })
+
+    const dialogCommandsOf = (view: FakeWebContentsView) =>
+      view.webContents.debugger.commands.filter(
+        (cmd) => cmd.method === 'Page.handleJavaScriptDialog',
+      )
+
+    // 1. Tab close dismisses confirm (accept: false) and ignores CDP errors cleanly;
+    // closing a tab with a pending beforeunload sends accept: true.
+    const keepTab = views.newTab(sessionId)!
+    views.navigate(sessionId, 'http://127.0.0.1:3000/keep')
+    const keepView = createdViews.at(-1)!
+    keepView.webContents.emit('did-stop-loading')
+
+    const closeConfirmTab = views.newTab(sessionId)!
+    views.navigate(sessionId, 'http://127.0.0.1:3000/close-confirm')
+    const closeConfirmView = createdViews.at(-1)!
+    closeConfirmView.webContents.debugger.sendCommandHandler = async (method) => {
+      if (method === 'Page.handleJavaScriptDialog') throw new Error('No dialog is showing')
+      return {}
+    }
+    closeConfirmView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Close while open?',
+    })
+    expect(states.at(-1)?.dialog?.tabId).toBe(closeConfirmTab)
+    expect(() => views.closeTab(sessionId, closeConfirmTab)).not.toThrow()
+    expect(dialogCommandsOf(closeConfirmView).at(-1)?.params).toEqual({ accept: false })
+    expect(states.at(-1)?.dialog).toBeNull()
+
+    const closeUnloadTab = views.newTab(sessionId)!
+    views.navigate(sessionId, 'http://127.0.0.1:3000/close-unload')
+    const closeUnloadView = createdViews.at(-1)!
+    closeUnloadView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'beforeunload',
+      message: '',
+    })
+    views.closeTab(sessionId, closeUnloadTab)
+    expect(dialogCommandsOf(closeUnloadView).at(-1)?.params).toEqual({ accept: true })
+
+    // 2. Navigation, reload, back/forward, CDP Page.javascriptDialogClosed, and Electron -cancel-dialogs clear cleanly.
+    views.selectTab(sessionId, keepTab)
+    keepView.webContents.historyEntries = [
+      { url: 'http://127.0.0.1:3000/prev' },
+      { url: 'http://127.0.0.1:3000/keep' },
+      { url: 'http://127.0.0.1:3000/next' },
+    ]
+    keepView.webContents.historyIndex = 1
+
+    keepView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Before navigate',
+    })
+    expect(states.at(-1)?.dialog).not.toBeNull()
+    views.navigate(sessionId, 'http://127.0.0.1:3000/other')
+    expect(states.at(-1)?.dialog).toBeNull()
+    expect(dialogCommandsOf(keepView).at(-1)?.params).toEqual({ accept: false })
+
+    keepView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'prompt',
+      message: 'Before reload',
+    })
+    views.reload(sessionId)
+    expect(states.at(-1)?.dialog).toBeNull()
+    expect(dialogCommandsOf(keepView).at(-1)?.params).toEqual({ accept: false })
+
+    keepView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Before back',
+    })
+    views.back(sessionId)
+    expect(keepView.webContents.goBackCount).toBe(1)
+    expect(states.at(-1)?.dialog).toBeNull()
+    expect(dialogCommandsOf(keepView).at(-1)?.params).toEqual({ accept: false })
+
+    keepView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Before forward',
+    })
+    views.forward(sessionId)
+    expect(keepView.webContents.goForwardCount).toBe(1)
+    expect(states.at(-1)?.dialog).toBeNull()
+    expect(dialogCommandsOf(keepView).at(-1)?.params).toEqual({ accept: false })
+
+    // External CDP close clears pending dialog without sending another handleJavaScriptDialog.
+    keepView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'alert',
+      message: 'Closed externally',
+    })
+    const countBeforeClosed = dialogCommandsOf(keepView).length
+    keepView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogClosed', {
+      result: true,
+      userInput: '',
+    })
+    expect(states.at(-1)?.dialog).toBeNull()
+    expect(dialogCommandsOf(keepView)).toHaveLength(countBeforeClosed)
+
+    // Electron `-cancel-dialogs` dismisses and clears pending dialog.
+    keepView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Cancelled by Chromium',
+    })
+    keepView.webContents.emit('-cancel-dialogs', { resetState: true })
+    expect(states.at(-1)?.dialog).toBeNull()
+    expect(dialogCommandsOf(keepView).at(-1)?.params).toEqual({ accept: false })
+
+    // Renderer-initiated navigation (`did-navigate`) and crash (`render-process-gone`) clear stale dialog.
+    keepView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'alert',
+      message: 'Navigated away',
+    })
+    keepView.webContents.emit('did-navigate', {}, 'http://127.0.0.1:3000/committed', 200)
+    expect(states.at(-1)?.dialog).toBeNull()
+
+    keepView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Before crash',
+    })
+    keepView.webContents.emit('render-process-gone', {}, { reason: 'crashed', exitCode: 1 })
+    expect(states.at(-1)?.dialog).toBeNull()
+
+    // 3. Background tab with a pending interactive dialog is preserved across idle release until answered.
+    const bgTab = views.newTab(sessionId)!
+    views.navigate(sessionId, 'http://127.0.0.1:3000/bg-dialog')
+    const bgView = createdViews.at(-1)!
+    bgView.webContents.emit('did-stop-loading')
+    bgView.webContents.debugger.emit('message', {}, 'Page.javascriptDialogOpening', {
+      type: 'confirm',
+      message: 'Keep me alive',
+    })
+    views.selectTab(sessionId, keepTab)
+    await new Promise((resolve) => setTimeout(resolve, 90))
+    expect(views.tabContents(bgTab)).not.toBeNull()
+
+    // 4. Closing the host window (`detachWindow`) dismisses all pending dialogs cleanly.
+    views.detachWindow(win as unknown as BrowserWindow)
+    expect(dialogCommandsOf(bgView).at(-1)?.params).toEqual({ accept: false })
+  })
+
+  it('handles TLS certificate errors per-(origin, sha256) in memory, revokes immediately, blocks agents from auto-accepting, and offers HTTP fallback on private IP SSL errors (#3536)', async () => {
+    const win = new FakeBrowserWindow()
+    const { views, states, setControl } = await setup(win)
+    const sessionId = 'sess-cert-3536'
+    const bounds: BrowserBounds = { x: 420, y: 48, width: 640, height: 720, radius: 12 }
+    views.show(sessionId, null)
+    views.setBounds(sessionId, bounds)
+
+    const makeCert = (seed: string, subjectName = '192.168.1.50', issuerName = 'Internal CA') => {
+      const digest = createHash('sha256').update(seed).digest()
+      const hex = Array.from(digest, (b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':')
+      return {
+        hex,
+        cert: {
+          data: '',
+          fingerprint: `sha256/${digest.toString('base64')}`,
+          subjectName,
+          issuerName,
+          serialNumber: '01',
+          validStart: 1_700_000_000,
+          validExpiry: 1_800_000_000,
+          subject: {
+            commonName: subjectName,
+            organizations: ['Lab'],
+            organizationUnits: [],
+            locality: '',
+            state: '',
+            country: '',
+          },
+          issuer: {
+            commonName: issuerName,
+            organizations: ['Lab'],
+            organizationUnits: [],
+            locality: '',
+            state: '',
+            country: '',
+          },
+        },
+      }
+    }
+
+    const emitCertError = (
+      view: FakeWebContentsView,
+      url: string,
+      cert: ReturnType<typeof makeCert>['cert'],
+      error = 'net::ERR_CERT_AUTHORITY_INVALID',
+      isMainFrame = true,
+    ) => {
+      let prevented = false
+      let trusted: boolean | null = null
+      view.webContents.emit(
+        'certificate-error',
+        {
+          preventDefault: () => {
+            prevented = true
+          },
+        },
+        url,
+        error,
+        cert,
+        (ok: boolean) => {
+          trusted = ok
+        },
+        isMainFrame,
+      )
+      return { prevented, trusted }
+    }
+
+    const cert1 = makeCert('lan-cert-v1')
+    const cert2 = makeCert('lan-cert-v2')
+    const targetUrl = 'https://192.168.1.50:8443/dashboard'
+    const origin = 'https://192.168.1.50:8443'
+
+    // 1. Manual navigation hitting an untrusted cert rejects by default and surfaces cert-error details.
+    views.navigate(sessionId, targetUrl)
+    const view = createdViews.at(-1)!
+    const firstAttempt = emitCertError(view, targetUrl, cert1.cert)
+    expect(firstAttempt).toEqual({ prevented: true, trusted: false })
+
+    // Subsequent did-fail-load preserves the cert-error banner rather than degrading to generic load-failed.
+    view.webContents.emit('did-fail-load', {}, -202, 'ERR_CERT_AUTHORITY_INVALID', targetUrl, true)
+    const afterFail = states.at(-1)!
+    expect(afterFail.certException).toBeNull()
+    expect(afterFail.notice?.kind).toBe('cert-error')
+    if (afterFail.notice?.kind !== 'cert-error') throw new Error('expected cert-error notice')
+    expect(afterFail.notice.error).toMatchObject({
+      origin,
+      url: targetUrl,
+      error: 'ERR_CERT_AUTHORITY_INVALID',
+      subject: '192.168.1.50 (Lab)',
+      issuer: 'Internal CA (Lab)',
+      validStart: 1_700_000_000_000,
+      validExpiry: 1_800_000_000_000,
+      fingerprint: cert1.hex,
+    })
+
+    // Wrong / stale certErrorId is ignored.
+    const certErrorId = afterFail.notice.error.id
+    expect(views.acceptCertError(sessionId, certErrorId + 99)).toBe(false)
+
+    // 2. Explicit user acceptance grants exact (origin, sha256) in memory and reloads targetUrl.
+    expect(views.acceptCertError(sessionId, certErrorId)).toBe(true)
+    expect(views.acceptCertError(sessionId, certErrorId)).toBe(false)
+    expect(view.webContents.loadedUrls.at(-1)).toBe(targetUrl)
+
+    // Matching (origin, sha256) on main frame and same-origin subresource now passes.
+    expect(
+      emitCertError(view, targetUrl, cert1.cert, 'net::ERR_CERT_AUTHORITY_INVALID', true),
+    ).toEqual({
+      prevented: true,
+      trusted: true,
+    })
+    expect(
+      emitCertError(
+        view,
+        `${origin}/api/health`,
+        cert1.cert,
+        'net::ERR_CERT_AUTHORITY_INVALID',
+        false,
+      ),
+    ).toEqual({
+      prevented: true,
+      trusted: true,
+    })
+    view.webContents.emit('did-navigate', {}, targetUrl, 200)
+    view.webContents.emit('did-stop-loading')
+    expect(states.at(-1)?.notice).toBeNull()
+    expect(states.at(-1)?.certException).toMatchObject({
+      origin,
+      fingerprint: cert1.hex,
+    })
+
+    // 3. Different origin (different port) and subresource from another origin are still rejected
+    // without spoofing the main page's notice.
+    expect(
+      emitCertError(
+        view,
+        'https://192.168.1.50:9443/sub.js',
+        cert1.cert,
+        'net::ERR_CERT_AUTHORITY_INVALID',
+        false,
+      ),
+    ).toEqual({ prevented: true, trusted: false })
+    expect(states.at(-1)?.notice).toBeNull()
+    expect(states.at(-1)?.certException?.origin).toBe(origin)
+
+    // 4. Rotated certificate fingerprint on the same origin is rejected AND invalidates the stale exception.
+    expect(emitCertError(view, targetUrl, cert2.cert)).toEqual({ prevented: true, trusted: false })
+    view.webContents.emit('did-fail-load', {}, -202, 'ERR_CERT_AUTHORITY_INVALID', targetUrl, true)
+    const afterRotate = states.at(-1)!
+    expect(afterRotate.certException).toBeNull()
+    expect(afterRotate.notice?.kind).toBe('cert-error')
+    if (afterRotate.notice?.kind !== 'cert-error')
+      throw new Error('expected cert-error after rotation')
+    expect(afterRotate.notice.error.fingerprint).toBe(cert2.hex)
+
+    // Re-accept cert2, then verify revoke immediately clears exception, closes pooled connections,
+    // reloads ignoring cache, and blocks subsequent TLS attempts.
+    expect(views.acceptCertError(sessionId, afterRotate.notice.error.id)).toBe(true)
+    expect(states.at(-1)?.certException?.fingerprint).toBe(cert2.hex)
+
+    const reloadsBeforeRevoke = view.webContents.reloadIgnoringCacheCount
+    expect(await views.revokeCertException(sessionId, origin)).toBe(true)
+    expect(closeAllConnectionsSpy).toHaveBeenCalledTimes(1)
+    expect(view.webContents.reloadIgnoringCacheCount).toBe(reloadsBeforeRevoke + 1)
+    expect(states.at(-1)?.certException).toBeNull()
+    expect(emitCertError(view, targetUrl, cert2.cert)).toEqual({ prevented: true, trusted: false })
+
+    // 5. Agent security boundary: agent-controlled tabs NEVER auto-accept cert errors, navigation
+    // fails cleanly, acceptCertError is rejected while agent holds input, and no agent tool can grant exceptions.
+    expect(BROWSER_TOOL_NAMES.some((name) => name.includes('cert'))).toBe(false)
+    const agentSession = 'sess-agent-cert-3536'
+    views.show(agentSession, null)
+    views.setBounds(agentSession, bounds)
+    views.setStrictOrigins(agentSession, false)
+    setControl({ kind: 'agent', acting: true })
+    const agentUrl = 'https://10.0.0.42:8443/internal'
+    const loadPromise = views.load(agentSession, agentUrl)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const agentTabId = views.agentTab(agentSession)!
+    const agentContents = views.tabContents(agentTabId) as unknown as FakeWebContents
+    const agentView = createdViews.find((candidate) => candidate.webContents === agentContents)!
+    expect(agentView).toBeDefined()
+    const agentCertAttempt = emitCertError(agentView, agentUrl, cert1.cert)
+    expect(agentCertAttempt).toEqual({ prevented: true, trusted: false })
+    agentView.webContents.emit(
+      'did-fail-load',
+      {},
+      -202,
+      'ERR_CERT_AUTHORITY_INVALID',
+      agentUrl,
+      true,
+    )
+    const agentResult = await loadPromise
+    expect(agentResult).toEqual({ ok: false, error: 'ERR_CERT_AUTHORITY_INVALID' })
+    const agentState = states.filter((s) => s.sessionId === agentSession).at(-1)!
+    expect(agentState.notice?.kind).toBe('cert-error')
+    if (agentState.notice?.kind === 'cert-error') {
+      // Blocked while agent owns the tab.
+      expect(views.acceptCertError(agentSession, agentState.notice.error.id)).toBe(false)
+    }
+
+    // Read-only Bot sessions cannot grant or revoke certificate exceptions.
+    setControl({ kind: 'idle' })
+    const roSession = 'sess-ro-cert-3536'
+    views.show(roSession, null, true)
+    views.setBounds(roSession, bounds)
+    views.navigate(roSession, targetUrl)
+    const roView = createdViews.at(-1)!
+    emitCertError(roView, targetUrl, cert1.cert)
+    const roState = states.filter((s) => s.sessionId === roSession).at(-1)!
+    if (roState.notice?.kind === 'cert-error') {
+      expect(views.acceptCertError(roSession, roState.notice.error.id)).toBe(false)
+    }
+    expect(await views.revokeCertException(roSession, origin)).toBe(false)
+
+    // 6. ERR_SSL_PROTOCOL_ERROR on private/LAN IP offers httpFallbackUrl; public IP does NOT.
+    views.navigate(sessionId, 'https://192.168.1.50:8080/app?x=1')
+    view.webContents.emit(
+      'did-fail-load',
+      {},
+      -107,
+      'ERR_SSL_PROTOCOL_ERROR',
+      'https://192.168.1.50:8080/app?x=1',
+      true,
+    )
+    expect(states.filter((s) => s.sessionId === sessionId).at(-1)?.notice).toEqual({
+      kind: 'load-failed',
+      description: 'ERR_SSL_PROTOCOL_ERROR',
+      httpFallbackUrl: 'http://192.168.1.50:8080/app?x=1',
+    })
+
+    views.navigate(sessionId, 'https://8.8.8.8:8443/app')
+    view.webContents.emit(
+      'did-fail-load',
+      {},
+      -107,
+      'ERR_SSL_PROTOCOL_ERROR',
+      'https://8.8.8.8:8443/app',
+      true,
+    )
+    expect(states.filter((s) => s.sessionId === sessionId).at(-1)?.notice).toEqual({
+      kind: 'load-failed',
+      description: 'ERR_SSL_PROTOCOL_ERROR',
+    })
+
+    // 7. clearData() clears all in-memory certificate exceptions and closes connections.
+    views.navigate(sessionId, targetUrl)
+    emitCertError(view, targetUrl, cert1.cert)
+    const beforeClear = states.filter((s) => s.sessionId === sessionId).at(-1)!
+    if (beforeClear.notice?.kind !== 'cert-error')
+      throw new Error('expected cert-error before clear')
+    expect(views.acceptCertError(sessionId, beforeClear.notice.error.id)).toBe(true)
+    expect(states.filter((s) => s.sessionId === sessionId).at(-1)?.certException).not.toBeNull()
+    await views.clearData()
+    expect(states.filter((s) => s.sessionId === sessionId).at(-1)?.certException).toBeNull()
+    expect(emitCertError(view, targetUrl, cert1.cert)).toEqual({ prevented: true, trusted: false })
+  })
+
+  it('forwards Electron findNext semantics and relays found-in-page results (#7179)', async () => {
+    const window = new FakeBrowserWindow()
+    const { views, findResults } = await setup(window)
+    const sessionId = 'sess-find-7179'
+
+    views.show(sessionId)
+    views.setBounds(sessionId, { x: 400, y: 80, width: 720, height: 600, radius: 8 })
+    views.navigate(sessionId, 'https://example.com/find')
+    const view = createdViews.at(-1)!
+
+    // Default findInPage call begins a new finding session (findNext: true).
+    const defaultReq = views.findInPage(sessionId, 'foo')
+    expect(defaultReq).toBe(1)
+    expect(view.webContents.findCalls.at(-1)).toEqual({
+      text: 'foo',
+      options: { forward: true, findNext: true, matchCase: false },
+    })
+
+    // Explicit start and step calls preserve Electron's findNext flag accurately.
+    const startReq = views.findInPage(sessionId, 'foo', {
+      forward: true,
+      findNext: true,
+      matchCase: true,
+    })
+    expect(startReq).toBe(2)
+    expect(view.webContents.findCalls.at(-1)).toEqual({
+      text: 'foo',
+      options: { forward: true, findNext: true, matchCase: true },
+    })
+
+    const stepReq = views.findInPage(sessionId, 'foo', {
+      forward: false,
+      findNext: false,
+      matchCase: true,
+    })
+    expect(stepReq).toBe(3)
+    expect(view.webContents.findCalls.at(-1)).toEqual({
+      text: 'foo',
+      options: { forward: false, findNext: false, matchCase: true },
+    })
+
+    view.webContents.emit(
+      'found-in-page',
+      {},
+      {
+        requestId: stepReq,
+        activeMatchOrdinal: 2,
+        matches: 4,
+        finalUpdate: true,
+      },
+    )
+    expect(findResults.at(-1)).toMatchObject({
+      sessionId,
+      requestId: stepReq,
+      activeMatchOrdinal: 2,
+      matches: 4,
+      finalUpdate: true,
+    })
+
+    views.stopFindInPage(sessionId)
+    expect(view.webContents.stopFindInPage).toHaveBeenCalledWith('clearSelection')
+  })
+
+  it('hides native page or docked DevTools views when their split slot shrinks below minimum thresholds and restores them once space returns (#7181)', async () => {
+    const window = new FakeBrowserWindow()
+    const { views } = await setup(window)
+    const sessionId = 'sess-split-7181'
+    const initialPageBounds: BrowserBounds = { x: 400, y: 80, width: 720, height: 120, radius: 0 }
+    const initialDtBounds: BrowserBounds = { x: 400, y: 230, width: 720, height: 120, radius: 8 }
+
+    // Transient pre-frame degenerate bounds before framing remain ignored (#3255).
+    views.show(sessionId)
+    views.navigate(sessionId, 'https://example.com/split')
+    const pageView = createdViews.at(-1)!
+    views.setBounds(sessionId, { x: 400, y: 80, width: 8, height: 600, radius: 0 })
+    expect(pageView.visible).toBe(false)
+
+    // Settle initial bounds and dock DevTools.
+    views.setBounds(sessionId, initialPageBounds)
+    expect(pageView.visible).toBe(true)
+    expect(pageView.bounds).toEqual({ x: 400, y: 80, width: 720, height: 120 })
+
+    expect(views.setDevTools(sessionId, 'docked')).toBe('docked')
+    const dtView = createdViews.at(-1)!
+    views.setDevToolsBounds(sessionId, initialDtBounds)
+    expect(dtView.visible).toBe(true)
+    expect(dtView.bounds).toEqual({ x: 400, y: 230, width: 720, height: 120 })
+
+    // Path 1: Find bar opens inside a 120px upper pane, shrinking page slot to 77px (< 120px).
+    // Native page view hides so it cannot overlap the find bar, while docked DevTools stays visible.
+    views.setBounds(sessionId, { x: 400, y: 123, width: 720, height: 77, radius: 0 })
+    expect(pageView.visible).toBe(false)
+    expect(dtView.visible).toBe(true)
+
+    // Navigating or opening a tab while the page slot is too small must not unhide the native view.
+    views.navigate(sessionId, 'https://example.com/split-next')
+    expect(pageView.visible).toBe(false)
+
+    // Expanding the upper pane to 180px restores visibility and syncs exact bounds.
+    const restoredPageBounds: BrowserBounds = { x: 400, y: 123, width: 720, height: 180, radius: 0 }
+    views.setBounds(sessionId, restoredPageBounds)
+    expect(pageView.visible).toBe(true)
+    expect(pageView.bounds).toEqual({ x: 400, y: 123, width: 720, height: 180 })
+
+    // Explicit null bounds from renderer also hide only the page view cleanly.
+    views.setBounds(sessionId, null)
+    expect(pageView.visible).toBe(false)
+    expect(dtView.visible).toBe(true)
+    views.setBounds(sessionId, restoredPageBounds)
+    expect(pageView.visible).toBe(true)
+
+    // Path 2: Expanding 4 console errors shrinks DevTools body to 8px (< 40px).
+    // Native DevTools view hides so it cannot cover the error list, while page view stays visible.
+    views.setDevToolsBounds(sessionId, { x: 400, y: 445, width: 720, height: 8, radius: 8 })
+    expect(dtView.visible).toBe(false)
+    expect(pageView.visible).toBe(true)
+
+    // Enlarging the DevTools pane or collapsing errors restores DevTools visibility and bounds.
+    const restoredDtBounds: BrowserBounds = { x: 400, y: 380, width: 720, height: 160, radius: 8 }
+    views.setDevToolsBounds(sessionId, restoredDtBounds)
+    expect(dtView.visible).toBe(true)
+    expect(dtView.bounds).toEqual({ x: 400, y: 380, width: 720, height: 160 })
+  })
+
+  it('refuses to attach built-in browser views or docked DevTools onto TrayPanel windows (#8302)', async () => {
+    const mainWindow = new FakeBrowserWindow()
+    const { views } = await setup(mainWindow)
+    const sessionId = 'sess-tray-guard-8302'
+
+    views.show(sessionId)
+    views.setBounds(sessionId, { x: 320, y: 40, width: 640, height: 480, radius: 8 })
+    views.navigate(sessionId, 'https://example.com/app')
+    expect(views.setDevTools(sessionId, 'docked')).toBe('docked')
+    views.setDevToolsBounds(sessionId, { x: 320, y: 520, width: 640, height: 220, radius: 8 })
+
+    const pageView = createdViews[0]!
+    const dtView = createdViews[1]!
+    expect(mainWindow.childViews.has(pageView)).toBe(true)
+    expect(mainWindow.childViews.has(dtView)).toBe(true)
+
+    const trayWindow = createPanelWindow({
+      width: 340,
+      height: 420,
+      show: false,
+    }) as unknown as FakeBrowserWindow
+    views.attachWindow(trayWindow as unknown as BrowserWindow)
+
+    const markedPanelWindow = new FakeBrowserWindow()
+    markPanel(markedPanelWindow as unknown as BrowserWindow)
+    views.attachWindow(markedPanelWindow as unknown as BrowserWindow)
+
+    // Both page view and docked DevTools stay attached to the main window, never moved to tray panel.
+    expect(mainWindow.childViews.has(pageView)).toBe(true)
+    expect(mainWindow.childViews.has(dtView)).toBe(true)
+    expect(trayWindow.childViews.size).toBe(0)
+    expect(markedPanelWindow.childViews.size).toBe(0)
+  })
+
+  it('restores a page in a tab of its own while another tab is selected (#8724)', async () => {
+    const { views, states } = await setup(new FakeBrowserWindow())
+    const sessionId = 'sess-restore-8724'
+    const other = views.newTab(sessionId)!
+    views.navigate(sessionId, 'https://user.example.com/')
+    const restored = views.restoreTab(sessionId, 'https://saved.example.com/')
+
+    const state = states.at(-1)!
+    expect(state.selected).toBe(other)
+    expect(state.tabs.map((tab) => [tab.id, tab.url])).toEqual([
+      [other, 'https://user.example.com/'],
+      [restored, 'https://saved.example.com/'],
+    ])
+    expect(() => views.restoreTab(sessionId, 'file:///etc/hosts')).toThrow()
+  })
+
+  it('opens an address in a new selected tab whatever the user selects meanwhile (#8895)', async () => {
+    const { views, states } = await setup(new FakeBrowserWindow())
+    const sessionId = 'sess-open-8895'
+    const other = views.newTab(sessionId)!
+    views.navigate(sessionId, 'https://user.example.com/')
+    const opened = views.newTab(sessionId, 'http://127.0.0.1:4000/index.html')!
+    expect(states.at(-1)!.selected).toBe(opened)
+
+    views.selectTab(sessionId, other)
+    const state = states.at(-1)!
+    expect(state.selected).toBe(other)
+    expect(state.tabs.map((tab) => [tab.id, tab.url])).toEqual([
+      [other, 'https://user.example.com/'],
+      [opened, 'http://127.0.0.1:4000/index.html'],
+    ])
+    expect(() => views.newTab(sessionId, 'file:///etc/hosts')).toThrow()
+    expect(states.at(-1)!.tabs).toHaveLength(2)
+  })
+
+  it('answers null at the tab limit and leaves every tab at its address (#8895)', async () => {
+    const { views, states } = await setup(new FakeBrowserWindow())
+    const sessionId = 'sess-open-limit-8895'
+    for (let i = 0; i < MAX_SESSION_TABS; i++) {
+      views.newTab(sessionId, `https://user.example.com/${i}`)
+    }
+    const before = states.at(-1)!
+
+    expect(views.newTab(sessionId, 'http://127.0.0.1:4000/index.html')).toBeNull()
+    const after = states.at(-1)!
+    expect(after.selected).toBe(before.selected)
+    expect(after.tabs.map((tab) => tab.url)).toEqual(
+      Array.from({ length: MAX_SESSION_TABS }, (_, i) => `https://user.example.com/${i}`),
+    )
+  })
+
+  /** A page with one button at (630, 415) that zooms by a pinch as Chromium does. */
+  function pinchPage(contents: FakeWebContents) {
+    const page = {
+      scale: 1,
+      max: 1,
+      offset: { x: 0, y: 0 },
+      /** Where each mouse event landed in the page's own pixels. */
+      landed: [] as { type: unknown; x: number; y: number }[],
+      onMouse: null as ((type: unknown) => void) | null,
+      pinch(scale: number) {
+        contents.emit('input-event', {}, { type: 'gesturePinchUpdate' })
+        page.zoom(Math.min(page.max, Math.max(1, scale)))
+      },
+      zoom(scale: number) {
+        page.scale = scale
+        page.offset = scale === 1 ? { x: 0, y: 0 } : { x: 250, y: 150 }
+      },
+    }
+    contents.setVisualZoomLevelLimits = vi.fn(async (...[, max]: number[]) => {
+      await Promise.resolve()
+      page.max = max!
+      if (page.scale > page.max) page.zoom(page.max)
+    }) as unknown as typeof contents.setVisualZoomLevelLimits
+    contents.debugger.sendCommandHandler = async (method, params = {}) => {
+      switch (method) {
+        case 'Accessibility.getFullAXTree':
+          return {
+            nodes: [
+              { nodeId: '1', role: { value: 'RootWebArea' }, childIds: ['2'] },
+              {
+                nodeId: '2',
+                parentId: '1',
+                role: { value: 'button' },
+                name: { value: 'Save' },
+                backendDOMNodeId: 7,
+              },
+            ],
+          }
+        case 'DOM.resolveNode':
+          return { object: { objectId: 'button' } }
+        case 'Runtime.callFunctionOn':
+          return { result: { value: { x: 630, y: 415, covered: null, inside: true } } }
+        case 'Page.getLayoutMetrics':
+          return {
+            cssVisualViewport: {
+              clientWidth: 1280 / page.scale,
+              clientHeight: 800 / page.scale,
+            },
+          }
+        case 'Page.captureScreenshot':
+          return { data: `${1280 / page.scale}x${800 / page.scale}@${page.offset.x}` }
+        case 'Emulation.resetPageScaleFactor':
+          page.zoom(1)
+          return {}
+        case 'Input.dispatchMouseEvent':
+          page.landed.push({
+            type: params.type,
+            x: Number(params.x) / page.scale + page.offset.x,
+            y: Number(params.y) / page.scale + page.offset.y,
+          })
+          page.onMouse?.(params.type)
+          return {}
+        default:
+          return {}
+      }
+    }
+    return page
+  }
+
+  const commit = (contents: FakeWebContents, url: string) => {
+    contents.url = url
+    contents.emit('did-navigate', {}, url, 200)
+    contents.emit('dom-ready')
+    contents.emit('did-stop-loading')
+  }
+
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+  it('brings a pinched page back to 1 for the agent, so its points and screenshots hold (#8570)', async () => {
+    const { views, tools } = await setup(new FakeBrowserWindow(), { linkControl: true })
+    const sessionId = 'sess-pinch-agent-8570'
+    const url = 'http://127.0.0.1:3000/'
+    views.show(sessionId)
+    views.setBounds(sessionId, { x: 0, y: 0, width: 1280, height: 800, radius: 0 })
+    const tabId = views.agentNewTab(sessionId)!
+    views.navigate(sessionId, url)
+    const contents = createdViews[0]!.webContents
+    const page = pinchPage(contents)
+    commit(contents, url)
+    await settled()
+
+    let callId = 1
+    const call = async (tool: string, args: Record<string, unknown> = {}) => {
+      const answer = await tools.call(callId++, sessionId, tool, args)
+      if ('error' in answer) throw new Error(JSON.stringify(answer.error))
+      return answer.result
+    }
+    const at1 = {
+      image: (await call('browser_take_screenshot')).image,
+      snapshot: (await call('browser_snapshot')).value.snapshot,
+    }
+    expect(at1.image).toBe('1280x800@0')
+    const ref = /\[?(e\d+)\]?/.exec(String(at1.snapshot))![1]!
+
+    // Between two turns the page is the user's.
+    tools.turnEnded(sessionId)
+    await settled()
+    page.pinch(2)
+    expect(page.scale).toBe(2)
+
+    expect((await call('browser_take_screenshot')).image).toBe(at1.image)
+    expect((await call('browser_snapshot')).value.snapshot).toBe(at1.snapshot)
+    tools.turnEnded(sessionId)
+    await settled()
+    page.pinch(2)
+    expect(page.scale).toBe(2)
+
+    // A pinch during the click changes nothing, nor does one while the user takes over in it.
+    let moves = 0
+    page.onMouse = (type) => {
+      if (type !== 'mouseMoved' || moves++ > 0) return
+      page.pinch(2)
+      expect(page.scale).toBe(1)
+      expect(tools.takeOver(sessionId, tabId)).toBe(true)
+      setTimeout(() => {
+        page.pinch(2)
+        expect(page.scale).toBe(2)
+        tools.handBack(sessionId, tabId)
+      }, 5)
+    }
+    await call('browser_click', { ref })
+    expect(moves).toBe(1)
+    expect(page.landed).toEqual([
+      { type: 'mouseMoved', x: 630, y: 415 },
+      { type: 'mousePressed', x: 630, y: 415 },
+      { type: 'mouseReleased', x: 630, y: 415 },
+    ])
+
+    // A phone's page takes no limits, so it is brought back by its own scale.
+    page.onMouse = null
+    await call('browser_resize', { size: 'phone' })
+    page.landed.length = 0
+    page.max = 5
+    page.pinch(2)
+    expect(page.scale).toBe(2)
+    await call('browser_click', {
+      ref: /\[?(e\d+)\]?/.exec(String((await call('browser_snapshot')).value.snapshot))![1]!,
+    })
+    expect(page.scale).toBe(1)
+    expect(page.landed.every(({ x, y }) => x > 0 && x <= 630 && y > 0 && y <= 415)).toBe(true)
+  }, 20_000)
+
+  it('zooms each tab by a pinch of its own, up to 3, until a double tap or a new page (#8570)', async () => {
+    const { views } = await setup(new FakeBrowserWindow())
+    const sessionId = 'sess-pinch-user-8570'
+    views.show(sessionId)
+    views.newTab(sessionId, 'http://127.0.0.1:3000/a')
+    views.newTab(sessionId, 'http://127.0.0.1:3000/b')
+    const [a, b] = createdViews.map((view) => view.webContents)
+    const pages = [pinchPage(a!), pinchPage(b!)] as const
+    commit(a!, 'http://127.0.0.1:3000/a')
+    commit(b!, 'http://127.0.0.1:3000/b')
+    await settled()
+
+    pages[0].pinch(9)
+    expect(pages.map((page) => page.scale)).toEqual([3, 1])
+
+    a!.emit('input-event', {}, { type: 'gestureDoubleTap' })
+    await settled()
+    expect(pages[0].scale).toBe(1)
+    await vi.waitFor(() => expect(pages[0].max).toBe(3))
+
+    pages[0].pinch(2)
+    a!.emit('did-navigate', {}, 'http://127.0.0.1:3000/c', 200)
+    await settled()
+    expect(pages[0].scale).toBe(1)
+    // Going back or reloading, Chromium restores the zoom the page had, here before the end of its
+    // load; one restored just after it finds the limit still at 1.
+    a!.emit('dom-ready')
+    await settled()
+    pages[0].zoom(2)
+    a!.emit('did-stop-loading')
+    await settled()
+    expect(pages[0].scale).toBe(1)
+    expect(pages[0].max).toBe(1)
+    await vi.waitFor(() => expect(pages[0].max).toBe(3))
+    expect(pages.map((page) => [page.scale, page.max])).toEqual([
+      [1, 3],
+      [1, 3],
+    ])
+  })
+
+  it('hides the native view on freeze even while a page has not loaded or never answers, and keeps Stop/Reload usable (#10957)', async () => {
+    const win = new FakeBrowserWindow()
+    const { views } = await setup(win)
+    const sessionId = 'sess-loading-menu-10957'
+    const pageBounds: BrowserBounds = { x: 400, y: 80, width: 700, height: 420, radius: 10 }
+
+    views.show(sessionId, null, false)
+    views.setBounds(sessionId, pageBounds)
+    views.newTab(sessionId)
+
+    // Simulate a never-answering URL: loadURL starts loading, but never commits a URL.
+    views.navigate(sessionId, 'http://127.0.0.1:18957/hang')
+    const pageView = createdViews[0]!
+    pageView.webContents.url = ''
+    pageView.webContents.loadUrlHandler = async () => {}
+    pageView.webContents.captureHandler = async () => ({
+      isEmpty: () => true,
+      toDataURL: () => '',
+    })
+
+    expect(pageView.visible).toBe(true)
+
+    // 1. Opening a dropdown menu over the loading/unanswered page must still hide the native view
+    // so menu items remain clickable, returning `{ still: null }`, and thaw restores visibility.
+    expect(await views.freeze(sessionId)).toEqual({ still: null })
+    expect(pageView.visible).toBe(false)
+    await views.thaw(sessionId)
+    expect(pageView.visible).toBe(true)
+
+    // 2. Even if a committed page returns an empty capture (e.g. hung renderer), freeze must still
+    // hide the native view instead of leaving it covering the menu.
+    pageView.webContents.url = 'http://127.0.0.1:18957/slow'
+    expect(await views.freeze(sessionId)).toEqual({ still: null })
+    expect(pageView.visible).toBe(false)
+    await views.thaw(sessionId)
+    expect(pageView.visible).toBe(true)
+
+    // 3. Annotation requires a loaded page and is refused while loading.
+    expect(await views.setAnnotate(sessionId, true)).toBe(false)
+
+    // 4. Stop cancels the pending load, and Reload re-requests the uncommitted lastUrl rather than
+    // calling a no-op webContents.reload() on an empty URL.
+    pageView.webContents.url = ''
+    views.stop(sessionId)
+    expect(pageView.webContents.stopCount).toBe(1)
+    const loadsBefore = pageView.webContents.loadedUrls.length
+    views.reload(sessionId)
+    expect(pageView.webContents.loadedUrls.slice(loadsBefore)).toEqual([
+      'http://127.0.0.1:18957/hang',
+    ])
+  })
+
+  it('ignores subframe will-redirect for origin prompts while keeping scheme blocking and main-frame gating (#11133)', async () => {
+    const win = new FakeBrowserWindow()
+    const { views, originRequests, setControl } = await setup(win)
+    const sessionId = 'sess-subframe-redirect-11133'
+    views.setStrictOrigins(sessionId, true)
+    views.show(sessionId, null, false)
+    setControl({ kind: 'agent', acting: true })
+
+    views.agentNewTab(sessionId)
+    views.navigate(sessionId, 'http://127.0.0.1:3000/dashboard')
+    const view = createdViews.at(-1)!
+    const loadsBefore = view.webContents.loadedUrls.length
+
+    // 1. Subframe http(s) redirect via legacy positional `isMainFrame=false` arg: allowed without
+    // prompting or replacing the top-level page.
+    const subEventPositional = { preventDefault: vi.fn() }
+    view.webContents.emit(
+      'will-redirect',
+      subEventPositional,
+      'https://embed.unapproved.example/widget',
+      false,
+      false,
+    )
+    expect(subEventPositional.preventDefault).not.toHaveBeenCalled()
+    expect(originRequests).toHaveLength(0)
+    expect(view.webContents.loadedUrls).toHaveLength(loadsBefore)
+
+    // 2. Subframe http(s) redirect via Electron details `event.isMainFrame=false`: same behavior.
+    const subEventObject = { preventDefault: vi.fn(), isMainFrame: false }
+    view.webContents.emit('will-redirect', subEventObject, 'https://ads.unapproved.example/frame')
+    expect(subEventObject.preventDefault).not.toHaveBeenCalled()
+    expect(originRequests).toHaveLength(0)
+    expect(view.webContents.loadedUrls).toHaveLength(loadsBefore)
+
+    // 3. Disallowed schemes in subframes are still blocked unconditionally.
+    for (const badUrl of ['file:///etc/passwd', 'javascript:alert(1)', 'kettu-app://secret']) {
+      const badEvent = { preventDefault: vi.fn(), isMainFrame: false }
+      view.webContents.emit('will-redirect', badEvent, badUrl, false, false)
+      expect(badEvent.preventDefault).toHaveBeenCalledTimes(1)
+    }
+    expect(originRequests).toHaveLength(0)
+
+    // 4. Main-frame redirect (`isMainFrame=true` and omitted/fail-closed) MUST still block unapproved
+    // origins and never open them when denied.
+    const mainEvent = { preventDefault: vi.fn(), isMainFrame: true }
+    view.webContents.emit(
+      'will-redirect',
+      mainEvent,
+      'https://blocked-main.example/landing',
+      false,
+      true,
+    )
+    expect(mainEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(originRequests).toHaveLength(1)
+    expect(originRequests[0]).toMatchObject({ origin: 'https://blocked-main.example' })
+    views.answerOrigin(sessionId, originRequests[0]!.id, 'deny')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(view.webContents.loadedUrls).toHaveLength(loadsBefore)
+
+    // Omitted isMainFrame fails closed (treated as main frame).
+    const unknownFrameEvent = { preventDefault: vi.fn() }
+    view.webContents.emit('will-redirect', unknownFrameEvent, 'https://fail-closed.example/next')
+    expect(unknownFrameEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(originRequests).toHaveLength(2)
+    views.answerOrigin(sessionId, originRequests[1]!.id, 'deny')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(view.webContents.loadedUrls).toHaveLength(loadsBefore)
+  })
+
+  it('does not downgrade approved cross-origin form POST to GET and informs both user and agent (#11208)', async () => {
+    const win = new FakeBrowserWindow()
+    const { views, states, originRequests, navigationNotices, setControl } = await setup(win)
+    const sessionId = 'sess-post-nav-11208'
+    views.setStrictOrigins(sessionId, true)
+    views.show(sessionId, null, false)
+    setControl({ kind: 'agent', acting: true })
+
+    const tabId = views.agentNewTab(sessionId)!
+    views.navigate(sessionId, 'http://127.0.0.1:3000/checkout')
+    const view = createdViews.at(-1)!
+    view.webContents.debugger.emit('message', {}, 'Page.frameNavigated', {
+      frame: { id: 'main-frame-1', url: 'http://127.0.0.1:3000/checkout' },
+    })
+    const loadsBefore = view.webContents.loadedUrls.length
+
+    // 1. Form POST arriving before will-navigate: approval records origin without calling loadURL.
+    view.webContents.debugger.emit('message', {}, 'Page.frameRequestedNavigation', {
+      frameId: 'main-frame-1',
+      disposition: 'currentTab',
+      url: 'https://pay.example/submit',
+      reason: 'formSubmissionPost',
+    })
+    const postEvent = { preventDefault: vi.fn() }
+    view.webContents.emit('will-navigate', postEvent, 'https://pay.example/submit')
+    expect(postEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(originRequests).toHaveLength(1)
+
+    views.answerOrigin(sessionId, originRequests[0]!.id, 'session')
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(views.origins.needsAsking(sessionId, 'https://pay.example/submit')).toBe(false)
+    expect(view.webContents.loadedUrls).toHaveLength(loadsBefore)
+    expect(states.at(-1)?.notice).toEqual({
+      kind: 'form-resubmit',
+      origin: 'https://pay.example',
+    })
+    expect(navigationNotices).toHaveLength(1)
+    expect(navigationNotices[0]!.tabId).toBe(tabId)
+    expect(navigationNotices[0]!.message).toMatch(/form submission|resubmit|submit the form again/i)
+
+    // Resubmitting now that pay.example is allowed passes straight through without prevention.
+    const retryEvent = { preventDefault: vi.fn() }
+    view.webContents.emit('will-navigate', retryEvent, 'https://pay.example/submit')
+    expect(retryEvent.preventDefault).not.toHaveBeenCalled()
+
+    // 2. Late CDP Page.frameRequestedNavigation arriving after will-navigate (while prompt is open).
+    const lateEvent = { preventDefault: vi.fn() }
+    view.webContents.emit('will-navigate', lateEvent, 'https://late-post.example/save')
+    expect(lateEvent.preventDefault).toHaveBeenCalledTimes(1)
+    view.webContents.debugger.emit('message', {}, 'Page.frameRequestedNavigation', {
+      frameId: 'main-frame-1',
+      disposition: 'currentTab',
+      url: 'https://late-post.example/save',
+      reason: 'formSubmissionPost',
+    })
+    const lateReq = originRequests.at(-1)!
+    views.answerOrigin(sessionId, lateReq.id, 'session')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(view.webContents.loadedUrls).toHaveLength(loadsBefore)
+    expect(states.at(-1)?.notice).toEqual({
+      kind: 'form-resubmit',
+      origin: 'https://late-post.example',
+    })
+
+    // 3. Denied form POST never opens or allows the origin.
+    view.webContents.debugger.emit('message', {}, 'Page.frameRequestedNavigation', {
+      frameId: 'main-frame-1',
+      disposition: 'currentTab',
+      url: 'https://denied-post.example/save',
+      reason: 'formSubmissionPost',
+    })
+    const deniedEvent = { preventDefault: vi.fn() }
+    view.webContents.emit('will-navigate', deniedEvent, 'https://denied-post.example/save')
+    const deniedReq = originRequests.at(-1)!
+    views.answerOrigin(sessionId, deniedReq.id, 'deny')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(views.origins.needsAsking(sessionId, 'https://denied-post.example/save')).toBe(true)
+    expect(view.webContents.loadedUrls).toHaveLength(loadsBefore)
+
+    // 4. Normal GET link after a POST still auto-opens on Allow.
+    view.webContents.debugger.emit('message', {}, 'Page.frameRequestedNavigation', {
+      frameId: 'main-frame-1',
+      disposition: 'currentTab',
+      url: 'https://docs.example/guide',
+      reason: 'anchorClick',
+    })
+    const getEvent = { preventDefault: vi.fn() }
+    view.webContents.emit('will-navigate', getEvent, 'https://docs.example/guide')
+    const getReq = originRequests.at(-1)!
+    views.answerOrigin(sessionId, getReq.id, 'session')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(view.webContents.loadedUrls.at(-1)).toBe('https://docs.example/guide')
+    expect(states.at(-1)?.notice).toBeNull()
+  })
+
+  it('handles 307/308 body-preserving redirects, missing-method fallback, and 302 GET redirects (#11208)', async () => {
+    const win = new FakeBrowserWindow()
+    const { views, states, originRequests, setControl } = await setup(win)
+    const sessionId = 'sess-redirect-307-11208'
+    views.setStrictOrigins(sessionId, true)
+    views.show(sessionId, null, false)
+    setControl({ kind: 'agent', acting: true })
+
+    views.agentNewTab(sessionId)
+    views.navigate(sessionId, 'http://127.0.0.1:3000/start')
+    const view = createdViews.at(-1)!
+    const webContentsId = view.webContents.id
+
+    // 1. POST -> 307 redirect to unapproved origin during pending navigation: must NOT downgrade to GET.
+    const pendingNav = views.load(sessionId, 'http://127.0.0.1:3000/post-hop')
+    await new Promise((resolve) => setImmediate(resolve))
+    const loadsBefore307 = view.webContents.loadedUrls.length
+    webRequestHooks.onBeforeRequest?.(
+      {
+        id: 101,
+        url: 'http://127.0.0.1:3000/post-hop',
+        method: 'POST',
+        webContentsId,
+        resourceType: 'mainFrame',
+        referrer: '',
+        timestamp: Date.now(),
+        uploadData: [{ bytes: Buffer.from('a=1') }],
+      } as Electron.OnBeforeRequestListenerDetails,
+      () => {},
+    )
+    webRequestHooks.onBeforeRedirect?.({
+      id: 101,
+      url: 'http://127.0.0.1:3000/post-hop',
+      method: 'POST',
+      webContentsId,
+      resourceType: 'mainFrame',
+      referrer: '',
+      timestamp: Date.now(),
+      redirectURL: 'https://target-307.example/finish',
+      statusCode: 307,
+      statusLine: 'HTTP/1.1 307 Temporary Redirect',
+      fromCache: false,
+    } as Electron.OnBeforeRedirectListenerDetails)
+    const ev307 = { preventDefault: vi.fn(), isMainFrame: true }
+    view.webContents.emit('will-redirect', ev307, 'https://target-307.example/finish', false, true)
+    expect(ev307.preventDefault).toHaveBeenCalledTimes(1)
+    const req307 = originRequests.at(-1)!
+    views.answerOrigin(sessionId, req307.id, 'session')
+
+    const navResult307 = await pendingNav
+    expect(navResult307.ok).toBe(false)
+    if (!navResult307.ok) {
+      expect(navResult307.code).toBeUndefined()
+      expect(navResult307.error).toMatch(/form submission|resubmit|submit the form again/i)
+    }
+    expect(view.webContents.loadedUrls).toHaveLength(loadsBefore307)
+    expect(states.at(-1)?.notice).toEqual({
+      kind: 'form-resubmit',
+      origin: 'https://target-307.example',
+    })
+
+    // 2. 308 redirect with missing method and no known GET request fails safe (requires resubmit).
+    view.webContents.emit('did-navigate', {}, 'http://127.0.0.1:3000/clean', 200)
+    const loadsBefore308 = view.webContents.loadedUrls.length
+    webRequestHooks.onBeforeRedirect?.({
+      id: 102,
+      url: 'http://127.0.0.1:3000/clean',
+      method: '',
+      webContentsId,
+      resourceType: 'mainFrame',
+      referrer: '',
+      timestamp: Date.now(),
+      redirectURL: 'https://target-308-unknown.example/finish',
+      statusCode: 308,
+      statusLine: 'HTTP/1.1 308 Permanent Redirect',
+      fromCache: false,
+    } as Electron.OnBeforeRedirectListenerDetails)
+    const ev308 = { preventDefault: vi.fn(), isMainFrame: true }
+    view.webContents.emit(
+      'will-redirect',
+      ev308,
+      'https://target-308-unknown.example/finish',
+      false,
+      true,
+    )
+    views.answerOrigin(sessionId, originRequests.at(-1)!.id, 'session')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(view.webContents.loadedUrls).toHaveLength(loadsBefore308)
+    expect(states.at(-1)?.notice).toEqual({
+      kind: 'form-resubmit',
+      origin: 'https://target-308-unknown.example',
+    })
+
+    // 2b. 307 redirect with missing method falls back to a prior GET main-frame request and auto-opens.
+    view.webContents.emit('did-navigate', {}, 'http://127.0.0.1:3000/get-known', 200)
+    webRequestHooks.onBeforeRequest?.(
+      {
+        id: 1025,
+        url: 'http://127.0.0.1:3000/get-known',
+        method: 'GET',
+        webContentsId,
+        resourceType: 'mainFrame',
+        referrer: '',
+        timestamp: Date.now(),
+      } as Electron.OnBeforeRequestListenerDetails,
+      () => {},
+    )
+    webRequestHooks.onBeforeRedirect?.({
+      id: 1025,
+      url: 'http://127.0.0.1:3000/get-known',
+      method: '',
+      webContentsId,
+      resourceType: 'mainFrame',
+      referrer: '',
+      timestamp: Date.now(),
+      redirectURL: 'https://target-307-from-get.example/page',
+      statusCode: 307,
+      statusLine: 'HTTP/1.1 307 Temporary Redirect',
+      fromCache: false,
+    } as Electron.OnBeforeRedirectListenerDetails)
+    const ev307FromGet = { preventDefault: vi.fn(), isMainFrame: true }
+    view.webContents.emit(
+      'will-redirect',
+      ev307FromGet,
+      'https://target-307-from-get.example/page',
+      false,
+      true,
+    )
+    views.answerOrigin(sessionId, originRequests.at(-1)!.id, 'session')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(view.webContents.loadedUrls.at(-1)).toBe('https://target-307-from-get.example/page')
+
+    // 3. 307 redirect with GET method (or 302 from POST) still auto-opens via loadURL after Allow.
+    view.webContents.emit('did-navigate', {}, 'http://127.0.0.1:3000/get-hop', 200)
+    webRequestHooks.onBeforeRedirect?.({
+      id: 103,
+      url: 'http://127.0.0.1:3000/get-hop',
+      method: 'GET',
+      webContentsId,
+      resourceType: 'mainFrame',
+      referrer: '',
+      timestamp: Date.now(),
+      redirectURL: 'https://target-get-307.example/page',
+      statusCode: 307,
+      statusLine: 'HTTP/1.1 307 Temporary Redirect',
+      fromCache: false,
+    } as Electron.OnBeforeRedirectListenerDetails)
+    const evGet307 = { preventDefault: vi.fn(), isMainFrame: true }
+    view.webContents.emit(
+      'will-redirect',
+      evGet307,
+      'https://target-get-307.example/page',
+      false,
+      true,
+    )
+    views.answerOrigin(sessionId, originRequests.at(-1)!.id, 'session')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(view.webContents.loadedUrls.at(-1)).toBe('https://target-get-307.example/page')
+
+    // POST -> 302 (Post/Redirect/Get): browser converts to GET, so Allow auto-opens.
+    view.webContents.emit('did-navigate', {}, 'http://127.0.0.1:3000/prg', 200)
+    webRequestHooks.onBeforeRequest?.(
+      {
+        id: 104,
+        url: 'http://127.0.0.1:3000/prg',
+        method: 'POST',
+        webContentsId,
+        resourceType: 'mainFrame',
+        referrer: '',
+        timestamp: Date.now(),
+      } as Electron.OnBeforeRequestListenerDetails,
+      () => {},
+    )
+    webRequestHooks.onBeforeRedirect?.({
+      id: 104,
+      url: 'http://127.0.0.1:3000/prg',
+      method: 'POST',
+      webContentsId,
+      resourceType: 'mainFrame',
+      referrer: '',
+      timestamp: Date.now(),
+      redirectURL: 'https://target-302.example/done',
+      statusCode: 302,
+      statusLine: 'HTTP/1.1 302 Found',
+      fromCache: false,
+    } as Electron.OnBeforeRedirectListenerDetails)
+    const ev302 = { preventDefault: vi.fn(), isMainFrame: true }
+    view.webContents.emit('will-redirect', ev302, 'https://target-302.example/done', false, true)
+    views.answerOrigin(sessionId, originRequests.at(-1)!.id, 'session')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(view.webContents.loadedUrls.at(-1)).toBe('https://target-302.example/done')
+  })
+
+  it('forwards popup details.postBody to loadURL after approval and on MAX_SESSION_TABS reuse (#11208)', async () => {
+    const win = new FakeBrowserWindow()
+    const { views, originRequests, setControl } = await setup(win)
+    const sessionId = 'sess-popup-postbody-11208'
+    views.setStrictOrigins(sessionId, true)
+    views.show(sessionId, null, false)
+    setControl({ kind: 'agent', acting: true })
+
+    views.agentNewTab(sessionId)
+    views.navigate(sessionId, 'http://127.0.0.1:3000/form')
+    const opener = createdViews[0]!
+
+    // 1. Multipart form target="_blank" to unapproved origin: gated first, then forwards postData + boundary.
+    const postData: Electron.UploadRawData[] = [
+      {
+        type: 'rawData',
+        bytes: Buffer.from(
+          '--bound123\r\nContent-Disposition: form-data; name="k"\r\n\r\nv\r\n--bound123--',
+        ),
+      },
+    ]
+    const viewsBefore = createdViews.length
+    const res = opener.webContents.windowOpenHandler!({
+      url: 'https://popup-post.example/upload',
+      frameName: '_blank',
+      features: '',
+      disposition: 'foreground-tab',
+      referrer: { url: '', policy: 'default' },
+      postBody: {
+        contentType: 'multipart/form-data',
+        boundary: 'bound123',
+        data: postData,
+      },
+    } as Electron.HandlerDetails)
+    expect(res).toEqual({ action: 'deny' })
+    const popupView = createdViews[viewsBefore]!
+    expect(popupView.webContents.loadedCalls).toEqual([])
+
+    views.answerOrigin(sessionId, originRequests.at(-1)!.id, 'session')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(popupView.webContents.loadedCalls).toEqual([
+      {
+        url: 'https://popup-post.example/upload',
+        options: {
+          postData,
+          extraHeaders: 'Content-Type: multipart/form-data; boundary=bound123',
+        },
+      },
+    ])
+
+    // 2. Denied popup with postBody never loads.
+    const viewsBeforeDeny = createdViews.length
+    opener.webContents.windowOpenHandler!({
+      url: 'https://popup-denied.example/post',
+      frameName: '_blank',
+      features: '',
+      disposition: 'foreground-tab',
+      referrer: { url: '', policy: 'default' },
+      postBody: {
+        contentType: 'application/x-www-form-urlencoded',
+        data: [{ type: 'rawData', bytes: Buffer.from('a=1') }],
+      },
+    } as Electron.HandlerDetails)
+    const deniedPopup = createdViews[viewsBeforeDeny]!
+    views.answerOrigin(sessionId, originRequests.at(-1)!.id, 'deny')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(deniedPopup.webContents.loadedCalls).toEqual([])
+
+    // 3. MAX_SESSION_TABS reuse also forwards postBody on already-allowed origin.
+    while (views.agentTabs(sessionId).tabs.length < MAX_SESSION_TABS) {
+      views.agentNewTab(sessionId)
+    }
+    const urlEncodedData: Electron.UploadRawData[] = [
+      { type: 'rawData', bytes: Buffer.from('x=42') },
+    ]
+    const callsBefore = opener.webContents.loadedCalls.length
+    opener.webContents.windowOpenHandler!({
+      url: 'http://127.0.0.1:3000/target',
+      frameName: '_blank',
+      features: '',
+      disposition: 'foreground-tab',
+      referrer: { url: '', policy: 'default' },
+      postBody: {
+        contentType: 'application/x-www-form-urlencoded',
+        data: urlEncodedData,
+      },
+    } as Electron.HandlerDetails)
+    expect(opener.webContents.loadedCalls.slice(callsBefore)).toEqual([
+      {
+        url: 'http://127.0.0.1:3000/target',
+        options: {
+          postData: urlEncodedData,
+          extraHeaders: 'Content-Type: application/x-www-form-urlencoded',
+        },
+      },
+    ])
   })
 })

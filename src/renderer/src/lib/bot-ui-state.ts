@@ -4,19 +4,23 @@
 import { decodeProviderModelChoice } from '@shared/agent-providers'
 import type { SessionSummary } from '@shared/agent-host'
 import { botWorkExecutionLevel } from '@shared/bot-grants'
+import { formatBotMutationError, type BotMutationErrorDescriptor } from '@shared/bot-handle'
 import type { BotAvatar, BotRequest } from '@shared/bots'
 import { modelHasNoLevels } from '@shared/effort'
 import type { ModelProvider } from '@shared/providers'
 import type { AgentId, ConfigOption } from '@shared/thread'
 import type { SelectOption } from '@renderer/features/session/composer/levels'
+import { providerModelOrigin } from '@renderer/features/agents/model-origins'
 import {
   defaultUses,
+  nameParts,
   resolveProviderModelName,
   type ModelRead,
 } from '@renderer/features/session/composer/model-list'
 import { isSelect } from '@renderer/features/session/composer/options'
 import { readFirstOptions } from '@renderer/features/session/new-session/prepared'
 import { botHost, errorMessage, hasBotOnHost, learnBotHost } from '@renderer/lib/host'
+import { i18n } from '@renderer/lib/i18n'
 import {
   agentKey,
   optionsLoaded,
@@ -155,7 +159,7 @@ export function resolveTriggerModelName(
   }
   return (
     (ownRead?.isDefault ? defaultUses(ownRead, allModels) : null) ??
-    ownRead?.name ??
+    (ownRead && nameParts(ownRead).name) ??
     (savedModel?.trim() || null) ??
     agentDisplayName ??
     agentId
@@ -174,7 +178,7 @@ export function formatBotModelDisplay(
   const provider = providers.find((p) => p.id === decoded.providerId)
   const entry = provider?.models.find((m) => m.id === decoded.modelId)
   const modelName = resolveProviderModelName(decoded.modelId, entry?.name)
-  return provider ? `${provider.name} · ${modelName}` : modelName
+  return [providerModelOrigin(providers, decoded), modelName].filter(Boolean).join(' · ')
 }
 
 export interface PickerHostHydrationDeps {
@@ -264,6 +268,19 @@ export function findBotWorkRequest(
   const requestId = summary.bot?.requestId
   if (requestId && requestsById[requestId]) return requestsById[requestId]
   return Object.values(requestsById).find((item) => item.sessionId === summary.id)
+}
+
+/** Translates structured Bot mutation errors (e.g. duplicate `@handle`) into the active UI locale. */
+export function formatBotHostError(
+  error: unknown,
+  fallbackHandle?: string | null,
+): { message: string; descriptor: BotMutationErrorDescriptor | null } {
+  return formatBotMutationError(
+    error,
+    (key, params) => i18n.t(`bots:${key}`, params),
+    errorMessage,
+    { fallbackHandle },
+  )
 }
 
 export { botWorkExecutionLevel }

@@ -3,14 +3,22 @@ import type { PlanLimit } from './agent-host'
 import { limitLevel, shortLimitScope } from './plan-limits'
 import {
   analyzeQuotaWindow,
+  classifyQuotaReadError,
+  countedSpan,
+  currentQuotaWindow,
+  extractQuotaErrorHost,
   groupQuotaWindows,
+  planCardResetPlan,
+  projectedAtResetDisplay,
   reorderCardKeys,
+  sanitizeQuotaErrorDetail,
   showQuotaGroupHeadings,
   sortQuotaCards,
   summarizeQuotaCards,
   windowElapsedShare,
   windowLength,
   windowPace,
+  type CardRing,
   type SortableQuotaCard,
 } from './plan-quota'
 
@@ -31,7 +39,10 @@ function makeLimit(overrides: Partial<PlanLimit> = {}): PlanLimit {
   }
 }
 
-function analyze(limit: PlanLimit, options: { coveredByCredits?: boolean } = {}) {
+function analyze(
+  limit: PlanLimit,
+  options: { coveredByCredits?: boolean; coveredByResourcePack?: boolean } = {},
+) {
   const stale = limit.resetsAt !== null && limit.resetsAt <= NOW
   const percent = stale ? 0 : Math.round(limit.usedPercent ?? 0)
   const level = stale ? 'ok' : limitLevel(limit)
@@ -43,6 +54,7 @@ function analyze(limit: PlanLimit, options: { coveredByCredits?: boolean } = {})
       level,
       reached,
       coveredByCredits: options.coveredByCredits,
+      coveredByResourcePack: options.coveredByResourcePack,
     },
     NOW,
   )
@@ -81,6 +93,8 @@ describe('windowLength and windowPace', () => {
     expect(windowLength('monthly')).toBe(30 * DAY)
     expect(windowLength('gpt_5_3_codex_spark_five_hour')).toBe(5 * HOUR)
     expect(windowLength('overage')).toBeNull()
+    expect(windowLength('resource_pack')).toBeNull()
+    expect(windowLength('org_resource_pack')).toBeNull()
   })
 
   it('projects run-out time only past the minimum elapsed threshold', () => {
@@ -118,6 +132,61 @@ describe('windowLength and windowPace', () => {
     })
     expect(windowPace(overage, NOW)).toBeNull()
     expect(windowElapsedShare(overage, NOW)).toBeCloseTo(18 / 30, 2)
+  })
+})
+
+describe('currentQuotaWindow and countedSpan (#9466)', () => {
+  const span = (overrides: Partial<PlanLimit>, now = NOW) =>
+    currentQuotaWindow(makeLimit(overrides), now)
+
+  it('starts a window of a fixed length that long before its reset, to the minute', () => {
+    const resetsAt = NOW + HOUR + 23 * MINUTE
+    expect(span({ window: 'five_hour', resetsAt })).toEqual({
+      startsAt: resetsAt - 5 * HOUR,
+      resetsAt,
+      estimated: false,
+    })
+    expect(span({ window: 'seven_day_gemini_models', label: 'Weekly · Gemini Models' })).toEqual({
+      startsAt: NOW - 3 * DAY,
+      resetsAt: NOW + 4 * DAY,
+      estimated: false,
+    })
+  })
+
+  it('takes a month from the calendar and says so', () => {
+    const monthly = (resetsAt: number, now: number) =>
+      span({ window: 'monthly', label: 'Monthly', resetsAt }, now)
+    expect(monthly(Date.UTC(2027, 0, 1), NOW)).toEqual({
+      startsAt: Date.UTC(2026, 11, 1),
+      resetsAt: Date.UTC(2027, 0, 1),
+      estimated: true,
+    })
+    expect(monthly(Date.UTC(2027, 2, 31), Date.UTC(2027, 2, 10))?.startsAt).toBe(
+      Date.UTC(2027, 1, 28),
+    )
+  })
+
+  it('has none before a window starts, once it has reset, or when its length is unknown', () => {
+    expect(span({ usedPercent: 0, resetsAt: null })).toBeNull()
+    expect(span({ resetsAt: NOW })).toBeNull()
+    expect(span({ resetsAt: NOW + 8 * DAY })).toBeNull()
+    expect(span({ window: 'resource_pack', label: 'Resource pack' })).toBeNull()
+    // An untouched window reported as one that would start at the reading.
+    const untouched = { window: 'five_hour', resetsAt: NOW - 30_000 + 5 * HOUR }
+    expect(span({ ...untouched, usedPercent: 0 })).toBeNull()
+    expect(span({ ...untouched, usedPercent: 1 })).not.toBeNull()
+  })
+
+  it('counts whole the quarter hours a window starts and resets in', () => {
+    const at = (hour: number, minute: number) => Date.UTC(2026, 11, 18, hour, minute)
+    expect(countedSpan({ startsAt: at(5, 14), resetsAt: at(10, 14) })).toEqual({
+      from: at(5, 0),
+      to: at(10, 15),
+    })
+    expect(countedSpan({ startsAt: at(5, 15), resetsAt: at(10, 15) })).toEqual({
+      from: at(5, 15),
+      to: at(10, 15),
+    })
   })
 })
 
@@ -436,5 +505,270 @@ describe('sortQuotaCards and summarizeQuotaCards', () => {
       'a',
       'b',
     ])
+  })
+})
+
+describe('resource pack quota analysis and planCardResetPlan (#5793)', () => {
+  it('keeps monthly outer ring red with muted resourcePack coverage status and never marks untimed resource_pack idle', () => {
+    const monthlyCovered = analyze(
+      makeLimit({
+        window: 'monthly',
+        label: 'Monthly',
+        usedPercent: 100,
+        state: 'reached',
+        resetsAt: NOW + 2 * DAY,
+        extraUsage: true,
+        amount: { used: 2000, total: 2000, unit: 'credits' },
+      }),
+      { coveredByResourcePack: true },
+    )
+    expect(monthlyCovered.covered).toBe(true)
+    expect(monthlyCovered.tone).toBe('bad')
+    expect(monthlyCovered.ringLevel).toBe('bad')
+    expect(monthlyCovered.status).toEqual({
+      kind: 'covered',
+      coveredBy: 'resourcePack',
+      tone: 'neutral',
+    })
+
+    const untimedZeroPack = analyze(
+      makeLimit({
+        window: 'resource_pack',
+        label: 'Resource pack',
+        usedPercent: 0,
+        state: 'ok',
+        resetsAt: null,
+      }),
+    )
+    expect(untimedZeroPack.idle).toBe(false)
+    expect(untimedZeroPack.tone).toBe('ok')
+  })
+
+  it('does not mark resource_pack-only cards or consumed untimed cards as not-started in planCardResetPlan', () => {
+    const makeRing = (limit: PlanLimit): CardRing => ({
+      limit,
+      percent: Math.round(limit.usedPercent ?? 0),
+      level: limitLevel(limit),
+      reached: limit.state === 'reached' || Math.round(limit.usedPercent ?? 0) >= 100,
+    })
+
+    const packOnly = planCardResetPlan(
+      [
+        makeRing(
+          makeLimit({
+            window: 'resource_pack',
+            label: 'Resource pack',
+            usedPercent: 0,
+            resetsAt: null,
+            amount: { used: 0, total: 2400, unit: 'credits' },
+          }),
+        ),
+      ],
+      NOW,
+    )
+    expect(packOnly.footerReset).toEqual({ kind: 'none' })
+
+    const activePackOnly = planCardResetPlan(
+      [
+        makeRing(
+          makeLimit({
+            window: 'resource_pack',
+            label: 'Resource pack',
+            usedPercent: 62,
+            resetsAt: null,
+            amount: { used: 1497, total: 2400, unit: 'credits' },
+          }),
+        ),
+      ],
+      NOW,
+    )
+    expect(activePackOnly.footerReset).toEqual({ kind: 'none' })
+
+    const monthlyNotStarted = planCardResetPlan(
+      [
+        makeRing(
+          makeLimit({
+            window: 'monthly',
+            label: 'Monthly',
+            usedPercent: 0,
+            resetsAt: null,
+          }),
+        ),
+      ],
+      NOW,
+    )
+    expect(monthlyNotStarted.footerReset).toEqual({ kind: 'not-started' })
+
+    const monthlyUsedWithoutReset = planCardResetPlan(
+      [
+        makeRing(
+          makeLimit({
+            window: 'monthly',
+            label: 'Monthly',
+            usedPercent: 100,
+            state: 'reached',
+            resetsAt: null,
+            extraUsage: true,
+          }),
+        ),
+        makeRing(
+          makeLimit({
+            window: 'resource_pack',
+            label: 'Resource pack',
+            usedPercent: 62,
+            resetsAt: null,
+          }),
+        ),
+      ],
+      NOW,
+    )
+    expect(monthlyUsedWithoutReset.footerReset).toEqual({ kind: 'none' })
+  })
+})
+
+describe('projectedAtResetDisplay (#8382)', () => {
+  it('returns projected used percent in used mode and flips to remaining percent in left mode', () => {
+    // 64% used across 71% elapsed -> ~90.14% projected used, ~9.86% (~10%) projected left.
+    const projectedUsed = 64 / 0.71
+    expect(projectedAtResetDisplay(projectedUsed, 'used')).toEqual({ mode: 'used', percent: 90 })
+    expect(projectedAtResetDisplay(projectedUsed, 'left')).toEqual({ mode: 'left', percent: 10 })
+
+    // Clamps edge values cleanly and avoids -0.
+    expect(projectedAtResetDisplay(0, 'used')).toEqual({ mode: 'used', percent: 0 })
+    expect(projectedAtResetDisplay(0, 'left')).toEqual({ mode: 'left', percent: 100 })
+    expect(projectedAtResetDisplay(100, 'used')).toEqual({ mode: 'used', percent: 100 })
+    expect(projectedAtResetDisplay(100, 'left')).toEqual({ mode: 'left', percent: 0 })
+    expect(projectedAtResetDisplay(125, 'used')).toEqual({ mode: 'used', percent: 100 })
+    expect(projectedAtResetDisplay(125, 'left')).toEqual({ mode: 'left', percent: 0 })
+    expect(projectedAtResetDisplay(-5, 'used')).toEqual({ mode: 'used', percent: 0 })
+    expect(projectedAtResetDisplay(-5, 'left')).toEqual({ mode: 'left', percent: 100 })
+    expect(projectedAtResetDisplay(99.6, 'left')).toEqual({ mode: 'left', percent: 0 })
+  })
+})
+
+describe('classifyQuotaReadError, extractQuotaErrorHost, and sanitizeQuotaErrorDetail (#8381)', () => {
+  it('classifies transient EOF/network errors with hostname extraction (not misclassified as eligibility)', () => {
+    const raw =
+      'agents.refreshLimits failed: HostError: agy1 没能读出套餐限额：Error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF'
+    const res = classifyQuotaReadError(raw, { harnessId: 'antigravity' })
+    expect(res).toEqual({
+      kind: 'network',
+      host: 'daily-cloudcode-pa.googleapis.com',
+      verifyUrl: null,
+      learnMoreUrl: null,
+      excerpt: null,
+      detail: raw,
+    })
+
+    expect(
+      classifyQuotaReadError(
+        'Get "https://api.anthropic.com/api/oauth/usage": dial tcp 160.79.104.10:443: i/o timeout',
+      ),
+    ).toMatchObject({ kind: 'network', host: 'api.anthropic.com' })
+
+    expect(
+      classifyQuotaReadError(
+        'proxyconnect tcp: dial tcp 127.0.0.1:7890: connect: connection refused',
+      ),
+    ).toMatchObject({ kind: 'network', host: '127.0.0.1:7890' })
+
+    expect(classifyQuotaReadError('getaddrinfo ENOTFOUND chatgpt.com')).toMatchObject({
+      kind: 'network',
+      host: 'chatgpt.com',
+    })
+
+    expect(classifyQuotaReadError('agy1 在 30 秒内没有给出套餐限额')).toMatchObject({
+      kind: 'network',
+      host: null,
+    })
+  })
+
+  it('classifies account verification failures and validates HTTPS links safely', () => {
+    const verifyUrl =
+      'https://accounts.google.com/v3/signin/continue?plt=secret-ticket&continue=https://developers.google.com/ok'
+    const learnMoreUrl = 'https://support.google.com/accounts?p=al_alert'
+
+    const withAction = classifyQuotaReadError(
+      'agy1 could not read its plan limits: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.',
+      {
+        harnessId: 'antigravity',
+        action: { kind: 'verify-account', url: verifyUrl, learnMoreUrl },
+      },
+    )
+    expect(withAction).toMatchObject({
+      kind: 'verify-account',
+      verifyUrl,
+      learnMoreUrl,
+    })
+
+    // Rejects non-HTTPS and credentialed URLs from actions.
+    const unsafeAction = classifyQuotaReadError('Verify your account to continue.', {
+      harnessId: 'antigravity',
+      action: {
+        kind: 'verify-account',
+        url: 'javascript:alert(1)',
+        learnMoreUrl: 'http://support.google.com/accounts?p=al_alert',
+      },
+    })
+    expect(unsafeAction).toMatchObject({
+      kind: 'verify-account',
+      verifyUrl: null,
+      learnMoreUrl,
+    })
+
+    const notEligible = classifyQuotaReadError(
+      'Error: Your current account is not eligible for this feature.',
+    )
+    expect(notEligible).toMatchObject({ kind: 'verify-account', verifyUrl: null })
+
+    // Verification outranks network wording in the same error (#8465).
+    for (const sample of [
+      'VALIDATION_REQUIRED: request timed out',
+      'Please verify your account (network error, HTTP 502)',
+    ]) {
+      expect(classifyQuotaReadError(sample)?.kind, sample).toBe('verify-account')
+    }
+  })
+
+  it('classifies sign-in and auth expiry errors in English and Chinese', () => {
+    for (const sample of [
+      'HTTP 401 Unauthorized',
+      'agy1 is signed out. Sign in again to read its plan limits.',
+      'agy1 已登出。请重新登录后再读取套餐限额。',
+      'agy1 的刷新令牌被 Google 拒绝（invalid_grant）。',
+      'oauth2: token expired and refresh token is not set',
+    ]) {
+      expect(classifyQuotaReadError(sample)?.kind, sample).toBe('auth')
+    }
+  })
+
+  it('produces concise sanitized excerpts for fallback errors and redacts tokens/secrets', () => {
+    expect(classifyQuotaReadError('')).toBeNull()
+    expect(classifyQuotaReadError('   ')).toBeNull()
+
+    const region = classifyQuotaReadError(
+      'agy1 没能读出套餐限额：Error: Eligibility check failed: Antigravity is not available in your region.',
+    )
+    expect(region).toMatchObject({
+      kind: 'unknown',
+      excerpt: 'Eligibility check failed: Antigravity is not available in your region.',
+    })
+
+    const leaky =
+      'Authorization: Bearer secret_token_123456 https://alice:hunter2@proxy.example.com:8080/path?access_token=ya29.AbCdEfGhIjKlMn&plt=private123 key=sk-ant-1234567890abcdef jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c gh=ghp_1234567890abcdef1234'
+    const sanitized = sanitizeQuotaErrorDetail(leaky, 600)
+    expect(sanitized).not.toContain('secret_token_123456')
+    expect(sanitized).not.toContain('alice:hunter2')
+    expect(sanitized).not.toContain('ya29.AbCdEfGhIjKlMn')
+    expect(sanitized).not.toContain('private123')
+    expect(sanitized).not.toContain('sk-ant-1234567890abcdef')
+    expect(sanitized).not.toContain('eyJhbGciOiJIUzI1NiJ9')
+    expect(sanitized).not.toContain('ghp_1234567890abcdef1234')
+    expect(sanitized).toContain('proxy.example.com:8080')
+
+    expect(extractQuotaErrorHost('https://user:pass@daily-cloudcode-pa.googleapis.com/v1')).toBe(
+      'daily-cloudcode-pa.googleapis.com',
+    )
+    expect(extractQuotaErrorHost('server_oauth.go failed without url')).toBeNull()
   })
 })

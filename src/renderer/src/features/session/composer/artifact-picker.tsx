@@ -12,30 +12,32 @@ import { Popover } from '@base-ui/react/popover'
 import { Cancel01Icon, Search01Icon, StackStarIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
-import type { ArtifactSummary } from '@shared/artifacts'
+import { artifactModifiedAt, type ArtifactSummary } from '@shared/artifacts'
 import { GlideHighlight } from '@renderer/components/glide-highlight'
-import { Spinner } from '@renderer/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { HostPopoverTopLayer } from '@renderer/components/ui/top-layer'
 import { KIND_ICON } from '@renderer/features/artifacts/kinds'
 import { artifactKind } from '@renderer/features/artifacts/model'
 import { basename, mediumAgo } from '@renderer/lib/format'
 import { menuCollisionPadding } from '@renderer/lib/platform'
+import { useLiveHighlight } from '@renderer/lib/use-live-highlight'
 import { useNow } from '@renderer/lib/use-now'
 import { artifactListShown, artifactStanding, useArtifactsStore } from '@renderer/stores/artifacts'
 import { useBackLayer } from '@renderer/stores/back-layers'
 import { useOverlayPresence } from '@renderer/stores/overlays'
 import { useProjectsStore } from '@renderer/stores/projects'
-import { hasSessionSidePanel, openArtifact, openArtifactTab } from '@renderer/stores/view'
+import { resolveSessionSidePanel } from '@renderer/features/shell/session-side-panel'
+import { openArtifact, openArtifactTab } from '@renderer/stores/view'
 import {
   attachArtifactToDraft,
   removeAttachedArtifact,
-  selectableArtifacts,
   toAttachedArtifact,
   useDraftArtifactAttachments,
   type AttachedArtifact,
 } from './artifact-attachments'
+import { ArtifactsNote } from './artifacts-note'
 import { moveHighlight } from './mentions'
+import { useSelectableArtifacts } from './use-selectable-artifacts'
 
 const VIEWPORT_BOUNDARY: Element[] = []
 
@@ -73,8 +75,9 @@ export function AttachedArtifactChips({
 
   const open = (artifact: AttachedArtifact) => {
     if (artifactStanding(useArtifactsStore.getState(), artifact.id) === 'hidden') return
-    if (sessionId && hasSessionSidePanel(sessionId)) {
-      openArtifactTab(sessionId, artifact.id, { preview: true })
+    const panel = resolveSessionSidePanel(sessionId)
+    if (panel) {
+      openArtifactTab(panel, artifact.id, { preview: true })
     } else {
       openArtifact(artifact.id)
     }
@@ -170,11 +173,7 @@ export function ArtifactPickerPopover({
   onPicked: () => void
 }) {
   const { t } = useTranslation(['composer', 'artifacts'])
-  const list = useArtifactsStore((s) => s.list)
-  const hostsRead = useArtifactsStore((s) => s.hostsRead)
-  const awayList = useArtifactsStore((s) => (hostId ? s.awayLists[hostId] : undefined))
   const projects = useProjectsStore((s) => s.projects)
-  const attached = useDraftArtifactAttachments(draft)
   const now = useNow()
 
   const [query, setQuery] = useState('')
@@ -183,19 +182,11 @@ export function ArtifactPickerPopover({
     setWasOpen(open)
     if (open) setQuery('')
   }
-  const [highlight, setHighlight] = useState({ key: '', index: 0 })
   const searchInput = useRef<HTMLInputElement>(null)
   const listId = useId()
 
   useOverlayPresence(open, { dismissible: true })
   useBackLayer(open, () => onOpenChange(false))
-
-  // Keep artifact lists fresh while the picker is open (for both local and remote hosts).
-  useEffect(() => {
-    if (!open) return
-    artifactListShown(true)
-    return () => artifactListShown(false)
-  }, [open])
 
   // Focus the search field once the popover opens after the '+' menu closes.
   useEffect(() => {
@@ -204,31 +195,21 @@ export function ArtifactPickerPopover({
     return () => cancelAnimationFrame(frame)
   }, [open])
 
-  const attachedIds = useMemo(() => new Set(attached.map((a) => a.id)), [attached])
-  const sourceList = useMemo(() => {
-    if (hostId !== null && !hostsRead.includes(hostId) && awayList) return awayList
-    return list ?? []
-  }, [hostId, hostsRead, awayList, list])
+  const { items: rows, note } = useSelectableArtifacts({
+    // What it listed stays while it fades out.
+    enabled: true,
+    refresh: open,
+    draft,
+    projectPath,
+    noProject,
+    hostId,
+    query,
+  })
 
-  const loading =
-    hostId === null ? list === null : !hostsRead.includes(hostId) && awayList === undefined
-
-  const selection = useMemo(
-    () =>
-      selectableArtifacts(sourceList, {
-        projectPath,
-        noProject,
-        hostId,
-        attachedIds,
-        query,
-      }),
-    [sourceList, projectPath, noProject, hostId, attachedIds, query],
-  )
-
-  const rows = selection.items
-  const listKey = `${query}\0${rows.length}`
-  if (highlight.key !== listKey) setHighlight({ key: listKey, index: 0 })
-  const active = rows.length === 0 ? -1 : Math.min(highlight.index, rows.length - 1)
+  const { active, highlight, takeLost } = useLiveHighlight({
+    list: `${open}\0${query}`,
+    keys: rows.map((artifact) => artifact.id),
+  })
   const optionId = (index: number) => `${listId}-${index}`
 
   useLayoutEffect(() => {
@@ -266,22 +247,15 @@ export function ArtifactPickerPopover({
     }
     if (rows.length > 0 && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
       event.preventDefault()
-      setHighlight({ key: listKey, index: moveHighlight(active, rows.length, event.key) })
+      highlight(moveHighlight(active, rows.length, event.key))
       return
     }
     if (event.key === 'Enter' && active >= 0 && rows[active]) {
       event.preventDefault()
+      if (takeLost()) return
       choose(rows[active]!)
     }
   }
-
-  const emptyMessage = query.trim()
-    ? t('composer:artifacts.noMatch')
-    : selection.scopeCount > 0 && selection.availableCount === 0
-      ? t('composer:artifacts.allAttached')
-      : projectPath && !noProject
-        ? t('composer:artifacts.emptyProject')
-        : t('composer:artifacts.empty')
 
   return (
     <Popover.Root
@@ -362,25 +336,23 @@ export function ArtifactPickerPopover({
                 )}
               </div>
 
-              {loading ? (
-                <div className="flex items-center gap-2 px-2.5 py-4 text-small text-tertiary">
-                  <Spinner className="size-3.5" />
-                  <span>{t('composer:artifacts.loading')}</span>
-                </div>
-              ) : rows.length === 0 ? (
-                <div className="px-2.5 py-5 text-center text-small text-tertiary">
-                  {emptyMessage}
-                </div>
-              ) : (
+              {note && (
+                <ArtifactsNote
+                  note={note}
+                  className={rows.length > 0 ? 'px-2.5 pb-1.5' : 'px-2.5 py-4'}
+                />
+              )}
+              {rows.length > 0 && (
                 <div
                   role="listbox"
                   id={listId}
                   aria-label={t('composer:artifacts.pickerTitle')}
-                  className="relative isolate min-h-0 flex-1 scroll-fade-y overflow-y-auto overscroll-contain"
+                  className="relative isolate min-h-0 flex-1 scroll-fade-y scrollbar-gutter-stable overflow-y-auto overscroll-contain pointer-fine:-mr-1.5"
                 >
                   <GlideHighlight className="-z-1" />
                   {rows.map((artifact, index) => {
                     const kind = artifactKind(artifact)
+                    const modifiedAt = artifactModifiedAt(artifact)
                     const highlighted = index === active
                     const projectName = showProjectTag
                       ? artifact.scratch
@@ -396,9 +368,7 @@ export function ArtifactPickerPopover({
                         aria-selected={highlighted}
                         data-highlighted={highlighted ? '' : undefined}
                         onMouseDown={(event) => event.preventDefault()}
-                        onMouseMove={() => {
-                          if (index !== active) setHighlight({ key: listKey, index })
-                        }}
+                        onMouseMove={() => highlight(index)}
                         onClick={() => choose(artifact)}
                         className="flex min-h-8.5 cursor-default items-center gap-2 rounded-lg px-2 py-1.25 text-menu outline-none select-none"
                       >
@@ -418,9 +388,11 @@ export function ArtifactPickerPopover({
                             </span>
                           )}
                         </span>
-                        <span className="shrink-0 text-caption tabular text-tertiary">
-                          {mediumAgo(artifact.updatedAt, now)}
-                        </span>
+                        {modifiedAt !== null && (
+                          <span className="shrink-0 text-caption tabular text-tertiary">
+                            {mediumAgo(modifiedAt, now)}
+                          </span>
+                        )}
                       </div>
                     )
                   })}

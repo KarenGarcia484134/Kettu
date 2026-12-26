@@ -239,6 +239,8 @@ export interface SyncConflictCopy {
   id: string
   domain: ConfigSyncDomain
   itemId: string
+  /** The names that lead to the entry in conflict, when it is one entry of a setting. */
+  entry?: string[]
   detectedAt: number
   localUpdatedAt: number
   remoteUpdatedAt: number
@@ -248,6 +250,8 @@ export interface SyncConflictCopy {
   remoteValue: unknown
   localChecksum: string
   remoteChecksum: string
+  /** The item the other version came as, when that is the same memory under another project name. */
+  fromItemId?: string
   resolved: boolean
 }
 
@@ -285,6 +289,8 @@ export interface SyncBackupSnapshot {
   optionalDomains?: SyncOptionalDomains
   itemCount: number
   sizeBytes: number
+  /** Taken by a sync the user did not start. These have a limit of their own. */
+  automatic?: true
 }
 
 /** 可选同步扩展域的显式开关（模型服务商结构默认关闭）。 */
@@ -307,6 +313,11 @@ export const DEFAULT_SYNC_OPTIONAL_DOMAINS: Readonly<SyncOptionalDomains> = {
 export type SyncStateKind =
   'disabled' | 'locked' | 'idle' | 'syncing' | 'pro_required' | 'generation_mismatch' | 'error'
 
+/** Sync errors the settings page explains instead of showing their text. */
+export type SyncErrorCode =
+  /** Data in the cloud does not decrypt with this device's master key. */
+  'key_mismatch'
+
 /** 暴露给主进程与客户端的同步状态总览。 */
 export interface SyncStatusSummary {
   state: SyncStateKind
@@ -319,10 +330,13 @@ export interface SyncStatusSummary {
   quotaBytes: number | null
   pendingApprovals: number
   unresolvedConflicts: number
+  /** Items automatic syncs leave out for having gone back and forth between computers. */
+  pausedItems: Array<{ domain: ConfigSyncDomain; itemId: string; value: unknown }>
   backupCount: number
   enabledDomains: ConfigSyncDomain[]
   optionalDomains: SyncOptionalDomains
   error: string | null
+  errorCode?: SyncErrorCode
 }
 
 /** 远端密文库的状态响应。 */
@@ -534,6 +548,8 @@ export interface ConfigSyncBackendOption {
   kind: 'official' | 'own-relay' | 'plugin'
   /** 当 `kind === 'plugin'` 时指向提供该存储后端的已安装插件 ID。 */
   pluginId?: string
+  /** Changes with the settings and secrets of the plugin. */
+  settingsRevision?: number
   description?: string
   requiresPro?: boolean
   /** 为 `true` 时在后端选择器中以禁用态展示，不可切换至该后端。 */
@@ -569,14 +585,21 @@ export interface ConfigSyncConflictItem {
   id: string
   domain: ConfigSyncDomain
   itemId: string
+  /** Set when only one entry of a setting is in conflict. */
+  entry?: string[]
+  /** Whether both versions can be kept; otherwise the strategy `both` is refused. */
+  canKeepBoth: boolean
   title: string
   detectedAt: number
   localUpdatedAt: number
   remoteUpdatedAt: number
   localDeviceName: string
+  /** Empty when the other computer has not told its name, as versions before 0.1.99. */
   remoteDeviceName: string
   localPreview: string
   remotePreview: string
+  /** The fingerprints, when it is an SSH bookmark with another host key on each side. */
+  hostKeys?: { local: string; remote: string }
 }
 
 /** 导出给用户备份的同步恢复码结果。 */
@@ -678,12 +701,19 @@ export interface ConfigSyncState {
   requireExecutableGate: boolean
   pendingApprovals: PendingExecutableApproval[]
   conflicts: ConfigSyncConflictItem[]
+  /**
+   * The names of the items automatic sync leaves out for having gone back and forth between
+   * computers; versions before 0.1.105 leave it out.
+   */
+  pausedItems?: string[]
   snapshots: SyncBackupSnapshot[]
   maxSnapshots: number
   handoff: ConfigSyncKeyHandoffRequest | null
   onlinePeers: ConfigSyncOnlinePeer[]
   managePlanUrl: string
   error: string | null
+  /** Set when `error` has one; hosts before it was added leave it out. */
+  errorCode?: SyncErrorCode
 }
 
 /** 渲染层 `window.kettu.configSync` 统一接口契约。 */
@@ -931,8 +961,13 @@ export function resolveSyncHandoffDialogView(
     keyInitialized &&
     handoff?.direction === 'outgoing' &&
     handoff.status === 'completed'
-  const role: SyncHandoffDialogRole =
-    !keyInitialized || hasLiveOutgoingCompletion ? 'receive' : 'send'
+  // A device that has a key receives another one only when asked to, or while a request runs.
+  const receives =
+    preferredRole === 'receive' ||
+    (preferredRole === undefined &&
+      handoff?.direction === 'outgoing' &&
+      handoff.status === 'pending')
+  const role: SyncHandoffDialogRole = !keyInitialized || receives ? 'receive' : 'send'
   const pendingIncomingHandoff =
     handoff?.direction === 'incoming' && handoff.status === 'pending' ? handoff : null
   const outgoingHandoff =
@@ -946,7 +981,7 @@ export function resolveSyncHandoffDialogView(
     role,
     outgoingHandoff,
     pendingIncomingHandoff,
-    showPeerList: role === 'receive' && !keyInitialized,
+    showPeerList: role === 'receive' && !hasLiveOutgoingCompletion,
     showWaitingNewDeviceHint: role === 'send' && pendingIncomingHandoff === null,
   }
 }
@@ -963,6 +998,15 @@ export function resolveSyncPageMode(state: ConfigSyncState | null): SyncPageMode
     return state.keyInitialized ? 'active' : 'onboarding'
   }
   return 'free'
+}
+
+/**
+ * Returns whether Settings should show the live relay push acceleration toggle.
+ * Relay push only accelerates change wake-ups on top of an active sync backend with an
+ * initialized master key, so signed-out and onboarding views must not show it standalone.
+ */
+export function shouldShowSyncRelayPushRow(state: ConfigSyncState | null): boolean {
+  return resolveSyncPageMode(state) === 'active'
 }
 
 /** 推导未登录态下「自选存储后端」行应展示引导还是后端选择器。 */
@@ -1032,4 +1076,80 @@ export function buildSyncBackendOptions(
       ...(backend.disabled ? { disabled: true } : {}),
     }
   })
+}
+
+/** Surfaces on Settings > Sync where a failed ConfigSyncStore action displays its error. */
+export type SyncActionErrorTarget =
+  | 'master'
+  | `domain:${ConfigSyncDomainKey}`
+  | 'bot-personas-backup-only'
+  | 'remote-bot-backups'
+  | 'auto-trust-handoff'
+  | 'require-executable-gate'
+  | 'backend'
+  | 'relay-push'
+  | 'reset-vault'
+  | 'onboarding-hero'
+  | 'free-hero'
+  | 'free-plugin-backend'
+  | 'dialog-gate'
+  | 'dialog-key'
+  | 'dialog-conflict'
+
+/** Maps a ConfigSyncStore `actionErrorFor` identifier to the single UI surface that owns it. */
+export function resolveSyncActionErrorTarget(
+  action: string | null | undefined,
+): SyncActionErrorTarget | null {
+  if (!action) return null
+  if (action === 'set-enabled' || action === 'sync-now') return 'master'
+  if (action === 'bot-personas-backup-only') return 'bot-personas-backup-only'
+  if (action.startsWith('takeover:') && action.length > 'takeover:'.length) {
+    return 'remote-bot-backups'
+  }
+  if (action === 'auto-trust-handoff') return 'auto-trust-handoff'
+  if (action === 'require-executable-gate') return 'require-executable-gate'
+  if (action === 'set-backend') return 'backend'
+  if (action === 'relay-push') return 'relay-push'
+  if (action === 'reset-vault') return 'reset-vault'
+  if (action === 'enable-fresh') return 'onboarding-hero'
+  if (action === 'set-backend:own-relay') return 'free-hero'
+  if (action === 'set-backend:plugin') return 'free-plugin-backend'
+  if (action === 'resolve-gate') return 'dialog-gate'
+  if (
+    action === 'restore-code' ||
+    action === 'request-handoff' ||
+    action === 'approve-handoff' ||
+    action === 'reject-handoff' ||
+    action === 'get-recovery' ||
+    action === 'copy-recovery'
+  ) {
+    return 'dialog-key'
+  }
+  if (
+    (action.startsWith('conflict:') && action.length > 'conflict:'.length) ||
+    (action.startsWith('snapshot:') && action.length > 'snapshot:'.length)
+  ) {
+    return 'dialog-conflict'
+  }
+  if (action.startsWith('domain:')) {
+    const key = action.slice('domain:'.length)
+    if (isConfigSyncDomainKey(key)) return `domain:${key}`
+  }
+  return null
+}
+
+/** Returns `actionError` only when `actionErrorFor` belongs to `target`, otherwise `null`. */
+export function syncActionErrorForTarget(
+  actionError: string | null,
+  actionErrorFor: string | null,
+  target: SyncActionErrorTarget,
+): string | null {
+  if (!actionError) return null
+  return resolveSyncActionErrorTarget(actionErrorFor) === target ? actionError : null
+}
+
+/** Returns whether `actionErrorFor` belongs to a Sync modal dialog and should clear on close. */
+export function isSyncDialogActionError(action: string | null | undefined): boolean {
+  const target = resolveSyncActionErrorTarget(action)
+  return target === 'dialog-gate' || target === 'dialog-key' || target === 'dialog-conflict'
 }

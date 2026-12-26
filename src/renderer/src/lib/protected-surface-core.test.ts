@@ -6,7 +6,6 @@ import {
   isNodeInsideProtectedContainers,
   onProtectedOverlayChange,
   queryProtectedOverlayLayers,
-  registerOverlayShadowRoot,
   registerProtectedSurface,
 } from './protected-surface'
 import {
@@ -25,6 +24,7 @@ import {
   PROTECTED_ROOT_CLASS,
   PROTECTED_SUPPRESSED_ATTR,
   PROTECTED_SURFACE_BASE_CSS,
+  reconcileElevatedSlotGeometry,
   resolveClippedVisibleRect,
   resolveToastAnchorLayout,
   resolveToastFloorTop,
@@ -32,6 +32,8 @@ import {
   shouldBringModalToFront,
   shouldSuppressElevatedPlaceholder,
   SUPPRESSION_OBSERVED_ATTRS,
+  resolveToastTier,
+  toastAreaUnder,
   TOP_LAYER_TIER_RANK,
 } from './protected-surface-core'
 import {
@@ -63,6 +65,15 @@ body::after {
   z-index: 2147483647 !important;
   background: rgb(220 0 80 / 95%) !important;
   color: #ffffff !important;
+  pointer-events: auto !important;
+}
+[data-kettu-slot='toast'] {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  z-index: 2147483647 !important;
+  background: rgb(220 0 80 / 95%) !important;
   pointer-events: auto !important;
 }
 [data-kettu-protected],
@@ -137,6 +148,19 @@ describe('isTrustedBuiltinStylesheet', () => {
         filePage,
       ),
     ).toBe(true)
+  })
+
+  it('allows linked sheets of the app scheme on its own page alone', () => {
+    const link = (href: string) => ({ tagName: 'LINK', rel: 'stylesheet', href })
+    const appPage = 'kettu-app://app/index.html'
+    expect(isTrustedBuiltinStylesheet(link('kettu-app://app/assets/index.css'), appPage)).toBe(true)
+    expect(isTrustedBuiltinStylesheet(link('kettu-app://other/index.css'), appPage)).toBe(false)
+    expect(isTrustedBuiltinStylesheet(link('kettu-app://app/assets/index.css'), devPage)).toBe(
+      false,
+    )
+    expect(isTrustedBuiltinStylesheet(link('kettu-theme://a/assets/theme.css'), appPage)).toBe(
+      false,
+    )
   })
 
   it('rejects external, blob, data, theme-scheme, and out-of-tree file stylesheet links', () => {
@@ -358,6 +382,119 @@ describe('computeClippedViewportRect', () => {
       clipPath: 'inset(-16px 180px -16px -16px)',
     })
   })
+
+  it('shrinks the flow spacer and re-reads clamped scroll bounds when a bottom-scrolled plan card clamps (#7022)', () => {
+    const scrollerClip = { left: 260, top: 52, right: 1180, bottom: 652, width: 920, height: 600 }
+    // Before Clamp settles, a tall plan card had a 1400 px spacer and the thread scrolled to its
+    // bottom, placing the slot top far above the viewport (-828..572).
+    const staleSlotRect = {
+      left: 320,
+      top: -828,
+      right: 1000,
+      bottom: 572,
+      width: 680,
+      height: 1400,
+    }
+    // Once spacer.style.height shrinks to 520 px, the browser synchronously clamps scrollTop so
+    // the slot bottom stays at 572 and its top moves into view at 52.
+    const clampedSlotRect = {
+      left: 320,
+      top: 52,
+      right: 1000,
+      bottom: 572,
+      width: 680,
+      height: 520,
+    }
+    const appliedHeights: string[] = []
+
+    const result = reconcileElevatedSlotGeometry({
+      slotRect: staleSlotRect,
+      measuredHeight: 520,
+      lastSpacerHeight: '1400px',
+      applySpacerHeight: (heightPx) => {
+        appliedHeights.push(heightPx)
+        return clampedSlotRect
+      },
+      clips: [scrollerClip],
+      viewport,
+    })
+
+    expect(appliedHeights).toEqual(['520px'])
+    expect(result.spacerHeight).toBe('520px')
+    expect(result.geometry).toEqual({
+      left: 320,
+      top: 52,
+      width: 680,
+      height: 520,
+      clipPath: 'none',
+      visible: true,
+    })
+    expect(result.visibleRect).toEqual(clampedSlotRect)
+  })
+
+  it('still writes the measured spacer height when an elevated card mounts off-screen before scroll-to-end (#7022)', () => {
+    const scrollerClip = { left: 260, top: 52, right: 1180, bottom: 652, width: 920, height: 600 }
+    const offscreenSlot = { left: 320, top: 2400, right: 1000, bottom: 2400, width: 680, height: 0 }
+    const appliedHeights: string[] = []
+
+    const result = reconcileElevatedSlotGeometry({
+      slotRect: offscreenSlot,
+      measuredHeight: 520,
+      lastSpacerHeight: '',
+      applySpacerHeight: (heightPx) => {
+        appliedHeights.push(heightPx)
+        return { ...offscreenSlot, bottom: offscreenSlot.top + 520, height: 520 }
+      },
+      clips: [scrollerClip],
+      viewport,
+    })
+
+    expect(appliedHeights).toEqual(['520px'])
+    expect(result.spacerHeight).toBe('520px')
+    expect(result.geometry.visible).toBe(false)
+    expect(result.visibleRect).toBeNull()
+  })
+
+  it('skips spacer writes and re-reads on steady-state scroll ticks when height is unchanged', () => {
+    const scrollerClip = { left: 260, top: 52, right: 1180, bottom: 652, width: 920, height: 600 }
+    const slotRect = { left: 320, top: 100, right: 1000, bottom: 620, width: 680, height: 520 }
+    let writes = 0
+
+    const result = reconcileElevatedSlotGeometry({
+      slotRect,
+      measuredHeight: 520,
+      lastSpacerHeight: '520px',
+      applySpacerHeight: () => {
+        writes += 1
+        return slotRect
+      },
+      clips: [scrollerClip],
+      viewport,
+    })
+
+    expect(writes).toBe(0)
+    expect(result.spacerHeight).toBe('520px')
+    expect(result.geometry.visible).toBe(true)
+    expect(result.geometry.clipPath).toBe('none')
+  })
+
+  it('hides cleanly if resizing the spacer collapses the slot width to zero', () => {
+    const scrollerClip = { left: 260, top: 52, right: 1180, bottom: 652, width: 920, height: 600 }
+    const slotRect = { left: 320, top: 100, right: 1000, bottom: 620, width: 680, height: 520 }
+
+    const result = reconcileElevatedSlotGeometry({
+      slotRect,
+      measuredHeight: 400,
+      lastSpacerHeight: '520px',
+      applySpacerHeight: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+      clips: [scrollerClip],
+      viewport,
+    })
+
+    expect(result.spacerHeight).toBe('400px')
+    expect(result.geometry.visible).toBe(false)
+    expect(result.visibleRect).toBeNull()
+  })
 })
 
 describe('createTopLayerCoordinator', () => {
@@ -398,10 +535,10 @@ describe('createTopLayerCoordinator', () => {
     }
   }
 
-  it('enforces Protected Modal > Modal > Toaster > Popover > ElevatedInline regardless of activation order', () => {
+  it('enforces Protected Modal > Modal > Popover > ElevatedInline > Toaster regardless of activation order', () => {
+    expect(TOP_LAYER_TIER_RANK.toast).toBeLessThan(TOP_LAYER_TIER_RANK['elevated-inline'])
     expect(TOP_LAYER_TIER_RANK['elevated-inline']).toBeLessThan(TOP_LAYER_TIER_RANK.popover)
-    expect(TOP_LAYER_TIER_RANK.popover).toBeLessThan(TOP_LAYER_TIER_RANK.toast)
-    expect(TOP_LAYER_TIER_RANK.toast).toBeLessThan(TOP_LAYER_TIER_RANK.modal)
+    expect(TOP_LAYER_TIER_RANK.popover).toBeLessThan(TOP_LAYER_TIER_RANK.modal)
     expect(TOP_LAYER_TIER_RANK.modal).toBeLessThan(TOP_LAYER_TIER_RANK['protected-modal'])
 
     const env = createFakeBrowserTopLayer()
@@ -411,52 +548,93 @@ describe('createTopLayerCoordinator', () => {
     const settingsModal = { name: 'settings-modal', connected: true }
     const protectedModal = { name: 'protected-modal', connected: true }
 
-    // Open in reverse / mixed order: modal first, then toast, then approval card, then popover, then protected modal.
+    // Open in reverse / mixed order: modal first, then approval card, then toast, then popover, then protected modal.
     env.coordinator.activate({ id: 'settings', handle: settingsModal, tier: 'modal' })
-    env.coordinator.activate({ id: 'toast', handle: toast, tier: 'toast' })
     env.coordinator.activate({ id: 'approval', handle: approval, tier: 'elevated-inline' })
+    env.coordinator.activate({ id: 'toast', handle: toast, tier: 'toast' })
     env.coordinator.activate({ id: 'menu', handle: composerMenu, tier: 'popover' })
     env.coordinator.activate({ id: 'confirm', handle: protectedModal, tier: 'protected-modal' })
 
     expect(env.stackNames()).toEqual([
+      'toast',
       'approval',
       'composer-menu',
-      'toast',
       'settings-modal',
       'protected-modal',
     ])
     expect(env.coordinator.orderedIds()).toEqual([
+      'toast',
       'approval',
       'menu',
-      'toast',
       'settings',
       'confirm',
     ])
   })
 
-  it('re-promotes only displaced upper tiers and leaves zero idle entries after deactivation', () => {
+  it('keeps toasts above every dialog, in the built-in look over a trust surface (#9436)', () => {
+    expect(resolveToastTier(new Set())).toBe('toast')
+    expect(resolveToastTier(new Set(['toast', 'elevated-inline', 'popover']))).toBe('toast')
+    expect(resolveToastTier(new Set(['toast', 'modal', 'popover']))).toBe('modal-toast')
+    expect(resolveToastTier(new Set(['modal', 'elevated-inline']))).toBe('protected-toast')
+    expect(resolveToastTier(new Set(['modal-toast', 'protected-modal']))).toBe('protected-toast')
+    // A themed toast can cover a themed dialog, never a protected one.
+    expect(TOP_LAYER_TIER_RANK['modal-toast']).toBeGreaterThan(TOP_LAYER_TIER_RANK.modal)
+    expect(TOP_LAYER_TIER_RANK['modal-toast']).toBeLessThan(TOP_LAYER_TIER_RANK['protected-modal'])
+
     const env = createFakeBrowserTopLayer()
+    const toast = { name: 'toast', connected: true }
+    const isolatedToast = { name: 'isolated-toast', connected: true }
+    env.coordinator.activate({ id: 'toast', handle: toast, tier: 'modal-toast' })
+    env.coordinator.activate({
+      id: 'settings',
+      handle: { name: 'settings', connected: true },
+      tier: 'modal',
+    })
+    env.coordinator.activate({
+      id: 'select',
+      handle: { name: 'select', connected: true },
+      tier: 'popover',
+      ownerId: 'settings',
+    })
+    expect(env.stackNames()).toEqual(['settings', 'select', 'toast'])
+
+    env.coordinator.activate({
+      id: 'confirm',
+      handle: { name: 'confirm', connected: true },
+      tier: 'protected-modal',
+    })
+    expect(env.stackNames()).toEqual(['settings', 'select', 'toast', 'confirm'])
+    env.coordinator.activate({ id: 'toast', handle: isolatedToast, tier: 'protected-toast' })
+    expect(env.stackNames()).toEqual(['settings', 'select', 'confirm', 'isolated-toast'])
+  })
+
+  it('re-promotes only displaced upper tiers and keeps elevated trust cards above newly opened toasts', () => {
+    const env = createFakeBrowserTopLayer()
+    const toast = { name: 'toast', connected: true }
     const approval = { name: 'approval', connected: true }
     const menu = { name: 'menu', connected: true }
-    const toast = { name: 'toast', connected: true }
 
+    env.coordinator.activate({ id: 'toast', handle: toast, tier: 'toast' })
     env.coordinator.activate({ id: 'approval', handle: approval, tier: 'elevated-inline' })
     env.coordinator.activate({ id: 'menu', handle: menu, tier: 'popover' })
-    env.coordinator.activate({ id: 'toast', handle: toast, tier: 'toast' })
     // Activating strictly upward never requires any re-promotion.
     expect(env.repromoted).toEqual([])
-    expect(env.stackNames()).toEqual(['approval', 'menu', 'toast'])
+    expect(env.stackNames()).toEqual(['toast', 'approval', 'menu'])
 
-    // Mounting a second inline approval card below menu + toast only re-promotes menu and toast.
+    // Mounting a second inline approval card below menu only re-promotes menu, not toast.
     const approval2 = { name: 'approval-2', connected: true }
     env.coordinator.activate({ id: 'approval-2', handle: approval2, tier: 'elevated-inline' })
-    expect(env.stackNames()).toEqual(['approval', 'approval-2', 'menu', 'toast'])
-    expect(env.repromoted).toEqual(['menu', 'toast'])
+    expect(env.stackNames()).toEqual(['toast', 'approval', 'approval-2', 'menu'])
+    expect(env.repromoted).toEqual(['menu'])
 
     // Closing menu and toast removes them from the native Top Layer completely.
     env.coordinator.deactivate('menu')
     env.coordinator.deactivate('toast')
     expect(env.stackNames()).toEqual(['approval', 'approval-2'])
+
+    // Re-opening a toast while elevated cards are active keeps both trust cards above the toast.
+    env.coordinator.activate({ id: 'toast', handle: toast, tier: 'toast' })
+    expect(env.stackNames()).toEqual(['toast', 'approval', 'approval-2'])
   })
 
   it('keeps modal-owned inline surfaces and popovers above their owning modal but below newer or protected modals', () => {
@@ -495,8 +673,8 @@ describe('createTopLayerCoordinator', () => {
     env.coordinator.activate({ id: 'secret-dialog', handle: secretDialog, tier: 'protected-modal' })
 
     expect(env.stackNames()).toEqual([
-      'page-approval',
       'toast',
+      'page-approval',
       'settings-modal',
       'settings-account-card',
       'settings-select',
@@ -550,7 +728,7 @@ describe('createTopLayerCoordinator', () => {
       'update-review-popover',
     ])
 
-    // Higher tiers still stay above the promoted popover.
+    // Toasts stay beneath elevated cards; higher modal tiers stay above the promoted popover.
     env.coordinator.activate({ id: 'toast', handle: toast, tier: 'toast' })
     env.coordinator.activate({ id: 'modal', handle: modal, tier: 'modal' })
     env.coordinator.activate({
@@ -559,11 +737,11 @@ describe('createTopLayerCoordinator', () => {
       tier: 'protected-modal',
     })
     expect(env.stackNames()).toEqual([
+      'toast',
       'older-update-card',
       'newer-approval-card',
       'later-approval-card',
       'update-review-popover',
-      'toast',
       'modal',
       'protected-modal',
     ])
@@ -649,54 +827,82 @@ describe('shouldBringModalToFront (#7520)', () => {
 
 describe('resolveToastAnchorLayout', () => {
   const area = { left: 260, top: 48, right: 1260, bottom: 800, width: 1000, height: 752 }
+  const composer = { top: 680, height: 120 }
+  const scrollBottom = { top: 634, height: 34 }
 
-  it('keeps toasts bottom-centered above the composer floor when no approval card collides', () => {
+  it('hangs toasts top-center under the top bar when no approval card collides', () => {
     const layout = resolveToastAnchorLayout({
       area,
       floorTop: 680,
       elevatedRects: [],
     })
     expect(layout).toEqual({
-      placement: 'bottom',
-      anchorTop: 680,
+      placement: 'top',
+      anchorTop: 88,
       left: 260,
       width: 1000,
     })
   })
 
-  it('ignores elevated surfaces outside the active content area such as sidebar cards', () => {
-    const sidebarCard = { left: 12, top: 560, right: 248, bottom: 680, width: 236, height: 120 }
-    const layout = resolveToastAnchorLayout({
+  it('keeps toasts at the top whatever the bottom floor, so the jump pill never moves them', () => {
+    const withPill = resolveToastAnchorLayout({
       area,
-      floorTop: 680,
-      elevatedRects: [sidebarCard],
+      floorTop: resolveToastFloorTop(area.bottom, [composer, scrollBottom]),
+      elevatedRects: [],
     })
-    expect(layout.placement).toBe('bottom')
-    expect(layout.anchorTop).toBe(680)
+    const withoutPill = resolveToastAnchorLayout({
+      area,
+      floorTop: resolveToastFloorTop(area.bottom, [composer]),
+      elevatedRects: [],
+    })
+    expect(withPill).toEqual(withoutPill)
+    expect(withPill.placement).toBe('top')
   })
 
-  it('shifts toasts to the top-center safe zone when an inline approval card occupies the bottom zone', () => {
+  it('keeps toasts at the top while an inline approval card sits by the composer', () => {
     const approvalCard = { left: 420, top: 520, right: 1100, bottom: 672, width: 680, height: 152 }
     const layout = resolveToastAnchorLayout({
       area,
       floorTop: 680,
       elevatedRects: [approvalCard],
     })
+    expect(layout.placement).toBe('top')
+    expect(layout.anchorTop).toBe(88)
+  })
+
+  it('ignores elevated surfaces outside the active content area such as sidebar cards', () => {
+    const sidebarCard = { left: 12, top: 60, right: 248, bottom: 180, width: 236, height: 120 }
+    const layout = resolveToastAnchorLayout({
+      area,
+      floorTop: 680,
+      elevatedRects: [sidebarCard],
+    })
+    expect(layout.placement).toBe('top')
+    expect(layout.anchorTop).toBe(88)
+  })
+
+  it('falls back to bottom-center above the floor when an approval card occupies the top zone', () => {
+    const approvalCard = { left: 420, top: 70, right: 1100, bottom: 230, width: 680, height: 160 }
+    const layout = resolveToastAnchorLayout({
+      area,
+      floorTop: resolveToastFloorTop(area.bottom, [composer, scrollBottom]),
+      elevatedRects: [approvalCard],
+    })
     expect(layout).toEqual({
-      placement: 'top',
-      anchorTop: 84,
+      placement: 'bottom',
+      anchorTop: 634,
       left: 260,
       width: 1000,
     })
   })
 
-  it('shifts toasts away even when an approval card sits just within the safety margin of bottom toasts', () => {
-    // Bottom toast zone is [552, 680]; card ending at 540 is within the 24px safetyGap.
+  it('falls back even when an approval card sits just within the safety margin of top toasts', () => {
+    // Top toast zone is [88, 216]; a card starting at 230 is within the 24px safetyGap.
     const nearbyApproval = {
       left: 500,
-      top: 410,
+      top: 230,
       right: 1020,
-      bottom: 540,
+      bottom: 360,
       width: 520,
       height: 130,
     }
@@ -705,89 +911,55 @@ describe('resolveToastAnchorLayout', () => {
       floorTop: 680,
       elevatedRects: [nearbyApproval],
     })
-    expect(layout.placement).toBe('top')
-  })
-
-  it('keeps bottom-center placement when an elevated card sits strictly in the upper half', () => {
-    const topCard = { left: 460, top: 80, right: 1060, bottom: 200, width: 600, height: 120 }
-    const layout = resolveToastAnchorLayout({
-      area,
-      floorTop: 680,
-      elevatedRects: [topCard],
-    })
     expect(layout.placement).toBe('bottom')
   })
 
-  it('lifts bottom-centered toasts above a visible scroll-to-bottom pill and restores when hidden', () => {
-    const composer = { top: 680, height: 120 }
-    const scrollBottomVisible = { top: 634, height: 34 }
-
-    const liftedFloor = resolveToastFloorTop(area.bottom, [composer, scrollBottomVisible])
-    expect(liftedFloor).toBe(634)
-    expect(
-      resolveToastAnchorLayout({
-        area,
-        floorTop: liftedFloor,
-        elevatedRects: [],
-      }),
-    ).toEqual({
-      placement: 'bottom',
-      anchorTop: 634,
-      left: 260,
-      width: 1000,
+  it('stays at the top when approval cards occupy both zones', () => {
+    const topCard = { left: 420, top: 70, right: 1100, bottom: 230, width: 680, height: 160 }
+    const bottomCard = { left: 420, top: 520, right: 1100, bottom: 672, width: 680, height: 152 }
+    const layout = resolveToastAnchorLayout({
+      area,
+      floorTop: 680,
+      elevatedRects: [topCard, bottomCard],
     })
-
-    const restoredFloor = resolveToastFloorTop(area.bottom, [composer])
-    expect(restoredFloor).toBe(680)
-    expect(
-      resolveToastAnchorLayout({
-        area,
-        floorTop: restoredFloor,
-        elevatedRects: [],
-      }),
-    ).toEqual({
-      placement: 'bottom',
-      anchorTop: 680,
-      left: 260,
-      width: 1000,
-    })
+    expect(layout.placement).toBe('top')
   })
 
-  it('shifts to top-center when lifting above the scroll-to-bottom pill collides with an inline approval card', () => {
-    const composer = { top: 680, height: 120 }
-    const scrollBottom = { top: 634, height: 34 }
-    // Card sits at [390, 496]: clear of the composer-only bottom zone ([552, 680] with 24px gap -> 528),
-    // but collides with the lifted bottom zone ([506, 634] with 24px gap -> 482).
-    const approvalCard = { left: 440, top: 390, right: 1080, bottom: 496, width: 640, height: 106 }
-
-    const withoutPill = resolveToastAnchorLayout({
+  it('steps under a find bar it would overlap side by side and stays put when clear of it', () => {
+    // Toasts span [582, 938] around the area's center.
+    const overlapping = { left: 900, top: 112, right: 1236, bottom: 148, width: 336, height: 36 }
+    const stepped = resolveToastAnchorLayout({
       area,
-      floorTop: resolveToastFloorTop(area.bottom, [composer]),
-      elevatedRects: [approvalCard],
-    })
-    expect(withoutPill.placement).toBe('bottom')
-    expect(withoutPill.anchorTop).toBe(680)
-
-    const withPill = resolveToastAnchorLayout({
-      area,
-      floorTop: resolveToastFloorTop(area.bottom, [composer, scrollBottom]),
-      elevatedRects: [approvalCard],
-    })
-    expect(withPill).toEqual({
-      placement: 'top',
-      anchorTop: 84,
-      left: 260,
-      width: 1000,
-    })
-
-    // Once the approval card resolves while the pill stays visible, toasts settle back above the pill.
-    const afterApproval = resolveToastAnchorLayout({
-      area,
-      floorTop: resolveToastFloorTop(area.bottom, [composer, scrollBottom]),
+      floorTop: 680,
       elevatedRects: [],
+      ceilingRects: [overlapping],
     })
-    expect(afterApproval.placement).toBe('bottom')
-    expect(afterApproval.anchorTop).toBe(634)
+    expect(stepped.placement).toBe('top')
+    expect(stepped.anchorTop).toBe(136)
+
+    const clear = { left: 960, top: 112, right: 1236, bottom: 148, width: 276, height: 36 }
+    const kept = resolveToastAnchorLayout({
+      area,
+      floorTop: 680,
+      elevatedRects: [],
+      ceilingRects: [clear],
+    })
+    expect(kept.anchorTop).toBe(88)
+  })
+})
+
+describe('toastAreaUnder', () => {
+  const area = { left: 260, top: 48, right: 900, bottom: 800, width: 640, height: 752 }
+
+  it('centers toasts in the window over any dialog, at the height they had, and back after it', () => {
+    const over = { ...area, left: 0, right: 1440, width: 1440 }
+    expect(toastAreaUnder(area, 'modal-toast', 'center', 1440)).toEqual(over)
+    expect(toastAreaUnder(area, 'protected-toast', 'center', 1440)).toEqual(over)
+    expect(toastAreaUnder(area, 'toast', 'center', 1440)).toEqual(area)
+  })
+
+  it('leaves toasts a theme puts at a side of the area where they are', () => {
+    expect(toastAreaUnder(area, 'modal-toast', 'right', 1440)).toEqual(area)
   })
 })
 
@@ -1359,7 +1531,6 @@ describe('browser overlay cover detection inside inline/elevated protected shado
       attrs: { 'data-overlay-layer': '' },
       rect: { left: 280, top: 420, right: 650, bottom: 660, width: 370, height: 240 },
     })
-    const toastShadowRoot = makeEl()
 
     let notifyCount = 0
     const unsubNotify = onProtectedOverlayChange(() => {
@@ -1373,15 +1544,13 @@ describe('browser overlay cover detection inside inline/elevated protected shado
       kind: 'update',
       mode: 'inline',
     })
-    const unregToast = registerOverlayShadowRoot(toastShadowRoot as unknown as ShadowRoot)
 
     try {
-      expect(notifyCount).toBe(2)
+      expect(notifyCount).toBe(1)
       expect(queryProtectedOverlayLayers('[data-overlay-layer]')).toContain(
         reviewPopover as unknown as Element,
       )
       expect(getProtectedOverlayRoots()).toContain(shadowRootEl as unknown as ParentNode)
-      expect(getProtectedOverlayRoots()).toContain(toastShadowRoot as unknown as ParentNode)
 
       // Unpositioned (positioner opacity: 0) does not falsely cover the browser pane yet.
       expect(covers(browserArea as unknown as Element, fakeDoc)).toBe(false)
@@ -1394,11 +1563,10 @@ describe('browser overlay cover detection inside inline/elevated protected shado
       reviewPopover.attrs.set('data-closed', '')
       expect(covers(browserArea as unknown as Element, fakeDoc)).toBe(false)
     } finally {
-      unregToast()
       unregInline()
       unsubNotify()
     }
-    expect(notifyCount).toBe(4)
+    expect(notifyCount).toBe(2)
   })
 
   it('tracks protected shadow roots, shadow popovers, and positioner mutations in observeOverlayGeometry()', () => {

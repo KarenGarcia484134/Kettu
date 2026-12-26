@@ -30,6 +30,7 @@ export interface StartedTerminalHost {
     port: PortChannel<FromPort<TerminalEvent>>,
     windowId: number,
     device?: PortDevice | null,
+    devicePortId?: number,
   ): void
 }
 
@@ -86,7 +87,10 @@ export function startTerminalHost(
       projects,
       loadPty: options.loadPty ?? (() => loadNodePty(message.platform)),
       findOnPath: options.findOnPath,
-      windowsProcesses: message.platform === 'win32' ? () => listWindowsProcesses(env) : undefined,
+      windowsProcesses:
+        message.platform === 'win32'
+          ? (timeoutMs) => listWindowsProcesses(env, timeoutMs)
+          : undefined,
       unixProcesses:
         message.platform !== 'win32' ? () => listUnixProcesses(message.platform) : undefined,
       killWindowsTree:
@@ -122,6 +126,7 @@ export function startTerminalHost(
     server = new PortServer(
       {
         'terminals.create': (port, params) => terminals.create(port, params),
+        'terminals.signIn': (port, params) => terminals.signIn(port, params),
         'terminals.list': (_, params) => terminals.list(params.projectPath),
         'terminals.assign': (_, params) => terminals.assign(params.projectPath, params.sessionId),
         'terminals.attach': (port, params) => terminals.attach(port, params.id),
@@ -135,7 +140,12 @@ export function startTerminalHost(
         'terminals.takeOver': (_, params) => terminals.takeOver(params.id),
         'terminals.handBack': (_, params) => terminals.handBack(params.id),
       },
-      (port) => terminals.detach(port),
+      (port, devicePortId) => {
+        terminals.detach(port)
+        if (!shuttingDown && devicePortId !== undefined) {
+          send({ type: 'terminal-host:device-port-closed', devicePortId })
+        }
+      },
       warn,
     )
     send({ type: 'terminal-host:ready' })
@@ -184,6 +194,9 @@ export function startTerminalHost(
       case 'terminal-host:projects':
         projects?.set(message.paths)
         break
+      case 'terminal-host:project-moves':
+        manager?.projectsMoved(message.moves)
+        break
       case 'terminal-host:sessions-ended':
         manager?.endSessions(message.sessionIds)
         break
@@ -223,9 +236,15 @@ export function startTerminalHost(
   })
 
   return {
-    connect: (port, windowId, device = null) => {
-      if (!shuttingDown && server) server.attach(port, windowId, device)
-      else port.close()
+    connect: (port, windowId, device = null, devicePortId) => {
+      if (!shuttingDown && server) {
+        server.attach(port, windowId, device, devicePortId)
+        return
+      }
+      port.close()
+      if (!shuttingDown && devicePortId !== undefined) {
+        send({ type: 'terminal-host:device-port-closed', devicePortId })
+      }
     },
   }
 }

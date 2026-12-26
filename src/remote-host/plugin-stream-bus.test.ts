@@ -132,7 +132,7 @@ class FakeNativePluginSocketClient {
 
   nextFrame(
     predicate: (frame: PluginStreamFrame) => boolean = () => true,
-    timeoutMs = 5_000,
+    timeoutMs = 10_000,
   ): Promise<PluginStreamFrame> {
     const existingIdx = this.queue.findIndex(predicate)
     if (existingIdx >= 0) {
@@ -390,195 +390,204 @@ describe('Tier 3 本地 Unix Socket 安全认证、0600 权限与端到端二进
     }
   })
 
-  it('经真实 DataLaneRouter/StreamMux 完成 Tier 3 二进制流双向传输、信用背压、半关闭与取消', async () => {
-    const pluginId = 'sh.kettu.drop-helper'
-    const perms = makePermissions({
-      [pluginId]: { enabled: true, permissions: ['remote.stream'] },
-    })
-    const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
+  it.each([
+    ['', {}],
+    ['（每帧立即写出）', { writesAtOnce: true }],
+  ])(
+    '经真实 DataLaneRouter/StreamMux 完成 Tier 3 二进制流双向传输、信用背压、半关闭与取消%s',
+    async (_, options) => {
+      const pluginId = 'sh.kettu.drop-helper'
+      const perms = makePermissions({
+        [pluginId]: { enabled: true, permissions: ['remote.stream'] },
+      })
+      const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
 
-    const hostBinding = await env.hostBus.bindNativePluginSocket(pluginId)
-    const clientBinding = await env.clientBus.bindNativePluginSocket(pluginId)
+      const hostBinding = await env.hostBus.bindNativePluginSocket(pluginId, options)
+      const clientBinding = await env.clientBus.bindNativePluginSocket(pluginId, options)
 
-    const hostPlugin = await FakeNativePluginSocketClient.connect(
-      hostBinding.socketPath,
-      hostBinding.token,
-    )
-    const clientPlugin = await FakeNativePluginSocketClient.connect(
-      clientBinding.socketPath,
-      clientBinding.token,
-    )
-    cleanups.push(async () => {
-      hostPlugin.close()
-      clientPlugin.close()
-    })
-
-    // 1. 客户端本地 Tier 3 插件发起出向 OPEN（小初始接收窗口 16 KiB 用于验证 CREDIT 背压）
-    const clientStreamId = 1
-    const smallWindow = 16 * 1024
-    clientPlugin.send({
-      type: PluginStreamFrameType.OPEN,
-      streamId: clientStreamId,
-      payload: encodeOpenPayload({
-        hostId: env.knownHost.id,
-        channel: 'bulk-file',
-        initWindow: smallWindow,
-        meta: { filename: 'archive.bin' },
-      }),
-    })
-
-    // 2. 宿主本地 Tier 3 插件收到入站 OPEN（偶数流 ID）并回复 ACK（窗口 32 KiB）
-    const hostOpen = await hostPlugin.nextFrame((f) => f.type === PluginStreamFrameType.OPEN)
-    expect(hostOpen.streamId % 2).toBe(0)
-    const hostOpenPayload = decodeOpenPayload(hostOpen.payload)!
-    expect(hostOpenPayload.channel).toBe('bulk-file')
-    expect(hostOpenPayload.meta).toEqual({ filename: 'archive.bin' })
-    expect(hostOpenPayload.via).toBe('direct')
-
-    const hostWindow = 32 * 1024
-    hostPlugin.send({
-      type: PluginStreamFrameType.ACK,
-      streamId: hostOpen.streamId,
-      payload: encodeAckPayload({ ok: true, initWindow: hostWindow }),
-    })
-
-    // 3. 客户端插件收到 ACK，携带远端通告的初始发送信用
-    const clientAck = await clientPlugin.nextFrame((f) => f.type === PluginStreamFrameType.ACK)
-    expect(clientAck.streamId).toBe(clientStreamId)
-    const clientAckPayload = decodeAckPayload(clientAck.payload)!
-    expect(clientAckPayload).toEqual({ ok: true, initWindow: hostWindow })
-
-    // 4. 客户端向宿主发送 128 KiB 原始二进制数据（大于 32 KiB 窗口，必须经由 CREDIT 信用背压驱动完成）
-    const uploadBytes = randomBytes(128 * 1024)
-    const receivedOnHost: Uint8Array[] = []
-    let creditsReceivedByClient = 0
-
-    const hostReceiverTask = (async () => {
-      for (;;) {
-        const frame = await hostPlugin.nextFrame((f) => f.streamId === hostOpen.streamId)
-        if (frame.type === PluginStreamFrameType.DATA) {
-          receivedOnHost.push(frame.payload)
-          // 宿主插件消费后下发 CREDIT，推动远端 Data Lane 信用补充
-          hostPlugin.send({
-            type: PluginStreamFrameType.CREDIT,
-            streamId: hostOpen.streamId,
-            payload: encodeCreditPayload(frame.payload.byteLength),
-          })
-          continue
-        }
-        if (frame.type === PluginStreamFrameType.END) {
-          break
-        }
-        throw new Error(`Unexpected frame on host: ${frame.type}`)
-      }
-    })()
-
-    let sendCredit = hostWindow
-    const chunkSize = 16 * 1024
-    for (let offset = 0; offset < uploadBytes.byteLength; offset += chunkSize) {
-      const slice = uploadBytes.subarray(
-        offset,
-        Math.min(uploadBytes.byteLength, offset + chunkSize),
+      const hostPlugin = await FakeNativePluginSocketClient.connect(
+        hostBinding.socketPath,
+        hostBinding.token,
       )
-      while (sendCredit < slice.byteLength) {
-        const creditFrame = await clientPlugin.nextFrame(
-          (f) => f.streamId === clientStreamId && f.type === PluginStreamFrameType.CREDIT,
-        )
-        const add = decodeCreditPayload(creditFrame.payload)!
-        creditsReceivedByClient += add
-        sendCredit += add
-      }
-      sendCredit -= slice.byteLength
+      const clientPlugin = await FakeNativePluginSocketClient.connect(
+        clientBinding.socketPath,
+        clientBinding.token,
+      )
+      cleanups.push(async () => {
+        hostPlugin.close()
+        clientPlugin.close()
+      })
+
+      // 1. 客户端本地 Tier 3 插件发起出向 OPEN（小初始接收窗口 16 KiB 用于验证 CREDIT 背压）
+      const clientStreamId = 1
+      const smallWindow = 16 * 1024
       clientPlugin.send({
-        type: PluginStreamFrameType.DATA,
+        type: PluginStreamFrameType.OPEN,
         streamId: clientStreamId,
-        payload: slice,
+        payload: encodeOpenPayload({
+          hostId: env.knownHost.id,
+          channel: 'bulk-file',
+          initWindow: smallWindow,
+          meta: { filename: 'archive.bin' },
+        }),
       })
-    }
 
-    // 客户端发送半关闭 END，随后宿主仍应能通过相反方向回传二进制响应（全双工半关闭）
-    clientPlugin.send({
-      type: PluginStreamFrameType.END,
-      streamId: clientStreamId,
-      payload: new Uint8Array(0),
-    })
+      // 2. 宿主本地 Tier 3 插件收到入站 OPEN（偶数流 ID）并回复 ACK（窗口 32 KiB）
+      const hostOpen = await hostPlugin.nextFrame((f) => f.type === PluginStreamFrameType.OPEN)
+      expect(hostOpen.streamId % 2).toBe(0)
+      const hostOpenPayload = decodeOpenPayload(hostOpen.payload)!
+      expect(hostOpenPayload.channel).toBe('bulk-file')
+      expect(hostOpenPayload.meta).toEqual({ filename: 'archive.bin' })
+      expect(hostOpenPayload.via).toBe('direct')
 
-    await hostReceiverTask
-    const uploadedFull = concatBytes(receivedOnHost)
-    expect(uploadedFull.byteLength).toBe(uploadBytes.byteLength)
-    expect(sha256(uploadedFull)).toBe(sha256(uploadBytes))
-    expect(creditsReceivedByClient).toBeGreaterThanOrEqual(uploadBytes.byteLength - hostWindow)
-
-    // 5. 反向流：宿主在收到客户端 END 后继续发回 48 KiB 响应并随后半关闭
-    const replyBytes = randomBytes(48 * 1024)
-    const receivedOnClient: Uint8Array[] = []
-    const clientReceiverTask = (async () => {
-      for (;;) {
-        const frame = await clientPlugin.nextFrame((f) => f.streamId === clientStreamId)
-        if (frame.type === PluginStreamFrameType.CREDIT) continue
-        if (frame.type === PluginStreamFrameType.DATA) {
-          receivedOnClient.push(frame.payload)
-          clientPlugin.send({
-            type: PluginStreamFrameType.CREDIT,
-            streamId: clientStreamId,
-            payload: encodeCreditPayload(frame.payload.byteLength),
-          })
-          continue
-        }
-        if (frame.type === PluginStreamFrameType.END) break
-        throw new Error(`Unexpected frame on client: ${frame.type}`)
-      }
-    })()
-
-    let hostSendCredit = smallWindow
-    for (let offset = 0; offset < replyBytes.byteLength; offset += 8 * 1024) {
-      const slice = replyBytes.subarray(offset, Math.min(replyBytes.byteLength, offset + 8 * 1024))
-      while (hostSendCredit < slice.byteLength) {
-        const creditFrame = await hostPlugin.nextFrame(
-          (f) => f.streamId === hostOpen.streamId && f.type === PluginStreamFrameType.CREDIT,
-        )
-        hostSendCredit += decodeCreditPayload(creditFrame.payload)!
-      }
-      hostSendCredit -= slice.byteLength
+      const hostWindow = 32 * 1024
       hostPlugin.send({
-        type: PluginStreamFrameType.DATA,
+        type: PluginStreamFrameType.ACK,
         streamId: hostOpen.streamId,
-        payload: slice,
+        payload: encodeAckPayload({ ok: true, initWindow: hostWindow }),
       })
-    }
-    hostPlugin.send({
-      type: PluginStreamFrameType.END,
-      streamId: hostOpen.streamId,
-      payload: new Uint8Array(0),
-    })
 
-    await clientReceiverTask
-    expect(sha256(concatBytes(receivedOnClient))).toBe(sha256(replyBytes))
+      // 3. 客户端插件收到 ACK，携带远端通告的初始发送信用
+      const clientAck = await clientPlugin.nextFrame((f) => f.type === PluginStreamFrameType.ACK)
+      expect(clientAck.streamId).toBe(clientStreamId)
+      const clientAckPayload = decodeAckPayload(clientAck.payload)!
+      expect(clientAckPayload).toEqual({ ok: true, initWindow: hostWindow })
 
-    // 6. 验证 CANCEL 传播：再开一条流 3，宿主发送 CANCEL 后客户端立刻收到 CANCEL
-    clientPlugin.send({
-      type: PluginStreamFrameType.OPEN,
-      streamId: 3,
-      payload: encodeOpenPayload({ hostId: env.knownHost.id, channel: 'cancel-test' }),
-    })
-    const open2 = await hostPlugin.nextFrame((f) => f.type === PluginStreamFrameType.OPEN)
-    hostPlugin.send({
-      type: PluginStreamFrameType.ACK,
-      streamId: open2.streamId,
-      payload: encodeAckPayload({ ok: true, initWindow: 32 * 1024 }),
-    })
-    await clientPlugin.nextFrame((f) => f.streamId === 3 && f.type === PluginStreamFrameType.ACK)
+      // 4. 客户端向宿主发送 128 KiB 原始二进制数据（大于 32 KiB 窗口，必须经由 CREDIT 信用背压驱动完成）
+      const uploadBytes = randomBytes(128 * 1024)
+      const receivedOnHost: Uint8Array[] = []
+      let creditsReceivedByClient = 0
 
-    hostPlugin.send({
-      type: PluginStreamFrameType.CANCEL,
-      streamId: open2.streamId,
-      payload: encodeErrorPayload({ code: 'conflict', message: 'Aborted by remote plugin' }),
-    })
-    const cancelOnClient = await clientPlugin.nextFrame(
-      (f) => f.streamId === 3 && f.type === PluginStreamFrameType.CANCEL,
-    )
-    expect(cancelOnClient.type).toBe(PluginStreamFrameType.CANCEL)
-  })
+      const hostReceiverTask = (async () => {
+        for (;;) {
+          const frame = await hostPlugin.nextFrame((f) => f.streamId === hostOpen.streamId)
+          if (frame.type === PluginStreamFrameType.DATA) {
+            receivedOnHost.push(frame.payload)
+            // 宿主插件消费后下发 CREDIT，推动远端 Data Lane 信用补充
+            hostPlugin.send({
+              type: PluginStreamFrameType.CREDIT,
+              streamId: hostOpen.streamId,
+              payload: encodeCreditPayload(frame.payload.byteLength),
+            })
+            continue
+          }
+          if (frame.type === PluginStreamFrameType.END) {
+            break
+          }
+          throw new Error(`Unexpected frame on host: ${frame.type}`)
+        }
+      })()
+
+      let sendCredit = hostWindow
+      const chunkSize = 16 * 1024
+      for (let offset = 0; offset < uploadBytes.byteLength; offset += chunkSize) {
+        const slice = uploadBytes.subarray(
+          offset,
+          Math.min(uploadBytes.byteLength, offset + chunkSize),
+        )
+        while (sendCredit < slice.byteLength) {
+          const creditFrame = await clientPlugin.nextFrame(
+            (f) => f.streamId === clientStreamId && f.type === PluginStreamFrameType.CREDIT,
+          )
+          const add = decodeCreditPayload(creditFrame.payload)!
+          creditsReceivedByClient += add
+          sendCredit += add
+        }
+        sendCredit -= slice.byteLength
+        clientPlugin.send({
+          type: PluginStreamFrameType.DATA,
+          streamId: clientStreamId,
+          payload: slice,
+        })
+      }
+
+      // 客户端发送半关闭 END，随后宿主仍应能通过相反方向回传二进制响应（全双工半关闭）
+      clientPlugin.send({
+        type: PluginStreamFrameType.END,
+        streamId: clientStreamId,
+        payload: new Uint8Array(0),
+      })
+
+      await hostReceiverTask
+      const uploadedFull = concatBytes(receivedOnHost)
+      expect(uploadedFull.byteLength).toBe(uploadBytes.byteLength)
+      expect(sha256(uploadedFull)).toBe(sha256(uploadBytes))
+      expect(creditsReceivedByClient).toBeGreaterThanOrEqual(uploadBytes.byteLength - hostWindow)
+
+      // 5. 反向流：宿主在收到客户端 END 后继续发回 48 KiB 响应并随后半关闭
+      const replyBytes = randomBytes(48 * 1024)
+      const receivedOnClient: Uint8Array[] = []
+      const clientReceiverTask = (async () => {
+        for (;;) {
+          const frame = await clientPlugin.nextFrame((f) => f.streamId === clientStreamId)
+          if (frame.type === PluginStreamFrameType.CREDIT) continue
+          if (frame.type === PluginStreamFrameType.DATA) {
+            receivedOnClient.push(frame.payload)
+            clientPlugin.send({
+              type: PluginStreamFrameType.CREDIT,
+              streamId: clientStreamId,
+              payload: encodeCreditPayload(frame.payload.byteLength),
+            })
+            continue
+          }
+          if (frame.type === PluginStreamFrameType.END) break
+          throw new Error(`Unexpected frame on client: ${frame.type}`)
+        }
+      })()
+
+      let hostSendCredit = smallWindow
+      for (let offset = 0; offset < replyBytes.byteLength; offset += 8 * 1024) {
+        const slice = replyBytes.subarray(
+          offset,
+          Math.min(replyBytes.byteLength, offset + 8 * 1024),
+        )
+        while (hostSendCredit < slice.byteLength) {
+          const creditFrame = await hostPlugin.nextFrame(
+            (f) => f.streamId === hostOpen.streamId && f.type === PluginStreamFrameType.CREDIT,
+          )
+          hostSendCredit += decodeCreditPayload(creditFrame.payload)!
+        }
+        hostSendCredit -= slice.byteLength
+        hostPlugin.send({
+          type: PluginStreamFrameType.DATA,
+          streamId: hostOpen.streamId,
+          payload: slice,
+        })
+      }
+      hostPlugin.send({
+        type: PluginStreamFrameType.END,
+        streamId: hostOpen.streamId,
+        payload: new Uint8Array(0),
+      })
+
+      await clientReceiverTask
+      expect(sha256(concatBytes(receivedOnClient))).toBe(sha256(replyBytes))
+
+      // 6. 验证 CANCEL 传播：再开一条流 3，宿主发送 CANCEL 后客户端立刻收到 CANCEL
+      clientPlugin.send({
+        type: PluginStreamFrameType.OPEN,
+        streamId: 3,
+        payload: encodeOpenPayload({ hostId: env.knownHost.id, channel: 'cancel-test' }),
+      })
+      const open2 = await hostPlugin.nextFrame((f) => f.type === PluginStreamFrameType.OPEN)
+      hostPlugin.send({
+        type: PluginStreamFrameType.ACK,
+        streamId: open2.streamId,
+        payload: encodeAckPayload({ ok: true, initWindow: 32 * 1024 }),
+      })
+      await clientPlugin.nextFrame((f) => f.streamId === 3 && f.type === PluginStreamFrameType.ACK)
+
+      hostPlugin.send({
+        type: PluginStreamFrameType.CANCEL,
+        streamId: open2.streamId,
+        payload: encodeErrorPayload({ code: 'conflict', message: 'Aborted by remote plugin' }),
+      })
+      const cancelOnClient = await clientPlugin.nextFrame(
+        (f) => f.streamId === 3 && f.type === PluginStreamFrameType.CANCEL,
+      )
+      expect(cancelOnClient.type).toBe(PluginStreamFrameType.CANCEL)
+    },
+  )
 })
 
 describe('Tier 2 轻量消息通道与 256 KiB 硬上限', () => {
@@ -634,6 +643,199 @@ describe('Tier 2 轻量消息通道与 256 KiB 硬上限', () => {
     await rawStream.write(fakeHeader)
     await rawStream.done
     expect(hostClosedError).toMatchObject({ code: 'invalid_params' })
+  })
+
+  it('holds back receive credit until onMessage is registered, then flushes pending messages in order without loss or duplicates', async () => {
+    const pluginId = 'sh.kettu.tier2-backpressure'
+    const perms = makePermissions({
+      [pluginId]: { enabled: true, permissions: ['remote.stream'] },
+    })
+    const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
+
+    let accepted: ReturnType<
+      Parameters<Parameters<typeof env.hostBus.registerMessageHandler>[2]>[0]['accept']
+    > | null = null
+    env.hostBus.registerMessageHandler(pluginId, 'delayed', (req) => {
+      accepted = req.accept({ initWindow: 128 * 1024 })
+    })
+
+    const sender = await env.clientBus.openMessageChannel(pluginId, env.knownHost.id, 'delayed')
+    const chunk = 'z'.repeat(60 * 1024)
+
+    // First two 60 KiB messages fit inside the 128 KiB window; the third must stall waiting for credit.
+    await sender.send({ seq: 1, chunk })
+    await sender.send({ seq: 2, chunk })
+    let thirdSent = false
+    const thirdPromise = sender.send({ seq: 3, chunk }).then(() => {
+      thirdSent = true
+    })
+    void thirdPromise.catch(() => {})
+
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(thirdSent).toBe(false)
+
+    // Delayed consumer attaches: buffered messages 1 & 2 flush in order and credit unblocks message 3.
+    const received: number[] = []
+    const allThree = new Promise<void>((resolve) => {
+      const unsub = accepted!.onMessage((msg) => {
+        const seq = (msg as { seq: number }).seq
+        received.push(seq)
+        if (seq === 3) {
+          unsub()
+          resolve()
+        }
+      })
+    })
+
+    await thirdPromise
+    await allThree
+    expect(thirdSent).toBe(true)
+    expect(received).toEqual([1, 2, 3])
+
+    // After unsubscribing, further messages pause flow control again until a new listener attaches.
+    await sender.send({ seq: 4, chunk })
+    await sender.send({ seq: 5, chunk })
+    let sixthSent = false
+    const sixthPromise = sender.send({ seq: 6, chunk }).then(() => {
+      sixthSent = true
+    })
+    void sixthPromise.catch(() => {})
+
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(sixthSent).toBe(false)
+
+    const secondBatch: number[] = []
+    const allSix = new Promise<void>((resolve) => {
+      accepted!.onMessage((msg) => {
+        secondBatch.push((msg as { seq: number }).seq)
+        if (secondBatch.length === 3) resolve()
+      })
+    })
+
+    await sixthPromise
+    await allSix
+    expect(sixthSent).toBe(true)
+    expect(secondBatch).toEqual([4, 5, 6])
+
+    await sender.end()
+    await accepted!.end()
+    await sender.done
+  })
+
+  it('preserves remaining messages when a listener unsubscribes mid-chunk', async () => {
+    const pluginId = 'sh.kettu.tier2-mid-unsub'
+    const perms = makePermissions({
+      [pluginId]: { enabled: true, permissions: ['remote.stream'] },
+    })
+    const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
+
+    let accepted: ReturnType<
+      Parameters<Parameters<typeof env.hostBus.registerMessageHandler>[2]>[0]['accept']
+    > | null = null
+    const firstSeen: number[] = []
+    let unsubFirst: (() => void) | null = null
+    env.hostBus.registerMessageHandler(pluginId, 'mid-unsub', (req) => {
+      accepted = req.accept()
+      unsubFirst = accepted.onMessage((msg) => {
+        const seq = (msg as { seq: number }).seq
+        firstSeen.push(seq)
+        if (seq === 1) unsubFirst?.()
+      })
+    })
+
+    // Write two framed Tier 2 messages in one raw chunk so both decode together.
+    const rawStream = await env.clientBus.openStream(pluginId, env.knownHost.id, 'mid-unsub')
+    const combined = concatBytes([encodeTier2Message({ seq: 1 }), encodeTier2Message({ seq: 2 })])
+    await rawStream.write(combined)
+    await rawStream.end()
+
+    // Wait for message 1 to be delivered and unsubscribe first listener; message 2 stays queued.
+    await new Promise<void>((resolve) => {
+      const check = (): void => {
+        if (firstSeen.length >= 1) resolve()
+        else setTimeout(check, 5)
+      }
+      check()
+    })
+    expect(firstSeen).toEqual([1])
+
+    const secondSeen: number[] = []
+    accepted!.onMessage((msg) => {
+      secondSeen.push((msg as { seq: number }).seq)
+    })
+    expect(secondSeen).toEqual([2])
+
+    await accepted!.end()
+    await rawStream.done
+  })
+
+  it('cancels the channel when pending messages exceed the count limit with no onMessage listener', async () => {
+    const pluginId = 'sh.kettu.tier2-count-cap'
+    const perms = makePermissions({
+      [pluginId]: { enabled: true, permissions: ['remote.stream'] },
+    })
+    const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
+
+    let hostCloseError: unknown = null
+    let senderCloseError: unknown = null
+    env.hostBus.registerMessageHandler(pluginId, 'flood-count', (req) => {
+      const ch = req.accept()
+      ch.onClose((err) => {
+        hostCloseError = err
+      })
+    })
+
+    const sender = await env.clientBus.openMessageChannel(pluginId, env.knownHost.id, 'flood-count')
+    sender.onClose((err) => {
+      senderCloseError = err
+    })
+    try {
+      for (let i = 0; i < 400; i++) {
+        await sender.send({ i })
+      }
+      await sender.end()
+    } catch {
+      // Expected once host cancels the channel mid-flood.
+    }
+    await sender.done
+
+    expect(hostCloseError).toMatchObject({ code: 'busy' })
+    expect(senderCloseError).toMatchObject({ code: 'busy' })
+  })
+
+  it('cancels the channel when pending bytes exceed the byte limit with no onMessage listener', async () => {
+    const pluginId = 'sh.kettu.tier2-byte-cap'
+    const perms = makePermissions({
+      [pluginId]: { enabled: true, permissions: ['remote.stream'] },
+    })
+    const env = await setupEndToEndPair({ clientPermissions: perms, hostPermissions: perms })
+
+    let hostCloseError: unknown = null
+    let senderCloseError: unknown = null
+    env.hostBus.registerMessageHandler(pluginId, 'flood-bytes', (req) => {
+      const ch = req.accept({ initWindow: 2 * 1024 * 1024 })
+      ch.onClose((err) => {
+        hostCloseError = err
+      })
+    })
+
+    const sender = await env.clientBus.openMessageChannel(pluginId, env.knownHost.id, 'flood-bytes')
+    sender.onClose((err) => {
+      senderCloseError = err
+    })
+    const body = 'b'.repeat(200 * 1024)
+    try {
+      for (let i = 0; i < 8; i++) {
+        await sender.send({ i, body })
+      }
+      await sender.end()
+    } catch {
+      // Expected if host cancels before the loop finishes.
+    }
+    await sender.done
+
+    expect(hostCloseError).toMatchObject({ code: 'busy' })
+    expect(senderCloseError).toMatchObject({ code: 'busy' })
   })
 })
 

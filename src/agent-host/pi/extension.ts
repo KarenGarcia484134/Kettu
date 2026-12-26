@@ -46,8 +46,14 @@ export const PERMISSION_AUTO_ALLOW_VARIABLE = 'KETTU_PERMISSION_AUTO_ALLOW'
 export const PERMISSION_GATE_SYMBOL_KEY = 'kettu.permissionGate'
 /** Optional Kettu-authoritative project trust decision (`yes` | `no`) for Pi 1.8+. */
 export const PROJECT_TRUST_VARIABLE = 'KETTU_PROJECT_TRUST'
+/** Path to a per-session JSON manifest listing skill root folders for `resources_discover`. */
+export const SKILL_ROOTS_FILE_VARIABLE = 'KETTU_SKILL_ROOTS_FILE'
 /** Internal confirm dialog title reserved for Kettu's tool permission gate. */
 export const PERMISSION_TITLE = '__kettu_permission__'
+/** Set for a session whose every tool call goes past Kettu's plugins before it runs. */
+export const TOOL_CHECK_VARIABLE = 'KETTU_TOOL_CHECK'
+/** Internal input dialog title a tool about to run is shown under; a value is why it must not. */
+export const TOOL_CHECK_TITLE = '__kettu_tool_check__'
 /** Internal confirm dialog title used in `before_agent_start` to check whether Plan mode is active. */
 export const PLAN_CHECK_TITLE = '__kettu_plan_mode__'
 /** Internal input dialog title used by `exit_plan_mode` to present Kettu's Plan approval card. */
@@ -105,6 +111,14 @@ export const DIRECT_TOOLS: readonly string[] = [
 /** Tools marked alwaysLoad for other harnesses that Pi intentionally keeps deferred. */
 const PI_DEFERRED_ALWAYS_LOAD: ReadonlySet<string> = new Set(['browser_navigate'])
 
+/** The arguments that leave out the servers of pi's own `mcp.json` that Kettu's stand in for. */
+export function piLeftOut(servers: readonly McpServer[]): string[] {
+  const names = new Set(servers.flatMap((server) => server.replaces ?? []))
+  if (names.size === 0) return []
+  const tools = [...names].map((name) => `mcp__${name.replace(/[^A-Za-z0-9_]/g, '_')}__*`)
+  return ['--exclude-tools', tools.join(',')]
+}
+
 /** An MCP server as the extension registers it: pi's name for it and its `mcpServers` entry. */
 export interface PiServer {
   name: string
@@ -125,8 +139,9 @@ function serverName(name: string, taken: Set<string>): string {
 /**
  * The servers a session hands pi. Kettu's own service declares `DIRECT_TOOLS` and defers the rest;
  * another server keeps pi's own exposure. SSE servers are left out, which pi does not speak.
+ * An extension that connects them in pi's place, `byExtension`, knows no exposure.
  */
-export function piServers(servers: readonly McpServer[]): PiServer[] {
+export function piServers(servers: readonly McpServer[], byExtension = false): PiServer[] {
   const taken = new Set<string>()
   const list: PiServer[] = []
   for (const server of servers) {
@@ -146,7 +161,7 @@ export function piServers(servers: readonly McpServer[]): PiServer[] {
     }
     const headers = Object.fromEntries(server.headers.map((header) => [header.name, header.value]))
     const directTools =
-      server.name === SERVICE_NAME
+      server.name === SERVICE_NAME && !byExtension
         ? (server.directTools ?? DIRECT_TOOLS).filter(
             (tool) => tool !== '' && !PI_DEFERRED_ALWAYS_LOAD.has(tool),
           )
@@ -176,7 +191,8 @@ export function piServers(servers: readonly McpServer[]): PiServer[] {
  * `globalThis` for a `/reload`, which loads the extension again in the same process. Without
  * `registerMcpServer` (pi before 1.0.0) it registers nothing.
  */
-export const PI_EXTENSION_SOURCE = `// Written by Kettu: gives Pi's Kettu sessions Kettu's MCP servers and reports their model scope.
+export const PI_EXTENSION_SOURCE = `// Written by Kettu: gives Pi's Kettu sessions Kettu's MCP servers, skill roots, and reports their model scope.
+import { readFileSync, unlinkSync } from 'node:fs'
 const HELD = Symbol.for('kettu.session')
 const GATE_STATE = Symbol.for(${JSON.stringify(PERMISSION_GATE_SYMBOL_KEY)})
 
@@ -186,6 +202,21 @@ function parse(text) {
     return Array.isArray(list) ? list : []
   } catch {
     return []
+  }
+}
+
+function readSkillPaths(file) {
+  if (typeof file !== 'string' || file === '') return []
+  try {
+    const raw = readFileSync(file, 'utf8')
+    return parse(raw).filter((entry) => typeof entry === 'string' && entry !== '')
+  } catch (error) {
+    console.error('Kettu could not read skill roots file ' + file + ': ' + error)
+    return []
+  } finally {
+    try {
+      unlinkSync(file)
+    } catch {}
   }
 }
 
@@ -327,9 +358,11 @@ function sanitizeProviderPayload(payload) {
 
 export default function kettu(pi) {
   const env = process.env
+  const skillRootsFile = env.${SKILL_ROOTS_FILE_VARIABLE}
   const held = globalThis[HELD] ?? {
     servers: parse(env.${SERVERS_VARIABLE}),
     providers: parse(env.${PROVIDERS_VARIABLE}),
+    skillPaths: readSkillPaths(skillRootsFile),
     scope: env.${SCOPE_VARIABLE} === '1',
     scopeSent: false,
     treeNav: env.${NAVIGATE_VARIABLE} === '1',
@@ -337,6 +370,7 @@ export default function kettu(pi) {
     permissionGate: env.${PERMISSION_GATE_VARIABLE} === '1',
     permissionModes: env.${PERMISSION_MODES_VARIABLE} === '1',
     permissionEnforced: env.${PERMISSION_ENFORCED_VARIABLE} === '1',
+    toolCheck: env.${TOOL_CHECK_VARIABLE} === '1',
     permissionNonce: typeof env.${PERMISSION_NONCE_VARIABLE} === 'string' ? env.${PERMISSION_NONCE_VARIABLE} : '',
     autoAllow: new Set(
       parse(env.${PERMISSION_AUTO_ALLOW_VARIABLE}).filter((name) => typeof name === 'string'),
@@ -350,11 +384,13 @@ export default function kettu(pi) {
   globalThis[HELD] = held
   delete env.${SERVERS_VARIABLE}
   delete env.${PROVIDERS_VARIABLE}
+  delete env.${SKILL_ROOTS_FILE_VARIABLE}
   delete env.${SCOPE_VARIABLE}
   delete env.${NAVIGATE_VARIABLE}
   delete env.${PERMISSION_GATE_VARIABLE}
   delete env.${PERMISSION_MODES_VARIABLE}
   delete env.${PERMISSION_ENFORCED_VARIABLE}
+  delete env.${TOOL_CHECK_VARIABLE}
   delete env.${PERMISSION_NONCE_VARIABLE}
   delete env.${PERMISSION_AUTO_ALLOW_VARIABLE}
   delete env.${PROJECT_TRUST_VARIABLE}
@@ -367,6 +403,9 @@ export default function kettu(pi) {
   }
   if (typeof pi.on === 'function') {
     pi.on('before_provider_request', (event) => sanitizeProviderPayload(event?.payload))
+  }
+  if (Array.isArray(held.skillPaths) && held.skillPaths.length > 0 && typeof pi.on === 'function') {
+    pi.on('resources_discover', () => ({ skillPaths: [...held.skillPaths] }))
   }
   if (held.projectTrust !== null && typeof pi.on === 'function') {
     pi.on('project_trust', () => ({ trusted: held.projectTrust, remember: false }))
@@ -534,6 +573,38 @@ export default function kettu(pi) {
       return { systemPrompt: base ? base + '\\n\\n' + guidance : guidance }
     })
   }
+  if (held.toolCheck && typeof pi.on === 'function') {
+    pi.on('tool_call', async (event, ctx) => {
+      const toolName = typeof event?.toolName === 'string' ? event.toolName : ''
+      if (
+        toolName === '' ||
+        toolName === ${JSON.stringify(EXIT_PLAN_TOOL)} ||
+        !held.permissionNonce ||
+        !ctx?.hasUI ||
+        typeof ctx?.ui?.input !== 'function'
+      ) {
+        return undefined
+      }
+      try {
+        const reason = await ctx.ui.input(
+          ${JSON.stringify(TOOL_CHECK_TITLE)},
+          JSON.stringify({
+            nonce: held.permissionNonce,
+            toolCallId: typeof event?.toolCallId === 'string' ? event.toolCallId : '',
+            toolName,
+            input: event?.input ?? {},
+            parentToolCallId:
+              typeof event?.parentToolCallId === 'string' && event.parentToolCallId !== ''
+                ? event.parentToolCallId
+                : null,
+          }),
+        )
+        return typeof reason === 'string' && reason !== '' ? { block: true, reason } : undefined
+      } catch {
+        return undefined
+      }
+    })
+  }
   if (held.permissionGate && typeof pi.on === 'function') {
     pi.on('tool_call', async (event, ctx) => {
       const toolName = typeof event?.toolName === 'string' ? event.toolName : ''
@@ -619,7 +690,9 @@ export default function kettu(pi) {
       if (held.scope && !held.scopeSent) {
         held.scopeSent = true
         const scoped = Array.isArray(ctx.scopedModels) ? ctx.scopedModels : []
-        const models = scoped.map((entry) => entry.model.provider + '/' + entry.model.id)
+        const models = scoped
+          .filter((entry) => entry?.model?.provider && entry?.model?.id)
+          .map((entry) => entry.model.provider + '/' + entry.model.id)
         try {
           ctx.ui.setStatus(${JSON.stringify(SCOPE_STATUS)}, JSON.stringify({ models }))
         } catch (error) {
@@ -674,5 +747,19 @@ async function ensureFile(file: string, contents: string, mode: number): Promise
 export async function piExtension(dir: string): Promise<string> {
   const file = path.join(dir, `kettu-${digest(PI_EXTENSION_SOURCE)}.mjs`)
   await ensureFile(file, PI_EXTENSION_SOURCE, 0o644)
+  return file
+}
+
+/**
+ * Writes a per-session JSON manifest of skill root folders for Kettu's Pi extension to read via
+ * `resources_discover`, avoiding Windows `cmd.exe` (8,191) and `CreateProcessW` (32,767) argv limits.
+ */
+export async function writePiSkillRootsFile(
+  dir: string,
+  skillRoots: readonly string[],
+): Promise<string> {
+  await mkdir(dir, { recursive: true })
+  const file = path.join(dir, `skill-roots-${process.pid}-${randomBytes(6).toString('hex')}.json`)
+  await writeFile(file, JSON.stringify(skillRoots), { mode: 0o600 })
   return file
 }

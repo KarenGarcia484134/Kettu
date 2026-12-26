@@ -12,9 +12,11 @@ import type { ConnectionHooks } from '../connection'
 import type { AgentTransport, DriverContext, HostedDriver, ProcessDriver } from '../driver'
 import { deleteEnv, type Env } from '../find-command'
 import { FolderConnections, type ProviderProcessLaunch } from '../folder-connections'
+import { OmpRequestLog } from '../omp/request-log'
 import { stopHermesGateway, type ProviderDaemon } from '../providers/hermes-gateway'
 import { createPrivateRun, type PrivateRun } from '../providers/private-run'
 import type { AcpHooks } from './connection'
+import { createAcpStderrTracker, ensureBinaryDirOnPath } from './crow-mcp'
 import { DualAcpConnection } from './negotiate'
 import { restoreOmpConfig } from './omp-access'
 
@@ -34,15 +36,19 @@ function mergeEnv(
 function connect(
   transport: AgentTransport,
   context: DriverContext,
-  extraHooks?: Pick<AcpHooks, 'agyGeminiDir'>,
+  extraHooks?: Pick<AcpHooks, 'agyGeminiDir' | 'stderr'>,
 ): DualAcpConnection {
   const { def, hooks, spec, env, home, platform, process } = context
+  const requestLog =
+    harnessOf(def.id) === 'omp' && env && platform ? OmpRequestLog.of(env, home, platform) : null
   return DualAcpConnection.connect(transport, {
     ...hooks,
+    ...(requestLog ? { requestLog } : {}),
     ...(extraHooks ?? {}),
     agentId: def.id,
     name: def.name,
     ...(def.movedAccounts ? { movedAccounts: def.movedAccounts } : {}),
+    ...(def.stackableCommands ? { stackableCommands: def.stackableCommands } : {}),
     ...(spec ? { spec } : {}),
     ...(env ? { env } : {}),
     ...(home ? { home } : {}),
@@ -218,7 +224,12 @@ export const ACP_FOLDERS_DRIVER: HostedDriver = {
               onSpawn,
             })
           },
-          { log: context.hooks.log },
+          {
+            log: context.hooks.log,
+            ...(context.waitForProviderRunsReady
+              ? { waitForRunsReady: context.waitForProviderRunsReady }
+              : {}),
+          },
         ),
     })
   },
@@ -238,6 +249,8 @@ export interface StartOnRunOptions {
   stopDaemon?: (daemon: ProviderDaemon, run: PrivateRun) => Promise<void>
   /** Injectable private-run factory, for deterministic cleanup tests. */
   createRun?: typeof createPrivateRun
+  /** Waits (bounded) for leftover provider-run recovery before creating a new private run. */
+  waitForRunsReady?: () => Promise<void>
   /** Maximum time (ms) to wait for the spawned child to exit before removing the private run dir. */
   childExitTimeoutMs?: number
 }
@@ -275,6 +288,7 @@ export async function startOnRun<C extends { closed: Promise<void> }>(
     if (!runs) {
       throw new Error('This host has no folder for the files of a session on a model provider')
     }
+    await options.waitForRunsReady?.()
     run = await createRun(runs, {
       files: launch.files ?? {},
       ...(launch.mirrors ? { mirrors: launch.mirrors } : {}),
@@ -399,6 +413,7 @@ function providerHooks(hooks: ConnectionHooks): ConnectionHooks {
     log: hooks.log,
     account: () => {},
     ...(hooks.isBusy ? { isBusy: hooks.isBusy } : {}),
+    ...(hooks.fetch ? { fetch: hooks.fetch } : {}),
   }
 }
 
@@ -433,7 +448,11 @@ export const ACP_PROVIDERS_DRIVER: HostedDriver = {
       const base = context.spec.env
         ? mergeEnv(options.env, context.spec.env, platform)
         : options.env
-      const launchEnv = options.overrides ? mergeEnv(base, options.overrides, platform) : base
+      const mergedEnv = options.overrides ? mergeEnv(base, options.overrides, platform) : base
+      const isCrow = harnessOf(context.def.id) === 'crow-cli'
+      const launchEnv = isCrow
+        ? ensureBinaryDirOnPath(mergedEnv, context.spec.command, platform)
+        : mergedEnv
       const child = context.spawn({
         command: context.spec.command,
         args,
@@ -442,7 +461,13 @@ export const ACP_PROVIDERS_DRIVER: HostedDriver = {
         ...(options.signal ? { signal: options.signal } : {}),
       })
       options.onSpawn?.(child)
-      return connect(
+      const stderr = isCrow
+        ? createAcpStderrTracker(child.stderr, { platform, env: launchEnv })
+        : undefined
+      const effectiveAgyGeminiDir =
+        options.agyGeminiDir ??
+        (harnessOf(context.def.id) === 'antigravity' ? geminiDirFromArgs(args) : undefined)
+      const connection = connect(
         { kind: 'stdio', stdin: child.stdin!, stdout: child.stdout! },
         {
           ...context,
@@ -450,8 +475,21 @@ export const ACP_PROVIDERS_DRIVER: HostedDriver = {
           env: launchEnv,
           ...(child.pid !== undefined ? { process: { pid: child.pid, startedAt } } : {}),
         },
-        options.agyGeminiDir ? { agyGeminiDir: options.agyGeminiDir } : undefined,
+        effectiveAgyGeminiDir || stderr
+          ? {
+              ...(effectiveAgyGeminiDir ? { agyGeminiDir: effectiveAgyGeminiDir } : {}),
+              ...(stderr ? { stderr } : {}),
+            }
+          : undefined,
       )
+      if (stderr) {
+        const scheduleDispose = (): void => {
+          const timer = setTimeout(() => stderr.dispose(), 250)
+          timer.unref?.()
+        }
+        void connection.closed.then(scheduleDispose, scheduleDispose)
+      }
+      return connection
     }
     return new FolderConnections({
       shared: true,
@@ -480,6 +518,9 @@ export const ACP_PROVIDERS_DRIVER: HostedDriver = {
           },
           {
             log: context.hooks.log,
+            ...(context.waitForProviderRunsReady
+              ? { waitForRunsReady: context.waitForProviderRunsReady }
+              : {}),
             stopDaemon: (daemon, run) =>
               stopHermesGateway({
                 home: path.join(run.dir, daemon.home),

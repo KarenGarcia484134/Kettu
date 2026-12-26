@@ -2,6 +2,7 @@
   "title": "需求",
   "progress": "{{at}}/{{total}}",
   "round": "第 {{n}} 轮",
+  "hostTooOld": "那台电脑上的 Kettu 版本太旧，还不支持这项操作。请在那台电脑上更新 Kettu，已输入的内容会保留。",
   "separator": " · ",
   "list": "、",
   "or": " 或 ",
@@ -14,6 +15,7 @@
     "step": "{{task}} 的步骤：{{step}}"
   },
   "card": {
+    "project": "项目",
     "agents": "智能体",
     "branch": "分支",
     "lastActivity": "最近的动静"
@@ -36,16 +38,19 @@
     "cancelled": "已取消"
   },
   "menu": {
-    "cancel": "取消需求…",
-    "cancelTitle": "取消“{{title}}”？",
-    "cancelBody": "正在做的步骤会停下。它们的会话留着，做过什么还能看。",
-    "cancelBodyBranch": "正在做的步骤会停下。它们的会话、需求的工作树和分支都留着。",
-    "cancelConfirm": "取消需求",
+    "cancel": "停止需求…",
+    "cancelTitle": "停止需求「{{title}}」？",
+    "cancelBody": "正在做的步骤会停下；各步骤的会话留着，做过什么还能看。",
+    "cancelBodyBranch": "正在做的步骤会停下；各步骤的会话、工作树和分支都留着。",
+    "cancelConfirm": "停止",
     "keepRunning": "继续做",
-    "deleteBody": "需求和它各步骤的会话删除后无法恢复。归档会保留它们。",
-    "deleteBodyBranch": "需求和它各步骤的会话删除后无法恢复。分支 {{branch}} 和它的工作树会留着。",
+    "deleteBody": "需求和各步骤的会话会删掉，找不回来；归档可以留着它们。",
+    "deleteBodyBranch": "需求和各步骤的会话会删掉，找不回来；分支 {{branch}} 和工作树会留着。",
     "renameTitle": "重命名需求",
-    "archived": "已归档“{{title}}”"
+    "archived": "已归档「{{title}}」",
+    "deleteTitle": "删除需求「{{title}}」？",
+    "deleteManyTitle_other": "删除 {{count}} 个需求？",
+    "deleteManyBody": "这些需求和各步骤的会话会删掉，找不回来；归档可以留着它们。"
   },
   "crumb": {
     "back": "回到 {{title}}"
@@ -53,7 +58,6 @@
   "sentBack": {
     "byYou": "你退回的",
     "byStep": "{{step}} 退回的",
-    "left_one": "还能退回 {{count}} 次",
     "left_other": "还能退回 {{count}} 次",
     "last": "这是最后一次能退回",
     "more": "展开全部",
@@ -110,7 +114,7 @@
     "title": "{{step}} 在等你审阅",
     "reported": "{{agent}} 上报了 {{outcome}}。",
     "version": "第 {{version}} 版 · 在右边打开",
-    "comments_one": "退回时，你在文档上的评论会一起交回给 {{agent}}",
+    "commentsSingle": "退回时，你在文档上的评论会一起交回给 {{agent}}",
     "comments_other": "退回时，你在文档上的 {{count}} 条评论会一起交回给 {{agent}}",
     "notePlaceholder": "退回时，写下要 {{agent}} 改什么",
     "sendBackEmpty": "退回前写一句要改什么，或者在文档上留评论。",
@@ -126,6 +130,8 @@
     "title": "{{step}} 的 {{agent}} 在问你",
     "body": "它的会话在等一个授权或回答。",
     "open": "打开会话",
+    "waiting": "等你回复 · {{step}}",
+    "reply": "打开会话回复",
     "clearAndResume": "清除失效提问并续跑"
   },
   "blocked": {
@@ -134,6 +140,12 @@
     "limit": "{{agent}} 的套餐额度用完了。",
     "limitAt": "{{agent}} 的套餐额度用完了。到 {{time}} 自动开始，除非你固定别的智能体。",
     "limitAtHeld": "{{agent}} 的套餐额度用完了。到 {{time}} 自动接着做，除非你固定别的智能体。",
+    "limitColdCache": "{{agent}} 的套餐额度用完了。因提示词缓存将过期，步骤不会自动接着做；可重置后手动重试，或固定别的智能体。",
+    "limitColdCacheWithTokens": "{{agent}} 的套餐额度用完了。当前上下文约 {{tokens}} tokens，提示词缓存将过期，步骤不会自动接着做；可重置后手动重试，或固定别的智能体。",
+    "limitColdCacheAt": "{{agent}} 的套餐额度用完了（预计 {{time}} 重置）。届时提示词缓存将过期，步骤不会自动接着做；可等重置后手动重试，或固定别的智能体。",
+    "limitColdCacheAtWithTokens": "{{agent}} 的套餐额度用完了（预计 {{time}} 重置）。当前上下文约 {{tokens}} tokens，届时提示词缓存将过期，步骤不会自动接着做；可等重置后手动重试，或固定别的智能体。",
+    "limitColdCacheReset": "{{agent}} 的套餐额度已过重置时间，因等待期间提示词缓存已过期，未自动接着做；可手动重试继续，或固定别的智能体。",
+    "limitColdCacheResetWithTokens": "{{agent}} 的套餐额度已过重置时间，因等待期间提示词缓存已过期（上下文约 {{tokens}} tokens），未自动接着做；可手动重试继续，或固定别的智能体。",
     "disabled": "{{agent}} 已关闭。",
     "removed": "{{agent}} 已被移除。",
     "harness": "{{agent}} 不能执行工作流步骤。",
@@ -142,7 +154,7 @@
     "no_kettu": "{{agent}} 没有 Kettu 的工具，步骤要用它上报。",
     "not_ready": "{{agent}} 还没准备好。",
     "tools": "它要用 {{tools}}，这台电脑上没装或已关掉。在市场里装好后重试。",
-    "noAgent": "没有允许 Auto 选的智能体。到「设置 › 智能体」里打开一个，或者固定一个。",
+    "noAgent": "没有允许 Auto 选的智能体。到「设置 › 工作流」里打开一个，或者固定一个。",
     "noPicker": "没有步骤交棒给它，需要你固定一个智能体。",
     "picking": "它在等前一步选人。",
     "hostOffline": "主机“{{host}}”当前离线，重新连上后自动开始。",
@@ -174,12 +186,13 @@
   "stuckTitle": "{{step}} 卡住了",
   "stuck": {
     "send_back_limit": "{{step}} 已经退回了工作流允许的次数。",
-    "no_report": "提醒过一次之后，它的会话还是没上报就停了。",
-    "no_pick": "提醒过一次之后，它的会话还是没给下一步选人就停了。",
+    "no_report": "它的会话没上报就停了。",
+    "no_pick": "它的会话没给下一步选人就停了。",
     "picks_refused": "连续三次选人都不成立。",
     "session_gone": "它的会话被删除了。",
     "start_failed": "它的会话启动失败。",
     "merge_failed": "汇合时合并分支失败。",
+    "paths_outside": "它改动了允许路径之外的文件：",
     "extendLimit": "允许再退回 1 轮",
     "reopenRound": "重开此轮次",
     "switchModel": "切换模型…"
@@ -188,6 +201,7 @@
     "roundsTitle": "已触达全局轮数熔断上限",
     "durationTitle": "已触达全局时长熔断上限",
     "roundsBody": "已完成 {{rounds}}/{{limit}} 轮步骤。任务已优雅暂停转「等你处理」，可加轮继续或终止任务。",
+    "roundsBodyWithStopped": "已累计 {{rounds}}/{{limit}} 轮步骤（其中有效 {{effective}} 轮、已停止 {{stopped}} 轮）。任务已优雅暂停转「等你处理」，可加轮继续或终止任务。",
     "durationBody": "持续运行已达 {{elapsed}}（上限 {{limit}} 分钟）。任务已优雅暂停转「等你处理」，可加时继续或终止任务。",
     "limitsMeta": "当前熔断上限：{{summary}}",
     "addRoundsLabel": "追加轮数",
@@ -205,7 +219,6 @@
   },
   "merge": {
     "title": "结束时需求的分支没能合并",
-    "body_one": "{{count}} 个文件有冲突。在需求的工作树里解决后重试。",
     "body_other": "{{count}} 个文件有冲突。在需求的工作树里解决后重试。"
   },
   "retry": {
@@ -270,9 +283,7 @@
     "version": "第 {{version}} 版"
   },
   "steps": {
-    "sentBack_one": "退回 {{count}} 次",
     "sentBack_other": "退回 {{count}} 次",
-    "rounds_one": "{{count}} 轮",
     "rounds_other": "{{count}} 轮",
     "notRun": "没有运行"
   },
@@ -294,6 +305,9 @@
     "permissionStepOverride": "单步覆盖 · {{mode}}",
     "permissionHint": "对后续新启动的步骤生效",
     "remoteBanner": "跨主机桥接 · {{host}}",
+    "toolsNotCarried_other": "{{host}} 上没有 {{names}}，这一步没带上",
+    "pendingRemoteStop_other": "{{hosts}} 离线时未能停下步骤（{{steps}}），重新连上后会自动补发停止。",
+    "pendingRemoteStopRetry_other": "还没能停下 {{hosts}} 上的步骤（{{steps}}），会再试。",
     "reassign": "改派",
     "autoPool": {
       "title": "Auto 候选模型池",
@@ -327,7 +341,7 @@
     "valid": "校验通过",
     "validShort": "已通过",
     "validLossless": "校验通过 · 无损 YAML",
-    "errorCount": "{{count}} 处错误",
+    "errorCount_other": "{{count}} 处错误",
     "unsavedChanges": "有未保存修改",
     "loading": "加载中…",
     "loadFailedTitle": "无法读取工作流",
@@ -352,6 +366,7 @@
     "connectedEnd": "已连接到结束节点",
     "saveAsCopy": "另存为副本",
     "saveApprove": "保存并批准",
+    "saveBlocked": "请先修复校验错误后再保存：{{reason}}",
     "savedApproved": "已保存并批准",
     "savedShort": "已保存",
     "saving": "保存中…",
@@ -361,6 +376,17 @@
     "globalLimitDesc": "单条退回分支未单独设置时跟随此上限",
     "globalLimitDecrease": "减少退回上限",
     "globalLimitIncrease": "增加退回上限",
+    "parallelLimit": "单任务并行上限",
+    "parallelLimitDesc": "单个任务同时运行的步骤上限（默认 3，不超过设置中的总并发）",
+    "parallelLimitDecrease": "减少并行上限",
+    "parallelLimitIncrease": "增加并行上限",
+    "parallelLimitV1Hint": "升级到 format 2 后可修改并行上限。",
+    "parallelLimitOlderHostHint": "这台电脑运行 Kettu {{version}}，暂不支持 limits.parallel。保存时会去掉该字段，那台电脑上的任务仍一次跑 3 步。",
+    "parallelStrippedToast": "这台电脑运行 Kettu {{version}}，还不认识 limits.parallel，保存时已去掉该字段；那台电脑上的任务仍一次跑 3 步。",
+    "parallelLimitRangeError": "limits.parallel 必须是 1 到 {{max}} 的整数",
+    "shareParallelTitle": "需要 Kettu {{version}} 或更新版本",
+    "shareParallelBody": "这个工作流设置了 limits.parallel，需要 Kettu {{version}} 或更新版本才能读取。更旧的版本无法打开它。",
+    "shareParallelConfirm": "继续复制 YAML",
     "circuitBreakerTitle": "全局防跑飞熔断（可选）",
     "circuitBreakerDesc": "总轮数或总时长触达上限时暂停转「等你处理」，支持人工加时继续；留空即不限。",
     "circuitBreakerUnlimited": "不限",
@@ -433,6 +459,8 @@
     "aiSendShort": "改写",
     "aiUpdating": "更新中…",
     "aiUpdatedToast": "AI 已原地更新流程图（可随时撤销）",
+    "aiSkippedEditedToast": "已保留你的修改：AI 改写期间流程有变动",
+    "aiApplyAnyway": "采用 AI 版本",
     "noAgentForAi": "当前主机没有可用的 Agent 来执行 AI 改写",
     "aiUnsavedTitle": "前往新会话由 AI 改写流程？",
     "aiUnsavedDesc": "AI 改写将携带当前工作流 YAML 打开一个新会话。检测到你还有未保存的修改，建议先保存草稿再继续，避免改动丢失。",
@@ -482,6 +510,8 @@
     "backLimitTimes": "最多 {{count}} 次",
     "moveUp": "上移",
     "moveDown": "下移",
+    "moveBlockedParallel": "“{{name}}”会并行启动多个步骤，必须排在这些步骤前面",
+    "moveBlockedLinks": "移到这里会破坏步骤之间的连线",
     "removeStep": "删除步骤",
     "minStepsToast": "工作流至少需要保留 1 个步骤",
     "savedToast": "已保存并批准「{{name}}」",
@@ -550,5 +580,37 @@
     "stepDetails": "节点信息",
     "openFullSession": "全屏打开",
     "moreRecovery": "更多"
+  },
+  "kept": {
+    "title_other": "保留了 {{count}} 个工作树",
+    "uncommitted_other": "{{count}} 个文件没提交",
+    "unpushed_other": "{{count}} 个提交没推送也没合并",
+    "unknown": "没能检查，它所在的磁盘可能没有连接。",
+    "failed": "没能删除：{{message}}",
+    "inRepository": "{{name}}：{{why}}",
+    "open": "打开所在文件夹",
+    "copyPath": "复制路径",
+    "pathCopied": "已复制路径",
+    "remove": "删除…",
+    "removeTitle": "删除 {{branch}} 的工作树？",
+    "removeBody": "里面有没有保存在别处的内容，所以任务结束时留下了它。",
+    "removed": "已删除 {{branch}} 的工作树",
+    "partlyRemoved": "{{branch}} 的工作树保留了一部分"
+  },
+  "leftBehind": {
+    "checking": "正在检查工作树…",
+    "checkFailed": "没能检查有哪些工作树会留在磁盘上：{{message}}",
+    "title_other": "磁盘上还有 {{count}} 个工作树",
+    "own": "需求自己的工作树",
+    "nothing": "里面的内容别处都有",
+    "unchecked": "没能检查：{{message}}",
+    "inUse_other": "有 {{count}} 个需求之外的会话在用它",
+    "along_other": "把这 {{count}} 个工作树一起删掉",
+    "stay_other": "不选的话它们会留在磁盘上，Kettu 里不再列出。",
+    "others_other": "另外 {{count}} 个会留下：正在使用，或者没能检查。",
+    "deleteBoth": "连同工作树一起删除",
+    "removed": "已连同工作树一起删除",
+    "partly": "已移除一部分工作树",
+    "stopped": "需求还没删除就停下了，没有再删别的：{{message}}"
   }
 }

@@ -48,7 +48,8 @@ export function folderStatusCounts(
 
 /**
  * Aggregated status for a project folder header. Returns null while the folder is expanded, while
- * its host is unreachable, or when no session or task inside is running or needs attention.
+ * its host is unreachable, or when no session or task inside is running or needs attention. `row`
+ * names the one state a folded row shows: waiting, then failed, then running work, then unread.
  */
 export function collapsedFolderStatus(
   nodes: readonly SessionNode[],
@@ -70,7 +71,11 @@ export function collapsedFolderStatus(
   const activeRunning = collected.counts.running > 0 || collected.hasConcurrentRunning
   const starting = !activeRunning && collected.counts.starting > 0
   const background =
-    !activeRunning && !starting && collected.counts.background > 0 ? collected.background : null
+    !activeRunning &&
+    !starting &&
+    (collected.counts.background > 0 || collected.counts.scheduled > 0)
+      ? collected.background
+      : null
 
   return {
     kind: collected.kind,
@@ -80,7 +85,7 @@ export function collapsedFolderStatus(
     hasRunning: collected.hasRunning,
     row: {
       waiting: collected.counts.waiting,
-      failed: !collected.hasRunning && collected.counts.failed > 0,
+      failed: collected.counts.failed > 0,
       running: activeRunning,
       interrupted: !collected.hasRunning && collected.counts.interrupted > 0,
       background,
@@ -100,6 +105,8 @@ function primaryText(t: TFunction<'sidebar'>, kind: FolderIndicatorKind, count: 
       return t('folderStatus.starting', { count })
     case 'background':
       return t('folderStatus.background', { count })
+    case 'scheduled':
+      return t('folderStatus.scheduled', { count })
     case 'failed':
       return t('folderStatus.failed', { count })
     case 'interrupted':
@@ -119,6 +126,8 @@ function shortText(t: TFunction<'sidebar'>, kind: FolderIndicatorKind, count: nu
       return t('folderStatus.short.starting', { count })
     case 'background':
       return t('folderStatus.short.background', { count })
+    case 'scheduled':
+      return t('folderStatus.short.scheduled', { count })
     case 'failed':
       return t('folderStatus.short.failed', { count })
     case 'interrupted':

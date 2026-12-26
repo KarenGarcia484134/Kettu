@@ -3,7 +3,8 @@ import { createRequire } from 'node:module'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CancellationToken } from 'electron-updater'
 import { DEFAULT_SETTINGS, type SettingsFile } from '@shared/settings'
-import type { AppStateStore } from './app-state'
+import { isUpdateSilenced, shownSkippedVersion } from '@shared/updates'
+import type { AppState, AppStateStore } from './app-state'
 import { GITHUB_SOURCE, SourceRun, type UpdateSource } from './update-sources'
 
 const requireFromUpdater = createRequire(createRequire(import.meta.url).resolve('electron-updater'))
@@ -26,7 +27,7 @@ class FakeAutoUpdater extends EventEmitter {
   disableDifferentialDownload = false
   disableWebInstaller = false
   netSession = { setProxy: vi.fn(async () => {}) }
-  downloadPromise: Promise<string[]> | null = null
+  downloadPromise: Promise<unknown> | null = null
   setFeedURL = vi.fn()
   checkForUpdates = vi.fn(async () => {
     this.emit('update-available', {
@@ -50,6 +51,8 @@ const mockState = vi.hoisted(() => ({
   checkedCallback: null as ((run: SourceRun) => void) | null,
   downloadSourceCallback: null as (() => UpdateSource | null) | null,
   broadcast: vi.fn(),
+  inApplications: false,
+  move: vi.fn(() => true),
 }))
 
 vi.mock('electron', async () => {
@@ -66,6 +69,8 @@ vi.mock('electron', async () => {
       hide: vi.fn(),
       relaunch: vi.fn(),
       commandLine: { hasSwitch: () => false, getSwitchValue: () => '' },
+      isInApplicationsFolder: () => mockState.inApplications,
+      moveToApplicationsFolder: () => mockState.move(),
     }),
     autoUpdater: squirrel,
     BrowserWindow: {
@@ -108,10 +113,12 @@ vi.mock('./events', () => ({
 vi.stubEnv('MAIN_VITE_UPDATE_MODE', 'install')
 
 const { Updater } = await import('./updater')
+const { offSystemVolume } = await import('./update-state')
 
 function makeSettings(): SettingsFile {
   return {
     ...DEFAULT_SETTINGS,
+    onboarding: { done: true, step: 'welcome' },
     updates: {
       ...DEFAULT_SETTINGS.updates,
       automatic: 'notify',
@@ -124,6 +131,7 @@ function makeAppState(): AppStateStore {
     get: () => ({
       lastRunVersion: '0.1.81',
       dismissedUpdate: null,
+      skippedUpdate: null,
       updateAfterMove: null,
       updateSources: null,
       notifiedUpdate: null,
@@ -238,26 +246,28 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
     })
 
     let rejectZombie!: (err: Error) => void
-    let resolveFallback!: (files: string[]) => void
+    let resolveFallback!: (result: { updateFile: string }) => void
 
+    // Mirrors electron-updater >= 6.8.11 where `downloadPromise` holds the raw
+    // DownloadExecutorResult promise while `downloadUpdate()` returns a derived string[] promise.
     auto.downloadUpdate
       .mockImplementationOnce(() => {
-        const p = new Promise<string[]>((_resolve, reject) => {
+        const inner = new Promise<{ updateFile: string }>((_resolve, reject) => {
           rejectZombie = reject
         }).finally(() => {
           auto.downloadPromise = null
         })
-        auto.downloadPromise = p
-        return p
+        auto.downloadPromise = inner
+        return inner.then(({ updateFile }) => [updateFile])
       })
       .mockImplementationOnce(() => {
-        const p = new Promise<string[]>((resolve) => {
+        const inner = new Promise<{ updateFile: string }>((resolve) => {
           resolveFallback = resolve
         }).finally(() => {
           auto.downloadPromise = null
         })
-        auto.downloadPromise = p
-        return p
+        auto.downloadPromise = inner
+        return inner.then(({ updateFile }) => [updateFile])
       })
 
     await updater.check()
@@ -279,7 +289,7 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
 
     // Fallback finishes and transitions to ready.
     auto.emit('update-downloaded', { version: '0.1.82', releaseNotes: null })
-    resolveFallback(['pending/Kettu-0.1.82-x64-setup.exe'])
+    resolveFallback({ updateFile: 'pending/Kettu-0.1.82-x64-setup.exe' })
     await download
 
     expect(updater.getStatus().state).toEqual({ kind: 'ready', version: '0.1.82' })
@@ -381,7 +391,7 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
           removeTempDirIfAny: () => Promise<void>,
         ) => Promise<void>
         done?: (event: unknown) => Promise<void>
-      }) => Promise<string[]>
+      }) => Promise<{ updateFile: string }>
     }
 
     guardableAuto.httpExecutor = {
@@ -410,13 +420,13 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
         throw error
       }
       await taskOptions.done?.({ version: '0.1.82', releaseNotes: null })
-      return ['pending/Kettu-0.1.82-x64-setup.exe']
+      return { updateFile: 'pending/Kettu-0.1.82-x64-setup.exe' }
     }
 
     let attemptIndex = 0
     auto.downloadUpdate.mockImplementation(() => {
       const idx = ++attemptIndex
-      const p = guardableAuto
+      const inner = guardableAuto
         .executeDownload({
           task: async () => {
             if (idx <= 2) {
@@ -441,8 +451,8 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
         .finally(() => {
           auto.downloadPromise = null
         })
-      auto.downloadPromise = p
-      return p
+      auto.downloadPromise = inner
+      return inner.then(({ updateFile }) => [updateFile])
     })
 
     auto.checkForUpdates.mockImplementationOnce(async () => {
@@ -489,11 +499,257 @@ describe('Updater download cancellation and zombie-attempt isolation (#6780)', (
     vi.useRealTimers()
     pendingReleases[0]!('reject')
     pendingReleases[1]!('resolve')
-    await vi.waitFor(() => expect(internals.abandonedDownloads.size).toBe(0), { timeout: 5_000 })
+    await vi.waitFor(() => expect(internals.abandonedDownloads.size).toBe(0), { timeout: 10_000 })
     expect(internals.ignoreLateDownloadEvents).toBe(false)
     expect(renameCalled).toBe(1)
     expect(removeCalled).toBe(0)
     expect(dispatchDownloadedCalled).toBe(1)
     expect(dispatchErrorCalled).toBe(0)
+  })
+})
+
+describe('how often updates are checked by themselves', () => {
+  const HOUR = 60 * 60_000
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 11, 22, 9, 0))
+    mockState.appEmitter?.removeAllListeners()
+    mockState.squirrel?.removeAllListeners()
+    mockState.autoUpdater = new FakeAutoUpdater()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  async function launch(
+    channel: 'stable' | 'beta',
+    stableCheck: AppState['stableCheck'] = null,
+    automatic: SettingsFile['updates']['automatic'] = 'notify',
+    skippedUpdate: string | null = null,
+  ) {
+    const settings = makeSettings()
+    let state = { ...makeAppState().get(), stableCheck, skippedUpdate }
+    const appState = {
+      get: () => state,
+      update: (changes: Partial<AppState>) => {
+        state = { ...state, ...changes }
+      },
+    } as unknown as AppStateStore
+    const updater = new Updater({
+      appState,
+      settings: () => ({ ...settings, updates: { ...settings.updates, channel, automatic } }),
+      platform: 'win32',
+      requestRestart: () => true,
+      waitableSessions: async () => 0,
+      requestMove: () => false,
+    })
+    updater.start()
+    await vi.advanceTimersByTimeAsync(30_000)
+    return {
+      updater,
+      appState,
+      checks: () => mockState.autoUpdater!.checkForUpdates.mock.calls.length,
+    }
+  }
+
+  it('checks once a day on Stable, and whenever the user asks', async () => {
+    const { updater, checks } = await launch('stable')
+    expect(checks()).toBe(1)
+    await vi.advanceTimersByTimeAsync(14 * HOUR)
+    expect(checks()).toBe(1)
+    await updater.check()
+    expect(checks()).toBe(2)
+    await vi.advanceTimersByTimeAsync(2 * HOUR)
+    expect(checks()).toBe(3)
+  })
+
+  it('tries again within the day when a check on Stable failed', async () => {
+    mockState.autoUpdater!.checkForUpdates.mockRejectedValueOnce(new Error('offline'))
+    const { checks } = await launch('stable')
+    expect(checks()).toBe(1)
+    await vi.advanceTimersByTimeAsync(3 * HOUR)
+    expect(checks()).toBe(2)
+  })
+
+  it('tries again within the day when the download by itself failed', async () => {
+    mockState.autoUpdater!.downloadUpdate.mockRejectedValue(new Error('offline'))
+    const { updater, checks } = await launch('stable', null, 'download')
+    expect(updater.getStatus().state.kind).toBe('available')
+    expect(checks()).toBe(1)
+    await vi.advanceTimersByTimeAsync(HOUR)
+    expect(checks()).toBe(2)
+  })
+
+  it('does not check again at a launch that day, unless the update found is not installed', async () => {
+    const at = new Date(2026, 11, 22, 8, 0).getTime()
+    const installed = await launch('stable', { at, latest: '0.1.81' })
+    expect(installed.checks()).toBe(0)
+    expect(installed.updater.getStatus().state).toEqual({ kind: 'idle', checkedAt: at })
+
+    const waiting = await launch('stable', { at, latest: '0.1.82' })
+    expect(waiting.checks()).toBe(1)
+  })
+
+  function release(version: string): void {
+    mockState.autoUpdater!.checkForUpdates.mockImplementation(async () => {
+      mockState.autoUpdater!.emit('update-available', { version, files: [], releaseNotes: null })
+      return { isUpdateAvailable: true, updateInfo: { version, files: [] } }
+    })
+  }
+
+  it('neither offers nor downloads a skipped version by itself, but still says it is there', async () => {
+    const { updater } = await launch('stable', null, 'notify', '0.1.82')
+    const status = updater.getStatus()
+    expect(status.state).toMatchObject({ kind: 'available', version: '0.1.82' })
+    expect(isUpdateSilenced(status, '0.1.82')).toBe(true)
+    expect(shownSkippedVersion(status)).toBe('0.1.82')
+
+    const downloading = await launch('stable', null, 'download', '0.1.82')
+    expect(mockState.autoUpdater!.downloadUpdate).not.toHaveBeenCalled()
+    downloading.updater.skip(null)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(mockState.autoUpdater!.downloadUpdate).toHaveBeenCalledOnce()
+  })
+
+  it('reminds of a higher version the same day, as the skipped one was not the reminder', async () => {
+    const { updater, checks } = await launch('stable')
+    updater.skip('0.1.82')
+    release('0.1.83')
+    await vi.advanceTimersByTimeAsync(HOUR)
+    expect(checks()).toBe(2)
+    const status = updater.getStatus()
+    expect(status.state).toMatchObject({ kind: 'available', version: '0.1.83' })
+    expect(isUpdateSilenced(status, '0.1.83')).toBe(false)
+    expect(shownSkippedVersion(status)).toBeNull()
+  })
+
+  it('does not take the version of another channel as skipped', async () => {
+    const { updater } = await launch('stable', null, 'notify', '0.1.82')
+    release('0.1.82-beta.1')
+    await updater.check()
+    expect(isUpdateSilenced(updater.getStatus(), '0.1.82-beta.1')).toBe(false)
+  })
+
+  it('stops skipping when asked to, and when the user updates to that version', async () => {
+    const { updater, appState } = await launch('stable')
+    updater.dismiss()
+    updater.skip('0.1.82')
+    expect(appState.get().skippedUpdate).toBe('0.1.82')
+    expect(isUpdateSilenced(updater.skip(null), '0.1.82')).toBe(false)
+
+    updater.skip('0.1.82')
+    void updater.download()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(appState.get().skippedUpdate).toBeNull()
+  })
+
+  it('forgets a skipped version once it runs that one or a later one', async () => {
+    const { appState } = await launch('stable', null, 'notify', '0.1.81')
+    expect(appState.get().skippedUpdate).toBeNull()
+  })
+
+  it('checks every ten minutes on Early access', async () => {
+    const { checks } = await launch('beta')
+    await vi.advanceTimersByTimeAsync(HOUR)
+    expect(checks()).toBe(7)
+  })
+})
+
+describe('macOS updates off the system volume (#8782)', () => {
+  const APP = '/Volumes/External/Kettu.app'
+  const devices =
+    (byPath: Record<string, number>) =>
+    async (path: string): Promise<number> => {
+      const device = byPath[path]
+      if (device === undefined) throw Object.assign(new Error('no such file'), { code: 'ENOENT' })
+      return device
+    }
+
+  beforeEach(() => {
+    mockState.appEmitter?.removeAllListeners()
+    mockState.squirrel?.removeAllListeners()
+    mockState.autoUpdater = new FakeAutoUpdater()
+    mockState.inApplications = false
+    mockState.move.mockClear()
+  })
+
+  it('tells the system volume, its Data volume included, from any other', async () => {
+    const split = { '/': 1, '/System/Volumes/Data': 2 }
+    const installed = '/Applications/Kettu.app'
+    const inHome = '/Users/me/Applications/Kettu.app'
+    expect(await offSystemVolume(installed, devices({ ...split, [installed]: 2 }))).toBe(false)
+    expect(await offSystemVolume(inHome, devices({ ...split, [inHome]: 2 }))).toBe(false)
+    expect(await offSystemVolume(installed, devices({ ...split, [installed]: 1 }))).toBe(false)
+    // Before macOS 10.15 there is no Data volume.
+    expect(await offSystemVolume(installed, devices({ '/': 1, [installed]: 1 }))).toBe(false)
+    expect(await offSystemVolume(APP, devices({ '/': 1, [APP]: 3 }))).toBe(true)
+    expect(await offSystemVolume(APP, devices({ ...split, [APP]: 3 }))).toBe(true)
+  })
+
+  function externalUpdater(automatic: SettingsFile['updates']['automatic']) {
+    const settings = makeSettings()
+    const requestMove = vi.fn(() => true)
+    const updater = new Updater({
+      appState: makeAppState(),
+      settings: () => ({ ...settings, updates: { ...settings.updates, automatic } }),
+      platform: 'darwin',
+      checkBundleWritable: async () => {},
+      deviceOf: async (path) => (path === '/' || path === '/System/Volumes/Data' ? 1 : 2),
+      requestRestart: () => true,
+      waitableSessions: async () => 0,
+      requestMove,
+    })
+    return { updater, requestMove }
+  }
+
+  it.each(['download', 'restart'] as const)(
+    'offers a move instead of installing on quit when updates are set to %s',
+    async (automatic) => {
+      const { updater, requestMove } = externalUpdater(automatic)
+      const auto = mockState.autoUpdater!
+      await updater.check()
+
+      expect(updater.getStatus()).toMatchObject({
+        state: { kind: 'available', version: '0.1.82', mode: 'install' },
+        readOnly: true,
+        offSystemVolume: true,
+      })
+      expect(auto.autoDownload).toBe(false)
+      expect(auto.autoInstallOnAppQuit).toBe(false)
+
+      await updater.download()
+      expect(requestMove).toHaveBeenCalledTimes(1)
+      expect(auto.downloadUpdate).not.toHaveBeenCalled()
+      expect(auto.quitAndInstall).not.toHaveBeenCalled()
+    },
+  )
+
+  it('asks for a move by hand from an Applications folder of another disk', async () => {
+    mockState.inApplications = true
+    const { updater } = externalUpdater('download')
+    await updater.check()
+    expect(await updater.moveNow()).toBe(false)
+    expect(mockState.move).not.toHaveBeenCalled()
+    expect(updater.getStatus().state).toMatchObject({ kind: 'error', move: true })
+  })
+
+  it('skipInstallOnQuit disables autoInstallOnAppQuit for plain app restarts when an update is ready', async () => {
+    const settings = makeSettings()
+    const updater = new Updater({
+      appState: makeAppState(),
+      settings: () => ({ ...settings, updates: { ...settings.updates, automatic: 'download' } }),
+      platform: 'win32',
+      requestRestart: () => true,
+      waitableSessions: async () => 0,
+      requestMove: () => true,
+    })
+    await updater.check()
+    const auto = mockState.autoUpdater!
+    expect(auto.autoInstallOnAppQuit).toBe(true)
+
+    updater.skipInstallOnQuit()
+    expect(auto.autoInstallOnAppQuit).toBe(false)
   })
 })

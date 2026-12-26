@@ -2,7 +2,9 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { mayRequestThemeAsset, respondThemeAsset } from './theme-protocol'
+import { isThemePreviewAsset } from '@shared/theme-protocol'
+import type { Theme } from '@shared/themes'
+import { drawsThemes, mayRequestThemeAsset, respondThemeAsset } from './theme-protocol'
 import { resolveSafeFileInRoot } from './themes'
 
 const tempDirs: string[] = []
@@ -44,6 +46,7 @@ describe('main theme-protocol security boundary', () => {
     let allowed = new Set<string>(['frosted-glass'])
     const store = {
       allowedThemeIds: () => allowed,
+      isPreviewAsset: () => false,
       resolveAssetPath: async (id: string, asset: string) => {
         const pkgRoot = roots.get(id)
         return pkgRoot ? resolveSafeFileInRoot(pkgRoot, asset) : null
@@ -138,6 +141,59 @@ describe('main theme-protocol security boundary', () => {
     expect(inSafe.status).toBe(404)
   })
 
+  it('serves a theme not in use only the previews its manifest names (#8823)', async () => {
+    const root = makeTempDir()
+    const dir = join(root, 'atelier')
+    mkdirSync(join(dir, 'assets'), { recursive: true })
+    for (const name of ['preview.png', 'light.png', 'dark.png', 'other.png', 'ui.woff2']) {
+      writeFileSync(join(dir, 'assets', name), name)
+    }
+    writeFileSync(join(dir, 'theme.css'), 'body{}')
+    writeFileSync(join(root, 'secret.png'), 'SECRET_DATA')
+    symlinkSync(join(root, 'secret.png'), join(dir, 'assets', 'linked.png'))
+
+    let safeMode = false
+    let theme: Theme = {
+      format: 2,
+      name: 'Atelier',
+      preview: 'assets/preview.png',
+      previews: { light: 'assets/light.png', dark: 'assets/dark.png' },
+    }
+    const source = {
+      allowedThemeIds: () => new Set<string>(),
+      isPreviewAsset: (id: string, asset: string) =>
+        !safeMode && id === 'atelier' && isThemePreviewAsset(theme, asset),
+      resolveAssetPath: (_id: string, asset: string) => resolveSafeFileInRoot(dir, asset),
+    }
+    const status = async (path: string) =>
+      (await respondThemeAsset(new Request(`kettu-theme://${path}`), source)).status
+
+    for (const name of ['preview.png', 'light.png', 'dark.png']) {
+      expect(await status(`atelier/assets/${name}?v=1`), name).toBe(200)
+    }
+    for (const path of [
+      'atelier/assets/other.png',
+      'atelier/assets/ui.woff2',
+      'atelier/theme.css',
+      'atelier/theme.json',
+      'atelier/assets/../../secret.png',
+      'atelier/assets/%2e%2e/%2e%2e/secret.png',
+      'another/assets/preview.png',
+    ]) {
+      expect(await status(path), path).toBe(404)
+    }
+
+    // Naming a symlink or a user's tweak file as the preview opens neither.
+    theme = { ...theme, preview: 'assets/linked.png' }
+    expect(await status('atelier/assets/linked.png')).toBe(404)
+    expect(
+      isThemePreviewAsset({ ...theme, preview: 'assets/tweaks/a.png' }, 'assets/tweaks/a.png'),
+    ).toBe(false)
+
+    safeMode = true
+    expect(await status('atelier/assets/light.png')).toBe(404)
+  })
+
   it('restricts kettu-theme: requests to the main renderer frame only', () => {
     const isWindowPage = (url: string | undefined) => url === 'file:///app/index.html'
     expect(
@@ -163,8 +219,17 @@ describe('main theme-protocol security boundary', () => {
     ).toBe(false)
   })
 
-  it('allows kettu-theme: in renderer CSP strictly for img-src, media-src, and font-src', () => {
-    const html = readFileSync(join(process.cwd(), 'src/renderer/index.html'), 'utf8')
+  it("serves the window's page and the menu bar panel's, and no other page of Kettu's", () => {
+    expect(
+      (['index', 'tray', 'overlay', 'computer-overlay', null] as const).map(drawsThemes),
+    ).toEqual([true, true, false, false, false])
+  })
+
+  it.each([
+    ['index.html', ['img-src', 'media-src', 'font-src']],
+    ['tray.html', ['img-src', 'font-src']],
+  ])('allows kettu-theme: in the CSP of %s strictly for %j', (page, open) => {
+    const html = readFileSync(join(process.cwd(), 'src/renderer', page), 'utf8')
     const match = /http-equiv="Content-Security-Policy"\s+content="([^"]+)"/.exec(html)
     expect(match).not.toBeNull()
     const directives = new Map(
@@ -177,12 +242,15 @@ describe('main theme-protocol security boundary', () => {
           return [name!, values]
         }),
     )
-    expect(directives.get('img-src')).toContain('kettu-theme:')
-    expect(directives.get('media-src')).toContain('kettu-theme:')
-    expect(directives.get('font-src')).toContain('kettu-theme:')
+    for (const name of open) expect(directives.get(name)).toContain('kettu-theme:')
     for (const [name, values] of directives) {
-      if (name === 'img-src' || name === 'media-src' || name === 'font-src') continue
+      if (open.includes(name)) continue
       expect(values, `unexpected kettu-theme: in ${name}`).not.toContain('kettu-theme:')
     }
+    // Nothing of a theme may bring in code or reach another address.
+    expect(directives.get('default-src')).toEqual(["'self'"])
+    expect(directives.get('script-src')?.filter((value) => /unsafe|:\/\/|\*/.test(value))).toEqual(
+      [],
+    )
   })
 })

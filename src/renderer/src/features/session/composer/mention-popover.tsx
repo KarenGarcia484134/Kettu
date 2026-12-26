@@ -1,16 +1,21 @@
 import { Fragment } from 'react'
 import {
   ArrowLeft01Icon,
+  ArrowMoveDownRightIcon,
   ArrowRight01Icon,
   BubbleChatIcon,
   Folder01Icon,
   GlobalIcon,
+  Search01Icon,
   SparklesIcon,
+  StackStarIcon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
+import { resolveAgentSourceStatus } from '@shared/agent-availability'
 import type { DelegateTargetAgent } from '@shared/agent-host'
-import { isFullAccessMode } from '@shared/agents'
-import type { GrantedBotSessionRow } from '@shared/bot-session-mentions'
+import { artifactModifiedAt, type ArtifactSummary } from '@shared/artifacts'
+import { isFullAccessMode, isUnrestrictedSandboxMode } from '@shared/agents'
+import type { GrantedBotSessionRow, SessionBrowseScope } from '@shared/bot-session-mentions'
 import {
   buildMentionBreadcrumbs,
   relativeMentionDir,
@@ -19,6 +24,8 @@ import {
 import type { MatchedModelMentionCandidate } from '@shared/model-mentions'
 import { AgentDotWrap, AgentMark } from '@renderer/components/agents/agent-mark'
 import { useAgentDot } from '@renderer/components/agents/use-agent-dot'
+import { KIND_ICON } from '@renderer/features/artifacts/kinds'
+import { artifactKind } from '@renderer/features/artifacts/model'
 import { FileTypeIcon } from '@renderer/features/files/file-type-icon'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { useTranslation } from 'react-i18next'
@@ -27,7 +34,11 @@ import { Spinner } from '@renderer/components/ui/spinner'
 import { addressText } from '@renderer/features/browser/address'
 import { VIEW_ICONS } from '@renderer/features/plugin-views/icons'
 import { PluginMark } from '@renderer/features/plugin-views/plugin-mark'
+import { compactAgo } from '@renderer/lib/format'
+import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { hostProviderStateOf, useAgentProvidersStore } from '@renderer/stores/agent-providers'
+import { agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import { isSelectableDelegateAgent } from './delegation'
 import {
   markedRuns,
@@ -42,7 +53,7 @@ import type { PluginMentionGroup, PluginRow } from './use-plugin-mentions'
 /** Quiet inline keycap used in the popover's bottom navigation hint bar. */
 function MentionKbd({ children }: { children: string }) {
   return (
-    <kbd className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-sm border border-subtle bg-surface px-1 font-sans text-[10px] leading-none font-medium text-secondary">
+    <kbd className="inline-flex h-4.5 min-w-4.5 shrink-0 items-center justify-center rounded-sm border border-subtle bg-surface px-1 font-sans text-[calc(10px*var(--ui-scale))] leading-none font-medium text-secondary">
       {children}
     </kbd>
   )
@@ -281,7 +292,7 @@ export function ModelCandidateMentionItem({
         <span className="truncate font-medium text-primary">{candidate.modelName}</span>
         <span className="shrink-0 truncate text-hint text-tertiary">{candidate.agentName}</span>
         {candidate.providerName && (
-          <span className="max-w-28 shrink-0 truncate rounded bg-subtle px-1 py-0.5 text-caption leading-none text-tertiary">
+          <span className="max-w-48 min-w-0 shrink-9999 truncate rounded bg-subtle px-1 py-0.5 text-caption leading-none text-tertiary">
             {candidate.providerName}
           </span>
         )}
@@ -368,21 +379,35 @@ export function DelegateAgentMentionItem({
   onChoose: (agent: DelegateTargetAgent) => void
 }) {
   const { t } = useTranslation('composer')
+  const liveStatus = useAgentsStore((s) => agentsOn(s, hostId).byId[agent.id])
+  const hostProviders = useAgentProvidersStore((s) => hostProviderStateOf(s.byHost, hostId))
   const selectable = isSelectableDelegateAgent(agent)
   const subtitle = agent.harnessName !== agent.name ? agent.harnessName : null
-  const trailing =
+  const sourceStatus =
     agent.status === 'needs_sign_in'
-      ? { label: t('delegation.statusSignIn'), tone: 'text-warning' }
-      : agent.status === 'installing'
-        ? { label: t('delegation.statusInstalling'), tone: 'text-tertiary' }
-        : agent.status === 'failed'
-          ? { label: t('delegation.statusFailed'), tone: 'text-danger' }
-          : agent.inheritedMode
-            ? {
-                label: agent.inheritedMode.name,
-                tone: isFullAccessMode(agent.inheritedMode.id) ? 'text-danger' : 'text-tertiary',
-              }
-            : null
+      ? liveStatus
+        ? resolveAgentSourceStatus(liveStatus, hostProviders)
+        : 'needs_sign_in'
+      : 'ready'
+  const trailing =
+    agent.status === 'needs_sign_in' && sourceStatus === 'no_model_source'
+      ? { label: t('delegation.statusNoModelSource'), tone: 'text-warning' }
+      : agent.status === 'needs_sign_in' && sourceStatus === 'needs_sign_in'
+        ? { label: t('delegation.statusSignIn'), tone: 'text-warning' }
+        : agent.status === 'installing'
+          ? { label: t('delegation.statusInstalling'), tone: 'text-tertiary' }
+          : agent.status === 'failed'
+            ? { label: t('delegation.statusFailed'), tone: 'text-danger' }
+            : agent.inheritedMode
+              ? {
+                  label: agent.inheritedMode.name,
+                  tone:
+                    isFullAccessMode(agent.inheritedMode.id) ||
+                    isUnrestrictedSandboxMode(agent.inheritedMode.id)
+                      ? 'text-danger'
+                      : 'text-tertiary',
+                }
+              : null
   return (
     <div
       role="option"
@@ -422,64 +447,464 @@ export function DelegateAgentMentionItem({
   )
 }
 
-/** A granted project session row in a Bot chat's `@` menu. */
-export function ProjectSessionMentionItem({
+/** Highlights case-insensitive substring matches of `query` in the fox match tint. */
+function HighlightSubstring({ text, query }: { text: string; query?: string }) {
+  const needle = query?.trim()
+  if (!needle) return text
+  const lower = text.toLowerCase()
+  const lowerNeedle = needle.toLowerCase()
+  const parts: (string | { match: string; key: number })[] = []
+  let start = 0
+  let index = lower.indexOf(lowerNeedle, start)
+  while (index >= 0) {
+    if (index > start) parts.push(text.slice(start, index))
+    parts.push({ match: text.slice(index, index + needle.length), key: index })
+    start = index + needle.length
+    index = lower.indexOf(lowerNeedle, start)
+  }
+  if (parts.length === 0) return text
+  if (start < text.length) parts.push(text.slice(start))
+  return parts.map((part) =>
+    typeof part === 'string' ? (
+      part
+    ) : (
+      <mark key={part.key} className="rounded-xs bg-match text-primary">
+        {part.match}
+      </mark>
+    ),
+  )
+}
+
+/** Clickable "Reference sessions ›" entry or typing-overflow row that opens the second-level session browser. */
+export function BrowseSessionsMentionItem({
   id,
-  row,
+  totalCount,
+  moreCount,
   highlighted,
   onHighlight,
   onChoose,
 }: {
   id: string
-  row: GrantedBotSessionRow
+  totalCount: number
+  moreCount?: number
   highlighted: boolean
   onHighlight: () => void
-  onChoose: (row: GrantedBotSessionRow) => void
+  onChoose: () => void
 }) {
   const { t } = useTranslation('composer')
-  const statusLabel = row.needsApproval
-    ? t('mentions.sessionNeedsApproval')
-    : row.running
-      ? t('mentions.sessionRunning')
-      : t('mentions.sessionIdle')
-  const statusDotClass = row.needsApproval
-    ? 'bg-warning'
-    : row.running
-      ? 'bg-success'
-      : 'bg-tertiary/45'
-  const statusTextClass = row.needsApproval
-    ? 'text-warning'
-    : row.running
-      ? 'text-success'
-      : 'text-tertiary'
+  const subtitle =
+    moreCount !== undefined
+      ? t('mentions.browseSessionsMore', { count: moreCount })
+      : t('mentions.browseSessionsCount', { count: totalCount })
   return (
     <div
       role="option"
       id={id}
       aria-selected={highlighted}
       data-highlighted={highlighted ? '' : undefined}
-      data-mention-project-session={row.sessionId}
+      data-mention-browse-sessions=""
       onMouseDown={(event) => event.preventDefault()}
       onMouseMove={onHighlight}
-      onClick={() => onChoose(row)}
-      title={`${row.title}\n${row.projectPath}${row.hostName ? ` · ${row.hostName}` : ''}\n${row.sessionId}`}
+      onClick={onChoose}
       className="flex min-h-7.5 cursor-default items-center gap-2 rounded-md px-2 text-menu outline-none select-none"
     >
       <Glyph icon={BubbleChatIcon} className="size-3.75 shrink-0 text-icon" />
-      <span className="flex min-w-0 flex-1 items-baseline gap-2 truncate">
-        <span className="truncate font-medium text-primary">{row.title}</span>
-        <span className="max-w-32 shrink-0 truncate text-hint text-tertiary">
-          {row.projectName}
-        </span>
+      <span className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden whitespace-nowrap">
+        <span className="shrink-0 font-medium text-primary">{t('mentions.referenceSessions')}</span>
+        <span className="min-w-0 truncate text-hint text-tertiary">{subtitle}</span>
       </span>
-      {row.hostName && (
-        <span className="max-w-28 shrink-0 truncate rounded bg-subtle px-1.25 py-0.5 text-caption text-tertiary">
-          {row.hostName}
+      <Glyph icon={ArrowRight01Icon} className="ml-4 size-3.5 shrink-0 text-tertiary" />
+    </div>
+  )
+}
+
+/** Title line of a second-level `@` view: the way back, its name, the typed query and its keys. */
+function BrowseHeader({
+  id,
+  title,
+  query,
+  onBack,
+  keys,
+}: {
+  id: string
+  title: string
+  query: string
+  onBack: () => void
+  keys: readonly string[]
+}) {
+  const { t } = useTranslation('composer')
+  return (
+    <div
+      id={id}
+      data-mention-browse-header=""
+      className="-mx-1.25 mb-1 flex h-7.5 shrink-0 items-center justify-between gap-3 border-b border-subtle px-2.5 pb-0.5 text-small text-tertiary"
+    >
+      <div className="flex min-w-0 items-center gap-1.5">
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label={t('mentions.browseSessionsBack')}
+          title={t('mentions.browseSessionsBack')}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={onBack}
+          className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-tertiary transition-colors hover:bg-hover hover:text-primary"
+        >
+          <Glyph icon={ArrowLeft01Icon} className="size-3.5" />
+        </button>
+        <span className="shrink-0 font-medium text-secondary">{title}</span>
+        {query.trim() !== '' && (
+          <span className="inline-flex max-w-36 items-center gap-1 rounded-md bg-selected px-1.5 py-0.5 text-caption text-primary">
+            <Glyph icon={Search01Icon} className="size-3 shrink-0 text-tertiary" />
+            <span className="truncate">{query.trim()}</span>
+          </span>
+        )}
+      </div>
+      <span className="ml-4 flex shrink-0 items-center gap-2 text-caption font-normal whitespace-nowrap">
+        {keys.map((key) => (
+          <span key={key}>{key}</span>
+        ))}
+      </span>
+    </div>
+  )
+}
+
+/** Header of the second-level `@` "Reference artifacts" view. */
+export function ArtifactBrowseHeader({
+  id,
+  query,
+  onBack,
+}: {
+  id: string
+  query: string
+  onBack: () => void
+}) {
+  const { t } = useTranslation('composer')
+  return (
+    <BrowseHeader
+      id={id}
+      title={t('mentions.referenceArtifacts')}
+      query={query}
+      onBack={onBack}
+      keys={[t('mentions.keysMove'), t('mentions.keysAttach')]}
+    />
+  )
+}
+
+/** The "Reference artifacts" entry, or the row for the matches left out, opening the full list. */
+export function BrowseArtifactsMentionItem({
+  id,
+  subtitle,
+  highlighted,
+  onHighlight,
+  onChoose,
+}: {
+  id: string
+  subtitle: string
+  highlighted: boolean
+  onHighlight: () => void
+  onChoose: () => void
+}) {
+  const { t } = useTranslation('composer')
+  return (
+    <div
+      role="option"
+      id={id}
+      aria-selected={highlighted}
+      data-highlighted={highlighted ? '' : undefined}
+      data-mention-browse-artifacts=""
+      onMouseDown={(event) => event.preventDefault()}
+      onMouseMove={onHighlight}
+      onClick={onChoose}
+      className="flex min-h-7.5 cursor-default items-center gap-2.25 rounded-md px-2 text-menu outline-none select-none"
+    >
+      <Glyph icon={StackStarIcon} className="size-3.75 shrink-0 text-icon" />
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-medium text-primary">{t('mentions.referenceArtifacts')}</span>
+        <span className="pl-2 text-hint text-tertiary">{subtitle}</span>
+      </span>
+      <Glyph icon={ArrowRight01Icon} className="size-3.5 shrink-0 text-tertiary" />
+    </div>
+  )
+}
+
+/** An artifact row in the `@` menu, which attaches the artifact to the message. */
+export function ArtifactMentionItem({
+  id,
+  artifact,
+  projectName,
+  query,
+  highlighted,
+  onHighlight,
+  onChoose,
+}: {
+  id: string
+  artifact: ArtifactSummary
+  /** Named while the list spans projects. */
+  projectName: string | null
+  query: string
+  highlighted: boolean
+  onHighlight: () => void
+  onChoose: () => void
+}) {
+  const now = useNow()
+  const modifiedAt = artifactModifiedAt(artifact)
+  return (
+    <div
+      role="option"
+      id={id}
+      aria-selected={highlighted}
+      data-highlighted={highlighted ? '' : undefined}
+      data-mention-artifact={artifact.id}
+      onMouseDown={(event) => event.preventDefault()}
+      onMouseMove={onHighlight}
+      onClick={onChoose}
+      title={artifact.title}
+      className="flex min-h-7.5 cursor-default items-center gap-2.25 rounded-md px-2 text-menu outline-none select-none"
+    >
+      <Glyph icon={KIND_ICON[artifactKind(artifact)]} className="size-3.75 shrink-0 text-icon" />
+      <span className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden whitespace-nowrap">
+        <span className="min-w-0 truncate font-medium text-primary">
+          <HighlightSubstring text={artifact.title} query={query} />
+        </span>
+        {projectName && (
+          <span className="max-w-32 shrink-0 truncate text-hint text-tertiary">{projectName}</span>
+        )}
+      </span>
+      {modifiedAt !== null && (
+        <span className="ml-4 shrink-0 text-caption text-tertiary tabular-nums whitespace-nowrap">
+          {compactAgo(modifiedAt, now)}
         </span>
       )}
-      <span className={cn('flex shrink-0 items-center gap-1 text-caption', statusTextClass)}>
-        <span aria-hidden className={cn('size-1.5 rounded-full', statusDotClass)} />
-        <span>{statusLabel}</span>
+    </div>
+  )
+}
+
+/** Header and scope/archived toolbar for the second-level `@` "Reference sessions" view. */
+export function SessionBrowseHeader({
+  id,
+  query,
+  inBotChat,
+  hasProject,
+  scope,
+  projectCount,
+  allCount,
+  showArchived,
+  onBack,
+  onScopeChange,
+  onShowArchivedChange,
+}: {
+  id: string
+  query: string
+  inBotChat: boolean
+  hasProject: boolean
+  scope: SessionBrowseScope
+  projectCount: number
+  allCount: number
+  showArchived: boolean
+  onBack: () => void
+  onScopeChange: (scope: SessionBrowseScope) => void
+  onShowArchivedChange: (next: boolean) => void
+}) {
+  const { t } = useTranslation('composer')
+  return (
+    <div className="shrink-0">
+      <BrowseHeader
+        id={id}
+        title={t('mentions.referenceSessions')}
+        query={query}
+        onBack={onBack}
+        keys={[
+          t('mentions.keysMove'),
+          t('mentions.keysInsert'),
+          ...(!inBotChat && hasProject ? [t('mentions.sessionsKeysScope')] : []),
+        ]}
+      />
+      {!inBotChat && (
+        <div
+          data-mention-sessions-controls=""
+          className="flex h-7.5 items-center justify-between gap-4 px-1 pb-1"
+        >
+          <div
+            role="tablist"
+            aria-label={t('mentions.referenceSessions')}
+            className="inline-flex items-center gap-0.5 rounded-lg bg-selected p-0.5 text-small"
+          >
+            <button
+              type="button"
+              role="tab"
+              tabIndex={-1}
+              aria-selected={scope === 'project'}
+              disabled={!hasProject}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => hasProject && onScopeChange('project')}
+              className={cn(
+                'inline-flex h-5.5 items-center gap-1.25 rounded-md px-2 text-small transition-colors outline-none',
+                !hasProject
+                  ? 'cursor-not-allowed text-tertiary opacity-45'
+                  : scope === 'project'
+                    ? 'cursor-default bg-popover font-medium text-primary shadow-xs ring-1 ring-border-default/60'
+                    : 'cursor-pointer text-tertiary hover:text-primary',
+              )}
+            >
+              <span>{t('mentions.sessionsScopeProject')}</span>
+              {hasProject && (
+                <span className="text-caption text-tertiary tabular-nums">{projectCount}</span>
+              )}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              tabIndex={-1}
+              aria-selected={scope === 'all'}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => onScopeChange('all')}
+              className={cn(
+                'inline-flex h-5.5 items-center gap-1.25 rounded-md px-2 text-small transition-colors outline-none',
+                scope === 'all'
+                  ? 'cursor-default bg-popover font-medium text-primary shadow-xs ring-1 ring-border-default/60'
+                  : 'cursor-pointer text-tertiary hover:text-primary',
+              )}
+            >
+              <span>{t('mentions.sessionsScopeAll')}</span>
+              <span className="text-caption text-tertiary tabular-nums">{allCount}</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            tabIndex={-1}
+            aria-checked={showArchived}
+            data-mention-show-archived=""
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => onShowArchivedChange(!showArchived)}
+            className={cn(
+              'inline-flex shrink-0 cursor-pointer items-center gap-1.5 text-small transition-colors outline-none select-none',
+              showArchived ? 'text-primary' : 'text-tertiary hover:text-secondary',
+            )}
+          >
+            <span
+              aria-hidden
+              className={cn(
+                'relative inline-flex h-3.5 w-6 shrink-0 items-center rounded-full transition-colors duration-(--duration-fast)',
+                showArchived ? 'bg-control-on' : 'bg-border-strong',
+              )}
+            >
+              <span
+                className={cn(
+                  'size-2.5 rounded-full bg-popover shadow-xs transition-transform duration-(--duration-fast)',
+                  showArchived ? 'translate-x-3' : 'translate-x-0.5',
+                )}
+              />
+            </span>
+            <span className="whitespace-nowrap">{t('mentions.sessionsShowArchived')}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** A session row in the `@` menu (shared across regular chats, New session, and Bot chats). */
+export function ProjectSessionMentionItem({
+  id,
+  row,
+  showProject = true,
+  query = '',
+  highlighted,
+  onHighlight,
+  onChoose,
+}: {
+  id: string
+  row: GrantedBotSessionRow
+  showProject?: boolean
+  query?: string
+  highlighted: boolean
+  onHighlight: () => void
+  onChoose: (row: GrantedBotSessionRow) => void
+}) {
+  const { t } = useTranslation('composer')
+  const now = useNow()
+  const offline = Boolean(row.offline)
+  const computerLabel = row.hostName ?? t('place.unknownHost')
+  const parentLabel =
+    row.parentTitle === undefined
+      ? null
+      : t('mentions.subSessionOf', { title: row.parentTitle || t('mentions.untitledSession') })
+  const tooltip = offline
+    ? t('mentions.sessionsOfflineTooltip', { name: computerLabel })
+    : [row.title, parentLabel, row.projectPath || null, row.hostName || null]
+        .filter(Boolean)
+        .join('\n')
+
+  return (
+    <div
+      role="option"
+      id={id}
+      aria-selected={highlighted && !offline}
+      aria-disabled={offline || undefined}
+      data-highlighted={highlighted && !offline ? '' : undefined}
+      data-disabled={offline ? '' : undefined}
+      data-mention-project-session={row.sessionId}
+      onMouseDown={(event) => event.preventDefault()}
+      onMouseMove={() => {
+        if (!offline) onHighlight()
+      }}
+      onClick={() => {
+        if (!offline) onChoose(row)
+      }}
+      title={tooltip}
+      className={cn(
+        'flex min-h-7.5 cursor-default items-center gap-2 rounded-md px-2 text-menu outline-none select-none',
+        offline && 'opacity-50',
+      )}
+    >
+      <Glyph
+        icon={parentLabel ? ArrowMoveDownRightIcon : BubbleChatIcon}
+        className="size-3.75 shrink-0 text-icon"
+      />
+      <span className="flex min-w-0 flex-1 items-baseline gap-2 overflow-hidden whitespace-nowrap">
+        <span className="min-w-0 truncate font-medium text-primary">
+          <HighlightSubstring text={row.title} query={query} />
+        </span>
+        {parentLabel && (
+          <span className="max-w-56 min-w-16 truncate text-hint text-tertiary">{parentLabel}</span>
+        )}
+        {showProject && row.projectName && (
+          <span className="max-w-32 shrink-0 truncate text-hint text-tertiary">
+            <HighlightSubstring text={row.projectName} query={query} />
+          </span>
+        )}
+      </span>
+      <span className="ml-4 flex shrink-0 items-center gap-1.5">
+        {row.hostName && (
+          <span className="max-w-28 shrink-0 truncate rounded bg-subtle px-1.25 py-0.5 text-caption leading-tight text-tertiary">
+            {row.hostName}
+          </span>
+        )}
+        {row.archived && (
+          <span className="shrink-0 rounded bg-subtle px-1.25 py-0.5 text-caption leading-tight text-tertiary">
+            {t('mentions.sessionsArchived')}
+          </span>
+        )}
+        {offline ? (
+          <span className="shrink-0 text-caption text-tertiary whitespace-nowrap">
+            {t('mentions.sessionsOffline')}
+          </span>
+        ) : row.needsApproval ? (
+          <span className="inline-flex shrink-0 items-center gap-1 text-caption text-warning whitespace-nowrap">
+            <span aria-hidden className="size-1.5 rounded-full bg-warning" />
+            <span>{t('mentions.sessionNeedsApproval')}</span>
+          </span>
+        ) : row.running ? (
+          <span className="inline-flex shrink-0 items-center gap-1 text-caption text-success whitespace-nowrap">
+            <span aria-hidden className="size-1.5 rounded-full bg-success" />
+            <span>{t('mentions.sessionRunning')}</span>
+          </span>
+        ) : (
+          <span className="shrink-0 text-caption text-tertiary tabular-nums whitespace-nowrap">
+            {compactAgo(row.updatedAt, now)}
+          </span>
+        )}
       </span>
     </div>
   )
@@ -777,6 +1202,7 @@ export function MentionFooter({
   more = 0,
   activeRow = null,
   suppressNoProject = false,
+  suppressKeysHint = false,
   browseMode = false,
   browseFolder = null,
   query = '',
@@ -785,6 +1211,7 @@ export function MentionFooter({
   more?: number
   activeRow?: MentionRow | null
   suppressNoProject?: boolean
+  suppressKeysHint?: boolean
   browseMode?: boolean
   browseFolder?: MentionBrowseFolder | null
   query?: string
@@ -921,6 +1348,7 @@ export function MentionFooter({
   if (list.rows.length > 0) {
     return null
   } else if (more > 0) {
+    if (suppressKeysHint) return null
     line = (
       <span className="flex gap-3">
         <span>{t('mentions.keysMove')}</span>

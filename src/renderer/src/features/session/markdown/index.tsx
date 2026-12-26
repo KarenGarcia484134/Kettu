@@ -1,10 +1,11 @@
-import { lazy, Suspense } from 'react'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import type { DiffHunk } from '@shared/thread'
 import { cn } from '@renderer/lib/utils'
 import { loadedMarkdown, loadMarkdown } from './preload'
 
-const MarkdownImpl = lazy(loadMarkdown)
-const DiffImpl = lazy(() => import('./diff-impl'))
+const MarkdownImpl = lazyPart(loadMarkdown)
+const DiffImpl = lazyPart(() => import('./diff-impl'))
 
 export interface MarkdownProps {
   markdown: string
@@ -14,8 +15,14 @@ export interface MarkdownProps {
   className?: string
   components?: import('streamdown').Components
   remarkPlugins?: import('streamdown').StreamdownProps['remarkPlugins']
-  /** 是否将单个换行符渲染为硬换行；默认 true（适配会话与终端输出），文档预览传 false。 */
+  /** Whether single newlines render as hard breaks; defaults to true for session prose. */
   hardBreaks?: boolean
+  /** Shows a finished text that is nothing but multi-line JSON as a `json` code block. */
+  bareJson?: boolean
+  /** Mounts long settled multi-chunk content progressively across frames (`'paused'` holds while hidden). */
+  progressive?: boolean | 'paused'
+  /** Draws only the parts of a long text near the view, as for an agent's reply. */
+  windowed?: boolean
 }
 
 /** Streamdown, loaded the first time a session shows prose; until then the plain text. */
@@ -25,7 +32,7 @@ export function Markdown(props: MarkdownProps) {
   // eslint-disable-next-line react-hooks/static-components
   if (Loaded) return <Loaded {...props} />
   return (
-    <Suspense
+    <PartBoundary
       fallback={
         <div
           className={cn(
@@ -39,14 +46,17 @@ export function Markdown(props: MarkdownProps) {
       }
     >
       <MarkdownImpl {...props} />
-    </Suspense>
+    </PartBoundary>
   )
 }
 
 export interface DiffProps {
   path: string
+  oldPath?: string | null
   oldText: string | null
   newText: string
+  /** Precomputed git unified patch to render directly with faithful line numbers. */
+  patch?: string
   /** 单 Hunk 内联时的 1-based 修改前起始行号（与 `newStart` 成对出现，与 `hunks` 互斥）。 */
   oldStart?: number
   /** 单 Hunk 内联时的 1-based 修改后起始行号（与 `oldStart` 成对出现，与 `hunks` 互斥）。 */
@@ -74,8 +84,8 @@ export interface DiffProps {
  */
 export function Diff(props: DiffProps) {
   return (
-    <Suspense fallback={<div className="h-16" />}>
+    <PartBoundary fallback={<div className="h-16" />}>
       <DiffImpl {...props} />
-    </Suspense>
+    </PartBoundary>
   )
 }

@@ -15,10 +15,11 @@
   --wide: 920px;
   --mark-x: -22px;
   --mark-room: 24px;
+  --font-sans: var(--reader-label-face);
   max-width: calc(var(--col) + 2 * var(--doc-pad));
   margin: 0 auto;
   padding: 64px var(--doc-pad) 140px;
-  font-family: var(--font-prose);
+  font-family: var(--reader-face);
   font-feature-settings: var(--prose-features);
   font-size: calc(16px * var(--doc-scale, 1));
   line-height: 1.75;
@@ -200,6 +201,9 @@
   background: var(--bg-app);
   cursor: pointer;
 }
+.kd-prose ul[data-type='taskList'] input[type='checkbox']:disabled {
+  cursor: default;
+}
 .kd-prose ul[data-type='taskList'] input[type='checkbox']:checked {
   border-color: var(--control-on);
   background: var(--control-on);
@@ -228,6 +232,9 @@
   text-decoration-color: var(--border-strong);
   text-decoration-thickness: 1px;
   text-underline-offset: 3px;
+}
+.kd-doc:not([data-mode='comment']) .kd-prose a[href^='kettu://artifact/'] {
+  cursor: pointer;
 }
 .kd-prose :not(pre) > code {
   padding: 1.5px 5px;
@@ -260,7 +267,6 @@
   padding-left: var(--mark-room);
   overflow-x: auto;
   overscroll-behavior-x: contain;
-  scrollbar-width: thin;
 }
 .kd-prose .tableWrapper:has(col:nth-child(4)) {
   --out: calc(
@@ -332,7 +338,6 @@ html:not([data-print]) .kd-prose .tableWrapper:has(col:nth-child(4)) :is(th, td)
   font: 13px/1.7 var(--font-mono);
   white-space: pre;
   overflow-x: auto;
-  scrollbar-width: thin;
 }
 .kd-prose pre code {
   font: inherit;
@@ -619,9 +624,67 @@ div[data-callout='caution'] .kd-callout-head svg {
   font-size: 1.15em;
   overflow-x: auto;
 }
+/* Keep KaTeX equation tags (\tag{...}, equation, align) in-flow so wide formulas scroll cleanly
+   without colliding with an absolutely positioned tag at the viewport edge. */
+.kd-prose [data-type='block-math'] .katex-display:not(.leqno) > .katex > .katex-html:has(> .tag) {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 100%;
+}
+.kd-prose
+  [data-type='block-math']
+  .katex-display:not(.leqno)
+  > .katex
+  > .katex-html:has(> .tag)::before {
+  content: '';
+  flex: 1 0 0;
+}
+.kd-prose
+  [data-type='block-math']
+  .katex-display:not(.leqno)
+  > .katex
+  > .katex-html:has(> .tag)
+  > .base {
+  flex: 0 0 auto;
+}
+.kd-prose
+  [data-type='block-math']
+  .katex-display:not(.leqno)
+  > .katex
+  > .katex-html:has(> .tag)
+  > .tag {
+  position: static;
+  flex: 1 0 0;
+  padding-left: 1.5em;
+  text-align: right;
+}
 .kd-prose [data-type='inline-math'],
 .kd-prose [data-type='block-math'] {
   cursor: default;
+}
+.kd-prose .inline-math-error > code,
+.kd-prose .block-math-error > code {
+  padding: 0;
+  background: none;
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+  font-size: 0.875em;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+}
+.kd-prose .block-math-error {
+  padding: 14px 16px;
+  border-radius: var(--radius-code);
+  background: var(--bg-subtle);
+  font-size: 1em;
+}
+.kd-prose .inline-math-error mark,
+.kd-prose .block-math-error mark {
+  border-radius: var(--radius-xs);
+  background: var(--danger-tint);
+  color: var(--danger);
+  text-decoration: underline wavy var(--danger);
+  text-underline-offset: 3px;
 }
 .kd-doc[data-mode='edit'] .kd-prose[contenteditable='true'] [data-type$='-math'] {
   cursor: pointer;

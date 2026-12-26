@@ -15,12 +15,14 @@ import {
 } from '@shared/artifacts'
 import { canvasPagePath, versionUrlPath, type CanvasPage } from '@shared/artifact-page'
 import { artifactPathProblem, isHtmlPath } from '@shared/artifact-files'
-import type { ArtifactContentResult } from '@shared/host-control'
+import type { ArtifactContentResult, ArtifactEmbeddedDiagramsResult } from '@shared/host-control'
+import { PortRequestError } from '@shared/port-rpc'
 import { t } from '../i18n'
 import { createLogger } from '../log'
 import { encodeNativeImageToPng } from '../browser/png-encoder'
 import { limitBroadcasts } from '../events'
 import { restrictPermissions } from '../permissions'
+import { assertPdfPrintable } from './files'
 import { filterArtifactRequests, frameArtifact, mayNavigate } from './guards'
 import { artifactHost } from './origins'
 import { WINDOW_PROXY } from './policy'
@@ -47,8 +49,8 @@ const SETTLE_MS = 400
  */
 const READY_WAIT_MS = 5_000
 const READY_POLL_MS = 100
-/** Enough for a card two across on a 2x display. */
-const OUTPUT_WIDTH = 720
+/** Enough for a page's card at the thread's width on a 2x display. */
+const OUTPUT_WIDTH = 1280
 const JPEG_QUALITY = 82
 /** 离屏窗口通过 CDP 异步缩放编码 JPEG 缩略图的最长等待时间（毫秒），超时后回退原生截屏。 */
 const CDP_JPEG_TIMEOUT_MS = 5_000
@@ -138,6 +140,7 @@ export function thumbnailDocument(
   if (part.theme) query.set('theme', part.theme)
   if (part.sheet !== undefined) query.set('sheet', String(part.sheet))
   if (part.section !== undefined) query.set('section', part.section)
+  if (part.page !== undefined) query.set('page', part.page)
   const search = query.size > 0 ? `?${query.toString().replace(/&/g, '&amp;')}` : ''
   const page = `${root}${versionUrlPath(version)}${search}`
   // A page file's path is escaped segment by segment, so it cannot leave the attribute.
@@ -235,6 +238,8 @@ export interface ThumbnailDeps {
   serve(id: string): string
   /** Whether the artifact on this origin id loads nothing from the CDNs. */
   strict?(host: string): boolean
+  /** Embedded diagram fingerprint for invalidating document and slide thumbnails. */
+  embeddedDiagrams?(id: string, version: number | null): Promise<ArtifactEmbeddedDiagramsResult>
 }
 
 /**
@@ -314,6 +319,18 @@ export class Thumbnails {
     return run
   }
 
+  private async embeddedDigest(
+    id: string,
+    version: number,
+    type: { name: string } | null | undefined,
+  ): Promise<string> {
+    if ((type?.name !== 'document' && type?.name !== 'slides') || !this.deps.embeddedDiagrams) {
+      return ''
+    }
+    const res = await this.deps.embeddedDiagrams(id, version).catch(() => null)
+    return res?.kind === 'resolved' ? res.resolved.digest : ''
+  }
+
   private async makePart(id: string, version: number, part: ThumbnailPart): Promise<string | null> {
     const found = await this.deps.content(id, version)
     if (found.kind !== 'found' || !HASH.test(found.key)) return null
@@ -326,10 +343,13 @@ export class Thumbnails {
             `Host did not send files of ${id} version ${found.version} within ${REMOTE_CONTENT_WAIT_MS} ms`,
           )
       : undefined
-    const plan = await partPlan(found, part, app.getVersion(), ready).catch((error: unknown) => {
-      log.warn(`Could not plan a part thumbnail of ${id} version ${version}: ${String(error)}`)
-      return null
-    })
+    const embedded = await this.embeddedDigest(id, found.version, found.type)
+    const plan = await partPlan(found, part, app.getVersion(), ready, embedded).catch(
+      (error: unknown) => {
+        log.warn(`Could not plan a part thumbnail of ${id} version ${version}: ${String(error)}`)
+        return null
+      },
+    )
     if (!plan) return null
     const file = path.join(this.deps.dir, `${plan.name}.jpg`)
     const cached = await readFile(file).catch(() => null)
@@ -347,7 +367,10 @@ export class Thumbnails {
           }
         : { width: THUMBNAIL_WIDTH, height: THUMBNAIL_HEIGHT }
     // A section is drawn once the viewer has brought it to the top.
-    const late = drawsLate(found) || (plan.kind === 'viewer' && plan.viewer.section !== undefined)
+    const late =
+      drawsLate(found) ||
+      embedded !== '' ||
+      (plan.kind === 'viewer' && plan.viewer.section !== undefined)
     const image = await this.captureJpeg(document, window, 1, late).catch((error: unknown) => {
       log.warn(`Could not render a part thumbnail of ${id} version ${version}: ${String(error)}`)
       return null
@@ -425,9 +448,12 @@ export class Thumbnails {
     const found = await this.deps.content(id, version)
     if (found.kind !== 'found' || !HASH.test(found.key)) return null
     const type = layout ? 'png' : 'jpeg'
+    const embedded = await this.embeddedDigest(id, found.version, found.type)
     // A type's viewer comes with the app, so an update draws its thumbnails again.
     const name = found.type
-      ? createHash('sha256').update(`${found.key}\0${app.getVersion()}`).digest('hex')
+      ? createHash('sha256')
+          .update(`${found.key}\0${embedded ? `${embedded}\0` : ''}${app.getVersion()}`)
+          .digest('hex')
       : createHash('sha256').update(`${found.key}\0look${CAPTURE_LOOK}`).digest('hex')
     const file = path.join(this.deps.dir, `${name}.${layout ? 'png' : 'jpg'}`)
     const cached = await readFile(file).catch(() => null)
@@ -438,7 +464,7 @@ export class Thumbnails {
       version,
       layout,
       view,
-      drawsLate(found),
+      drawsLate(found) || embedded !== '',
     ).catch((error: unknown) => {
       log.warn(`Could not render a thumbnail of ${id} version ${version}: ${String(error)}`)
       return null
@@ -542,7 +568,7 @@ export class Thumbnails {
   }
 
   /**
-   * 采集不透明缩略图并编码为 JPEG（质量 82、最大宽 720）：
+   * 采集不透明缩略图并编码为 JPEG（质量 82、最大宽 1280）：
    * 优先经由 CDP `Page.captureScreenshot` 在 Chromium 合成线程异步缩放编码，失败时在同一离屏窗安全回退原生路径。
    */
   private captureJpeg(
@@ -565,30 +591,45 @@ export class Thumbnails {
   }
 
   /**
-   * A typed version printed by its viewer, one sheet a page, as a PDF, in a window of the
-   * thumbnails' session; one at a time, with the page images.
+   * Prints a version as a PDF in a window of the thumbnails' session; one at a time, with the
+   * page images. Typed versions wait for their viewer's print layout, while untyped HTML pages
+   * print their entry URL directly.
    */
   print(id: string, version: number): Promise<Buffer> {
-    return this.inPrintView(id, version, printViewer)
+    return this.inPrintView(id, version, (session, page, found) =>
+      printViewer(session, page, { waitForViewer: Boolean(found.type) }),
+    )
   }
 
   /** A workbook version's formula results, as its viewer works them out laid out for print. */
   sheetResults(id: string, version: number): Promise<unknown> {
-    return this.inPrintView(id, version, viewerResults)
+    return this.inPrintView(id, version, (session, page) => viewerResults(session, page))
   }
 
   private inPrintView<T>(
     id: string,
     version: number,
-    read: (session: Session, page: string) => Promise<T>,
+    read: (
+      session: Session,
+      page: string,
+      found: Extract<ArtifactContentResult, { kind: 'found' }>,
+    ) => Promise<T>,
   ): Promise<T> {
     const run = this.exports.then(async () => {
-      if (!this.session) throw new Error(t('artifacts.printNotReady'))
-      const found = await this.deps.content(id, version)
-      if (found.kind !== 'found') throw new Error(t('artifacts.notFound'))
+      if (!this.session) {
+        throw new PortRequestError({
+          code: 'unavailable',
+          message: t('artifacts.printNotReady'),
+          log: 'Artifact print session is not initialized',
+        })
+      }
+      const found = assertPdfPrintable(await this.deps.content(id, version), (file) =>
+        isStored(this.deps.source, id, file),
+      )
       return read(
         this.session,
         `${this.deps.serve(id).replace(/\/$/, '')}${versionUrlPath(version)}`,
+        found,
       )
     })
     this.exports = run.catch(() => {})

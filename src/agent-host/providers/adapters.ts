@@ -21,9 +21,11 @@ import type {
 } from '@shared/agent-providers'
 import {
   checkHarnessProviderCompatibility,
+  CONTEXT_WINDOW_PRESETS,
   providerModelEffortLevels,
   resolveProviderRoute,
 } from '@shared/agent-providers'
+import { piClaudeTraits, piThinkingLevels } from '@shared/pi-levels'
 import type { Platform } from '@shared/platform'
 import {
   isLoopbackUrl,
@@ -36,6 +38,7 @@ import {
   type ProviderProtocol,
 } from '@shared/providers'
 import type { AgentId, HarnessId } from '@shared/thread'
+import { claudeProviderAutoCompactWindow } from '../claude/compact-window'
 import { hasCustomClaudeBaseUrl, mergeClaudeSettings } from '../claude/reports'
 import {
   CODEX_CLI_ORIGINATOR,
@@ -43,6 +46,7 @@ import {
   isOfficialOpenAIEndpoint,
   resolveCodexHome,
 } from '../codex/originator'
+import { isKettuCatalog, setCatalog, type CodexWindow } from '../codex/model-catalog'
 import type { SealedConfigBackups } from '../config-backup'
 import { getEnv, type Env } from '../find-command'
 import { openCodeUserConfigFiles } from '../opencode/config-fingerprint'
@@ -53,7 +57,7 @@ import {
   hostLabelOf,
   managedProviderKey,
   matchPresetByEndpoint,
-  matchesEndpointMap,
+  matchExistingProvider,
   parseAnthropicCustomHeaders,
   redactKeyLast4,
   sanitizeCustomHeaders,
@@ -63,6 +67,7 @@ import {
 } from './backup'
 import { buildAcpProviderLaunch, type ProviderUserContext } from './acp-launch'
 import type { ProviderDaemon } from './hermes-gateway'
+import { importedClaudeWindow } from './model-facts'
 import { PRIVATE_DIR_TOKEN, type PrivateRunCheck, type PrivateRunMirror } from './private-run'
 import type { ClineApiProvider, ClineModelApi } from '../cline/protocol'
 import { zcodeApiType, type ZCodeProviderPayload } from '../zcode/provider-file'
@@ -106,6 +111,8 @@ export interface SessionProviderLaunchInput {
   apiKey: string | null
   /** Where the agent's own folders are, for a harness that is given a mirror of one. */
   user?: ProviderUserContext
+  /** What the user wrote for this provider in Pi's own `models.json`. */
+  piUserCompat?: PiUserCompat
 }
 
 export type PiThinkingLevelKey = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
@@ -129,6 +136,7 @@ export interface PiRegisteredProviderPayload {
     cost: { input: number; output: number; cacheRead: number; cacheWrite: number }
     contextWindow: number
     maxTokens: number
+    compat?: Record<string, unknown>
   }[]
 }
 
@@ -198,6 +206,8 @@ export interface SessionProviderLaunchSpec {
     modelProvider: string
     model: string
     config: Record<string, unknown>
+    /** The model's context window, which `config` alone cannot give every model. */
+    window?: CodexWindow
   }
   /** OpenCode 对应的 provider 键、目标模型引用与配置段（供 OPENCODE_CONFIG_CONTENT 注入）。 */
   opencodeProviderEntry?: {
@@ -239,6 +249,8 @@ export interface TerminalWriteParams extends TerminalConfigContext {
   token: string | null
   /** 写入前用于自动加密备份原文件的备份管理器。 */
   backups: SealedConfigBackups
+  /** Writes the catalog Codex needs for the model's window; null without one. */
+  codexCatalog?: (model: string, window: CodexWindow | null) => Promise<string | null>
 }
 
 export interface TerminalClearParams extends TerminalConfigContext {
@@ -250,6 +262,10 @@ export interface TerminalClearParams extends TerminalConfigContext {
 export interface DiscoverContext extends TerminalConfigContext {
   presets: readonly ProviderPresetHint[]
   existingProviders: readonly ModelProvider[]
+  /** Reads a provider's key, to tell those sharing an address apart. */
+  readProviderKey?: (providerId: string) => Promise<string | null>
+  /** The providers the agent already uses. */
+  boundProviderIds?: readonly string[]
 }
 
 export interface DiscoveredSecret {
@@ -306,20 +322,46 @@ export function terminalConfigPath(ctx: TerminalConfigContext): string | null {
   }
 }
 
+/**
+ * The window set for this provider in Settings. Settings offers only the presets, so any other
+ * size came with an imported configuration, where it was written for the model beside it.
+ */
+function bindingWindow(binding: AgentProviderBinding, modelId: string): number | null {
+  const size = binding.contextWindow
+  if (typeof size !== 'number' || size <= 0) return null
+  return CONTEXT_WINDOW_PRESETS.includes(size) ||
+    !binding.mainModel ||
+    binding.mainModel === modelId
+    ? size
+    : null
+}
+
 /** 解析生效的上下文窗口（绑定显式覆盖优先，其次取模型元数据）。 */
 export function resolveBindingContextWindow(
   provider: ModelProvider,
   binding: AgentProviderBinding,
   modelId: string,
 ): number | null {
-  if (typeof binding.contextWindow === 'number' && binding.contextWindow > 0) {
-    return binding.contextWindow
-  }
+  const set = bindingWindow(binding, modelId)
+  if (set !== null) return set
   const found = provider.models.find((m) => m.id === modelId)
   if (typeof found?.contextWindow === 'number' && found.contextWindow > 0) {
     return found.contextWindow
   }
   return null
+}
+
+/** `resolveBindingContextWindow` for Codex, with whether anyone but public data says so. */
+export function codexWindow(
+  provider: ModelProvider,
+  binding: AgentProviderBinding,
+  modelId: string,
+): CodexWindow | null {
+  const tokens = resolveBindingContextWindow(provider, binding, modelId)
+  if (tokens === null) return null
+  const chosen = bindingWindow(binding, modelId) !== null
+  const filled = provider.models.find((model) => model.id === modelId)?.contextFilled === true
+  return { tokens, guessed: !chosen && filled }
 }
 
 function piApiForProtocol(
@@ -431,12 +473,49 @@ function resolvePiMaxTokens(
   )
 }
 
+/** The `compat` fields a user added to a managed provider in Pi's `models.json`. */
+export interface PiUserCompat {
+  provider: Record<string, unknown>
+  models: ReadonlyMap<string, Record<string, unknown>>
+}
+
+function piUserCompatOf(entry: unknown): PiUserCompat {
+  const provider = isObject(entry) ? entry : {}
+  const models = new Map<string, Record<string, unknown>>()
+  for (const model of Array.isArray(provider.models) ? (provider.models as unknown[]) : []) {
+    if (!isObject(model) || typeof model.id !== 'string' || !isObject(model.compat)) continue
+    // Fields as Kettu writes them are its own from an earlier write, not the user's.
+    const written: Record<string, unknown> = { ...piClaudeTraits(model.id)?.compat }
+    const own = Object.entries(model.compat).filter(([key, value]) => written[key] !== value)
+    if (own.length > 0) models.set(model.id, Object.fromEntries(own))
+  }
+  return { provider: isObject(provider.compat) ? provider.compat : {}, models }
+}
+
+/** Reads the user's own `compat` for a managed provider; none when the file cannot be read. */
+export async function readPiUserCompat(
+  ctx: TerminalConfigContext,
+  providerId: string,
+): Promise<PiUserCompat | undefined> {
+  const file = terminalConfigPath(ctx)
+  if (ctx.harnessId !== 'pi' || !file) return undefined
+  try {
+    const { providers } = parseJsoncObject(file, await readTextOrEmpty(file))
+    return piUserCompatOf(isObject(providers) ? providers[managedProviderKey(providerId)] : null)
+  } catch {
+    // Pi reports a broken file itself.
+    return undefined
+  }
+}
+
 function buildPiModelEntry(
   m: Pick<ProviderModel, 'id' | 'name' | 'maxOutputTokens' | 'reasoning' | 'reasoningLevels'> & {
     contextWindow?: number | null
   },
   selectedModel: string,
   contextWindow: number | null,
+  protocol: ProviderProtocol,
+  userCompat?: PiUserCompat,
 ): PiRegisteredProviderPayload['models'][number] {
   const ctx =
     (m.id === selectedModel ? positiveSafeInt(contextWindow) : null) ??
@@ -445,7 +524,14 @@ function buildPiModelEntry(
   const hasExplicitLevels = Boolean(m.reasoningLevels && m.reasoningLevels.length > 0)
   const piLevels =
     m.reasoning !== false && hasExplicitLevels ? providerModelEffortLevels('pi', m) : []
-  const thinkingLevelMap = piLevels.length > 0 ? buildPiThinkingLevelMap(piLevels) : undefined
+  const claude = protocol === 'anthropic' ? piClaudeTraits(m.id) : null
+  const thinkingLevelMap =
+    piLevels.length > 0
+      ? buildPiThinkingLevelMap(piLevels)
+      : m.reasoning !== false
+        ? claude?.thinkingLevelMap
+        : undefined
+  const compat = { ...claude?.compat, ...userCompat?.provider, ...userCompat?.models.get(m.id) }
   return {
     id: m.id,
     name: m.name ?? m.id,
@@ -455,6 +541,7 @@ function buildPiModelEntry(
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: ctx,
     maxTokens: resolvePiMaxTokens(ctx, m.maxOutputTokens),
+    ...(Object.keys(compat).length > 0 ? { compat } : {}),
   }
 }
 
@@ -637,8 +724,14 @@ function buildKiloLaunch(params: {
 
 const EXTENSION_KEY_VARIABLE = 'KETTU_PROVIDER_KEY'
 
-type ExtensionProviderPayload = Omit<PiRegisteredProviderPayload, 'api'> & {
+type ExtensionModel = PiRegisteredProviderPayload['models'][number] & {
+  /** The levels the user listed, which OMP takes in place of Pi's `thinkingLevelMap`. */
+  thinking?: { efforts: string[] }
+}
+
+type ExtensionProviderPayload = Omit<PiRegisteredProviderPayload, 'api' | 'models'> & {
   api: PiRegisteredProviderPayload['api'] | 'google-generative-ai'
+  models: ExtensionModel[]
 }
 
 /**
@@ -661,11 +754,15 @@ function buildExtensionLaunch(params: {
     provider.models.length > 0
       ? provider.models
       : [{ id: model, name: model, contextWindow: contextWindow ?? undefined }]
-  const models = listed.map((m) => buildPiModelEntry(m, model, contextWindow))
+  const entryOf = (m: Parameters<typeof buildPiModelEntry>[0]): ExtensionModel => {
+    const entry = buildPiModelEntry(m, model, contextWindow, protocol)
+    if (!m.reasoningLevels?.length) return entry
+    const efforts = providerModelEffortLevels('omp', m).filter((level) => level !== 'off')
+    return efforts.length > 0 ? { ...entry, thinking: { efforts } } : entry
+  }
+  const models = listed.map(entryOf)
   if (!models.some((m) => m.id === model)) {
-    models.unshift(
-      buildPiModelEntry({ id: model, name: model, contextWindow }, model, contextWindow),
-    )
+    models.unshift(entryOf({ id: model, name: model, contextWindow }))
   }
   const keyed = params.token !== null && provider.authKind !== 'none'
   const headers: Record<string, string> = { ...params.customHeaders }
@@ -728,7 +825,7 @@ export function buildSessionProviderLaunch(
   const baseUrl = validateBaseUrl(input.baseUrl, input.protocol)
   const contextWindow = resolveBindingContextWindow(input.provider, input.binding, model)
   const modelMeta = input.provider.models.find((m) => m.id === model) ?? null
-  const effortLevels = providerModelEffortLevels(input.harnessId, modelMeta)
+  const effortLevels = providerModelEffortLevels(input.harnessId, modelMeta ?? { id: model })
   const providerKey = managedProviderKey(input.provider.id)
   const customHeaders = sanitizeCustomHeaders(input.provider.headers)
 
@@ -747,11 +844,16 @@ export function buildSessionProviderLaunch(
                 ANTHROPIC_API_KEY: '',
               }
             : {
-                // 无鉴权或未填密钥的本机服务：清空两把鉴权变量，避免误传 shell 中的其它密钥。
-                ANTHROPIC_AUTH_TOKEN: '',
+                // Without either, Claude Code asks for its own sign-in, or sends the one it has to
+                // this provider. A provider that needs a key and has none is refused before this.
+                ANTHROPIC_AUTH_TOKEN:
+                  input.provider.authKind === 'none' || input.provider.isLocal
+                    ? 'local-no-key'
+                    : '',
                 ANTHROPIC_API_KEY: '',
               }
       const encodedHeaders = formatAnthropicCustomHeaders(customHeaders)
+      const autoCompactWindow = claudeProviderAutoCompactWindow(model, contextWindow)
       const claudeEnv: Record<string, string> = {
         ANTHROPIC_BASE_URL: baseUrl,
         ...authEnv,
@@ -764,11 +866,9 @@ export function buildSessionProviderLaunch(
         ANTHROPIC_DEFAULT_SONNET_MODEL: model,
         ANTHROPIC_DEFAULT_OPUS_MODEL: model,
         CLAUDE_CODE_SUBAGENT_MODEL: subagentModel,
-        ...(contextWindow
-          ? {
-              CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(contextWindow),
-              CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(contextWindow),
-            }
+        CLAUDE_CODE_MAX_CONTEXT_TOKENS: contextWindow ? String(contextWindow) : '',
+        ...(autoCompactWindow !== null
+          ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(autoCompactWindow) }
           : {}),
       }
       return {
@@ -797,6 +897,7 @@ export function buildSessionProviderLaunch(
           : {}),
         ...(Object.keys(httpHeaders).length > 0 ? { http_headers: httpHeaders } : {}),
       }
+      const window = codexWindow(input.provider, input.binding, model)
       const config: Record<string, unknown> = {
         model_provider: providerKey,
         model,
@@ -813,6 +914,7 @@ export function buildSessionProviderLaunch(
           modelProvider: providerKey,
           model,
           config,
+          ...(window ? { window } : {}),
         },
         effortLevels,
       }
@@ -876,11 +978,11 @@ export function buildSessionProviderLaunch(
                 contextWindow: contextWindow ?? undefined,
               },
             ]
-      const piModels = listed.map((m) => buildPiModelEntry(m, model, contextWindow))
+      const entryOf = (m: Parameters<typeof buildPiModelEntry>[0]) =>
+        buildPiModelEntry(m, model, contextWindow, input.protocol, input.piUserCompat)
+      const piModels = listed.map(entryOf)
       if (!piModels.some((m) => m.id === model)) {
-        piModels.unshift(
-          buildPiModelEntry({ id: model, name: model, contextWindow }, model, contextWindow),
-        )
+        piModels.unshift(entryOf({ id: model, name: model, contextWindow }))
       }
       const headers: Record<string, string> = { ...customHeaders }
       if (token && input.provider.authKind === 'bearer' && input.protocol === 'anthropic') {
@@ -909,7 +1011,10 @@ export function buildSessionProviderLaunch(
       return {
         env: { [PI_PROVIDERS_ENV]: JSON.stringify([payload]) },
         piProvider: payload,
-        effortLevels,
+        // The levels the entry offers, unless the user listed the model's own.
+        effortLevels: modelMeta?.reasoningLevels?.length
+          ? effortLevels
+          : piThinkingLevels(piModels.find((m) => m.id === model)!),
       }
     }
 
@@ -1133,6 +1238,21 @@ export function buildSessionProviderLaunch(
     }
 
     default: {
+      const modelEfforts: Record<string, readonly string[]> = {}
+      for (const entry of input.provider.models) {
+        if (!entry.enabled && entry.id !== model) continue
+        const levels = providerModelEffortLevels(input.harnessId, entry)
+        if (levels.length > 0) {
+          modelEfforts[entry.id] = levels
+        } else if (input.harnessId === 'hermes' && entry.reasoning === false) {
+          // Explicitly pin non-reasoning Hermes models to `none` so Hermes does not fall back to
+          // its full 8-level reasoning ladder on an empty per-model entry.
+          modelEfforts[entry.id] = ['none']
+        }
+      }
+      if (effortLevels.length > 0 && !(model in modelEfforts)) {
+        modelEfforts[model] = effortLevels
+      }
       const launch = buildAcpProviderLaunch({
         harnessId: input.harnessId,
         protocol: input.protocol,
@@ -1145,6 +1265,7 @@ export function buildSessionProviderLaunch(
         contextWindow,
         authKind: input.provider.authKind,
         efforts: effortLevels,
+        ...(Object.keys(modelEfforts).length > 0 ? { modelEfforts } : {}),
         ...(input.user ? { user: input.user } : {}),
       })
       if (!launch) return { env: {} }
@@ -1251,6 +1372,43 @@ export function buildOfficialClaudeIsolationEnv(
   return clear
 }
 
+function hasNonEmptyClaudeEnvVar(
+  settingsEnv: Record<string, unknown>,
+  shellEnv: Readonly<Env>,
+  key: string,
+  platform: Platform,
+): boolean {
+  const fromShell = getEnv(shellEnv, key, platform)
+  if (fromShell !== undefined && fromShell.trim() !== '') return true
+  if (platform !== 'win32') {
+    const value = settingsEnv[key]
+    return typeof value === 'string' && value.trim() !== ''
+  }
+  const upper = key.toUpperCase()
+  return Object.entries(settingsEnv).some(
+    ([name, value]) =>
+      name.toUpperCase() === upper && typeof value === 'string' && value.trim() !== '',
+  )
+}
+
+/**
+ * Clears a stale `CLAUDE_CODE_AUTO_COMPACT_WINDOW` left beside a non-official `ANTHROPIC_BASE_URL`
+ * in `~/.claude/settings.json` or the shell so another provider's cap cannot leak into a Kettu
+ * custom-provider session or block `/autocompact`. Leaves explicit user settings untouched when
+ * no foreign gateway base URL is present.
+ */
+export function buildForeignClaudeCompactWindowClear(
+  userSettings: Record<string, unknown>,
+  shellEnv: Readonly<Env>,
+  platform: Platform,
+): Record<string, string> {
+  if (!hasCustomClaudeBaseUrl(shellEnv, userSettings, platform)) return {}
+  const settingsEnv = isObject(userSettings.env) ? userSettings.env : {}
+  return hasNonEmptyClaudeEnvVar(settingsEnv, shellEnv, 'CLAUDE_CODE_AUTO_COMPACT_WINDOW', platform)
+    ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '' }
+    : {}
+}
+
 /** 将 Kettu 托管的 OpenCode provider 条目无损合并进 `OPENCODE_CONFIG_CONTENT`（保留 skills 等其它键）。 */
 export function mergeOpenCodeConfigContent(
   existingContent: string | undefined,
@@ -1332,6 +1490,8 @@ export async function writeTerminalProviderConfig(
   const contextWindow = resolveBindingContextWindow(params.provider, params.binding, model)
   const providerKey = managedProviderKey(params.provider.id)
   const customHeaders = sanitizeCustomHeaders(params.provider.headers)
+  const window = codexWindow(params.provider, params.binding, model)
+  const catalog = (await params.codexCatalog?.(model, window)) ?? null
 
   const { backupId, written } = await params.backups.writeFile({
     agentId: params.agentId,
@@ -1345,6 +1505,7 @@ export async function writeTerminalProviderConfig(
           const encodedHeaders = formatAnthropicCustomHeaders(customHeaders)
           const useApiKey = params.provider.authKind === 'x-api-key' && token !== null
           const useAuthToken = params.provider.authKind === 'bearer' && token !== null
+          const autoCompactWindow = claudeProviderAutoCompactWindow(model, contextWindow)
           const changes: { path: string[]; value: unknown }[] = [
             { path: ['env', 'ANTHROPIC_BASE_URL'], value: baseUrl },
             { path: ['env', 'ANTHROPIC_API_KEY'], value: useApiKey ? token : undefined },
@@ -1359,7 +1520,7 @@ export async function writeTerminalProviderConfig(
             },
             {
               path: ['env', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW'],
-              value: contextWindow ? String(contextWindow) : undefined,
+              value: autoCompactWindow !== null ? String(autoCompactWindow) : undefined,
             },
           ]
           return applyJsoncChanges(text, changes)
@@ -1396,6 +1557,7 @@ export async function writeTerminalProviderConfig(
           nextObj.model_provider = providerKey
           nextObj.model = model
           if (contextWindow) nextObj.model_context_window = contextWindow
+          setCatalog(nextObj, catalog)
           const next = text.trim() === '' ? stringifyToml(nextObj) : patchToml(text, nextObj)
           return next.endsWith('\n') ? next : `${next}\n`
         }
@@ -1421,7 +1583,10 @@ export async function writeTerminalProviderConfig(
         }
 
         case 'pi': {
-          parseJsoncObject(file, text)
+          const { providers } = parseJsoncObject(file, text)
+          const previous = isObject(providers) ? providers[providerKey] : null
+          const kept = isObject(previous) ? previous : {}
+          const userCompat = piUserCompatOf(previous)
           const listed =
             params.provider.models.length > 0
               ? params.provider.models
@@ -1432,7 +1597,17 @@ export async function writeTerminalProviderConfig(
                     contextWindow: contextWindow ?? undefined,
                   },
                 ]
-          const piModels = listed.map((m) => buildPiModelEntry(m, model, contextWindow))
+          const piModels = listed.map((m) => {
+            const entry = buildPiModelEntry(m, model, contextWindow, params.protocol, userCompat)
+            // The provider's own `compat` stays where the user wrote it.
+            const own = userCompat.models.get(m.id) ?? {}
+            const compat = Object.fromEntries(
+              Object.entries(entry.compat ?? {}).filter(
+                ([key]) => key in own || !(key in userCompat.provider),
+              ),
+            )
+            return { ...entry, compat: Object.keys(compat).length > 0 ? compat : undefined }
+          })
           const headers: Record<string, string> = { ...customHeaders }
           if (token && params.provider.authKind === 'bearer' && params.protocol === 'anthropic') {
             if (!findHeaderInsensitive(headers, 'authorization')) {
@@ -1452,6 +1627,8 @@ export async function writeTerminalProviderConfig(
             ...(token && params.provider.authKind !== 'none' ? { apiKey: token } : {}),
             ...(Object.keys(headers).length > 0 ? { headers } : {}),
             api: piApiForProtocol(params.protocol),
+            ...(isObject(kept.compat) ? { compat: kept.compat } : {}),
+            ...(isObject(kept.modelOverrides) ? { modelOverrides: kept.modelOverrides } : {}),
             models: piModels,
           }
           return applyJsoncChanges(text, [
@@ -1551,6 +1728,10 @@ export async function clearManagedCodexProviderConfig(
         delete nextObj.model_context_window
         changed = true
       }
+      if (keepKeys.size === 0 && isKettuCatalog(nextObj.model_catalog_json)) {
+        delete nextObj.model_catalog_json
+        changed = true
+      }
       if (!changed) return null
       const next = patchToml(before, nextObj)
       return next.endsWith('\n') ? next : `${next}\n`
@@ -1617,6 +1798,7 @@ export async function clearTerminalProviderConfig(params: TerminalClearParams): 
             changed = true
           }
           if (!changed) return null
+          setCatalog(nextObj, null)
           const next = patchToml(before, nextObj)
           return next.endsWith('\n') ? next : `${next}\n`
         }
@@ -1702,14 +1884,33 @@ function isOfficialAnthropicUrl(rawUrl: string): boolean {
   }
 }
 
-function enrichMatch(
+/**
+ * The key to tell providers apart by, or null when OpenCode's or Pi's file names a variable, file or
+ * command instead of holding the key itself.
+ */
+function comparableKey(key: string | null): string | null {
+  if (key === null) return null
+  const reference = /\{(?:env|file):|^[!$]|^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/
+  return reference.test(key) ? null : key
+}
+
+async function enrichMatch(
   baseUrl: string,
+  key: string | null,
   ctx: DiscoverContext,
-): Pick<
-  DiscoveredConfigProvider,
-  'matchedPresetId' | 'matchedPresetName' | 'matchedProviderId' | 'matchedProviderName'
+): Promise<
+  Pick<
+    DiscoveredConfigProvider,
+    'matchedPresetId' | 'matchedPresetName' | 'matchedProviderId' | 'matchedProviderName'
+  >
 > {
-  const existing = ctx.existingProviders.find((p) => matchesEndpointMap(baseUrl, p.endpoints))
+  const existing = await matchExistingProvider(
+    baseUrl,
+    key,
+    ctx.existingProviders,
+    ctx.readProviderKey ?? (async () => null),
+    ctx.boundProviderIds,
+  )
   const preset = matchPresetByEndpoint(baseUrl, ctx.presets)
   return {
     ...(preset ? { matchedPresetId: preset.id, matchedPresetName: preset.name } : {}),
@@ -1759,9 +1960,7 @@ export async function scanDiscoveredProvidersWithSecrets(
           nonEmpty(settings.env.ANTHROPIC_SMALL_FAST_MODEL) ??
           nonEmpty(settings.env.ANTHROPIC_DEFAULT_HAIKU_MODEL)
         const subagentModel = nonEmpty(settings.env.CLAUDE_CODE_SUBAGENT_MODEL)
-        const contextWindow =
-          positiveInt(settings.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) ??
-          positiveInt(settings.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW)
+        const contextWindow = importedClaudeWindow(settings.env, model)
         results.push({
           discovered: {
             id: `claude:${name}`,
@@ -1784,7 +1983,7 @@ export async function scanDiscoveredProvidersWithSecrets(
             fastModel,
             subagentModel,
             contextWindow,
-            ...enrichMatch(baseUrl, ctx),
+            ...(await enrichMatch(baseUrl, rawKey, ctx)),
           },
           key: rawKey,
         })
@@ -1858,7 +2057,7 @@ export async function scanDiscoveredProvidersWithSecrets(
             modelField: model ? 'model' : null,
             contextWindow: activeProvider === key ? contextWindow : null,
             configKey: key,
-            ...enrichMatch(baseUrl, ctx),
+            ...(await enrichMatch(baseUrl, rawKey, ctx)),
           },
           key: rawKey,
         })
@@ -1928,7 +2127,7 @@ export async function scanDiscoveredProvidersWithSecrets(
               model: models[0] ?? null,
               modelField: models[0] ? `provider.${key}.models` : null,
               configKey: key,
-              ...enrichMatch(baseUrl, ctx),
+              ...(await enrichMatch(baseUrl, comparableKey(rawKey), ctx)),
             },
             key: rawKey,
           })
@@ -1994,7 +2193,7 @@ export async function scanDiscoveredProvidersWithSecrets(
             model: firstModel,
             modelField: firstModel ? `providers.${key}.models` : null,
             configKey: key,
-            ...enrichMatch(baseUrl, ctx),
+            ...(await enrichMatch(baseUrl, comparableKey(rawKey), ctx)),
           },
           key: rawKey,
         })

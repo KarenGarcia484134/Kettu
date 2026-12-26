@@ -1,18 +1,24 @@
 // 计算侧边栏 Bot 卡片的展示内容：实时状态行、空闲摘要（最新回复/职责）、活跃时间、未读对话与模型短名。
 
 import type { SessionSummary } from '@shared/agent-host'
+import { orderBotChats, type BotChatOrder } from '@shared/bot-chat-order'
 import { botDeliveryWaits } from '@shared/bot-delivery'
-import type { BotLiveSidebarState } from '@shared/bot-sidebar-state'
+import {
+  resolveBotWorkingHost,
+  type BotLiveSidebarState,
+  type BotSidebarWorkingHost,
+} from '@shared/bot-sidebar-state'
 import {
   BOT_DESCRIPTION_CHARS,
   botDefaultChat,
   groupBotAttempts,
   isBotPrivate,
+  isUnseenBotFailure,
   type BotChat,
   type BotRequest,
   type BotView,
 } from '@shared/bots'
-import type { Platform } from '@shared/platform'
+import { plainLine } from '@shared/plain-line'
 import { isMultiVendorAgent, type AgentId, type ConfigOption } from '@shared/thread'
 import { decodeProviderModelChoice } from '@shared/agent-providers'
 import type { ModelProvider } from '@shared/providers'
@@ -22,22 +28,10 @@ import {
   splitQualifier,
 } from '@renderer/features/session/composer/model-list'
 import { folderStatusCounts } from './folder-status'
-import type { RowStatus } from './row-status'
-
-/** Bot 侧边栏卡片的缩放密度档位：紧凑 S(30px)、舒适 M(38px)、详览 L(44px)。 */
-export type BotSidebarDensity = 'compact' | 'comfortable' | 'detailed'
-
-/** 校验并读取持久化的 Bot 侧边栏密度，无效值默认回退到舒适档。 */
-export function readBotSidebarDensity(value: unknown): BotSidebarDensity {
-  return value === 'compact' || value === 'detailed' ? value : 'comfortable'
-}
+import type { Background, RowStatus } from './row-status'
 
 /** 跨主机任务正在执行或等待的目标电脑信息。 */
-export interface BotLineHost {
-  hostId: string | null
-  name: string
-  platform: Platform
-}
+export type BotLineHost = BotSidebarWorkingHost
 
 export type BotLine =
   | { kind: 'needs'; title: string | null }
@@ -54,6 +48,8 @@ export type BotLine =
   | { kind: 'done'; title: string }
   /** 已暂停：不再接收新活，待当前进行中的收尾。 */
   | { kind: 'paused'; finishing: number }
+  /** An external Bot whose account cannot be talked to now. */
+  | { kind: 'external'; state: 'signed_out' | 'unreachable' }
   | { kind: 'idle' }
 
 /** 空闲态展示的高可读摘要，告别单调的「Idle」。 */
@@ -81,9 +77,14 @@ const hostOf = (request: BotRequest): BotLineHost => ({
 
 /** 从 ROLE.md 中提取首句作为 Bot 职责摘要（纯函数，无浏览器环境依赖）。 */
 function roleSummaryOf(role: string): string {
-  const text = role.trim().replace(/^#+\s*/, '')
-  const end = text.search(/[。．.!?！？\n]/)
-  const first = (end === -1 ? text : text.slice(0, end + (text[end] === '\n' ? 0 : 1))).trim()
+  const text = plainLine(
+    role
+      .trim()
+      .split('\n', 1)[0]!
+      .replace(/^#+\s*/, ''),
+  )
+  const end = text.search(/[。．.!?！？]/)
+  const first = end === -1 ? text : text.slice(0, end + 1)
   return first.slice(0, BOT_DESCRIPTION_CHARS)
 }
 
@@ -91,6 +92,14 @@ function roleSummaryOf(role: string): string {
 function cleanOneLine(text: string | null | undefined): string {
   if (!text) return ''
   return text.replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * A reply's summary comes from the host as plain text, where a star or underscore is one the reply
+ * wrote. Only one with a backtick, from before the host took them all away, still holds Markdown.
+ */
+function previewOf(summary: string | null | undefined): string {
+  return summary?.includes('`') ? plainLine(summary) : cleanOneLine(summary)
 }
 
 /** 判断两个毫秒时间戳是否处于同一本地自然日，与 BotManager / botTaskLists 的「今日失败」边界一致。 */
@@ -113,9 +122,9 @@ export function botRowLine(
   requests: readonly BotRequest[],
   now: number = Date.now(),
   live?: BotLiveSidebarState,
+  home: string | null = null,
 ): BotLine {
-  const isTodayFailed = (r: BotRequest) =>
-    r.status === 'failed' && sameLocalDay(r.endedAt ?? r.updatedAt, now)
+  const finishedAt = (r: BotRequest) => r.endedAt ?? r.updatedAt
   const isWaitingDelivery = (r: BotRequest) =>
     r.status === 'delivered' && botDeliveryWaits(r.delivery)
 
@@ -135,11 +144,12 @@ export function botRowLine(
 
   const working = activeRows.filter((r) => r.status === 'running' || r.status === 'received')
   if (bot.paused) return { kind: 'paused', finishing: working.length }
+  const account = bot.externalState?.state
+  if (account && account !== 'ready') return { kind: 'external', state: account }
   const queued = activeRows.filter((r) => r.status === 'queued')
   if (working.length > 0 || queued.length > 0 || bot.status === 'running' || live?.isLiveWorking) {
-    // 仅当全部进行中的任务都落在同一台远端主机上时才附带电脑名。
-    const away = working.length > 0 && working.every((r) => r.targetHostId !== null)
-    const sameHost = away && working.every((r) => r.targetHostId === working[0]!.targetHostId)
+    // 仅当全部进行中的任务都跨机落在同一台非所属电脑上时才附带电脑名。
+    const workingHost = resolveBotWorkingHost(working, home)
     const workingCount = Math.max(working.length, live?.liveWorkingCount ?? 0)
     return {
       kind: 'working',
@@ -151,13 +161,19 @@ export function botRowLine(
             : null,
       working: workingCount,
       queued: queued.length,
-      host: sameHost ? hostOf(working[0]!) : null,
+      host: workingHost,
     }
   }
 
   const waitingHost = newest(activeRows.filter((r) => r.status === 'waiting_host'))
   if (waitingHost) return { kind: 'waiting-host', host: hostOf(waitingHost) }
 
+  const latestDeliveredAt = rows.reduce(
+    (max, r) => (r.status === 'delivered' && !r.supersededBy ? Math.max(max, finishedAt(r)) : max),
+    -Infinity,
+  )
+  const isTodayFailed = (r: BotRequest) =>
+    isUnseenBotFailure(r) && sameLocalDay(finishedAt(r), now) && finishedAt(r) >= latestDeliveredAt
   const failed = newest(activeRows.filter(isTodayFailed))
   if (failed) return { kind: 'failed', title: failed.title }
 
@@ -224,7 +240,7 @@ export function botIdleSummary(
   for (const chat of openChats) {
     if (!chat.sessionId) continue
     const summary = sessionsById[chat.sessionId]
-    const text = cleanOneLine(summary?.lastTurn?.summary)
+    const text = previewOf(summary?.lastTurn?.summary)
     if (!text) continue
     const at = Math.max(summary?.lastTurn?.endedAt ?? 0, summary?.updatedAt ?? 0, chat.updatedAt)
     if (at >= latestPreviewAt) {
@@ -237,10 +253,10 @@ export function botIdleSummary(
   const delivered = requests
     .filter((r) => r.archivedAt === null && r.status === 'delivered')
     .sort((a, b) => (b.endedAt ?? b.updatedAt) - (a.endedAt ?? a.updatedAt))[0]
-  const deliveredText = cleanOneLine(delivered?.summary) || cleanOneLine(delivered?.title)
+  const deliveredText = plainLine(delivered?.summary ?? '') || cleanOneLine(delivered?.title)
   if (deliveredText) return { kind: 'preview', text: deliveredText }
 
-  const roleText = cleanOneLine(bot.description) || cleanOneLine(roleSummaryOf(bot.roleMarkdown))
+  const roleText = plainLine(bot.description) || roleSummaryOf(bot.roleMarkdown)
   if (roleText) return { kind: 'role', text: roleText }
 
   if (isBotPrivate(bot)) return { kind: 'private' }
@@ -278,18 +294,13 @@ export function sortBotSidebarChats(
   bot: BotView,
   openChats: readonly BotChat[],
   sessionsById: Record<string, SessionSummary>,
+  order?: BotChatOrder,
 ): BotChat[] {
-  const defaultChat = botDefaultChat(bot)
-  const defaultId = defaultChat?.id ?? null
   const atOf = (chat: BotChat) => {
     const summary = chat.sessionId ? sessionsById[chat.sessionId] : undefined
     return Math.max(chat.updatedAt, summary?.lastTurn?.endedAt ?? summary?.updatedAt ?? 0)
   }
-  return [...openChats].sort((a, b) => {
-    if (a.id === defaultId && b.id !== defaultId) return -1
-    if (b.id === defaultId && a.id !== defaultId) return 1
-    return atOf(b) - atOf(a)
-  })
+  return orderBotChats(openChats, botDefaultChat(bot)?.id ?? null, order, atOf)
 }
 
 const AGENT_PREFIX: Partial<Record<AgentId, RegExp>> = {
@@ -333,7 +344,7 @@ export function formatBotModelShort(
 /**
  * 聚合 Bot 卡片顶栏状态标：
  * 等待审批/失败/运行聚合 Bot 及其工作树，但未读严格以 `unreadState`（Bot 自身 + 开放对话）
- * 为唯一事实源，彻底避免隐藏的 `bot_work` 幽灵未读锁死蓝点。
+ * 为唯一事实源，彻底避免隐藏的 `bot_work` 幽灵未读锁死蓝点。`background` 为本行代表的对话与工作仍在后台进行的部分。
  */
 export function botStatus(
   bot: BotView,
@@ -341,6 +352,7 @@ export function botStatus(
   unreadState: Pick<BotUnreadState, 'hasUnread'>,
   away: boolean,
   live?: BotLiveSidebarState,
+  background: Background | null = null,
 ): RowStatus {
   const counts = folderStatusCounts(tree, { away })
   if (away) {
@@ -354,16 +366,21 @@ export function botStatus(
       unread: false,
     }
   }
+  // Work left behind by a turn shows as such, unless something else runs too.
+  const onlyPending =
+    live !== undefined && live.liveWorkingCount > 0 && live.liveForegroundCount === 0
   const running =
     !bot.paused &&
-    ((counts?.running ?? 0) > 0 || bot.status === 'running' || Boolean(live?.isLiveWorking))
+    ((counts?.running ?? 0) > 0 ||
+      (!onlyPending && (bot.status === 'running' || Boolean(live?.isLiveWorking))))
   return {
     waiting: Math.max(counts?.waiting ?? 0, bot.needsYouCount, live?.liveWaitingCount ?? 0),
-    failed: !running && (counts?.failed ?? 0) > 0,
+    // Older hosts do not say, so there the work sessions still open do.
+    failed: !running && (bot.workFailed ?? (counts?.failed ?? 0) > 0),
     // Paused Bot avatars show their own paused state; the primary slot does not show running.
     running,
     interrupted: !running && (counts?.interrupted ?? 0) > 0,
-    background: null,
+    background: running || bot.paused ? null : background,
     starting: (counts?.starting ?? 0) > 0,
     unread: unreadState.hasUnread,
   }

@@ -3,13 +3,18 @@
 
 import type { AgentId } from '@shared/agents'
 import type { BatchUpdateOutcome } from '@shared/marketplace-updates'
-import type { InstalledKettuPlugin, PluginPlan, PluginSource } from '@shared/plugins'
+import {
+  settingTitle,
+  type InstalledKettuPlugin,
+  type PluginPlan,
+  type PluginSource,
+} from '@shared/plugins'
 import { toast } from '@renderer/components/ui/toast'
 import { errorCode, errorMessage } from '@renderer/lib/host'
 import { currentLocale, i18n } from '@renderer/lib/i18n'
 import type { HostScope } from '@renderer/stores/host-scope'
 import { busyKey, setBusy } from '@renderer/stores/marketplace'
-import { pluginTitle } from './plugin-model'
+import { filledSettings, pluginTitle } from './plugin-model'
 
 // Bound to the namespace only: each call reads the language shown at the time.
 const t = i18n.getFixedT(null, 'marketplace')
@@ -41,15 +46,21 @@ export function discardPlan(scope: HostScope, token: string): void {
 }
 
 /**
- * Installs the package a plan named. Throws why it could not, which the consent shows; the page
- * it lands on says it was installed.
+ * Installs the package a plan named with the plugins it needs, which the consent listed; it said
+ * why when a recall names it. Throws why it could not, which the consent shows; the page it lands on says it was installed.
  */
 export async function installPlan(
   scope: HostScope,
   plan: PluginPlan,
 ): Promise<InstalledKettuPlugin> {
-  const plugin = await scope.request('plugins.install', { token: plan.token })
+  const required = plan.requires?.flatMap((needed) => needed.plan?.token ?? []) ?? []
+  const plugin = await scope.request('plugins.install', {
+    token: plan.token,
+    ...(plan.recall ? { acceptRecall: plan.recall.id } : {}),
+    ...(required.length > 0 ? { required } : {}),
+  })
   scope.useMarketplaceStore.getState().putPlugin(plugin)
+  if (required.length > 0) void scope.useMarketplaceStore.getState().loadPlugins()
   void scope.useMarketplaceStore.getState().loadCommunityInstalled(true)
   return plugin
 }
@@ -63,7 +74,11 @@ async function change(
   scope: HostScope,
   plugin: InstalledKettuPlugin,
   run: () => Promise<InstalledKettuPlugin>,
-  failure: 'toast.changeFailed' | 'plugin.toast.reloadFailed' | 'plugin.toast.rollBackFailed',
+  failure:
+    | 'toast.changeFailed'
+    | 'plugin.toast.reloadFailed'
+    | 'plugin.toast.rollBackFailed'
+    | 'plugin.program.startFailed',
 ): Promise<InstalledKettuPlugin | null> {
   const market = scope.useMarketplaceStore
   const busy = pluginBusy(plugin.id)
@@ -86,16 +101,50 @@ async function change(
   }
 }
 
+/** `acceptRecall` is the recall the user read before turning the plugin on in spite of it. */
 export function setPluginOn(
   scope: HostScope,
   plugin: InstalledKettuPlugin,
   enabled: boolean,
+  acceptRecall?: string,
 ): Promise<InstalledKettuPlugin | null> {
   return change(
     scope,
     plugin,
-    () => scope.request('plugins.setEnabled', { pluginId: plugin.id, enabled }),
+    () =>
+      scope.request('plugins.setEnabled', {
+        pluginId: plugin.id,
+        enabled,
+        ...(acceptRecall ? { acceptRecall } : {}),
+      }),
     'toast.changeFailed',
+  )
+}
+
+/** Opens what the plugin listens on to the local network, or keeps it to its computer. */
+export function setPluginListenLan(
+  scope: HostScope,
+  plugin: InstalledKettuPlugin,
+  open: boolean,
+): Promise<InstalledKettuPlugin | null> {
+  return change(
+    scope,
+    plugin,
+    () => scope.request('plugins.setListenLan', { pluginId: plugin.id, open }),
+    'toast.changeFailed',
+  )
+}
+
+/** Starts the plugin's own program that stays down; whether it runs then is on the plugin's page. */
+export function startPluginProgram(
+  scope: HostScope,
+  plugin: InstalledKettuPlugin,
+): Promise<InstalledKettuPlugin | null> {
+  return change(
+    scope,
+    plugin,
+    () => scope.request('plugins.startProgram', { pluginId: plugin.id }),
+    'plugin.program.startFailed',
   )
 }
 
@@ -241,16 +290,28 @@ export async function applyHeldUpdate(
   }
 }
 
+/** Skips the version that waits; it stays named on the plugin's page, where it can be restored. */
 export async function declineHeldUpdate(
   scope: HostScope,
   plugin: InstalledKettuPlugin,
 ): Promise<void> {
-  await change(
+  const next = await change(
     scope,
     plugin,
     () => scope.request('plugins.declineUpdate', { pluginId: plugin.id }),
     'toast.changeFailed',
   )
+  const skipped = next?.skippedUpdate
+  if (next && skipped) {
+    toast(
+      t('get.update.skippedToast', {
+        name: pluginTitle(next.contents, currentLocale()),
+        version: skipped.version ?? '',
+      }),
+      { label: t('get.update.restore'), onClick: () => void restoreSkippedUpdate(scope, next) },
+      { tone: 'success' },
+    )
+  }
 }
 
 export async function rollBackPlugin(
@@ -279,16 +340,70 @@ export async function rollBackPlugin(
 export async function uninstallPlugin(
   scope: HostScope,
   plugin: InstalledKettuPlugin,
+  options?: { undoable?: boolean },
 ): Promise<void> {
-  await scope.request('plugins.uninstall', { pluginId: plugin.id })
+  const undoable = options?.undoable === true
+  await scope.request('plugins.uninstall', {
+    pluginId: plugin.id,
+    ...(undoable ? { undoable: true } : {}),
+  })
   const market = scope.useMarketplaceStore.getState()
   market.removePlugin(plugin.id)
   void market.loadCommunityInstalled(true)
+  const name = pluginTitle(plugin.contents, currentLocale())
+  if (!undoable) {
+    toast(t('get.uninstall.done', { name }), undefined, { tone: 'success' })
+    return
+  }
+  const { secrets, others } = filledSettings(plugin)
+  const what = new Intl.ListFormat(currentLocale(), { type: 'conjunction' }).format([
+    ...secrets.map((setting) => settingTitle(setting, currentLocale())),
+    ...(others.length > 0 ? [t('get.uninstall.doneSettings')] : []),
+  ])
   toast(
-    t('toast.uninstalled', { name: pluginTitle(plugin.contents, currentLocale()) }),
-    undefined,
+    t('get.uninstall.done', { name }),
+    { label: t('get.ready.undo'), onClick: () => void restorePlugin(scope, plugin) },
     {
       tone: 'success',
+      description: what ? t('get.uninstall.doneNote', { what }) : t('get.uninstall.doneNoteHeld'),
     },
   )
+}
+
+/** Brings back a plugin uninstalled moments ago, with its settings, secrets and items. */
+export async function restorePlugin(scope: HostScope, plugin: InstalledKettuPlugin): Promise<void> {
+  const name = pluginTitle(plugin.contents, currentLocale())
+  try {
+    const back = await scope.request('plugins.restore', { pluginId: plugin.id })
+    const market = scope.useMarketplaceStore.getState()
+    market.putPlugin(back)
+    void market.loadCommunityInstalled(true)
+    toast(t('get.uninstall.restored', { name }), undefined, { tone: 'success' })
+  } catch (error) {
+    const text = t('get.uninstall.restoreFailed', { name, error: errorMessage(error) })
+    // With a conflict there is nothing left to undo; anything else can be tried again.
+    if (errorCode(error) === 'conflict') return warn(text)
+    const again = { label: t('get.ready.undo'), onClick: () => void restorePlugin(scope, plugin) }
+    toast(text, again, { tone: 'warning' })
+  }
+}
+
+/** Offers a skipped version again, from the plugin's page. */
+export async function restoreSkippedUpdate(
+  scope: HostScope,
+  plugin: InstalledKettuPlugin,
+): Promise<void> {
+  const next = await change(
+    scope,
+    plugin,
+    () => scope.request('plugins.restoreUpdate', { pluginId: plugin.id }),
+    'toast.changeFailed',
+  )
+  if (next) {
+    toast(
+      t('get.update.restored', { name: pluginTitle(next.contents, currentLocale()) }),
+      undefined,
+      { tone: 'success' },
+    )
+  }
 }

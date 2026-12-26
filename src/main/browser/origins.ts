@@ -10,8 +10,12 @@ import {
   type BrowserOriginRequest,
 } from '@shared/browser'
 import type { AllowedSites } from '@shared/ipc'
+import type { Platform } from '@shared/platform'
+import { newMoves, type ProjectFolderMove } from '@shared/project-move'
+import { movePath } from '../../agent-host/project-move/rule'
 import { JsonFileWriter, readJsonFile, type JsonFileFlushOptions } from '../json-file'
 import { createLogger } from '../log'
+import { holdUnread } from '../unread-files'
 import { isLocalAddress } from './policy'
 
 const log = createLogger('browser-origins')
@@ -70,6 +74,8 @@ export function parseOrigins(raw: unknown): Record<string, string[]> {
 export class BrowserOriginStore {
   private constructor(
     private projects: Record<string, string[]>,
+    /** The changes of a project's folder that were followed here, by id. */
+    private moves: string[],
     private readonly writer: JsonFileWriter,
   ) {}
 
@@ -77,11 +83,20 @@ export class BrowserOriginStore {
   static async load(userDataPath: string): Promise<BrowserOriginStore> {
     const path = join(userDataPath, 'state', 'browser-origins.json')
     const read = await readJsonFile(path)
-    let projects: Record<string, string[]> = {}
-    if (read.kind === 'ok') projects = parseOrigins(read.value)
+    const writer = new JsonFileWriter(path, log)
+    const store = new BrowserOriginStore({}, [], writer)
+    if (read.kind === 'ok') store.take(read.value)
     else if (read.kind === 'unreadable')
       log.warn(`Could not read browser-origins.json: ${read.reason}`)
-    return new BrowserOriginStore(projects, new JsonFileWriter(path, log))
+    else if (read.kind === 'failed')
+      holdUnread(path, read.reason, { writer, log, take: (value) => store.take(value) })
+    return store
+  }
+
+  private take(raw: unknown): void {
+    this.projects = parseOrigins(raw)
+    const stored = (raw as { moves?: unknown } | null)?.moves
+    this.moves = Array.isArray(stored) ? stored.filter((id) => typeof id === 'string') : []
   }
 
   origins(projectPath: string): string[] {
@@ -109,6 +124,27 @@ export class BrowserOriginStore {
     this.save()
   }
 
+  /**
+   * A project got another folder: its sites go with it, joined with any already there. Each move is
+   * made once, since the old folder may be another project's later.
+   */
+  projectsMoved(moves: readonly ProjectFolderMove[], platform: Platform): void {
+    const fresh = newMoves(moves, this.moves)
+    if (fresh.length === 0) return
+    let projects = this.projects
+    for (const { from, to } of fresh) {
+      for (const [path, origins] of Object.entries(projects)) {
+        const moved = movePath(path, { from, to, platform })
+        if (moved === null || moved === path) continue
+        const rest = Object.fromEntries(Object.entries(projects).filter(([key]) => key !== path))
+        projects = { ...rest, [moved]: [...new Set([...(rest[moved] ?? []), ...origins])] }
+      }
+    }
+    this.projects = projects
+    this.moves = [...this.moves, ...fresh.map(({ id }) => id)]
+    this.save()
+  }
+
   list(): AllowedSites[] {
     return Object.entries(this.projects)
       .map(([projectPath, origins]) => ({ projectPath, origins: [...origins] }))
@@ -120,7 +156,8 @@ export class BrowserOriginStore {
   }
 
   private save(): void {
-    this.writer.schedule({ version: 1, projects: this.projects })
+    const { projects, moves } = this
+    this.writer.schedule({ version: 1, projects, ...(moves.length > 0 ? { moves } : {}) })
   }
 }
 

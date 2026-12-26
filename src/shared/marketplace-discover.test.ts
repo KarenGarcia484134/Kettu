@@ -1,11 +1,31 @@
 import { describe, expect, it } from 'vitest'
+import type { CatalogServer, MarketCatalog } from './marketplace'
 import {
+  CATALOG_SORT_ORDER,
+  SMART_ADD_KINDS,
+  buildSearchKindChips,
+  communityPaginationMeta,
+  communitySortFor,
+  compareByRecent,
+  computeMarketPagination,
+  countRecentReadyEntries,
+  defaultSmartAddTab,
   formatCatalogPublisher,
   inferMcpCategory,
   inferSkillScenario,
+  nextSearchKindOnQueryChange,
+  parseCatalogSort,
+  parseCategorySortPrefs,
+  parseUpdatedTimestamp,
+  preferredInspectKeys,
+  rememberCatalogServer,
+  resolveCatalogServerEntry,
   scoreSearchCandidate,
+  shouldShowOtherCategoryFallback,
+  smartAddKindForInstalledSubtab,
   splitHighlightSegments,
   summarizeListDescription,
+  tabToSearchKind,
 } from './marketplace-discover'
 
 describe('formatCatalogPublisher', () => {
@@ -234,5 +254,621 @@ describe('summarizeListDescription', () => {
       'Monitors pull requests, issues',
     )
     expect(summarizeListDescription('自动整理工单、代码评审和…')).toBe('自动整理工单、代码评审')
+  })
+})
+
+describe('communityPaginationMeta & buildSearchKindChips (#7157)', () => {
+  const zeroCounts = { all: 0, plugins: 0, skills: 0, mcp: 0, workflow: 0, cards: 0, themes: 0 }
+
+  it('tracks cursor pagination state across initial load, next page, error, and exhaustion', () => {
+    expect(communityPaginationMeta(undefined)).toEqual({
+      count: 0,
+      isOpen: false,
+      loaded: 0,
+      hasMorePages: false,
+      nextCursor: null,
+      loadingMore: false,
+      moreError: null,
+    })
+
+    // Page 1 loaded with 24 items and next cursor.
+    expect(
+      communityPaginationMeta({
+        items: Array.from({ length: 24 }, (_, i) => i),
+        next: 'cursor-2',
+        total: null,
+        loading: false,
+        moreError: null,
+        at: 1000,
+      }),
+    ).toEqual({
+      count: 24,
+      isOpen: true,
+      loaded: 24,
+      hasMorePages: true,
+      nextCursor: 'cursor-2',
+      loadingMore: false,
+      moreError: null,
+    })
+
+    // Page 2 failed to load: next cursor and error are both preserved for retry.
+    expect(
+      communityPaginationMeta({
+        items: Array.from({ length: 24 }, (_, i) => i),
+        next: 'cursor-2',
+        total: null,
+        loading: false,
+        moreError: 'network timeout',
+        at: 1000,
+      }),
+    ).toMatchObject({
+      hasMorePages: true,
+      loadingMore: false,
+      moreError: 'network timeout',
+    })
+
+    // Page 2 in flight.
+    expect(
+      communityPaginationMeta({
+        items: Array.from({ length: 24 }, (_, i) => i),
+        next: 'cursor-2',
+        total: null,
+        loading: true,
+        moreError: null,
+        at: 1000,
+      }),
+    ).toMatchObject({
+      hasMorePages: true,
+      loadingMore: true,
+    })
+  })
+
+  it('keeps 0-count categories visible and selectable while more search pages remain', () => {
+    const page1Counts = { ...zeroCounts, all: 24, skills: 24 }
+
+    // Page 1: 24 skills, 0 themes, next cursor present -> Themes chip stays visible and clickable.
+    const onAll = buildSearchKindChips({
+      counts: page1Counts,
+      installedCounts: zeroCounts,
+      selectedKind: 'all',
+      hasMorePages: true,
+    })
+    expect(onAll.effectiveKind).toBe('all')
+    expect(onAll.chips).toEqual([
+      { kind: 'all', count: 24, open: true, selected: true },
+      { kind: 'plugins', count: 0, open: false, selected: false },
+      { kind: 'skills', count: 24, open: true, selected: false },
+      { kind: 'mcp', count: 0, open: false, selected: false },
+      { kind: 'workflow', count: 0, open: false, selected: false },
+      { kind: 'cards', count: 0, open: false, selected: false },
+      { kind: 'themes', count: 0, open: false, selected: false },
+    ])
+
+    // Selecting the empty Themes category while more pages exist stays on Themes instead of resetting to all.
+    const onThemes = buildSearchKindChips({
+      counts: page1Counts,
+      installedCounts: zeroCounts,
+      selectedKind: 'themes',
+      hasMorePages: true,
+    })
+    expect(onThemes.effectiveKind).toBe('themes')
+    expect(onThemes.chips.find((c) => c.kind === 'themes')).toEqual({
+      kind: 'themes',
+      count: 0,
+      open: false,
+      selected: true,
+    })
+
+    // After page 2 loads 1 theme and exhausts the cursor, counts close and unused 0-count chips hide.
+    const page2Counts = { ...zeroCounts, all: 25, skills: 24, themes: 1 }
+    const afterLoadMore = buildSearchKindChips({
+      counts: page2Counts,
+      installedCounts: zeroCounts,
+      selectedKind: 'themes',
+      hasMorePages: false,
+    })
+    expect(afterLoadMore.effectiveKind).toBe('themes')
+    expect(afterLoadMore.chips).toEqual([
+      { kind: 'all', count: 25, open: false, selected: false },
+      { kind: 'skills', count: 24, open: false, selected: false },
+      { kind: 'themes', count: 1, open: false, selected: true },
+    ])
+  })
+})
+
+describe('resolveCatalogServerEntry & rememberCatalogServer (#7158)', () => {
+  const makeServer = (id: string, title = id): CatalogServer => ({
+    id,
+    title,
+    publisher: 'alpha',
+    official: false,
+    description: `${title} description`,
+    version: '1.0.0',
+    updated: null,
+    repository: null,
+    website: null,
+    brand: null,
+    spec: {
+      type: 'http',
+      transport: 'streamable-http',
+      url: `https://example.com/${id}`,
+      headers: [],
+    },
+  })
+
+  it('resolves a still-visible previous search card while a new query is in flight and after it returns empty', () => {
+    const alpha = makeServer('io.example/alpha-papers', 'Alpha Papers')
+
+    // While query "bravo" is in flight, result is null and previousResult holds Alpha Papers.
+    const inFlightState = {
+      catalog: null,
+      search: {
+        result: null,
+        previousResult: { query: 'alpha', items: [alpha], error: null },
+      },
+      rememberedServers: {},
+    }
+    expect(resolveCatalogServerEntry(inFlightState, alpha.id)).toEqual(alpha)
+
+    // Clicking the card snapshots it; even after "bravo" returns empty, detail lookup still succeeds.
+    const remembered = rememberCatalogServer({}, alpha)
+    const afterBravoEmpty = {
+      catalog: null,
+      search: {
+        result: { query: 'bravo', items: [], error: null },
+        previousResult: { query: 'bravo', items: [], error: null },
+      },
+      rememberedServers: remembered,
+    }
+    expect(resolveCatalogServerEntry(afterBravoEmpty, alpha.id)).toEqual(alpha)
+  })
+
+  it('prefers fresher catalog or active search entries over remembered snapshots and evicts LRU entries', () => {
+    const oldAlpha = makeServer('io.example/alpha', 'Alpha v1')
+    const freshAlpha = { ...makeServer('io.example/alpha', 'Alpha v2'), version: '2.0.0' }
+    const catalogAlpha = { ...makeServer('io.example/alpha', 'Alpha Catalog'), version: '3.0.0' }
+
+    const remembered = rememberCatalogServer({}, oldAlpha)
+    expect(
+      resolveCatalogServerEntry(
+        {
+          catalog: null,
+          search: {
+            result: { query: 'alpha', items: [freshAlpha], error: null },
+            previousResult: null,
+          },
+          rememberedServers: remembered,
+        },
+        oldAlpha.id,
+      )?.version,
+    ).toBe('2.0.0')
+
+    const catalog: MarketCatalog = {
+      sections: [{ id: 'featured', items: [catalogAlpha] }],
+      fetchedAt: 1,
+      stale: false,
+      error: null,
+    }
+    expect(
+      resolveCatalogServerEntry(
+        {
+          catalog,
+          search: {
+            result: { query: 'alpha', items: [freshAlpha], error: null },
+            previousResult: null,
+          },
+          rememberedServers: remembered,
+        },
+        oldAlpha.id,
+      )?.version,
+    ).toBe('3.0.0')
+
+    // Idempotent no-op when same server reference is already most recent.
+    expect(rememberCatalogServer(remembered, oldAlpha)).toBe(remembered)
+
+    // Bounded LRU eviction drops oldest remembered servers beyond limit.
+    let cache: Record<string, CatalogServer> = {}
+    const s1 = makeServer('s1')
+    const s2 = makeServer('s2')
+    const s3 = makeServer('s3')
+    cache = rememberCatalogServer(cache, s1, 2)
+    cache = rememberCatalogServer(cache, s2, 2)
+    // Touch s1 so s2 becomes oldest.
+    cache = rememberCatalogServer(cache, s1, 2)
+    cache = rememberCatalogServer(cache, s3, 2)
+    expect(Object.keys(cache)).toEqual(['s1', 's3'])
+  })
+})
+
+describe('communityPaginationMeta & computeMarketPagination', () => {
+  it('settles cleanly when capped is true so filtered pages never stall on skeletons', () => {
+    const uncapped = communityPaginationMeta({
+      items: ['a', 'b'],
+      next: 'cursor-2',
+      total: 100,
+      loading: false,
+      moreError: null,
+      at: 1,
+    })
+    expect(uncapped.hasMorePages).toBe(true)
+    expect(uncapped.nextCursor).toBe('cursor-2')
+
+    const capped = communityPaginationMeta({
+      items: ['a', 'b'],
+      next: 'cursor-21',
+      total: null,
+      loading: false,
+      moreError: null,
+      at: 1,
+      capped: true,
+    })
+    expect(capped.hasMorePages).toBe(false)
+    expect(capped.isOpen).toBe(false)
+    expect(capped.nextCursor).toBeNull()
+  })
+
+  it('drains full community buffer for client-filtered and A-Z views without reshuffling partial pages', () => {
+    const draining = computeMarketPagination({
+      rawPage: 1,
+      entries: ['b', 'd'],
+      totalCount: 2,
+      totalIsOpen: true,
+      hasMorePages: true,
+      needsFullBuffer: true,
+      loadingMore: false,
+      moreError: null,
+      pageSize: 24,
+      localCount: 0,
+      loadedCommunityCount: 50,
+    })
+    expect(draining.needsMore).toBe(true)
+    expect(draining.neededCommunity).toBe(Number.POSITIVE_INFINITY)
+    expect(draining.pageLoading).toBe(true)
+    expect(draining.shown).toEqual([])
+    expect(draining.pendingSlots).toBe(24)
+
+    // On mid-drain error, surface buffered matches alongside Retry rather than staying blank.
+    const failed = computeMarketPagination({
+      rawPage: 1,
+      entries: ['b', 'd'],
+      totalCount: 2,
+      totalIsOpen: true,
+      hasMorePages: true,
+      needsFullBuffer: true,
+      loadingMore: false,
+      moreError: 'network timeout',
+      pageSize: 24,
+      localCount: 0,
+      loadedCommunityCount: 50,
+    })
+    expect(failed.pageLoading).toBe(false)
+    expect(failed.shown).toEqual(['b', 'd'])
+
+    // Once drained, show complete sorted/filtered page cleanly with zero pending skeletons.
+    const ready = computeMarketPagination({
+      rawPage: 1,
+      entries: ['a', 'b', 'c', 'd'],
+      totalCount: 4,
+      totalIsOpen: false,
+      hasMorePages: false,
+      needsFullBuffer: true,
+      loadingMore: false,
+      moreError: null,
+      pageSize: 24,
+      localCount: 0,
+      loadedCommunityCount: 100,
+    })
+    expect(ready.needsMore).toBe(false)
+    expect(ready.pageLoading).toBe(false)
+    expect(ready.pendingSlots).toBe(0)
+    expect(ready.isLastPage).toBe(true)
+    expect(ready.shown).toEqual(['a', 'b', 'c', 'd'])
+  })
+
+  it('keeps unfiltered popular pages lazy and asks beyond loadedCommunityCount on sparse pages', () => {
+    const page1 = computeMarketPagination({
+      rawPage: 1,
+      entries: Array.from({ length: 30 }, (_, i) => `item-${i}`),
+      totalCount: 100,
+      totalIsOpen: false,
+      hasMorePages: true,
+      needsFullBuffer: false,
+      loadingMore: false,
+      moreError: null,
+      pageSize: 24,
+      localCount: 10,
+      loadedCommunityCount: 20,
+    })
+    expect(page1.needsMore).toBe(false)
+    expect(page1.pageLoading).toBe(false)
+    expect(page1.shown).toHaveLength(24)
+
+    const page2 = computeMarketPagination({
+      rawPage: 2,
+      entries: Array.from({ length: 30 }, (_, i) => `item-${i}`),
+      totalCount: 100,
+      totalIsOpen: false,
+      hasMorePages: true,
+      needsFullBuffer: false,
+      loadingMore: false,
+      moreError: null,
+      pageSize: 24,
+      localCount: 10,
+      loadedCommunityCount: 20,
+    })
+    expect(page2.needsMore).toBe(true)
+    expect(page2.neededCommunity).toBe(38)
+    expect(page2.pageLoading).toBe(true)
+  })
+})
+
+describe('recently updated sort & server pagination (#10155)', () => {
+  it('keeps the order of the choices and maps them to the server sort param', () => {
+    expect(CATALOG_SORT_ORDER).toEqual(['popular', 'tips', 'recent', 'az'])
+    expect(communitySortFor('popular')).toBeUndefined()
+    expect(communitySortFor('recent')).toBe('recent')
+    expect(communitySortFor('tips')).toBe('tips')
+    expect(communitySortFor('az')).toBeUndefined()
+  })
+
+  it('validates stored per-category sort preferences independently', () => {
+    expect(parseCatalogSort('recent')).toBe('recent')
+    expect(parseCatalogSort('az')).toBe('az')
+    expect(parseCatalogSort('popular')).toBe('popular')
+    expect(parseCatalogSort('official')).toBe('popular')
+    expect(parseCatalogSort(null)).toBe('popular')
+
+    expect(
+      parseCategorySortPrefs({
+        plugins: 'recent',
+        skills: 'az',
+        mcp: 'invalid',
+        themes: 'recent',
+      }),
+    ).toEqual({
+      plugins: 'recent',
+      skills: 'az',
+      mcp: 'popular',
+      workflow: 'popular',
+      cards: 'popular',
+      themes: 'recent',
+    })
+  })
+
+  it('parses timestamps safely and sorts timed items descending with untimed items after by name', () => {
+    expect(parseUpdatedTimestamp('2026-12-20T10:00:00.000Z')).toBe(
+      Date.parse('2026-12-20T10:00:00.000Z'),
+    )
+    expect(parseUpdatedTimestamp(1700000000000)).toBe(1700000000000)
+    expect(parseUpdatedTimestamp(null)).toBeNull()
+    expect(parseUpdatedTimestamp('')).toBeNull()
+    expect(parseUpdatedTimestamp('not-a-date')).toBeNull()
+    expect(parseUpdatedTimestamp(0)).toBeNull()
+
+    const items = [
+      { title: 'Zeta Untimed', updatedAt: null, order: 0 },
+      { title: 'Alpha Old', updatedAt: 1000, order: 1 },
+      { title: 'Beta New', updatedAt: 3000, order: 2 },
+      { title: 'Alpha Untimed', updatedAt: null, order: 3 },
+      { title: 'Gamma Tied A', updatedAt: 2000, order: 4 },
+      { title: 'Beta Tied B', updatedAt: 2000, order: 5 },
+    ]
+    expect([...items].sort(compareByRecent).map((item) => item.title)).toEqual([
+      'Beta New',
+      'Gamma Tied A',
+      'Beta Tied B',
+      'Alpha Old',
+      'Alpha Untimed',
+      'Zeta Untimed',
+    ])
+  })
+
+  it('waits for server pages before surfacing untimed tail or older local entries on page 2', () => {
+    // 25 timed server items (t=100..76) + 200 untimed catalog items; server still has page 2.
+    const timedServer = Array.from({ length: 25 }, (_, i) => ({
+      id: `srv-${i}`,
+      updatedAt: 100 - i,
+    }))
+    const untimedCatalog = Array.from({ length: 200 }, (_, i) => ({
+      id: `cat-${i}`,
+      updatedAt: null as number | null,
+    }))
+    const sorted = [...timedServer, ...untimedCatalog]
+
+    // Oldest loaded server timestamp is 76 -> first 25 entries are finalized, untimed tail is not.
+    const readyCount = countRecentReadyEntries(sorted, 76, true)
+    expect(readyCount).toBe(25)
+
+    // Page 1 (0..24) is ready immediately without triggering a second server page.
+    const page1 = computeMarketPagination({
+      rawPage: 1,
+      entries: sorted,
+      totalCount: 250,
+      totalIsOpen: false,
+      hasMorePages: true,
+      readyCount,
+      loadingMore: false,
+      moreError: null,
+      pageSize: 24,
+      localCount: 200,
+      loadedCommunityCount: 25,
+    })
+    expect(page1.needsMore).toBe(false)
+    expect(page1.pageLoading).toBe(false)
+    expect(page1.shown).toHaveLength(24)
+
+    // Page 2 (24..48) must fetch server page 2 rather than leaking untimed catalog items at index 25..47.
+    const page2 = computeMarketPagination({
+      rawPage: 2,
+      entries: sorted,
+      totalCount: 250,
+      totalIsOpen: false,
+      hasMorePages: true,
+      readyCount,
+      loadingMore: false,
+      moreError: null,
+      pageSize: 24,
+      localCount: 200,
+      loadedCommunityCount: 25,
+    })
+    expect(page2.needsMore).toBe(true)
+    expect(page2.neededCommunity).toBe(48)
+    expect(page2.pageLoading).toBe(true)
+    expect(page2.shown).toEqual([timedServer[24]])
+    expect(page2.pendingSlots).toBe(23)
+
+    // Mid-pagination error still surfaces buffered entries alongside Retry so the page isn't blank.
+    const page2Error = computeMarketPagination({
+      rawPage: 2,
+      entries: sorted,
+      totalCount: 250,
+      totalIsOpen: false,
+      hasMorePages: true,
+      readyCount,
+      loadingMore: false,
+      moreError: 'network down',
+      pageSize: 24,
+      localCount: 200,
+      loadedCommunityCount: 25,
+    })
+    expect(page2Error.pageLoading).toBe(false)
+    expect(page2Error.shown).toHaveLength(24)
+
+    // Once server pages finish (or in Local mode where hasMorePages is false), untimed tail becomes ready.
+    expect(countRecentReadyEntries(sorted, 76, false)).toBe(sorted.length)
+    expect(countRecentReadyEntries(untimedCatalog, null, false)).toBe(untimedCatalog.length)
+  })
+})
+
+describe('category-scoped search transitions (#9810)', () => {
+  it('scopes search to the active category page and leaves Discover/Installed/Published unscoped', () => {
+    expect(tabToSearchKind('skills')).toBe('skills')
+    expect(tabToSearchKind('plugins')).toBe('plugins')
+    expect(tabToSearchKind('mcp')).toBe('mcp')
+    expect(tabToSearchKind('workflow')).toBe('workflow')
+    expect(tabToSearchKind('themes')).toBe('themes')
+    expect(tabToSearchKind('all')).toBe('all')
+    expect(tabToSearchKind('installed')).toBe('all')
+    expect(tabToSearchKind('published')).toBe('all')
+
+    // Starting search on Skills locks initial scope to skills.
+    expect(nextSearchKindOnQueryChange('', 'f', null, 'skills')).toBe('skills')
+    // Refining keyword keeps skills scope.
+    expect(nextSearchKindOnQueryChange('f', 'figma', 'skills', 'skills')).toBe('skills')
+    // User switches chip to All, then refines keyword -> stays on All.
+    expect(nextSearchKindOnQueryChange('figma', 'figma mcp', 'all', 'skills')).toBe('all')
+    // Clearing query resets scope.
+    expect(nextSearchKindOnQueryChange('figma mcp', '   ', 'all', 'skills')).toBeNull()
+    // Starting search from Discover home uses all.
+    expect(nextSearchKindOnQueryChange('', 'git', null, 'all')).toBe('all')
+  })
+
+  it('detects when a scoped category has no results but other categories do', () => {
+    expect(
+      shouldShowOtherCategoryFallback({
+        effectiveKind: 'skills',
+        pending: false,
+        scopedCount: 0,
+        scopedInstalledCount: 0,
+        allCount: 3,
+        allInstalledCount: 0,
+        scopedHasMorePages: false,
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldShowOtherCategoryFallback({
+        effectiveKind: 'themes',
+        pending: false,
+        scopedCount: 0,
+        scopedInstalledCount: 0,
+        allCount: 0,
+        allInstalledCount: 2,
+        scopedHasMorePages: false,
+      }),
+    ).toBe(true)
+
+    // Do not show fallback while pending, when scoped results exist, on All, or when nothing matched anywhere.
+    expect(
+      shouldShowOtherCategoryFallback({
+        effectiveKind: 'skills',
+        pending: true,
+        scopedCount: 0,
+        scopedInstalledCount: 0,
+        allCount: 3,
+        allInstalledCount: 0,
+        scopedHasMorePages: false,
+      }),
+    ).toBe(false)
+    expect(
+      shouldShowOtherCategoryFallback({
+        effectiveKind: 'skills',
+        pending: false,
+        scopedCount: 1,
+        scopedInstalledCount: 0,
+        allCount: 3,
+        allInstalledCount: 0,
+        scopedHasMorePages: false,
+      }),
+    ).toBe(false)
+    expect(
+      shouldShowOtherCategoryFallback({
+        effectiveKind: 'all',
+        pending: false,
+        scopedCount: 0,
+        scopedInstalledCount: 0,
+        allCount: 0,
+        allInstalledCount: 0,
+        scopedHasMorePages: false,
+      }),
+    ).toBe(false)
+  })
+})
+
+describe('header Add button & SmartAdd pre-selection (#9814)', () => {
+  it('maps categories and Installed subtabs to matching default source tabs', () => {
+    expect(SMART_ADD_KINDS).toEqual([
+      'auto',
+      'plugins',
+      'skills',
+      'mcp',
+      'workflow',
+      'cards',
+      'themes',
+      'avatars',
+    ])
+    expect(defaultSmartAddTab('auto')).toBe('github')
+    expect(defaultSmartAddTab('plugins')).toBe('github')
+    expect(defaultSmartAddTab('skills')).toBe('github')
+    expect(defaultSmartAddTab('workflow')).toBe('github')
+    expect(defaultSmartAddTab('mcp')).toBe('mcp')
+    expect(defaultSmartAddTab('themes')).toBe('local')
+    expect(defaultSmartAddTab('avatars')).toBe('local')
+
+    expect(smartAddKindForInstalledSubtab('plugins')).toBe('plugins')
+    expect(smartAddKindForInstalledSubtab('mcp')).toBe('mcp')
+    expect(smartAddKindForInstalledSubtab('skills')).toBe('skills')
+    expect(smartAddKindForInstalledSubtab('workflows')).toBe('workflow')
+    expect(smartAddKindForInstalledSubtab('themes')).toBe('themes')
+    expect(smartAddKindForInstalledSubtab('avatars')).toBe('avatars')
+    expect(smartAddKindForInstalledSubtab('builtin')).toBe('auto')
+  })
+
+  it('prefers matching valid inspected items when a category is pre-selected', () => {
+    const inspected = [
+      { key: 'p1', kind: 'agent-plugin', valid: true },
+      { key: 's1', kind: 'skill', valid: true },
+      { key: 's2', kind: 'skill', valid: true },
+      { key: 't1', kind: 'theme', valid: false },
+    ] as const
+    // GitHub scan (selectAllByDefault = false): pre-selects matching skills when skills is chosen.
+    expect(preferredInspectKeys(inspected, 'skills', false)).toEqual(['s1', 's2'])
+    expect(preferredInspectKeys(inspected, 'plugins', false)).toEqual(['p1'])
+    // When pre-selected category has no valid match, falls back to first valid item (GitHub) or all valid (local).
+    expect(preferredInspectKeys(inspected, 'themes', false)).toEqual(['p1'])
+    expect(preferredInspectKeys(inspected, 'themes', true)).toEqual(['p1', 's1', 's2'])
+    // Auto keeps original behavior.
+    expect(preferredInspectKeys(inspected, 'auto', false)).toEqual(['p1'])
+    expect(preferredInspectKeys(inspected, 'auto', true)).toEqual(['p1', 's1', 's2'])
   })
 })

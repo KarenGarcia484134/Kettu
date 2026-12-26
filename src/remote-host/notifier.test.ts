@@ -38,6 +38,43 @@ function makeDevice(
   }
 }
 
+describe('Notifier reminders', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('follows the switch of requests, waits while the user is away long, and goes once handled', () => {
+    vi.useFakeTimers()
+    const base = { ...DEFAULT_CHOICES, turnEnded: false, onlyAway: false }
+    const on = makeDevice({ choices: { ...base, permission: true } }, 'on')
+    const off = makeDevice({ choices: { ...base, permission: false, turnEnded: true } }, 'off')
+    const jobs: PushJob[] = []
+    const notifier = new Notifier({
+      devices: () => [on, off],
+      showing: () => false,
+      send: (job) => jobs.push(job),
+      mergeMs: 10,
+    })
+    notifier.attention(
+      parseAttention({
+        kind: 'turn-ended',
+        sessionId: 's1',
+        reminder: { id: 'r1' },
+        title: 'Time to look',
+        body: '',
+        front: { any: true, local: true, devices: [] },
+      })!,
+    )
+    vi.advanceTimersByTime(20)
+    expect(jobs).toMatchObject([{ deviceId: 'on', subject: 'reminder:s1', type: 'alert' }])
+    vi.advanceTimersByTime(STALE_TURN_ALERT_MS + 1)
+    expect(notifier.isJobValid(jobs[0]!)).toBe(true)
+    notifier.seen('s1')
+    expect(jobs.at(-1)).toMatchObject({ event: { kind: 'withdraw', sessionId: 's1' } })
+    expect(notifier.isJobValid(jobs[0]!)).toBe(false)
+  })
+})
+
 describe('Notifier Live Activity push guards and expiry cleanup', () => {
   afterEach(() => {
     vi.useRealTimers()
@@ -390,16 +427,24 @@ describe('Notifier Live Activity push guards and expiry cleanup', () => {
         activity: { start: START_TOKEN, update: UPDATE_TOKEN, version: LIVE_ACTIVITY_V2 },
       },
     })
+    const devices = vi.fn(() => [device])
     const jobs: PushJob[] = []
     const notifier = new Notifier({
-      devices: () => [device],
+      devices,
       showing: () => false,
       send: (job) => jobs.push(job),
       mergeMs: 10,
     })
+    const activeJobs: PushJob[] = []
+    const activeNotifier = new Notifier({
+      devices: () => [device],
+      showing: () => false,
+      send: (job) => activeJobs.push(job),
+      mergeMs: 10,
+    })
 
     const now = Date.now()
-    notifier.setActivity({
+    const endedActivity = {
       ...EMPTY_ACTIVITY,
       ended: [
         {
@@ -409,16 +454,23 @@ describe('Notifier Live Activity push guards and expiry cleanup', () => {
           endedAt: now,
         },
       ],
-    })
+    }
+    notifier.setActivity(endedActivity)
+    activeNotifier.setActivity(endedActivity)
     vi.advanceTimersByTime(20)
     expect(jobs).toHaveLength(1)
-    expect(vi.getTimerCount()).toBe(1)
+    expect(activeJobs).toHaveLength(1)
 
     notifier.stop()
-    expect(vi.getTimerCount()).toBe(0)
+    const readsAfterStop = devices.mock.calls.length
 
     vi.advanceTimersByTime(20 * 60_000)
+    // Without stop(), the expiry timer fires and sends end; stop() cancelled it cleanly.
+    expect(activeJobs).toHaveLength(2)
+    expect(activeJobs[1]).toMatchObject({ type: 'activity', action: 'end' })
     expect(jobs).toHaveLength(1)
+    expect(devices).toHaveBeenCalledTimes(readsAfterStop)
+    activeNotifier.stop()
   })
 
   it('keeps an active phone-owned Live Activity updating when returning to desktop under onlyAway, and ends once idle (D1)', () => {
@@ -1174,6 +1226,45 @@ describe('Notifier foreground and background suppression', () => {
     expect(jobs.filter((job) => job.type === 'alert')).toEqual([])
 
     notifier.stop()
+  })
+
+  it('says a turn that left background tasks has replied, not that it is done (#9931)', () => {
+    const ended = { kind: 'turn-ended', sessionId: 's-1', title: 'Build', body: 'Started it.' }
+    expect(parseAttention({ ...ended, backgroundTasks: 2 })?.body).toBe(
+      'Replied, 2 background tasks still running \u00b7 Started it.',
+    )
+    expect(parseAttention(ended)?.body).toBe('Started it.')
+  })
+
+  it('takes what a text is made of only as it knows it, and only for its own kind', () => {
+    const parsed = (kind: string, parts: unknown) =>
+      parseAttention({ kind, sessionId: 's-1', title: 'Build', body: 'Text', parts })?.parts
+    const run = { kind: 'run', command: 'ls', moreLines: 2 }
+    const ended = {
+      kind: 'turn-ended',
+      session: 'Build',
+      done: true,
+      reply: 'Started it.',
+      changedFiles: 3,
+      backgroundTasks: 1,
+    }
+    expect(parsed('permission', run)).toEqual(run)
+    expect(parsed('turn-ended', ended)).toEqual(ended)
+    expect(parsed('turn-ended', { ...ended, reply: undefined, reason: 'refusal' })).toMatchObject({
+      reason: 'refusal',
+    })
+    expect(parsed('permission', ended)).toBeUndefined()
+    expect(parsed('turn-ended', run)).toBeUndefined()
+    expect(parsed('error', run)).toBeUndefined()
+    expect(parsed('permission', { ...run, moreLines: -1, extra: 'x' })).toEqual({
+      kind: 'run',
+      command: 'ls',
+    })
+    expect(parsed('permission', { kind: 'run', command: 'x'.repeat(401) })).toEqual({ kind: 'run' })
+    for (const bad of [null, 'run', [], { kind: 'other' }, { kind: 'use' }, { kind: 'ask' }]) {
+      expect(parsed('permission', bad)).toBeUndefined()
+    }
+    expect(parsed('turn-ended', { kind: 'turn-ended', reason: 'toString' })).toBeUndefined()
   })
 
   it('parses front.local into Attention.localInFront (#5024)', () => {

@@ -14,7 +14,9 @@ import {
   type MatchedBotWorkSession,
 } from '@shared/bot-open-targets'
 import { toast } from '@renderer/components/ui/toast'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { openFileInDefaultApp, showFileInManager } from '@renderer/features/files/shell-open'
+import { localWslDistroForPath } from '@renderer/features/files/wsl-local'
 import { errorMessage } from '@renderer/lib/host'
 import { onHost } from '@renderer/lib/host-paths'
 import { i18n } from '@renderer/lib/i18n'
@@ -90,11 +92,7 @@ function isWebClient(): boolean {
 }
 
 function copyPathWithToast(hostFile: string): void {
-  if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return
-  void navigator.clipboard.writeText(hostFile).then(
-    () => toast(i18n.t('files:tree.copiedPath', { count: 1 })),
-    (error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }),
-  )
+  void copyOrTell(hostFile, () => toast(i18n.t('files:tree.copiedPath', { count: 1 })))
 }
 
 function openExternalLocalFile(localPath: string): void {
@@ -115,6 +113,7 @@ export function openFileOnBotPage(
   panelProjects?: ReadonlyMap<string, string>,
 ): BotFileOpenResolution {
   const workspacePath = resolveBotWorkspacePath(botId, panelProjects)
+  const wslDistro = localWslDistroForPath(options.root ?? projectPath)
   const resolution = resolveBotFileOpenTarget({
     botId,
     workspacePath,
@@ -124,6 +123,7 @@ export function openFileOnBotPage(
     grantedRoot: options.granted === true,
     agent: Boolean(options.agent),
     web: isWebClient(),
+    wslDistro,
   })
   if (resolution.kind === 'bot-space') {
     openBotSpaceFile(resolution.botId, resolution.path, line)
@@ -164,6 +164,7 @@ export function revealFolderOnBotPage(
   panelProjects?: ReadonlyMap<string, string>,
 ): BotFolderRevealResolution {
   const workspacePath = resolveBotWorkspacePath(botId, panelProjects)
+  const wslDistro = localWslDistroForPath(options.root ?? projectPath)
   const resolution = resolveBotFolderRevealTarget({
     botId,
     workspacePath,
@@ -171,6 +172,7 @@ export function revealFolderOnBotPage(
     path,
     root: options.root,
     web: isWebClient(),
+    wslDistro,
   })
   if (resolution.kind === 'bot-space-folder') {
     openBotSpaceFolder(resolution.botId, resolution.path)

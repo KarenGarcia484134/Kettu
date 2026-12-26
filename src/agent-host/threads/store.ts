@@ -16,6 +16,7 @@ import { translate, type HostMessage } from '../i18n'
 import type { RoutineCall, RoutineCallName, RoutineCalls } from '../routines/calls'
 import type { TaskCall, TaskCallName, TaskCalls } from '../workflow/model'
 import type { AutoFixCall, AutoFixCallName, AutoFixCalls } from '../autofix/calls'
+import type { BotRecordCall, BotRecordCallName, BotRecordCalls } from '../bots/records/calls'
 import type { FindAnswer, SearchAnswer } from '../search/reads'
 import type { Snippet, SnippetPick } from '../search/index'
 import type { LogFn } from '../storage'
@@ -37,6 +38,7 @@ import type {
   ThreadWrite,
 } from './model'
 import type { StoredOrigin } from './origins'
+import type { SentRefsPage } from './sent-refs'
 import type {
   EncodedThreadLoad,
   ThreadDbStatus,
@@ -211,6 +213,8 @@ interface Slot {
   ready: Promise<ThreadDbStatus>
   /** Replaced or stopped by the store, so its exit is no failure. */
   retired: boolean
+  /** Whether a reader slot currently has its search index handle suspended. */
+  searchSuspended: boolean
 }
 
 /**
@@ -229,6 +233,8 @@ export class ThreadStore {
   private readonly readerNormalQueue: QueuedRead[] = []
   /** Active `rebuildSearchIndex` calls; while > 0, queued search-DB reads wait until rebuild finishes. */
   private searchRebuildDepth = 0
+  /** Whether the writer requested the reader to keep its search index handle closed during rebuild. */
+  private searchReaderSuspended = false
   /** Remembered search exclusion set so writer restarts preserve archived bot_work exclusions. */
   private searchExcluded: Set<string> | null = null
   /** Counts the reader's starts, so only the latest becomes the reader. */
@@ -261,15 +267,28 @@ export class ThreadStore {
         ? {
             file,
             contentDir: contentDir ?? null,
+            coordinateSearchReader: true,
             ...(this.searchExcluded !== null
               ? { excludedSearchSessions: [...this.searchExcluded] }
               : deferSearchIndex
                 ? { deferSearchIndex: true }
                 : {}),
           }
-        : { file, contentDir: null, reader: true },
+        : {
+            file,
+            contentDir: null,
+            reader: true,
+            ...(this.searchReaderSuspended ? { suspendSearchReader: true } : {}),
+          },
     )
-    const slot: Slot = { kind, worker, pending: new Map(), ready, retired: false }
+    const slot: Slot = {
+      kind,
+      worker,
+      pending: new Map(),
+      ready,
+      retired: false,
+      searchSuspended: kind === 'reader' && this.searchReaderSuspended,
+    }
     worker.onMessage((reply) => {
       switch (reply.type) {
         case 'ready':
@@ -278,6 +297,9 @@ export class ThreadStore {
         case 'recovered':
           // The reader still has the damaged file open.
           this.restartReader()
+          break
+        case 'searchReader':
+          void this.handleSearchReaderControl(slot, reply.action, reply.token)
           break
         case 'log':
           this.options.log(reply.level, `Thread database: ${reply.message}`)
@@ -328,8 +350,48 @@ export class ThreadStore {
       this.retire(slot)
       return
     }
+    while (slot.searchSuspended !== this.searchReaderSuspended) {
+      const suspending = this.searchReaderSuspended
+      await this.send<null>(
+        slot,
+        suspending ? { op: 'closeSearchReader', suspend: true } : { op: 'resumeSearchReader' },
+      ).catch(() => undefined)
+      if (this.closing || this.stopped || slot.retired || start !== this.readerStarts) {
+        this.retire(slot)
+        return
+      }
+      slot.searchSuspended = suspending
+    }
     this.reader = slot
     this.drainReaderQueue()
+  }
+
+  private async handleSearchReaderControl(
+    writer: Slot,
+    action: 'suspend' | 'resume',
+    token: number,
+  ): Promise<void> {
+    if (writer !== this.writer || writer.retired || this.closing || this.stopped) return
+    const suspending = action === 'suspend'
+    this.searchReaderSuspended = suspending
+    const reader = this.reader
+    if (reader && !reader.retired) {
+      if (suspending) {
+        await this.sendReader<null>({ op: 'closeSearchReader', suspend: true })
+          .then(() => {
+            if (this.searchReaderSuspended) reader.searchSuspended = true
+          })
+          .catch(() => undefined)
+      } else {
+        await this.sendReader<null>({ op: 'resumeSearchReader' })
+          .then(() => {
+            if (!this.searchReaderSuspended) reader.searchSuspended = false
+          })
+          .catch(() => undefined)
+      }
+    }
+    if (writer !== this.writer || writer.retired || this.closing || this.stopped) return
+    writer.worker.postMessage({ id: 0, op: 'searchReaderAck', token })
   }
 
   private restartReader(): void {
@@ -366,6 +428,15 @@ export class ThreadStore {
     this.restarts[slot.kind] = [...recent, now]
     this.options.log('warn', `Starting the thread ${slot.kind} again`)
     if (slot.kind === 'writer') {
+      this.searchReaderSuspended = false
+      if (this.reader?.searchSuspended) {
+        const reader = this.reader
+        void this.sendReader<null>({ op: 'resumeSearchReader' })
+          .then(() => {
+            if (!this.searchReaderSuspended) reader.searchSuspended = false
+          })
+          .catch(() => undefined)
+      }
       this.writer = this.spawn('writer')
       if (!this.reader) void this.startReader()
     } else {
@@ -428,7 +499,11 @@ export class ThreadStore {
       return this.send<T>(reader, request)
     }
     const queue =
-      request.op === 'page' || request.op === 'pageWindow' || request.op === 'tail'
+      request.op === 'page' ||
+      request.op === 'pageWindow' ||
+      request.op === 'tail' ||
+      request.op === 'closeSearchReader' ||
+      request.op === 'resumeSearchReader'
         ? this.readerHighQueue
         : this.readerNormalQueue
     return new Promise<T>((resolve, reject) => {
@@ -655,11 +730,17 @@ export class ThreadStore {
     return this.sessionWrite({ op: 'write', sessionId, change }, [sessionId])
   }
 
-  remove(sessionIds: readonly string[]): Promise<void> {
+  /** Drops the sessions' threads; answers the sent copies of attachments they referred to. */
+  remove(sessionIds: readonly string[]): Promise<string[] | void> {
     if (this.searchExcluded) {
       for (const sessionId of sessionIds) this.searchExcluded.delete(sessionId)
     }
     return this.sessionWrite({ op: 'remove', sessionIds: [...sessionIds] }, sessionIds)
+  }
+
+  /** The sent copies of attachments the sessions after `after` refer to, a page at a time. */
+  sentRefs(after: string | null): Promise<SentRefsPage> {
+    return this.readAll({ op: 'sentRefs', after })
   }
 
   /** The bytes a session keeps under this hash; null when it keeps none. */
@@ -677,9 +758,26 @@ export class ThreadStore {
     return this.readAll({ op: 'search', words: [...words] })
   }
 
-  /** The messages of one session that hold every word, oldest first, newest `limit` at most. */
-  find(sessionId: string, words: readonly string[], limit: number): Promise<FindAnswer> {
-    return this.read({ op: 'find', sessionId, words: [...words], limit }, sessionId)
+  /**
+   * The messages of one session that hold every word, oldest first, newest `limit` at most;
+   * `messagesOnly` leaves out tool calls, thoughts and cards before they are counted.
+   */
+  find(
+    sessionId: string,
+    words: readonly string[],
+    limit: number,
+    messagesOnly = false,
+  ): Promise<FindAnswer> {
+    return this.read(
+      {
+        op: 'find',
+        sessionId,
+        words: [...words],
+        limit,
+        ...(messagesOnly ? { messagesOnly } : {}),
+      },
+      sessionId,
+    )
   }
 
   /** The text around the first word in each message picked. */
@@ -784,6 +882,14 @@ export class ThreadStore {
       : this.domainWrite('autofix', request)
   }
 
+  /** A call on the Bots' chats, requests and webhook calls, in a database of their own. */
+  bots<K extends BotRecordCallName>(
+    name: K,
+    params: BotRecordCalls[K]['params'],
+  ): Promise<BotRecordCalls[K]['result']> {
+    return this.request({ op: 'bots', call: { name, params } as BotRecordCall })
+  }
+
   /** Settles once every request made so far is answered, whatever the answer. */
   async flush(): Promise<void> {
     await Promise.allSettled([...this.inflight])
@@ -820,11 +926,6 @@ export class ThreadStore {
     return this.request<null>({ op: 'includeSearchSessions', sessionIds: [...sessionIds] }).then(
       () => undefined,
     )
-  }
-
-  /** Reclaims freed SQLite pages in threads.db incrementally and checkpoints the WAL. */
-  reclaimSpace(): Promise<{ reclaimedPages: number }> {
-    return this.request<{ reclaimedPages: number }>({ op: 'reclaimSpace' })
   }
 
   /**

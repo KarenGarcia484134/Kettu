@@ -5,9 +5,11 @@ import type { ChildProcess } from 'node:child_process'
 import type { ModelProvider } from '@shared/agent-host'
 import { EventEmitter } from 'node:events'
 import {
+  access,
   appendFile,
   mkdir,
   mkdtemp,
+  readFile,
   realpath,
   rm,
   stat,
@@ -18,12 +20,14 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Platform } from '@shared/platform'
 import {
   applyPatches,
   threadEntries,
   threadFromSnapshot,
   type ThreadEntry,
   type ThreadState,
+  type ToolEntry,
   type UserContent,
 } from '@shared/thread'
 import { PI } from '../agents/pi'
@@ -35,10 +39,17 @@ import {
   type PermissionRequest,
   type RequeuedMessage,
   type SessionTarget,
+  type ToolStop,
 } from '../connection'
 import type { HostedSpawnOptions } from '../driver'
 import { newTurnScope, type MapperEffect } from '../session-updates'
-import { dialogTimeout, PiConnection, promptMessage, turnError } from './connection'
+import {
+  dialogTimeout,
+  PiConnection,
+  promptMessage,
+  turnError,
+  type PiLaunchDeps,
+} from './connection'
 import {
   EXIT_PLAN_TITLE,
   EXIT_PLAN_TOOL,
@@ -51,13 +62,17 @@ import {
   PERMISSION_GATE_VARIABLE,
   PERMISSION_MODES_VARIABLE,
   PERMISSION_NONCE_VARIABLE,
+  TOOL_CHECK_TITLE,
+  TOOL_CHECK_VARIABLE,
   PERMISSION_TITLE,
   PLAN_CHECK_TITLE,
   PROJECT_TRUST_VARIABLE,
   PROVIDERS_VARIABLE,
   SCOPE_VARIABLE,
   SERVERS_VARIABLE,
+  SKILL_ROOTS_FILE_VARIABLE,
 } from './extension'
+import { estimateWindowsCommandLineLength } from './windows-launch'
 import { PiRpc } from './rpc'
 import { PI_SESSION_ALLOW_OPTION_ID } from './policy'
 import { scopeAnswer } from '../routines/scope'
@@ -132,7 +147,9 @@ class FakePi extends EventEmitter {
       return undefined
     },
     set_model: (command) => {
-      const model = MODELS.find((m) => m.provider === command.provider && m.id === command.modelId)
+      const model = (this.models as { provider?: string; id?: string }[]).find(
+        (m) => m.provider === command.provider && m.id === command.modelId,
+      )
       if (!model)
         throw new Error(`Model not found: ${String(command.provider)}/${String(command.modelId)}`)
       this.state = { ...this.state, model }
@@ -312,6 +329,10 @@ async function connect(
     script?: (pi: FakePi, index: number) => void
     env?: Record<string, string>
     piPermissionModes?: boolean | (() => boolean)
+    toolPlugins?: () => boolean
+    platform?: Platform
+    command?: string
+    launchDeps?: PiLaunchDeps
   } = {},
 ): Promise<Setup> {
   const root = await tempDir()
@@ -321,54 +342,62 @@ async function connect(
   const spawned: FakePi[] = []
   const logs: string[] = []
   const providers: ModelProvider[][] = []
-  const connection = new PiConnection({
-    def: PI,
-    hooks: {
-      traffic: () => {},
-      account: () => {},
-      modelProviders: (listed) => providers.push(listed),
-      ignored: () => {},
-      log: (_level, message) => logs.push(message),
+  const command = options.command ?? '/usr/local/bin/pi'
+  const connection = new PiConnection(
+    {
+      def: PI,
+      hooks: {
+        traffic: () => {},
+        account: () => {},
+        modelProviders: (listed) => providers.push(listed),
+        ignored: () => {},
+        log: (_level, message) => logs.push(message),
+      },
+      spec: {
+        command,
+        args: ['--mode', 'rpc'],
+        env: {},
+        shell: false,
+        display: { command: 'pi', args: ['--mode', 'rpc'], env: {} },
+      },
+      env: { HOME: root, PI_CODING_AGENT_DIR: agentDir, ...options.env },
+      ...(options.platform ? { platform: options.platform } : {}),
+      spawn: (spawnOptions) => {
+        const index = spawned.length
+        const pi = new FakePi(spawnOptions, (fake) => {
+          // As pi does: the session a file or an id names, else one of its own.
+          const { args } = spawnOptions
+          const file = args.includes('--session') ? args[args.indexOf('--session') + 1]! : null
+          const named = args.includes('--session-id')
+            ? args[args.indexOf('--session-id') + 1]!
+            : null
+          const sessionId =
+            named ??
+            (file ? path.basename(file, '.jsonl').split('_').pop()! : `pi-session-${index + 1}`)
+          fake.state = {
+            ...fake.state,
+            sessionId,
+            sessionFile: file ?? path.join(agentDir, 'sessions', 'x', `t_${sessionId}.jsonl`),
+          }
+          options.script?.(fake, index)
+        })
+        spawned.push(pi)
+        return pi as unknown as ChildProcess
+      },
+      cliVersion: options.version === undefined ? '1.5.2' : options.version,
+      kettuDir: path.join(root, 'extensions'),
+      ...(options.piPermissionModes !== undefined
+        ? {
+            piPermissionModes:
+              typeof options.piPermissionModes === 'function'
+                ? options.piPermissionModes
+                : () => options.piPermissionModes === true,
+          }
+        : {}),
+      ...(options.toolPlugins ? { toolPlugins: options.toolPlugins } : {}),
     },
-    spec: {
-      command: '/usr/local/bin/pi',
-      args: ['--mode', 'rpc'],
-      env: {},
-      shell: false,
-      display: { command: 'pi', args: ['--mode', 'rpc'], env: {} },
-    },
-    env: { HOME: root, PI_CODING_AGENT_DIR: agentDir, ...options.env },
-    spawn: (spawnOptions) => {
-      const index = spawned.length
-      const pi = new FakePi(spawnOptions, (fake) => {
-        // As pi does: the session a file or an id names, else one of its own.
-        const { args } = spawnOptions
-        const file = args.includes('--session') ? args[args.indexOf('--session') + 1]! : null
-        const named = args.includes('--session-id') ? args[args.indexOf('--session-id') + 1]! : null
-        const sessionId =
-          named ??
-          (file ? path.basename(file, '.jsonl').split('_').pop()! : `pi-session-${index + 1}`)
-        fake.state = {
-          ...fake.state,
-          sessionId,
-          sessionFile: file ?? path.join(agentDir, 'sessions', 'x', `t_${sessionId}.jsonl`),
-        }
-        options.script?.(fake, index)
-      })
-      spawned.push(pi)
-      return pi as unknown as ChildProcess
-    },
-    cliVersion: options.version === undefined ? '1.5.2' : options.version,
-    kettuDir: path.join(root, 'extensions'),
-    ...(options.piPermissionModes !== undefined
-      ? {
-          piPermissionModes:
-            typeof options.piPermissionModes === 'function'
-              ? options.piPermissionModes
-              : () => options.piPermissionModes === true,
-        }
-      : {}),
-  })
+    options.launchDeps,
+  )
   connections.push(connection)
   await connection.initialize()
   return { connection, spawned, agentDir, cwd, logs, providers }
@@ -400,7 +429,7 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 20))
 
 /** Waits until `met` holds, for what takes a file read or a process start to come about. */
 async function until(met: () => boolean): Promise<void> {
-  for (let tries = 0; tries < 200 && !met(); tries++) await tick()
+  for (let tries = 0; tries < 500 && !met(); tries++) await tick()
   if (!met()) throw new Error('The condition never held')
 }
 
@@ -413,14 +442,155 @@ const KETTU: McpServer = {
 }
 
 describe('starting a session', () => {
-  it('hands pi each skill folder of the session with --skill', async () => {
+  it('hands pi each enabled skill folder via extension manifest without --skill argv bloat (#7456)', async () => {
     const { connection, spawned, cwd } = await connect()
-    await connection.newSession(cwd, { skillRoots: ['/data/skills/a', '/data/skills/b'] })
-    const { args } = spawned[0]!.options
-    expect(args.filter((_, i) => args[i - 1] === '--skill')).toEqual([
-      '/data/skills/a',
-      '/data/skills/b',
+    const enabledSkills = Array.from(
+      { length: 160 },
+      (_, i) =>
+        `C:\\Users\\alice\\AppData\\Roaming\\Kettu\\marketplace\\skills\\local-00000000-0000-0000-0000-${String(i).padStart(12, '0')}-abcdef12`,
+    )
+    const opened = await connection.newSession(cwd, {
+      skillRoots: [...enabledSkills, enabledSkills[0]!],
+    })
+    const { command, args, env } = spawned[0]!.options
+    // Zero --skill flags on argv: total command line stays tiny regardless of skill count.
+    expect(args).not.toContain('--skill')
+    expect(estimateWindowsCommandLineLength(command, args, true)).toBeLessThan(1_000)
+
+    const manifestFile = env[SKILL_ROOTS_FILE_VARIABLE]
+    expect(manifestFile).toBeTruthy()
+    const written = JSON.parse(await readFile(manifestFile!, 'utf8')) as string[]
+    // Delivers every enabled skill folder in order (deduplicated) without widening to a shared parent.
+    expect(written).toEqual(enabledSkills)
+    expect(written).not.toContain('C:\\Users\\alice\\AppData\\Roaming\\Kettu\\marketplace\\skills')
+
+    // Closing the session cleans up the manifest file even if the Pi process never unlinked it.
+    await connection.closeSession(opened.sessionId)
+    let removed = false
+    for (let i = 0; i < 500 && !removed; i++) {
+      removed = await access(manifestFile!).then(
+        () => false,
+        () => true,
+      )
+      if (!removed) await tick()
+    }
+    expect(removed).toBe(true)
+
+    // Hidden side sessions with skills load Kettu's extension solely for the manifest, while
+    // side sessions without skills or custom provider keep omitting `-e`.
+    const sidePlain = await connection.newSession(cwd, { hidden: 'side' })
+    expect(spawned[1]!.options.args).not.toContain('-e')
+    await connection.removeHidden(sidePlain.sessionId, () => {})
+
+    const sideWithSkills = await connection.newSession(cwd, {
+      hidden: 'side',
+      skillRoots: enabledSkills.slice(0, 3),
+    })
+    expect(spawned[2]!.options.args).toContain('-e')
+    expect(spawned[2]!.options.args).not.toContain('--skill')
+    const sideManifest = spawned[2]!.options.env[SKILL_ROOTS_FILE_VARIABLE]
+    expect(JSON.parse(await readFile(sideManifest!, 'utf8'))).toEqual(enabledSkills.slice(0, 3))
+    await connection.removeHidden(sideWithSkills.sessionId, () => {})
+  })
+
+  it('unwraps transparent Windows pi.cmd shims and guards legacy --skill argv length (#7456)', async () => {
+    const piCmd = 'C:\\Users\\alice\\AppData\\Roaming\\npm\\pi.cmd'
+    const piJs =
+      'C:\\Users\\alice\\AppData\\Roaming\\npm\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js'
+    const nodeExe = 'C:\\Program Files\\nodejs\\node.exe'
+    const npmShim =
+      'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\cli.js" %*\r\n'
+    const files = new Map([
+      [piCmd.toLowerCase(), npmShim],
+      [piJs.toLowerCase(), '// cli.js'],
+      [nodeExe.toLowerCase(), 'MZ'],
     ])
+    const shimDeps = {
+      readText: async (file: string) => {
+        const hit = files.get(file.toLowerCase())
+        if (hit === undefined) throw new Error('ENOENT')
+        return hit
+      },
+      isFile: async (file: string) => files.has(file.toLowerCase()),
+      isExecutable: async (file: string) => files.has(file.toLowerCase()),
+    }
+
+    const modern = await connect({
+      version: '1.10.0',
+      platform: 'win32',
+      command: piCmd,
+      env: { PATH: 'C:\\Program Files\\nodejs', USERPROFILE: 'C:\\Users\\alice' },
+      launchDeps: { shimDeps },
+    })
+    await modern.connection.newSession(modern.cwd, {
+      skillRoots: ['C:\\Users\\alice\\skills\\s1', 'C:\\Users\\alice\\skills\\s2'],
+    })
+    expect(modern.spawned[0]!.options.command).toBe(nodeExe)
+    expect(modern.spawned[0]!.options.args[0]).toBe(piJs)
+    expect(modern.spawned[0]!.options.args).not.toContain('--skill')
+
+    // Legacy Pi < 1.0.0 without extension falls back to --skill for small lists,
+    // and fails fast with an actionable error instead of overflowing cmd.exe for huge lists.
+    const legacy = await connect({
+      version: '0.99.2',
+      platform: 'win32',
+      command: piCmd,
+      env: { PATH: 'C:\\Empty', USERPROFILE: 'C:\\Users\\alice' },
+      launchDeps: { shimDeps },
+    })
+    await legacy.connection.newSession(legacy.cwd, {
+      skillRoots: ['/data/skills/a', '/data/skills/b'],
+    })
+    expect(
+      legacy.spawned[0]!.options.args.filter(
+        (_, i) => legacy.spawned[0]!.options.args[i - 1] === '--skill',
+      ),
+    ).toEqual(['/data/skills/a', '/data/skills/b'])
+
+    const tooManySkills = Array.from(
+      { length: 124 },
+      (_, i) =>
+        `C:\\Users\\alice\\AppData\\Roaming\\Kettu\\marketplace\\skills\\local-00000000-0000-0000-0000-${String(i).padStart(12, '0')}-abcdef12`,
+    )
+    await expect(
+      legacy.connection.newSession(legacy.cwd, { skillRoots: tooManySkills }),
+    ).rejects.toThrow(/too long|长度上限/)
+    // Guard fires before spawning a doomed cmd.exe process.
+    expect(legacy.spawned).toHaveLength(1)
+  })
+
+  it('decodes Windows GBK stderr bytes cleanly while leaving valid UTF-8 stderr untouched (#7456)', async () => {
+    const gbkBytes = Buffer.from('c3fcc1eed0d0ccabb3a4a1a30d0a', 'hex')
+    const gbkNoNewline = Buffer.from('c3fcc1eed0d0ccabb3a4a1a3', 'hex')
+    const utf8Bytes = Buffer.from('请配置 API key，或用 OAuth 登录一个模型厂商。\n', 'utf8')
+    let attempt = 0
+    const { connection, cwd } = await connect({
+      platform: 'win32',
+      launchDeps: { windowsStderrEncoding: 'gb18030' },
+      script: (pi) => {
+        attempt++
+        const current = attempt
+        pi.handlers.get_state = () => {
+          if (current === 1) pi.stderr.write(gbkBytes)
+          else if (current === 2) pi.stderr.write(gbkNoNewline)
+          else pi.stderr.write(utf8Bytes)
+          setImmediate(() => pi.exit(1))
+          throw new Error('never sent')
+        }
+        pi.send = () => {}
+      },
+    })
+
+    const err1 = await connection.newSession(cwd).catch((error: unknown) => error)
+    expect((err1 as Error).message).toContain('命令行太长。')
+    expect((err1 as Error).message).not.toContain('\uFFFD')
+
+    const err2 = await connection.newSession(cwd).catch((error: unknown) => error)
+    expect((err2 as Error).message).toContain('命令行太长。')
+    expect((err2 as Error).message).not.toContain('\uFFFD')
+
+    const err3 = await connection.newSession(cwd).catch((error: unknown) => error)
+    expect((err3 as Error).message).toContain('请配置 API key，或用 OAuth 登录一个模型厂商。')
   })
 
   it("keeps a session's file where the user's pi keeps it, whatever the folder's .pi says", async () => {
@@ -795,6 +965,28 @@ describe('stopping and steering', () => {
     expect(pi.sent('prompt')[1]).toMatchObject({ message: 'What did I say?' })
   })
 
+  it("gives a quiet note back to no queue, neither the session's nor as a turn of its own", async () => {
+    const { connection, spawned, cwd } = await connect()
+    const { sessionId } = await connection.newSession(cwd)
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const pi = spawned[0]!
+    const note = text('<kettu-plan>\nThe plan is old.\n</kettu-plan>')
+    for (const stop of [true, false]) {
+      pi.runs.push([{ type: 'agent_start' }])
+      const turn = connection.prompt(sessionId, text('Work'))
+      await tick()
+      await connection.steer(sessionId, note, { interSession: true, quiet: true })
+      if (stop) await connection.cancel(sessionId)
+      else pi.send({ type: 'agent_settled', aborted: false })
+      await turn
+      await tick()
+    }
+    expect(pi.queue).toEqual([])
+    expect(seen.requeued).toEqual([])
+    expect(pi.sent('prompt')).toHaveLength(2)
+  })
+
   it('takes no message into a session without a running turn', async () => {
     const { connection, spawned, cwd } = await connect()
     const { sessionId } = await connection.newSession(cwd)
@@ -1024,7 +1216,7 @@ describe('options', () => {
     await expect(connection.setConfigOption(sessionId, 'mode', 'x')).rejects.toThrow()
   })
 
-  it("keeps the models to the scope Kettu's extension reports, and follows a later level", async () => {
+  it("prioritizes the scope Kettu's extension reports while keeping all Pi models selectable, and follows a later level (#7207)", async () => {
     const { connection, spawned, cwd } = await connect({
       script: (pi) => {
         // The extension reports the scope as the session starts, before pi answers a command.
@@ -1038,21 +1230,134 @@ describe('options', () => {
       },
     })
     const { sessionId, config } = await connection.newSession(cwd)
-    // The model in use stays listed beside the scope.
+    // Scoped models lead as featured while non-scoped models stay selectable and active value stays intact.
+    const initialModel = config.find((option) => option.id === 'model')!
+    expect(initialModel.value).toBe('example/small-model')
     expect(
-      config.find((option) => option.id === 'model')!.choices!.map((choice) => choice.value),
-    ).toEqual(['example/small-model', 'example/big/model'])
+      initialModel.choices!.map((choice) => ({ value: choice.value, featured: choice.featured })),
+    ).toEqual([
+      { value: 'example/big/model', featured: true },
+      { value: 'example/small-model', featured: undefined },
+    ])
+
+    // Switching to a scoped model keeps non-scoped models in choices.
     const scoped = await connection.setConfigOption(sessionId, 'model', 'example/big/model')
+    const scopedModel = scoped.find((option) => option.id === 'model')!
+    expect(scopedModel.value).toBe('example/big/model')
     expect(
-      scoped.find((option) => option.id === 'model')!.choices!.map((choice) => choice.value),
-    ).toEqual(['example/big/model'])
+      scopedModel.choices!.map((choice) => ({ value: choice.value, featured: choice.featured })),
+    ).toEqual([
+      { value: 'example/big/model', featured: true },
+      { value: 'example/small-model', featured: undefined },
+    ])
+
+    // Switching back to a non-scoped model succeeds end-to-end without rejection or snap-back.
+    const nonScoped = await connection.setConfigOption(sessionId, 'model', 'example/small-model')
+    const nonScopedModel = nonScoped.find((option) => option.id === 'model')!
+    expect(nonScopedModel.value).toBe('example/small-model')
+    expect(
+      nonScopedModel.choices!.map((choice) => ({ value: choice.value, featured: choice.featured })),
+    ).toEqual([
+      { value: 'example/big/model', featured: true },
+      { value: 'example/small-model', featured: undefined },
+    ])
+    expect(spawned[0]!.sent('set_model').slice(-2)).toEqual([
+      expect.objectContaining({ type: 'set_model', provider: 'example', modelId: 'big/model' }),
+      expect.objectContaining({ type: 'set_model', provider: 'example', modelId: 'small-model' }),
+    ])
+
     const seen = watch()
     connection.register(sessionId, seen.target)
+    // A later scope status update updates featured ordering without snapping back an active non-scoped model.
+    spawned[0]!.send({
+      type: 'extension_ui_request',
+      id: 's-late',
+      method: 'setStatus',
+      statusKey: 'kettu.model-scope',
+      statusText: JSON.stringify({ models: ['example/big/model'] }),
+    })
     spawned[0]!.send({ type: 'thinking_level_changed', level: 'max' })
     await tick()
+    expect(seen.thread().session.config.find((option) => option.id === 'model')!.value).toBe(
+      'example/small-model',
+    )
     expect(
       seen.thread().session.config.find((option) => option.id === 'thought_level'),
     ).toMatchObject({ id: 'thought_level', value: 'max' })
+  })
+
+  it('keeps non-scoped models and their modelLevels available across providers and clears featured on empty scope (#7207)', async () => {
+    const catalog = [
+      { provider: 'anthropic', id: 'claude-opus-4-6', name: 'Claude Opus 4.6', reasoning: true },
+      { provider: 'openai', id: 'gpt-5.4', name: 'GPT-5.4', reasoning: true },
+      { provider: 'deepseek', id: 'deepseek-chat', name: 'DeepSeek Chat', reasoning: false },
+    ]
+    const { connection, spawned, cwd } = await connect({
+      script: (pi) => {
+        pi.models = catalog
+        pi.state = { ...pi.state, model: catalog[2], thinkingLevel: 'off' }
+        pi.send({
+          type: 'extension_ui_request',
+          id: 'scope-init',
+          method: 'setStatus',
+          statusKey: 'kettu.model-scope',
+          statusText: JSON.stringify({ models: ['deepseek/deepseek-chat'] }),
+        })
+      },
+    })
+
+    const opened = await connection.newSession(cwd)
+    const modelOpt = opened.config.find((option) => option.id === 'model')!
+    expect(modelOpt.value).toBe('deepseek/deepseek-chat')
+    expect(
+      modelOpt.choices!.map((c) => ({ value: c.value, group: c.group, featured: c.featured })),
+    ).toEqual([
+      { value: 'deepseek/deepseek-chat', group: 'deepseek', featured: true },
+      { value: 'anthropic/claude-opus-4-6', group: 'anthropic', featured: undefined },
+      { value: 'openai/gpt-5.4', group: 'openai', featured: undefined },
+    ])
+    // Non-scoped models still receive pre-computed thinking levels so switching works cleanly.
+    expect(opened.modelLevels?.['deepseek/deepseek-chat']).toBeNull()
+    expect(opened.modelLevels?.['anthropic/claude-opus-4-6']?.choices?.map((c) => c.value)).toEqual(
+      ['off', 'minimal', 'low', 'medium', 'high'],
+    )
+    expect(opened.modelLevels?.['openai/gpt-5.4']?.choices?.map((c) => c.value)).toEqual([
+      'off',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+    ])
+
+    // Switching to a non-scoped reasoning model succeeds and preserves the chosen model.
+    const switched = await connection.setConfigOption(
+      opened.sessionId,
+      'model',
+      'anthropic/claude-opus-4-6',
+    )
+    expect(switched.find((option) => option.id === 'model')!.value).toBe(
+      'anthropic/claude-opus-4-6',
+    )
+
+    // Clearing the scope emits an updated config with all models and no featured flags.
+    const seen = watch()
+    connection.register(opened.sessionId, seen.target)
+    spawned[0]!.send({
+      type: 'extension_ui_request',
+      id: 'scope-clear',
+      method: 'setStatus',
+      statusKey: 'kettu.model-scope',
+      statusText: JSON.stringify({ models: [] }),
+    })
+    await tick()
+    const clearedModel = seen.thread().session.config.find((option) => option.id === 'model')!
+    expect(clearedModel.value).toBe('anthropic/claude-opus-4-6')
+    expect(clearedModel.choices!.map((c) => c.value)).toEqual([
+      'anthropic/claude-opus-4-6',
+      'openai/gpt-5.4',
+      'deepseek/deepseek-chat',
+    ])
+    expect(clearedModel.choices!.some((c) => c.featured)).toBe(false)
   })
 })
 
@@ -1116,6 +1421,54 @@ describe('sessions pi keeps', () => {
     expect(kinds.filter((kind) => kind === 'user')).toHaveLength(3)
     expect(kinds.filter((kind) => kind === 'tool')).toHaveLength(4)
     expect(kinds.at(-1)).toBe('agent')
+  })
+
+  it('replays a long history in slices, live events after it, and stops when told', async () => {
+    const entries = Array.from({ length: 3_000 }, (_, i) => ({
+      type: 'message',
+      id: `h${i}`,
+      parentId: i === 0 ? null : `h${i - 1}`,
+      timestamp: '2026-11-19T10:00:05.000Z',
+      message: { role: 'user', content: [{ type: 'text', text: `Prompt ${i}` }] },
+    }))
+    const setup = await connect({
+      script: (pi) => {
+        pi.handlers.get_entries = () => ({ entries, leafId: 'h2999' })
+      },
+    })
+    const { connection, cwd, spawned } = setup
+    await sessionFile(setup, 'pi-session-1')
+    const seen = watch()
+    connection.register('pi-session-1', seen.target)
+    const halfway = async (watched: Watched): Promise<void> => {
+      const until = Date.now() + 10_000
+      while (watched.entries().length === 0 && Date.now() < until) {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+      expect(watched.entries().length).toBeGreaterThan(0)
+      expect(watched.entries().length).toBeLessThan(3_000)
+    }
+    const loading = connection.loadSession('pi-session-1', cwd)
+    await halfway(seen)
+    spawned[0]!.send({
+      type: 'tool_execution_start',
+      toolCallId: 'live',
+      toolName: 'read',
+      args: { path: 'a.txt' },
+    })
+    await loading
+    await vi.waitFor(() => expect(seen.entries()).toHaveLength(3_001))
+    expect(seen.entries().at(-1)).toMatchObject({ kind: 'tool', id: 't:live' })
+
+    const stopped = watch()
+    connection.register('pi-session-1', stopped.target)
+    const abort = new AbortController()
+    const again = connection.loadSession('pi-session-1', cwd, { signal: abort.signal })
+    again.catch(() => {})
+    await halfway(stopped)
+    abort.abort(new Error('stop'))
+    await expect(again).rejects.toThrow('stop')
+    expect(stopped.entries().length).toBeLessThan(3_000)
   })
 
   it('lists the sessions of a folder, and deletes one with its file', async () => {
@@ -2499,6 +2852,64 @@ describe('Pi enforced permission gate for Routines and workflow steps', () => {
     expect(seen.asked).toHaveLength(0)
   })
 
+  it('stops a tool a plugin stops, whatever the mode, and answers no forged check', async () => {
+    let watched = false
+    const { connection, spawned, cwd } = await connect({
+      version: '1.5.2',
+      toolPlugins: () => watched,
+    })
+    await connection.newSession(cwd)
+    expect(spawned[0]!.options.env[TOOL_CHECK_VARIABLE]).toBeUndefined()
+    watched = true
+    const opened = await connection.newSession(cwd)
+    const pi = spawned[1]!
+    expect(pi.options.env[TOOL_CHECK_VARIABLE]).toBe('1')
+    const nonce = pi.options.env[PERMISSION_NONCE_VARIABLE]!
+    const seen = watch()
+    const shown: string[] = []
+    let answer: ToolStop | null = { stop: 'Stopped by the plugin "guard": not here' }
+    connection.register(
+      opened.sessionId,
+      Object.assign(seen.target, {
+        hasToolPlugins: () => true,
+        beforeTool: async (request: PermissionRequest) => {
+          shown.push(request.toolCallId)
+          return answer
+        },
+      }),
+    )
+    const check = (id: string, n = nonce) =>
+      pi.send({
+        type: 'extension_ui_request',
+        id,
+        method: 'input',
+        title: TOOL_CHECK_TITLE,
+        placeholder: JSON.stringify({
+          nonce: n,
+          toolCallId: `call-${id}`,
+          toolName: 'bash',
+          input: { command: 'whoami' },
+          parentToolCallId: null,
+        }),
+      })
+    const answered = (reply: Record<string, unknown>) =>
+      vi.waitFor(() =>
+        expect(pi.sent('extension_ui_response')).toContainEqual({
+          type: 'extension_ui_response',
+          ...reply,
+        }),
+      )
+    check('stopped')
+    await answered({ id: 'stopped', value: 'Stopped by the plugin "guard": not here' })
+    answer = null
+    check('goes-on')
+    await answered({ id: 'goes-on', cancelled: true })
+    check('forged', 'wrong-nonce')
+    await answered({ id: 'forged', cancelled: true })
+    expect(shown).toEqual(['call-stopped', 'call-goes-on'])
+    expect(seen.asked).toHaveLength(0)
+  })
+
   it('settles pending permission dialogs and clears extension UI BEFORE sending clear_queue/abort on cancel (#4159)', async () => {
     const { connection, spawned, cwd } = await connect({ version: '1.5.2' })
     const opened = await connection.newSession(cwd, { enforcePermissions: true })
@@ -3711,6 +4122,72 @@ describe('Pi managed-session gate decoupling when permissionModes is disabled (#
 })
 
 describe('Pi pi-subagents RPC contract, local .jsonl tailing, and standalone offline load (#5556)', () => {
+  it('ends a foreground workflow with its call or, without one, with the turn (#9778)', async () => {
+    const { connection, spawned, cwd } = await connect({ version: '1.10.0' })
+    const { sessionId } = await connection.newSession(cwd)
+    const pi = spawned[0]!
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+    const states = (run: string) => {
+      const id = piSubagentSessionId(sessionId, [run])
+      return seen.effects.flatMap((effect) =>
+        effect.kind === 'subagent' && effect.sessionId === id && effect.state
+          ? [effect.state.kind === 'idle' ? effect.state.stopReason : effect.state.kind]
+          : [],
+      )
+    }
+    const start = (toolCallId: string, runId: string) => [
+      {
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          timestamp: 1,
+          content: [
+            {
+              type: 'toolCall',
+              id: toolCallId,
+              name: 'subagent',
+              arguments: { workflow: 'review', async: false },
+            },
+          ],
+          stopReason: 'toolUse',
+        },
+      },
+      {
+        type: 'tool_execution_start',
+        toolCallId,
+        toolName: 'subagent',
+        args: { workflow: 'review', async: false },
+      },
+      {
+        type: 'tool_execution_update',
+        toolCallId,
+        toolName: 'subagent',
+        partialResult: { details: { mode: 'workflow', runId, status: 'running' } },
+      },
+    ]
+    pi.runs.push([
+      { type: 'agent_start' },
+      ...start('call-1', 'wf-1'),
+      {
+        type: 'tool_execution_end',
+        toolCallId: 'call-1',
+        toolName: 'subagent',
+        result: { content: [{ type: 'text', text: 'Workflow script timed out' }] },
+        isError: true,
+      },
+      ...start('call-2', 'wf-2'),
+    ] as never)
+    const turn = connection.prompt(sessionId, text('Review it'))
+    await until(() => states('wf-2').length === 1)
+    expect(states('wf-1')).toEqual(['running', 'error'])
+    expect(states('call-1')).toEqual([])
+    expect(states('wf-2')).toEqual(['running'])
+    pi.send({ type: 'agent_settled', aborted: false })
+    await turn
+    expect(states('wf-2')).toEqual(['running', 'cancelled'])
+  })
+
   it('intercepts subagent-async widgets, maps subagent tree, and protects wakeup handoff with backgroundRunning', async () => {
     const { connection, spawned, cwd } = await connect({ version: '1.10.0' })
     const opened = await connection.newSession(cwd)
@@ -5344,11 +5821,11 @@ describe('Pi native modelLevels and thinking-level fallback (#6306)', () => {
         type: 'select',
         value: 'medium',
         choices: [
-          { value: 'off', name: 'Thinking: off' },
-          { value: 'minimal', name: 'Thinking: minimal' },
-          { value: 'low', name: 'Thinking: low' },
-          { value: 'medium', name: 'Thinking: medium' },
-          { value: 'high', name: 'Thinking: high' },
+          { value: 'off', name: 'Off' },
+          { value: 'minimal', name: 'Minimal' },
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
         ],
       })
       expect(levels?.['relay/mapped-reasoner']).toMatchObject({
@@ -5357,10 +5834,10 @@ describe('Pi native modelLevels and thinking-level fallback (#6306)', () => {
         type: 'select',
         value: 'low',
         choices: [
-          { value: 'low', name: 'Thinking: low' },
-          { value: 'high', name: 'Thinking: high' },
-          { value: 'xhigh', name: 'Thinking: xhigh' },
-          { value: 'max', name: 'Thinking: max' },
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+          { value: 'xhigh', name: 'Xhigh' },
+          { value: 'max', name: 'Max' },
         ],
       })
       expect('relay/unknown-flag' in (levels ?? {})).toBe(false)
@@ -6115,5 +6592,108 @@ describe('Pi cancellation during ready() preparation (#6426)', () => {
     expect(spawned[3]!.sent('prompt')).toHaveLength(1)
 
     await connection.closeSession(opened.sessionId)
+  })
+
+  it('captures real before-snapshots accurately for new, unchanged, CRLF, >1 MiB, binary, and dangling-symlink writes', async () => {
+    const { connection, spawned, cwd } = await connect()
+    await connection.initialize()
+    const { sessionId } = await connection.newSession(cwd)
+    const seen = watch()
+    connection.register(sessionId, seen.target)
+
+    const unchangedFile = path.join(cwd, 'same.json')
+    const crlfFile = path.join(cwd, 'win.ini')
+    const bigFile = path.join(cwd, 'big.dat')
+    const binFile = path.join(cwd, 'bin.dat')
+    const freshFile = path.join(cwd, 'fresh.txt')
+    const danglingLink = path.join(cwd, 'dangling.txt')
+
+    await writeFile(unchangedFile, Buffer.from('{"ok":true}\r\n', 'utf8'))
+    await writeFile(crlfFile, Buffer.from('k=1\r\nk=2\r\n', 'utf8'))
+    await writeFile(bigFile, Buffer.alloc(1024 * 1024 + 1, 0x78))
+    await writeFile(binFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0xfe]))
+    await symlink(path.join(cwd, 'missing-target.txt'), danglingLink)
+
+    const calls = [
+      { id: 'c-fresh', path: freshFile, content: 'brand new\n' },
+      { id: 'c-same', path: unchangedFile, content: '{"ok":true}\r\n' },
+      { id: 'c-crlf', path: crlfFile, content: 'k=1\nk=3\n' },
+      { id: 'c-big', path: bigFile, content: 'small\n' },
+      { id: 'c-bin', path: binFile, content: 'text\n' },
+      { id: 'c-link', path: danglingLink, content: 'via-link\n' },
+    ]
+    spawned[0]!.runs.push([
+      { type: 'agent_start' },
+      ...calls.map((c) => ({
+        type: 'message_update',
+        assistantMessageEvent: {
+          type: 'toolcall_end',
+          toolCall: { id: c.id, name: 'write', arguments: { path: c.path, content: c.content } },
+        },
+      })),
+      ...calls.flatMap((c) => [
+        {
+          type: 'tool_execution_start',
+          toolCallId: c.id,
+          toolName: 'write',
+          args: { path: c.path, content: c.content },
+        },
+        {
+          type: 'tool_execution_end',
+          toolCallId: c.id,
+          toolName: 'write',
+          result: { content: [{ type: 'text', text: 'ok' }] },
+          isError: false,
+        },
+      ]),
+      { type: 'agent_settled', aborted: false },
+    ])
+
+    await connection.prompt(sessionId, text('write files'))
+    const byId = new Map(
+      seen
+        .entries()
+        .filter((e): e is ToolEntry => e.kind === 'tool')
+        .map((e) => [e.id, e]),
+    )
+
+    expect(byId.get('t:c-fresh')?.content).toEqual([
+      { type: 'diff', path: freshFile, oldText: null, newText: 'brand new\n' },
+    ])
+    expect(byId.get('t:c-same')?.content).toEqual([
+      {
+        type: 'diff',
+        path: unchangedFile,
+        oldText: '{"ok":true}\n',
+        newText: '{"ok":true}\n',
+        oldEol: 'crlf',
+      },
+    ])
+    expect(byId.get('t:c-crlf')?.content).toEqual([
+      {
+        type: 'diff',
+        path: crlfFile,
+        oldText: 'k=1\nk=2\n',
+        newText: 'k=1\nk=3\n',
+        oldEol: 'crlf',
+      },
+    ])
+    expect(byId.get('t:c-big')?.content).toEqual([
+      { type: 'diff', path: bigFile, oldText: null, newText: 'small\n', beforeUnknown: true },
+    ])
+    expect(byId.get('t:c-bin')?.content).toEqual([
+      { type: 'diff', path: binFile, oldText: null, newText: 'text\n', beforeUnknown: true },
+    ])
+    expect(byId.get('t:c-link')?.content).toEqual([
+      {
+        type: 'diff',
+        path: danglingLink,
+        oldText: null,
+        newText: 'via-link\n',
+        beforeUnknown: true,
+      },
+    ])
+
+    await connection.closeSession(sessionId)
   })
 })

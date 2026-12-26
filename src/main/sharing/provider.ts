@@ -23,6 +23,7 @@ export interface SharingProvider {
     files: readonly PageFile[],
     headers: Record<string, string>,
     access: ShareAccess,
+    code?: string,
   ): Promise<Published>
   /** Replaces the page at the same URL; the one it replaces is no longer reachable. */
   update(ref: string, files: readonly PageFile[], headers: Record<string, string>): Promise<void>
@@ -38,6 +39,8 @@ export class SharingError extends Error {
     readonly failure: SharingFailure,
     message: string,
     readonly detail: string | null = null,
+    /** The target may have done what was asked although nothing usable came back. */
+    readonly uncertain = false,
   ) {
     super(message)
     this.name = 'SharingError'

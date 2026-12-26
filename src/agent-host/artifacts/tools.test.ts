@@ -1,13 +1,13 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { CANVAS_SPLIT_NOTE } from '@shared/artifact-canvas'
 import { CANVAS_FILE, CANVAS_LIMITS, parseCanvasDoc, type CanvasDoc } from '@shared/canvas-doc'
 import { isPending } from '@shared/artifact-comments'
 import { startThreadService } from '../threads/service'
 import { ThreadStoreError, type ThreadStore } from '../threads/store'
-import type { ArtifactSession, ArtifactWritingPlace } from '@shared/artifacts'
+import { versionInHand, type ArtifactSession, type ArtifactWritingPlace } from '@shared/artifacts'
 import { ArtifactStore } from './store'
 import { ArtifactWriters } from './writers'
 import type { PluginTemplate } from './plugin-templates'
@@ -15,6 +15,11 @@ import { ArtifactTools, TOOLS, type Caller } from './tools'
 import { ArtifactTypes } from './types/registry'
 import { contentCapability } from './types/capability'
 import { writeContent } from './types/writes'
+import { exportVersion } from './types/export'
+import { changesFor, forCaller } from './known-types'
+import type { ArtifactTypeName } from '@shared/artifact-types'
+import { type Diagram, isPlaced, parseDiagram } from '@shared/diagram/format'
+import { readMermaid } from '@shared/diagram/mermaid'
 
 let dir: string
 let work: string
@@ -123,6 +128,19 @@ describe('the artifact tools', () => {
     ['a\\b.css', 'backslash'],
     ['a//b.css', 'empty segment'],
     ['what?.css', 'backslash'],
+    ['CON.html', 'Windows reserved'],
+    ['nul.txt', 'Windows reserved'],
+    ['assets/PRN.png', 'Windows reserved'],
+    ['COM1/data.json', 'Windows reserved'],
+    ['lpt9', 'Windows reserved'],
+    ['aux .txt', 'Windows reserved'],
+    ['con .html', 'Windows reserved'],
+    ['COM\u00b9.txt', 'Windows reserved'],
+    ['LPT\u00b3.txt', 'Windows reserved'],
+    ['CONIN$', 'Windows reserved'],
+    ['CONOUT$.html', 'Windows reserved'],
+    [`${'漢'.repeat(100)}.txt`, '255 UTF-8 bytes'],
+    [`${'😀'.repeat(100)}.txt`, '255 UTF-8 bytes'],
   ])('refuse the path %s', async (bad, says) => {
     const { error } = await call('create_artifact', {
       title: 'Report',
@@ -134,6 +152,72 @@ describe('the artifact tools', () => {
     expect(error?.code).toBe('invalid')
     expect(error?.message).toContain(says)
     expect(await count()).toBe(0)
+  })
+
+  it('allows normal short non-ASCII paths and preserves legacy artifacts with reserved or long names during reads and updates', async () => {
+    const normalId = await create({
+      html: '<p>ok</p>',
+      files: [{ path: '说明.txt', content: 'notes' }],
+    })
+    const { value: normalRead } = await call('read_artifact', { id: normalId, path: '说明.txt' })
+    expect(normalRead.text).toBe('notes')
+
+    const longLegacy = `${'漢'.repeat(100)}.txt`
+    const legacy = await store.create({
+      title: 'Legacy',
+      note: null,
+      project: caller.project,
+      sessionId: 'sess-1',
+      files: [
+        { path: 'index.html', data: Buffer.from('<p>v1</p>') },
+        { path: 'CON.html', data: Buffer.from('<p>legacy-con</p>') },
+        { path: longLegacy, data: Buffer.from('legacy-long') },
+      ],
+      pages: 1,
+    })
+
+    // Existing legacy files stay readable.
+    expect((await call('read_artifact', { id: legacy.id, path: 'CON.html' })).value.text).toBe(
+      '<p>legacy-con</p>',
+    )
+    expect((await call('read_artifact', { id: legacy.id, path: longLegacy })).value.text).toBe(
+      'legacy-long',
+    )
+
+    // Updating another file leaves untouched legacy files intact without failing.
+    const untouched = await call('update_artifact', {
+      id: legacy.id,
+      base_version: 1,
+      html: '<p>v2</p>',
+    })
+    expect(untouched.error).toBeNull()
+    expect(untouched.value.version).toBe(2)
+
+    // Adding a newly reserved or overlong file in update_artifact is refused.
+    const addedBad = await call('update_artifact', {
+      id: legacy.id,
+      base_version: 2,
+      files: [{ path: 'PRN.txt', content: 'bad' }],
+    })
+    expect(addedBad.error?.code).toBe('invalid')
+    expect(addedBad.error?.message).toContain('Windows reserved')
+
+    const addedLong = await call('update_artifact', {
+      id: legacy.id,
+      base_version: 2,
+      files: [{ path: `${'漢'.repeat(90)}.txt`, content: 'bad' }],
+    })
+    expect(addedLong.error?.code).toBe('invalid')
+    expect(addedLong.error?.message).toContain('255 UTF-8 bytes')
+
+    // Removing an existing legacy file succeeds.
+    const removed = await call('update_artifact', {
+      id: legacy.id,
+      base_version: 2,
+      files: [{ path: 'CON.html', remove: true }],
+    })
+    expect(removed.error).toBeNull()
+    expect(removed.value.version).toBe(3)
   })
 })
 
@@ -330,16 +414,20 @@ describe('the pieces an agent holds while its turn writes', () => {
         change: { style: null, text: 'x' },
       }),
     ).rejects.toMatchObject(refused)
+    // A frame an agent is writing can still be moved in canvas.json, while deleting it is refused.
     await expect(
-      store.canvases.apply(id, [{ op: 'remove', id: 'pb' }], 'c', 2),
+      store.canvases.apply(id, [{ op: 'set', id: 'pb', key: 'x', value: 420 }], 'c', 2),
+    ).resolves.toMatchObject({ seq: expect.any(Number) })
+    await expect(
+      store.canvases.apply(id, [{ op: 'remove', id: 'pb' }], 'c', 3),
     ).rejects.toMatchObject(refused)
     // Removing the sheet would remove the held frame with it.
     await expect(
-      store.canvases.apply(id, [{ op: 'remove', id: 'c1' }], 'c', 3),
+      store.canvases.apply(id, [{ op: 'remove', id: 'c1' }], 'c', 4),
     ).rejects.toMatchObject(refused)
-    // The frame the turn did not write stays the user's.
+    // The frame the turn did not write stays movable and removable.
     await expect(
-      store.canvases.apply(id, [{ op: 'set', id: 'pa', key: 'x', value: 9 }], 'c', 4),
+      store.canvases.apply(id, [{ op: 'set', id: 'pa', key: 'x', value: 9 }], 'c', 5),
     ).resolves.toMatchObject({ seq: expect.any(Number) })
     const anchor = { version: 2, path: 'b.html', page: null, offset: null, tag: null, text: '' }
     await expect(
@@ -351,8 +439,27 @@ describe('the pieces an agent holds while its turn writes', () => {
     ).resolves.toMatchObject({ comments: [{ body: 'Nice' }] })
 
     nextTurn()
+    // While an agent's live call streams to pb (before its version lands in held), moving pb is
+    // allowed and deleting pb is refused.
+    const liveTurn = turn
+    store.setWriting(id, { session: 's1', current: () => turn === liveTurn }, 'call-pb', {
+      call: 'call-pb',
+      live: true,
+      path: 'b.html',
+      place: { kind: 'frame', id: 'pb' },
+      text: '<p>streaming</p>',
+      replacing: null,
+    })
     await expect(
-      store.canvases.apply(id, [{ op: 'remove', id: 'pb' }], 'c', 5),
+      store.canvases.apply(id, [{ op: 'set', id: 'pb', key: 'y', value: 60 }], 'c', 6),
+    ).resolves.toMatchObject({ seq: expect.any(Number) })
+    await expect(
+      store.canvases.apply(id, [{ op: 'remove', id: 'pb' }], 'c', 7),
+    ).rejects.toMatchObject({ reason: 'conflict' })
+    store.setWriting(id, { session: 's1', current: () => turn === liveTurn }, 'call-pb', null)
+
+    await expect(
+      store.canvases.apply(id, [{ op: 'remove', id: 'pb' }], 'c', 8),
     ).resolves.toMatchObject({ seq: expect.any(Number) })
   })
 
@@ -513,6 +620,212 @@ describe('the pieces an agent holds while its turn writes', () => {
       ],
     })
     expect(bad.error?.message).toContain('b2')
+  })
+})
+
+describe('a diagram', () => {
+  const FLOW = `flowchart LR
+  subgraph shop [Shop]
+    ask([Asked]) --> check{Within 30 days?}
+  end
+  subgraph bank [Bank]
+    pay[Pay back]
+  end
+  check -->|yes| pay`
+
+  const make = (files: unknown) =>
+    call('create_artifact_from_type', { type: 'diagram', title: 'Refunds', files })
+  const read = async (id: string, version?: number) => {
+    const found = await store.get(id, version === undefined ? {} : { version })
+    expect(found.files.map((f) => f.path)).toEqual(['diagram.json'])
+    const parsed = parseDiagram((await store.bytes(found, found.files[0]!)).toString('utf8'))
+    if (!('diagram' in parsed)) throw new Error(parsed.problems.join(' '))
+    return parsed.diagram
+  }
+
+  it('is made from Mermaid or JSON, placed, and one changed step moves no other', async () => {
+    const made = await make([{ path: 'diagram.mmd', content: FLOW }])
+    expect(made.error).toBeNull()
+    expect(made.value).toMatchObject({ type: 'diagram' })
+    const id = made.value.id as string
+    const first = await read(id)
+    expect(first.pages[0]!.nodes.map((n) => n.id).toSorted()).toEqual(
+      ['ask', 'bank', 'check', 'pay', 'shop'].toSorted(),
+    )
+    expect(first.pages[0]!.nodes.every(isPlaced)).toBe(true)
+
+    // Without positions, as an agent writes it.
+    const bare = {
+      pages: first.pages.map((page) => ({
+        ...page,
+        nodes: page.nodes.map((n) => ({
+          ...n,
+          x: undefined,
+          y: undefined,
+          w: undefined,
+          h: undefined,
+        })),
+      })),
+    }
+    const json = await make([{ path: 'diagram.json', content: JSON.stringify(bare) }])
+    expect(json.error).toBeNull()
+    expect((await read(json.value.id as string)).pages[0]!.nodes.every(isPlaced)).toBe(true)
+
+    // The page again as Mermaid, one step renamed and one added.
+    const changed = await call('update_artifact', {
+      id,
+      base_version: 1,
+      files: [
+        {
+          path: 'diagram.mmd',
+          content: FLOW.replace('Pay back', 'Refund').replace('pay[', 'log[(Ledger)]\n    pay['),
+        },
+      ],
+    })
+    expect(changed.error).toBeNull()
+    const second = await read(id)
+    const boxes = (d: Diagram) =>
+      Object.fromEntries(
+        d.pages[0]!.nodes.filter((n) => n.shape !== 'lane').map(({ id: node, x, y, w, h }) => [
+          node,
+          { x, y, w, h },
+        ]),
+      )
+    expect(boxes(second)).toMatchObject(boxes(first))
+    expect(second.pages[0]!.nodes.find((n) => n.id === 'pay')!.text).toBe('Refund')
+    expect(second.pages[0]!.nodes.find((n) => n.id === 'log')).toMatchObject({ shape: 'data' })
+    expect(changed.value.places).toEqual(
+      expect.arrayContaining([expect.objectContaining({ kind: 'node', name: 'Refund' })]),
+    )
+
+    // And the whole file without positions: the nodes it still names stay where they were.
+    const again = await call('update_artifact', {
+      id,
+      base_version: 2,
+      files: [{ path: 'diagram.json', content: JSON.stringify(bare) }],
+    })
+    expect(again.error).toBeNull()
+    expect(boxes(await read(id))).toEqual(boxes(first))
+  })
+
+  it('names the lines, fields and limits a refused write has to fix, and stores nothing', async () => {
+    const refused = async (files: unknown) => {
+      const { error } = await make(files)
+      expect(error?.code).toBe('invalid')
+      return error!.message
+    }
+    expect(
+      await refused([{ path: 'diagram.mmd', content: 'flowchart LR\na --> b\na ==?? b' }]),
+    ).toMatch(/line 3/i)
+    expect(await refused([{ path: 'diagram.mmd', content: 'sequenceDiagram\nA->>B: hi' }])).toMatch(
+      /line 1/i,
+    )
+    const page = (nodes: unknown[], edges: unknown[] = []) => [
+      {
+        path: 'diagram.json',
+        content: JSON.stringify({ pages: [{ id: 'p', name: 'P', nodes, edges }] }),
+      },
+    ]
+    expect(await refused(page([{ id: 'a', shape: 'blob', text: 'A' }]))).toContain('nodes[0].shape')
+    expect(
+      await refused(page([{ id: 'a', shape: 'step', text: 'A' }], [{ from: 'a', to: 'gone' }])),
+    ).toContain('gone')
+    const many = Array.from({ length: 301 }, (_, i) => ({ id: `n${i}`, shape: 'step', text: 'x' }))
+    expect(await refused(page(many))).toContain('300')
+    expect(
+      await refused([
+        { path: 'diagram.mmd', content: FLOW },
+        { path: 'diagram.json', content: '{}' },
+      ]),
+    ).toContain('not both')
+    expect(
+      await refused([
+        ...page([{ id: 'a', shape: 'step', text: 'A' }]),
+        { path: 'extra.svg', content: '<svg onload="alert(1)"/>' },
+      ]),
+    ).toContain('extra.svg')
+    expect(await count()).toBe(0)
+  })
+
+  it('tells of Mermaid lines it leaves out', async () => {
+    const result = await tools.call(caller, 'create_artifact_from_type', {
+      type: 'diagram',
+      title: 'Styled',
+      files: [
+        { path: 'diagram.mmd', content: 'flowchart LR\na --> b\nclick a "https://example.com"' },
+      ],
+    })
+    expect(result.isError).toBeFalsy()
+    const said = result.content.map((c) => ('text' in c ? c.text : '')).join('')
+    expect(said).toMatch(/Not taken as written: .*line 3/i)
+  })
+
+  it('keeps a comment on its nodes through versions, and says when they are gone', async () => {
+    const { value } = await make([{ path: 'diagram.mmd', content: FLOW }])
+    const id = value.id as string
+    const page = (await read(id)).pages[0]!
+    await store.addThread(id, {
+      anchor: {
+        version: 1,
+        path: 'index.html',
+        page: { number: 1, name: page.name },
+        offset: null,
+        tag: 'node',
+        text: 'Pay back',
+        nodes: { page: page.id, ids: ['pay'] },
+        missing: false,
+      },
+      author: { person: 'owner', session: null },
+      body: 'Who signs this?',
+    })
+    const update = (base: number, content: string) =>
+      call('update_artifact', {
+        id,
+        base_version: base,
+        files: [{ path: 'diagram.mmd', content }],
+      })
+    await update(1, FLOW.replace('Pay back', 'Refund'))
+    expect((await store.threads(id))[0]!.anchor).toMatchObject({
+      version: 2,
+      text: 'Refund',
+      missing: false,
+    })
+    const comments = await call('read_comments', { id })
+    expect(comments.error).toBeNull()
+    expect(JSON.stringify(comments.value)).toContain('"nodes":["pay"]')
+    await update(2, 'flowchart LR\nask --> check')
+    expect((await store.threads(id))[0]!.anchor.missing).toBe(true)
+  })
+
+  it('exports a page as SVG without scripts and as Mermaid that reads back', async () => {
+    const { value } = await make([
+      { path: 'diagram.mmd', content: 'flowchart LR\na["<script>x</script>"] --> b' },
+    ])
+    const found = await store.get(value.id as string)
+    const [svg] = await exportVersion(store, found, 'svg')
+    const text = Buffer.from(svg!.bytes).toString('utf8')
+    expect(text).toMatch(/^<svg/)
+    expect(text).not.toMatch(/<script|<image|<foreignObject|href=|url\(\s*['"]?http/i)
+    const [mmd] = await exportVersion(store, found, 'mmd')
+    const back = readMermaid(Buffer.from(mmd!.bytes).toString('utf8'))
+    expect(back.problems).toEqual([])
+    expect(back.page!.nodes.find((n) => n.id === 'a')!.text).toBe('<script>x</script>')
+  })
+
+  it('shows as a plain page of files to an app that has no viewer for it', () => {
+    const nodes = { kind: 'nodes' as const, nodes: [] }
+    const typeFor = (type: ArtifactTypeName, device: string | null, known?: string[]) =>
+      forCaller({ type }, device, known).type
+    expect(typeFor('diagram', null)).toBe('diagram')
+    expect(typeFor('diagram', 'phone')).toBeNull()
+    expect(typeFor('diagram', 'phone', ['document'])).toBeNull()
+    expect(typeFor('diagram', 'laptop', ['diagram'])).toBe('diagram')
+    expect(typeFor('sheet', 'phone')).toBe('sheet')
+    expect(changesFor(nodes, 'phone', undefined)).toEqual({
+      kind: 'files',
+      paths: ['diagram.json'],
+    })
+    expect(changesFor(nodes, 'laptop', ['diagram'])).toBe(nodes)
   })
 })
 
@@ -682,6 +995,15 @@ describe('reopening a resolved thread', () => {
     ).toBeNull()
     expect((await call('resolve_comment', { id, thread: thread.id })).error).toBeNull()
 
+    // Agent resolve_comment marks the thread as changed (awaiting user review), not resolved.
+    const [changed] = await store.threads(id)
+    expect(changed?.resolvedAt).toBeNull()
+    expect(changed?.changedAt).not.toBeNull()
+    expect(changed?.changedBy).toBe(caller.sessionId)
+
+    // Only the user resolves the thread.
+    await store.resolve(id, thread.id, true)
+
     // An HTML edit removes the original paragraph so the anchor becomes missing.
     await call('update_artifact', { id, base_version: 1, html: '<h1>Title</h1>' })
     const [resolvedGone] = await store.threads(id)
@@ -708,6 +1030,63 @@ describe('reopening a resolved thread', () => {
     const [stored] = await store.threads(id)
     expect(stored).toMatchObject({ resolvedAt: null, sentAt: null, sentTo: null })
     expect(isPending(stored!)).toBe(true)
+  })
+})
+
+describe('resolve_comment marks changed without resolving', () => {
+  it('marks open thread changed for user review and leaves already-resolved threads resolved', async () => {
+    const id = await create({ html: '<h1>Title</h1><p>Body</p>' })
+    const open = await store.addThread(id, {
+      anchor: {
+        version: 1,
+        path: 'index.html',
+        page: null,
+        offset: 14,
+        tag: 'p',
+        text: 'Body',
+        missing: false,
+      },
+      author: { person: 'owner', session: null },
+      body: 'Polish wording',
+    })
+    const batch = await store.startCommentBatch({
+      id,
+      threadIds: [open.id],
+      sessionId: caller.sessionId,
+      note: 'Quick pass',
+    })
+    await call('update_artifact', { id, base_version: 1, html: '<h1>Title</h1><p>Crisp body</p>' })
+    const res = await call('resolve_comment', { id, thread: open.id })
+    expect(res.error).toBeNull()
+    expect(res.value).toMatchObject({ id, thread: open.id })
+
+    const read = await call('read_comments', { id })
+    expect(read.error).toBeNull()
+    expect(
+      (read.value as { threads: { changed: boolean; resolved: boolean }[] }).threads[0],
+    ).toMatchObject({
+      changed: true,
+      resolved: false,
+    })
+
+    const [afterChange] = await store.threads(id)
+    expect(afterChange).toMatchObject({
+      id: open.id,
+      resolvedAt: null,
+      changedBy: caller.sessionId,
+      batchId: batch.id,
+      beforeVersion: 1,
+      afterVersion: 2,
+    })
+    expect(afterChange?.changedAt).not.toBeNull()
+
+    // Once user resolves it, calling resolve_comment again keeps it resolved.
+    await store.resolve(id, open.id, true)
+    const afterResolve = await call('resolve_comment', { id, thread: open.id })
+    expect(afterResolve.error).toBeNull()
+    const [stillResolved] = await store.threads(id)
+    expect(stillResolved?.resolvedAt).not.toBeNull()
+    expect(stillResolved?.changedAt ?? null).toBeNull()
   })
 })
 
@@ -970,7 +1349,6 @@ describe('where an agent is writing, as the viewers see it', () => {
   })
 
   const latest = () => seen.at(-1)?.[0]?.writing
-  const settled = () => new Promise((resolve) => setTimeout(resolve, 150))
 
   it('shows a streamed edit in its section with its text so far, faded once it lands', async () => {
     const md = '# Plan\n\nText.\n\n## Rollout\n\nShip behind the flag.\n'
@@ -984,7 +1362,7 @@ describe('where an agent is writing, as the viewers see it', () => {
     await store.watch(id, 'port')
     const args = `{"id":"${id}","base_version":1,"edits":[{"old_text":"behind the flag.","new_text":"behind the flag. Pinned ro`
     writers.streamed('s1', 'tu1', 'update_artifact', args, 'delta')
-    await settled()
+    await vi.waitFor(() => expect(latest()).toBeDefined())
     const place = {
       kind: 'section',
       slug: 'rollout',
@@ -1008,12 +1386,13 @@ describe('where an agent is writing, as the viewers see it', () => {
       edits: [{ old_text: 'behind the flag.', new_text: 'behind the flag. Pinned rows' }],
     })
     expect(error).toBeNull()
-    await settled()
-    expect(latest()).toMatchObject({
-      call: 'tu1',
-      text: 'behind the flag. Pinned rows',
-      live: false,
-    })
+    await vi.waitFor(() =>
+      expect(latest()).toMatchObject({
+        call: 'tu1',
+        text: 'behind the flag. Pinned rows',
+        live: false,
+      }),
+    )
     store.stopUsing('s1')
     expect(seen.at(-1)).toEqual([])
     expect(told).toEqual([{ place, name: 'Rollout' }, null])
@@ -1025,19 +1404,69 @@ describe('where an agent is writing, as the viewers see it', () => {
     await store.watch(id, 'port')
     const input = { id, base_version: 1, edits: [{ old_text: 'hi', new_text: 'hello' }] }
     const settle = writers.called('s1', 'update_artifact', input)
-    await settled()
-    expect(latest()).toMatchObject({
-      place: { kind: 'file', path: 'index.html' },
-      text: null,
-      live: true,
-    })
+    await vi.waitFor(() =>
+      expect(latest()).toMatchObject({
+        place: { kind: 'file', path: 'index.html' },
+        text: null,
+        live: true,
+      }),
+    )
     settle(false)
-    await settled()
-    expect(latest()).toBeUndefined()
+    await vi.waitFor(() => expect(latest()).toBeUndefined())
     // A call that already landed gets no live place from a read that comes after it.
+    const { reads } = writers as unknown as { reads: Map<string, number> }
+    await vi.waitFor(() => expect(reads.size).toBe(0))
     writers.called('s1', 'update_artifact', input)(true)
-    await settled()
-    expect(latest()).toBeUndefined()
+    expect(reads.size).toBe(1)
+    await vi.waitFor(() => expect(reads.size).toBe(0))
+    expect(store.liveWriting(id, 's1')).toBeNull()
+  })
+
+  it('names the next version only while a write is going on', async () => {
+    const id = await create({ html: '<p>v1</p>' })
+    await store.watch(id, 'port')
+    const named = (head: number, sessionId = 's1') => {
+      const session = seen.at(-1)?.find((s) => s.sessionId === sessionId)
+      expect(session?.editing).toBe(true)
+      return versionInHand(head, session?.writing)
+    }
+    const shows = (head: number, version: number, sessionId = 's1') =>
+      vi.waitFor(() => expect(named(head, sessionId)).toBe(version), { timeout: 10_000 })
+    let calls = 0
+    const edit = (version: number, sessionId = 's1') => {
+      const input = {
+        id,
+        base_version: version,
+        edits: [{ old_text: `v${version}`, new_text: `v${version + 1}` }],
+      }
+      const call = `tu${++calls}`
+      writers.streamed(sessionId, call, 'update_artifact', JSON.stringify(input), 'done')
+      return () => tools.call({ ...caller, sessionId }, 'update_artifact', input)
+    }
+
+    // The turn that made it still runs.
+    expect(named(1)).toBe(1)
+
+    for (const head of [1, 2]) {
+      const land = edit(head)
+      await shows(head, head + 1)
+      expect((await land()).isError).toBeFalsy()
+      await shows(head + 1, head + 1)
+    }
+
+    // One that fails, here on an old base, leaves the latest.
+    const stale = edit(1)
+    await shows(3, 4)
+    expect((await stale()).isError).toBe(true)
+    await shows(3, 3)
+
+    // Another session's write is its own: the first one stays on the latest.
+    const other = edit(3, 's2')
+    await shows(3, 4, 's2')
+    expect(named(3)).toBe(3)
+    expect((await other()).isError).toBeFalsy()
+    await shows(4, 4, 's2')
+    await shows(4, 4)
   })
 })
 

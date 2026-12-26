@@ -1,75 +1,69 @@
-// Pure section registry, legacy page mapping, and scroll-spy logic for one-page Bot Settings (#4661).
+// The pages of Bot settings, in the order and groups of its left list, and where an older
+// `openBotManage(botId, page)` key lands.
 
-/** Canonical scrolling sections in Bot Settings (A3 layout). */
-export type BotSettingsSectionId =
-  'role' | 'model' | 'access' | 'callers' | 'notifications' | 'limits' | 'computer' | 'lifecycle'
+import type { BotGrantAsk, BotGrantRef } from './bots'
 
-/** Ordered section list matching the left table of contents. */
-export const BOT_SETTINGS_SECTIONS: readonly BotSettingsSectionId[] = [
-  'role',
-  'model',
-  'access',
-  'callers',
-  'notifications',
-  'limits',
-  'computer',
-  'lifecycle',
+/** One page of Bot settings; the left list shows one at a time, like App Settings. */
+export type BotSettingsPageId =
+  | 'role'
+  | 'agent'
+  | 'tools'
+  | 'projects'
+  | 'ssh'
+  | 'space'
+  | 'channels'
+  | 'webhooks'
+  | 'routines'
+  | 'bots'
+  | 'notifications'
+  | 'limits'
+  | 'computer'
+  | 'lifecycle'
+
+/** The left list's groups, a hairline between each. */
+export const BOT_SETTINGS_PAGE_GROUPS: readonly (readonly BotSettingsPageId[])[] = [
+  ['role', 'agent', 'tools'],
+  ['projects', 'ssh', 'space'],
+  ['channels', 'webhooks', 'routines', 'bots'],
+  ['notifications', 'limits', 'computer', 'lifecycle'],
 ]
 
-/**
- * Maps any current or legacy `openBotManage(botId, page)` target key to its canonical
- * section anchor on the unified scrolling settings page.
- */
-export function resolveBotSettingsSection(page: string | null | undefined): BotSettingsSectionId {
+/** Every page, in list order. */
+export const BOT_SETTINGS_PAGES: readonly BotSettingsPageId[] = BOT_SETTINGS_PAGE_GROUPS.flat()
+
+/** The page a pending access request waits on: SSH servers for a server, else Projects & computers. */
+export function botGrantAskPage(ask: Pick<BotGrantAsk, 'ssh'>): 'projects' | 'ssh' {
+  return ask.ssh ? 'ssh' : 'projects'
+}
+
+/** The page an authorization on hold is confirmed on. */
+export function botGrantHoldPage(ref: BotGrantRef): 'ssh' | 'channels' | 'webhooks' {
+  if (ref.kind === 'ssh') return 'ssh'
+  return ref.kind === 'channel' ? 'channels' : 'webhooks'
+}
+
+/** Maps a current or older page key to the page it opens; anything unknown opens Identity. */
+export function resolveBotSettingsPage(page: string | null | undefined): BotSettingsPageId {
+  if (page && (BOT_SETTINGS_PAGES as readonly string[]).includes(page)) {
+    return page as BotSettingsPageId
+  }
   switch (page) {
     case 'model':
-      return 'model'
+      return 'agent'
     case 'access':
     case 'resources':
-      return 'access'
+      return 'projects'
     case 'triggers':
     case 'entries':
-    case 'collab':
     case 'callers':
-      return 'callers'
-    case 'notifications':
-      return 'notifications'
-    case 'limits':
-      return 'limits'
+    case 'fences':
+      return 'channels'
+    case 'collab':
+      return 'bots'
     case 'system':
     case 'advanced':
-    case 'computer':
       return 'computer'
-    case 'lifecycle':
-      return 'lifecycle'
-    case 'brain':
-    case 'role':
     default:
       return 'role'
   }
-}
-
-export interface SettingsSectionOffset {
-  id: BotSettingsSectionId
-  /** Distance from the top of the scroll container viewport (px). */
-  top: number
-}
-
-/**
- * Picks the currently active TOC section while scrolling: the last section whose top edge has
- * crossed `anchorOffset`, or the final section once scrolled to the bottom.
- */
-export function pickActiveSettingsSection(
-  offsets: readonly SettingsSectionOffset[],
-  options: { anchorOffset?: number; atBottom?: boolean } = {},
-): BotSettingsSectionId {
-  if (offsets.length === 0) return 'role'
-  if (options.atBottom) return offsets[offsets.length - 1]!.id
-  const anchor = options.anchorOffset ?? 96
-  let active = offsets[0]!.id
-  for (const entry of offsets) {
-    if (entry.top <= anchor) active = entry.id
-    else break
-  }
-  return active
 }

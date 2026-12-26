@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
+  codexDiscovery,
   codexUntrusted,
   folderHandOff,
   folderNotice,
@@ -218,6 +219,34 @@ describe('the settings a folder declares for one harness', () => {
     ])
   })
 
+  it('lists what DevEco Code would load from a folder, and the servers of the folders above', async () => {
+    const inner = path.join(repo, 'packages', 'app')
+    await mkdir(inner, { recursive: true })
+    const server = (name: string) => ({ [name]: { type: 'local', command: ['run', name] } })
+    await put('deveco.jsonc', JSON.stringify({ mcp: server('root'), plugin: ['some-plugin'] }))
+    await put('.deveco/plugin/hook.js', 'export {}\n')
+    await put('.deveco/skills/own/SKILL.md', '# own\n')
+    await put('packages/app/.deveco/deveco.jsonc', JSON.stringify({ mcp: server('near') }))
+
+    // Its own servers in the session's folder are asked about one by one.
+    const servers = await folderServers(inner, platform)
+    expect(servers.map((item) => [item.name, item.files])).toEqual([
+      ['near', [path.join('.deveco', 'deveco.jsonc')]],
+    ])
+    const settings = await folderSettings('deveco', inner, platform, dir)
+    // Skills are left out: DevEco Code loads them whether or not the project's config is off.
+    expect(settings?.items).toEqual([
+      { kind: 'command', target: 'mcp root: run root' },
+      { kind: 'plugin', target: 'some-plugin' },
+      { kind: 'plugin', target: path.join('..', '..', '.deveco', 'plugin', 'hook.js') },
+    ])
+
+    // A server added above asks again.
+    await put('deveco.jsonc', JSON.stringify({ mcp: server('other'), plugin: ['some-plugin'] }))
+    const changed = await folderSettings('deveco', inner, platform, dir)
+    expect(changed?.digest).not.toBe(settings?.digest)
+  })
+
   it('在 monorepo 子目录中向上发现仓库根项目级技能，并排除 $HOME 下的全局技能目录', async () => {
     const inner = path.join(repo, 'packages', 'app')
     await mkdir(inner, { recursive: true })
@@ -371,6 +400,125 @@ describe('what an attach hands on of a folder', () => {
     const plan = folderHandOff(declared(false), (item) => item !== db, true)
     expect(plan.trusted).toBe(false)
     expect(plan.servers).toEqual([web])
+  })
+})
+
+describe("a folder's instructions for Codex", () => {
+  const platform = process.platform === 'win32' ? 'win32' : 'darwin'
+  const read = (cwd = repo) => folderSettings('codex', cwd, platform)
+
+  it('asks about a folder that has only AGENTS.md, and loads it once trusted', async () => {
+    await put('AGENTS.md', 'The code name is ORCHID.\n')
+    const settings = await read()
+    expect(settings).toMatchObject({
+      items: [{ kind: 'setting', target: 'AGENTS.md' }],
+      files: ['AGENTS.md'],
+      instructionsOnly: true,
+    })
+    const declared = {
+      servers: [],
+      settings,
+      harnessServers: [],
+      harnessDigests: [],
+      turnsOff: true,
+    }
+    expect(folderHandOff(declared, () => null, null)).toMatchObject({
+      askSettings: settings,
+      trusted: false,
+    })
+    expect(folderHandOff(declared, () => null, false).trusted).toBe(false)
+    expect(folderHandOff(declared, () => null, true).trusted).toBe(true)
+    // Trust is in the folder, as in Codex, so an edit does not ask again.
+    await put('AGENTS.md', 'Another rule.\n')
+    expect((await read())?.digest).toBe(settings?.digest)
+  })
+
+  it('finds the files Codex does: overrides, links, and folders up to the root', async () => {
+    const inner = path.join(repo, 'packages', 'app')
+    await mkdir(inner, { recursive: true })
+    await writeFile(path.join(dir, 'AGENTS.md'), 'outside')
+    await writeFile(path.join(dir, 'shared.md'), 'shared')
+    await symlink(path.join(dir, 'shared.md'), path.join(repo, 'AGENTS.md'))
+    await put('packages/AGENTS.md', 'hidden by the override')
+    await put('packages/AGENTS.override.md', 'override')
+    await put('packages/app/AGENTS.md', '  \n')
+    expect((await read(inner))?.files).toEqual([
+      path.join('..', '..', 'AGENTS.md'),
+      path.join('..', 'AGENTS.override.md'),
+    ])
+    await rm(path.join(repo, 'AGENTS.md'))
+    await rm(path.join(repo, 'packages', 'AGENTS.override.md'))
+    await rm(path.join(repo, 'packages', 'AGENTS.md'))
+    expect(await read(inner)).toBeNull()
+  })
+
+  it("follows the user's own root markers, file names and switch", async () => {
+    const config = path.join(dir, 'config.toml')
+    await put('packages/app/TEAM.md', 'team')
+    await put('AGENTS.md', 'root')
+    const inner = path.join(repo, 'packages', 'app')
+    const files = async (text: string) => {
+      await writeFile(config, text)
+      const discovery = await codexDiscovery(config, platform)
+      return (await folderSettings('codex', inner, platform, undefined, discovery))?.files ?? []
+    }
+    const above = path.join('..', '..', 'AGENTS.md')
+    expect(await files('')).toEqual([above])
+    const names = 'project_doc_fallback_filenames = ["TEAM.md", "../AGENTS.md"]\n'
+    expect(await files(names)).toEqual([above, 'TEAM.md'])
+    expect(await files(`${names}project_root_markers = []\n`)).toEqual(['TEAM.md'])
+    expect(await files('project_doc_max_bytes = 0\n')).toEqual([])
+  })
+
+  it('never lets trusted instructions carry in anything under .codex', async () => {
+    await put('AGENTS.md', 'rules')
+    const plain = (await read())!.digest
+    // Servers alone are asked about one by one.
+    await put('.codex/config.toml', '[mcp_servers.db]\ncommand = "x"\n')
+    expect(await read()).toMatchObject({ digest: plain, instructionsOnly: true })
+
+    await put('.codex/config.toml', 'model = "a"\n')
+    const configured = (await read())!
+    expect(configured.instructionsOnly).toBeUndefined()
+    expect(configured.items).toEqual([
+      { kind: 'setting', target: 'AGENTS.md' },
+      { kind: 'setting', target: 'model' },
+    ])
+    await rm(path.join(repo, 'AGENTS.md'))
+    // An answer given before instructions were listed still holds.
+    expect((await read())?.digest).toBe(configured.digest)
+    await put('AGENTS.md', 'rules')
+
+    await rm(path.join(repo, '.codex', 'config.toml'))
+    await writeFile(path.join(dir, 'linked.toml'), 'model = "a"\n')
+    await symlink(path.join(dir, 'linked.toml'), path.join(repo, '.codex', 'config.toml'))
+    const linked = (await read())!
+    expect(linked.instructionsOnly).toBeUndefined()
+    expect(linked.files).toContain(path.join('.codex', 'config.toml'))
+    await rm(path.join(repo, '.codex', 'config.toml'))
+
+    await put('.codex/agents/team/deep/role.toml', 'name = "x"\n')
+    const deep = (await read())!
+    expect(deep.instructionsOnly).toBeUndefined()
+    expect(deep.digest).not.toBe(plain)
+  })
+
+  it("lists the main checkout's hooks and distrust for a linked worktree", async () => {
+    const tree = path.join(dir, 'tree')
+    const gitDir = path.join(repo, '.git', 'worktrees', 'tree')
+    await mkdir(gitDir, { recursive: true })
+    await mkdir(path.join(tree, '.codex'), { recursive: true })
+    await writeFile(path.join(tree, '.git'), `gitdir: ${gitDir}\n`)
+    await writeFile(path.join(tree, 'AGENTS.md'), 'rules')
+    expect((await read(tree))?.instructionsOnly).toBe(true)
+    await put('.codex/hooks.json', '{}')
+    const settings = await read(tree)
+    expect(settings?.instructionsOnly).toBeUndefined()
+    expect(settings?.items.at(-1)?.kind).toBe('hook')
+
+    const config = path.join(dir, 'config.toml')
+    await writeFile(config, `[projects.'${await realpath(repo)}']\ntrust_level = "untrusted"\n`)
+    expect(await codexUntrusted(config, tree)).toBe(true)
   })
 })
 
@@ -576,5 +724,36 @@ describe('what a harness with no switch runs of a folder', () => {
     expect(skipped.unanswered).toEqual([])
     expect(skipped.askSettings).toBeNull()
     expect(skipped.trusted).toBe(false)
+  })
+})
+
+describe('the trust Kiro CLI has in a folder', () => {
+  const platform = process.platform === 'win32' ? 'win32' : 'darwin'
+
+  it('is asked about in a folder that declares nothing', async () => {
+    const settings = await folderSettings('kiro', repo, platform)
+    expect(settings).toMatchObject({ harness: 'kiro', items: [], files: [], folderTrust: true })
+  })
+
+  it("is asked about again once the folder's Kiro config changes, not for other files", async () => {
+    const digest = async () => (await folderSettings('kiro', repo, platform))!.digest
+    const seen = [await digest()]
+    await put('README.md', 'Hello')
+    expect(await digest()).toBe(seen[0])
+    for (const [file, text] of [
+      ['.kiro/hooks/a.json', '{}'],
+      ['.kiro/agents/a.json', '{}'],
+      ['.kiro/settings/cli.json', '{}'],
+      ['.kiro/settings/cli.json', '{"a":1}'],
+      ['.kiro/settings/permissions.yaml', 'a: 1'],
+    ] as const) {
+      await put(file, text)
+      const next = await digest()
+      expect(seen).not.toContain(next)
+      seen.push(next)
+    }
+    // Its servers are answered for one by one.
+    await put('.kiro/settings/mcp.json', '{"mcpServers":{}}')
+    expect(await digest()).toBe(seen.at(-1))
   })
 })

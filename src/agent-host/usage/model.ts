@@ -11,6 +11,9 @@ import prices from './prices.json'
 
 export type { UsageSource }
 
+/** Every time zone's offset is a multiple of 15 minutes, so a local day is a range of these. */
+export const QUARTER_MS = 900_000
+
 export interface UsageRow {
   /** Unique across sources; importing the same request again changes nothing. */
   key: string
@@ -35,8 +38,52 @@ export interface UsageRow {
   cacheWrite1h: number
   /** 1 on one row of each of Kettu's turns, else 0. */
   turn: number
+  /** 1 on one row of each model of each of Kettu's turns, else 0; as `turn` when left out. */
+  modelTurn?: number
   /** Confirmed USD cost reported by the agent's own log; null or omitted to estimate from PRICES. */
   cost?: number | null
+  /** Read from a line a fork copied; the session it was copied from keeps the row. Not stored. */
+  copied?: boolean
+}
+
+/** One model's part of a running total. */
+export type ModelTotal = Pick<
+  UsageRow,
+  'model' | 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'cacheWrite1h'
+>
+
+/**
+ * What a session's log says all its requests have used so far, as Claude Code writes it when a
+ * process ends. It counts the requests no message is written for, such as the permission checks of
+ * auto mode, so the messages before it leave a part unaccounted for.
+ */
+export interface RunningTotal {
+  /** Orders the totals of one session: the offset of its line. */
+  seq: number
+  /** The last message before it. */
+  at: number
+  /** The first message after it, once there is one: whatever came before is in this total. */
+  until: number | null
+  /** When the counting began, as the log says; null when it does not. */
+  start: number | null
+  /**
+   * May hold what another session used, as after a fork or a session continued in the same
+   * process, so it is only where the next one starts from.
+   */
+  base: boolean
+  models: ModelTotal[]
+}
+
+/** The running totals one read of a session's log found. */
+export interface SessionTotals {
+  sessionId: string
+  agentId: AgentId
+  project: string | null
+  /** The log was read from its start, so these replace the ones stored before. */
+  whole: boolean
+  /** The first message of this read, which closes a total an earlier read left open. */
+  next: number | null
+  totals: RunningTotal[]
 }
 
 /** How far a log file, or a reader's database, has been read. */
@@ -63,9 +110,13 @@ export interface ScanContext {
   readonly signal: AbortSignal
   /** Optional user-configured custom log directories or files to scan alongside default paths. */
   readonly extraPaths?: readonly string[]
+  /** Canonical or raw paths owned by sibling instances of the same harness, skipped by auto-discovery. */
+  readonly excludePaths?: readonly string[]
+  /** Log folders of the harness that shares this one's format, whose files are split by owner. */
+  readonly peerPaths?: readonly string[]
   cursor(id: string): FileCursor | null
-  /** Stores a file's new rows and its cursor in one transaction. */
-  commit(rows: UsageRow[], cursor: FileCursor): void
+  /** Stores a file's new rows, its running totals and its cursor in one transaction. */
+  commit(rows: UsageRow[], cursor: FileCursor, totals?: SessionTotals): void
   /** Announces how much this scan will read, once the files are listed. */
   plan(files: number, bytes: number): void
   /** Reports a file done, with the bytes it accounted for in `plan`. */
@@ -81,11 +132,14 @@ export interface LogReader {
     home: string,
     platform?: Platform,
     extraPaths?: readonly string[],
+    excludePaths?: readonly string[],
   ): string[]
   /** Reads what changed since the cursors; resolves false when the agent's logs were not found. */
   scan(context: ScanContext): Promise<boolean>
   /** Creates an independent reader bound to an added instance of this harness. */
   forAgent?(agentId: AgentId): LogReader
+  /** The keys of the rows it stores from a file, for a harness whose files can change owner. */
+  rowKeys?(file: string, signal: AbortSignal): Promise<string[]>
 }
 
 /** A row's total, counting reasoning only where it is reported apart from output. */
@@ -113,9 +167,22 @@ const TRAILING_TAG =
   /(?:\s*\[[^\]]*\]|\s*\((?:extra-high|x-high|minimal|low|medium|high|xhigh|max|persistent|thinking|tiered|none|off)\))$/
 
 /**
+ * `gemini-4-helium` is the name some agents log for `gemini-helium`, the one the price list has.
+ * Only effort and routing suffixes may follow, so a model with an entry of its own, such as
+ * `gemini-4-helium-eap`, keeps its name.
+ */
+const HELIUM_ALIAS =
+  /^gemini-4-helium(?=(?:[-:](?:extra-high|x-high|minimal|low|medium|high|xhigh|max|persistent|thinking|tiered|none|off))*$)/
+
+/** The one name a stored model counts under, for rows written before its aliases were merged. */
+export function canonicalModel(model: string): string {
+  return model.replace(HELIUM_ALIAS, 'gemini-helium')
+}
+
+/**
  * One name per model across agents: lower-cased, without a provider prefix (`openai/`), a
  * reasoning effort (`/high`, `(persistent)`), a context tag (`[1m]`) or a date suffix
- * (`-20250929`, `-2026-03-05`).
+ * (`-20250929`, `-2026-03-05`), and with aliases merged.
  */
 export function normalizeModel(name: string | null | undefined): string {
   let model = (name ?? '').trim().toLowerCase()
@@ -127,7 +194,7 @@ export function normalizeModel(name: string | null | undefined): string {
   const parts = model.split('/').filter(Boolean)
   if (parts.length > 1 && EFFORTS.has(parts[parts.length - 1]!)) parts.pop()
   model = parts[parts.length - 1] ?? ''
-  return model.replace(/-\d{8}$/, '').replace(/-\d{4}-\d{2}-\d{2}$/, '')
+  return canonicalModel(model.replace(/-\d{8}$/, '').replace(/-\d{4}-\d{2}-\d{2}$/, ''))
 }
 
 /** One model's prices, in dollars per token. */

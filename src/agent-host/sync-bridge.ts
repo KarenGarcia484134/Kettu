@@ -3,6 +3,7 @@
 // optional.routines、optional.providers），保证内存态、磁盘落盘与渲染层广播实时一致，
 // 且任一子模块异常时优雅降级，绝不拖垮其他已就绪域。
 
+import { append } from '@shared/append'
 import type { Project, ProjectGroup } from '@shared/agent-host'
 import {
   disambiguatedPortableProjectKey,
@@ -15,11 +16,13 @@ import {
   type HostSyncApplyRequest,
   type HostSyncApplyResult,
   type HostSyncMemoryEntry,
+  type HostSyncDeletedMemory,
+  type HostSyncMemoryProject,
   type HostSyncProjectMetaItem,
   type HostSyncSnapshot,
-  type SyncUnavailableScope,
 } from '@shared/config-sync-bridge'
-import type { MemoryLayer } from '@shared/memory'
+import type { MemoryLayer, MemoryScope } from '@shared/memory'
+import { pluginProvider } from '@shared/plugin-additions'
 import type { ProjectIcon } from '@shared/project-icon'
 import type { ProjectScript } from '@shared/project-scripts'
 import type { BotManager } from './bots/manager'
@@ -27,12 +30,15 @@ import type { MarketSkillsService } from './marketplace/skills'
 import type { MemoryService } from './memory/service'
 import {
   buildPortableProjectIdentities,
+  matchLocalProject,
+  matchLocalProjectByName,
   readGitOriginRepoId,
   type PortableProjectIdentity,
 } from './portable-project-key'
 import type { PluginsService } from './plugins/service'
 import type { ProviderLibrary } from './providers/library'
 import type { RoutinesManager } from './routines/manager'
+import { SnapshotParts } from './config-sync/snapshot-parts'
 import type { WorkflowLibrary } from './workflow/library'
 
 export interface AgentHostSyncBridgeDeps {
@@ -44,16 +50,19 @@ export interface AgentHostSyncBridgeDeps {
   bots: Pick<BotManager, 'exportPersonasForSync' | 'syncUpsertPersona' | 'syncDeletePersona'> &
     Partial<Pick<BotManager, 'hasSyncableBot'>>
   routines: Pick<RoutinesManager, 'listRawForSync' | 'syncUpsertTemplate' | 'syncDeleteTemplate'>
-  providers: Pick<ProviderLibrary, 'list' | 'syncUpsertStructure' | 'syncRemoveStructure'>
+  providers: Pick<ProviderLibrary, 'list' | 'syncUpsertStructure' | 'syncRemoveStructure'> &
+    Partial<Pick<ProviderLibrary, 'isUnread' | 'listComplete'>>
   /** 可选：工作流库（提供插件工作流过滤列表，并在同步写入/删除工作流后刷新广播）。 */
   workflows?: Pick<WorkflowLibrary, 'pluginWorkflowIds' | 'syncRefresh'>
   /** Optional memory service: builtin layers sync under `memory`; routing config syncs under `settings`. */
   memory?: Pick<MemoryService, 'list' | 'syncUpsert' | 'syncDelete'> &
-    Partial<Pick<MemoryService, 'isBuiltinLayer' | 'providersConfig' | 'syncApplyProviders'>>
+    Partial<
+      Pick<MemoryService, 'isBuiltinLayer' | 'providersConfig' | 'syncApplyProviders' | 'deletions'>
+    >
   /** 返回当前本机已打开/登记的项目列表，用于 Routine、Memory 与项目元数据按项目名自动关联。 */
   listProjects: () => readonly Pick<
     Project,
-    'path' | 'name' | 'archivedAt' | 'icon' | 'scripts' | 'pinnedAt' | 'groupId'
+    'path' | 'name' | 'archivedAt' | 'icon' | 'scripts' | 'pinnedAt' | 'pinScope' | 'groupId'
   >[]
   /** 可选：返回当前本机的侧栏项目分组列表，用于跨机同步项目所属分组名。 */
   listProjectGroups?: () => readonly ProjectGroup[]
@@ -70,12 +79,16 @@ export interface AgentHostSyncBridgeDeps {
   ) => Promise<void> | void
   /** Optional resolver returning a project's portable Git remote identity (defaults to reading `.git/config`). */
   resolveProjectRepoId?: (projectPath: string) => Promise<string | null> | string | null
+  /** Gives a provider another id, with its key and what refers to it; rejects if it stays put. */
+  moveProvider?: (fromId: string, toId: string) => Promise<void>
   /** Cleans up agent bindings, default selection, and managed terminal configs after a synced provider removal. */
   onProviderRemoved?: (providerId: string) => Promise<void> | void
   /** 自建 Skill 变更后触发终端软链同步、事件广播与会话技能库刷新。 */
   onCustomSkillsChanged?: () => Promise<void> | void
   /** 插件变更后等待脚本宿主就绪，确保界面状态实时一致。 */
   onPluginsChanged?: () => Promise<void> | void
+  /** How long one part of a snapshot may take; tests make it short. */
+  partBudgetMs?: number
   log?: (level: 'info' | 'warn' | 'error', message: string) => void
 }
 
@@ -88,10 +101,27 @@ export {
 
 type SyncProjectInput = Pick<
   Project,
-  'path' | 'name' | 'archivedAt' | 'icon' | 'scripts' | 'pinnedAt' | 'groupId'
+  'path' | 'name' | 'archivedAt' | 'icon' | 'scripts' | 'pinnedAt' | 'pinScope' | 'groupId'
 >
 
 type ProjectIdentity = PortableProjectIdentity<SyncProjectInput>
+
+interface ReadMemories {
+  memories: HostSyncMemoryEntry[]
+  deleted: HostSyncDeletedMemory[]
+}
+
+function memoryProject(identity: ProjectIdentity): HostSyncMemoryProject {
+  return {
+    rawName: identity.rawName,
+    normalizedFolder: identity.normalizedFolder,
+    normalizedName: identity.normalizedName,
+    baseKey: identity.baseKey,
+    repoId: identity.repoId,
+    activeKey: identity.activeKey,
+    disambiguatedKeys: [...identity.disambiguatedKeys],
+  }
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -101,205 +131,203 @@ function errorMessage(error: unknown): string {
  * agent-host 侧同步桥接实现：封装 5 个真实 Store 的受控读写、容错降级与刷新触发。
  */
 export class AgentHostSyncBridge {
+  /** The parts whose last read ran out of time and still goes on. */
+  private readonly stuckParts = new Set<string>()
+
   constructor(private readonly deps: AgentHostSyncBridgeDeps) {}
 
   /** 读取全部 5 个域的当前真实快照；单模块出错仅标记该子域为不可用，不影响其余域同步。 */
   async readSnapshot(): Promise<HostSyncSnapshot> {
-    const unavailableScopes: SyncUnavailableScope[] = []
-    const warnings: string[] = []
+    const parts = new SnapshotParts(this.stuckParts, {
+      budgetMs: this.deps.partBudgetMs,
+      log: this.deps.log,
+    })
+    const { memory } = this.deps
+    // Both parts that name projects read their folders once; each gives up on its own.
+    let projectIdentities: Promise<ProjectIdentity[]> | null = null
+    const getProjectIdentities = (): Promise<ProjectIdentity[]> =>
+      (projectIdentities ??= this.buildProjectIdentities())
 
-    const [plugins, customSkills, botPersonas, routines, modelProviders] = await Promise.all([
-      this.deps.plugins.listForSync().catch((error: unknown) => {
-        unavailableScopes.push('plugins')
-        const msg = `Failed to read plugins for sync: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-        return []
-      }),
-      this.deps.marketSkills.exportCustomSkillsForSync().catch((error: unknown) => {
-        unavailableScopes.push('skills.custom')
-        const msg = `Failed to read custom skills for sync: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-        return []
-      }),
-      this.deps.bots.exportPersonasForSync().catch((error: unknown) => {
-        unavailableScopes.push('optional.botPersonas')
-        const msg = `Failed to read Bot personas for sync: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-        return []
-      }),
-      this.deps.routines.listRawForSync().catch((error: unknown) => {
-        unavailableScopes.push('optional.routines')
-        const msg = `Failed to read routines for sync: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-        return []
-      }),
-      Promise.resolve()
-        .then(() => this.deps.providers.list())
-        .catch((error: unknown) => {
-          unavailableScopes.push('optional.modelProviders')
-          const msg = `Failed to read model providers for sync: ${errorMessage(error)}`
-          warnings.push(msg)
-          this.deps.log?.('warn', msg)
-          return []
-        }),
-    ])
-
-    let projectIdentities: ProjectIdentity[] | null = null
-    const getProjectIdentities = async (): Promise<ProjectIdentity[]> => {
-      if (projectIdentities === null) {
-        projectIdentities = await this.buildProjectIdentities()
+    const botPersonasRead = parts.read('optional.botPersonas', 'Bot personas', () =>
+      this.deps.bots.exportPersonasForSync(),
+    )
+    // Only builtin-routed memory layers are exported; externally routed ones are marked unavailable
+    // so switching backends never tombstones synced builtin memories on other devices.
+    const readMemory = <T>(
+      layer: MemoryLayer,
+      read: (signal: AbortSignal) => Promise<T>,
+    ): Promise<T | null> => {
+      if (!memory) return Promise.resolve(null)
+      if (memory.isBuiltinLayer?.(layer) === false) {
+        parts.skip(`memory.${layer}`)
+        return Promise.resolve(null)
       }
-      return projectIdentities
+      return parts.read(`memory.${layer}`, `${layer} memories`, read)
     }
 
-    // 6. Export builtin-routed memory layers only (Global / Project / Bot); mark externally routed layers
-    // unavailable so switching backends never tombstones synced builtin memories on other devices.
-    const memories: HostSyncMemoryEntry[] = []
-    const isBuiltinMemoryLayer = (layer: MemoryLayer): boolean =>
-      this.deps.memory?.isBuiltinLayer ? this.deps.memory.isBuiltinLayer(layer) : true
-    const memoryProviders = this.deps.memory?.providersConfig?.()
-    if (this.deps.memory) {
-      try {
-        if (isBuiltinMemoryLayer('global')) {
-          const globalEntries = await this.deps.memory.list({ layer: 'global' })
-          for (const entry of globalEntries) {
-            memories.push({
-              kind: 'memory',
-              layer: 'global',
-              id: entry.id,
-              title: entry.title,
-              description: entry.description,
-              body: entry.body,
-              source: entry.source,
-              updatedAt: entry.updatedAt,
-            })
-          }
-        } else {
-          unavailableScopes.push('memory.global')
-        }
-        if (isBuiltinMemoryLayer('project')) {
-          const identities = await getProjectIdentities()
-          for (const identity of identities) {
-            const projectKey = identity.activeKey
-            if (!projectKey) continue
-            const projEntries = await this.deps.memory.list({
-              layer: 'project',
-              project: identity.project.path,
-            })
-            for (const entry of projEntries) {
-              memories.push({
-                kind: 'memory',
-                layer: 'project',
-                id: entry.id,
-                projectKey,
-                ...(identity.rawName ? { projectName: identity.rawName } : {}),
-                ...(identity.rawFolder ? { folderName: identity.rawFolder } : {}),
-                ...(identity.repoId ? { repoId: identity.repoId } : {}),
-                title: entry.title,
-                description: entry.description,
-                body: entry.body,
-                source: entry.source,
-                updatedAt: entry.updatedAt,
-              })
-            }
-          }
-        } else {
-          unavailableScopes.push('memory.project')
-        }
-        if (!isBuiltinMemoryLayer('bot') || unavailableScopes.includes('optional.botPersonas')) {
-          unavailableScopes.push('memory.bot')
-        } else {
-          for (const persona of botPersonas) {
-            const botEntries = await this.deps.memory.list({
-              layer: 'bot',
-              botId: persona.bot.id,
-            })
-            for (const entry of botEntries) {
-              memories.push({
-                kind: 'memory',
-                layer: 'bot',
-                id: entry.id,
-                botId: persona.bot.id,
-                title: entry.title,
-                description: entry.description,
-                body: entry.body,
-                source: entry.source,
-                updatedAt: entry.updatedAt,
-              })
-            }
-          }
-        }
-      } catch (error: unknown) {
-        unavailableScopes.push('memory')
-        const msg = `Failed to read memories for sync: ${errorMessage(error)}`
-        warnings.push(msg)
-        this.deps.log?.('warn', msg)
-      }
-    }
-
-    // 7. 读取跨机可移植项目元数据（图标、脚本、置顶顺序、分组名称，不含本机绝对路径）
-    const projectMetas: HostSyncProjectMetaItem[] = []
-    try {
-      const seenKeys = new Set<string>()
-      const groupNameById = new Map<string, string>()
-      for (const group of this.deps.listProjectGroups?.() ?? []) {
-        groupNameById.set(group.id, group.name)
-      }
-      const identities = await getProjectIdentities()
-      for (const identity of identities) {
-        const { project } = identity
-        const key = identity.activeKey
-        if (!key || seenKeys.has(key)) continue
-        seenKeys.add(key)
-        const syncIcon =
-          project.icon?.kind === 'image' && !project.icon.dataUrl ? undefined : project.icon
-        // Emit explicit `null` when ungrouped so removals propagate; omit only when groupId cannot be resolved.
-        const resolvedGroupName = project.groupId
-          ? this.deps.listProjectGroups
-            ? (groupNameById.get(project.groupId) ?? null)
-            : undefined
-          : null
-        const scripts = project.scripts ? project.scripts.map((script) => ({ ...script })) : []
-        projectMetas.push({
-          kind: 'project_meta',
-          key,
-          name: project.name,
-          ...(identity.rawFolder ? { folderName: identity.rawFolder } : {}),
-          ...(identity.repoId ? { repoId: identity.repoId } : {}),
-          ...(syncIcon !== undefined ? { icon: syncIcon } : {}),
-          scripts,
-          ...(project.pinnedAt !== undefined ? { pinnedAt: project.pinnedAt } : {}),
-          ...(resolvedGroupName !== undefined ? { groupName: resolvedGroupName } : {}),
-        })
-      }
-    } catch (error: unknown) {
-      unavailableScopes.push('tasksBoard')
-      const msg = `Failed to read project metadata for sync: ${errorMessage(error)}`
-      warnings.push(msg)
-      this.deps.log?.('warn', msg)
-    }
-
-    const pluginWorkflowIds = this.deps.workflows
-      ? this.deps.workflows.pluginWorkflowIds()
-      : undefined
-
-    return {
+    const [
       plugins,
       customSkills,
       botPersonas,
       routines,
       modelProviders,
-      memories,
-      ...(memoryProviders ? { memoryProviders } : {}),
+      globalMemories,
+      projectMemories,
+      botMemories,
       projectMetas,
+    ] = await Promise.all([
+      parts.read('plugins', 'plugins', () => this.deps.plugins.listForSync()),
+      parts.read('skills.custom', 'custom skills', () =>
+        this.deps.marketSkills.exportCustomSkillsForSync(),
+      ),
+      botPersonasRead,
+      parts.read('optional.routines', 'routines', () => this.deps.routines.listRawForSync()),
+      // What a plugin added comes and goes with it, on the computer it is installed on.
+      this.deps.providers.isUnread || this.deps.providers.listComplete === false
+        ? (() => {
+            parts.skip('optional.modelProviders')
+            return Promise.resolve(null)
+          })()
+        : parts.read('optional.modelProviders', 'model providers', async () =>
+            this.deps.providers.list().filter(({ id }) => pluginProvider(id) === null),
+          ),
+      readMemory('global', () => this.readMemories({ layer: 'global' }, { layer: 'global' })),
+      readMemory('project', async (signal) => {
+        const identities = await getProjectIdentities()
+        const read: ReadMemories = { memories: [], deleted: [] }
+        for (const { project, activeKey, rawName, rawFolder, repoId } of identities) {
+          if (signal.aborted) break
+          if (!activeKey) continue
+          const { memories, deleted } = await this.readMemories(
+            { layer: 'project', project: project.path },
+            { layer: 'project', projectKey: activeKey, ...(repoId ? { repoId } : {}) },
+            {
+              ...(rawName ? { projectName: rawName } : {}),
+              ...(rawFolder ? { folderName: rawFolder } : {}),
+            },
+          )
+          append(read.memories, memories)
+          append(read.deleted, deleted)
+        }
+        return { ...read, projects: identities.map(memoryProject) }
+      }),
+      botPersonasRead.then((personas) => {
+        if (memory && personas === null) {
+          parts.skip('memory.bot')
+          return null
+        }
+        return readMemory('bot', async (signal) => {
+          const read: ReadMemories = { memories: [], deleted: [] }
+          for (const { bot } of personas ?? []) {
+            if (signal.aborted) break
+            const { memories, deleted } = await this.readMemories(
+              { layer: 'bot', botId: bot.id },
+              { layer: 'bot', botId: bot.id },
+            )
+            append(read.memories, memories)
+            append(read.deleted, deleted)
+          }
+          return read
+        })
+      }),
+      parts.read('tasksBoard', 'project metadata', async () =>
+        this.projectMetas(await getProjectIdentities()),
+      ),
+    ])
+
+    const memoryParts = [globalMemories, projectMemories, botMemories].filter(
+      (part) => part !== null,
+    )
+    const memoryProviders = memory?.providersConfig?.()
+    const pluginWorkflowIds = this.deps.workflows?.pluginWorkflowIds()
+
+    parts.report()
+    return {
+      plugins: plugins ?? [],
+      customSkills: customSkills ?? [],
+      botPersonas: botPersonas ?? [],
+      routines: routines ?? [],
+      modelProviders: modelProviders ?? [],
+      memories: memoryParts.flatMap((part) => part.memories),
+      deletedMemories: memoryParts.flatMap((part) => part.deleted),
+      ...(projectMemories ? { memoryProjects: projectMemories.projects } : {}),
+      ...(memoryProviders ? { memoryProviders } : {}),
+      projectMetas: projectMetas ?? [],
       ...(pluginWorkflowIds && pluginWorkflowIds.length > 0 ? { pluginWorkflowIds } : {}),
-      unavailableScopes,
-      warnings,
+      unavailableScopes: parts.unavailable,
+      warnings: parts.warnings,
     }
+  }
+
+  /** One layer's entries and what was deleted from it, under the names `owner` gives them. */
+  private async readMemories(
+    scope: MemoryScope,
+    owner: Pick<HostSyncMemoryEntry, 'layer' | 'projectKey' | 'repoId' | 'botId'>,
+    names: Pick<HostSyncMemoryEntry, 'projectName' | 'folderName'> = {},
+  ): Promise<ReadMemories> {
+    const { memory } = this.deps
+    if (!memory) return { memories: [], deleted: [] }
+    const entries = await memory.list(scope)
+    const deleted = (await memory.deletions?.(scope)) ?? []
+    return {
+      memories: entries.map(({ id, title, description, body, source, updatedAt }) => ({
+        kind: 'memory',
+        ...owner,
+        ...names,
+        id,
+        title,
+        description,
+        body,
+        source,
+        updatedAt,
+      })),
+      deleted: deleted.map((entry) => ({ ...owner, ...entry })),
+    }
+  }
+
+  /** 读取跨机可移植项目元数据（图标、脚本、置顶顺序、分组名称，不含本机绝对路径） */
+  private projectMetas(identities: readonly ProjectIdentity[]): HostSyncProjectMetaItem[] {
+    const projectMetas: HostSyncProjectMetaItem[] = []
+    const seenKeys = new Set<string>()
+    const groupNameById = new Map<string, string>()
+    for (const group of this.deps.listProjectGroups?.() ?? []) {
+      groupNameById.set(group.id, group.name)
+    }
+    for (const identity of identities) {
+      const { project } = identity
+      const key = identity.activeKey
+      if (!key || seenKeys.has(key)) continue
+      seenKeys.add(key)
+      // Emit explicit `null` when no custom icon is set so removals propagate;
+      // omit only when an image icon temporarily lacks hydrated image data.
+      const syncIcon: ProjectIcon | null | undefined = project.icon
+        ? project.icon.kind === 'image' && !project.icon.dataUrl
+          ? undefined
+          : { ...project.icon }
+        : null
+      // Emit explicit `null` when ungrouped so removals propagate; omit only when groupId cannot be resolved.
+      const resolvedGroupName = project.groupId
+        ? this.deps.listProjectGroups
+          ? (groupNameById.get(project.groupId) ?? null)
+          : undefined
+        : null
+      // Global ('sidebar') pins stay on this computer alone: omit `pinnedAt` so other computers
+      // keep whatever pin state they have; computer-level pins and unpinned state travel as before.
+      const isGlobalPin = project.pinnedAt != null && project.pinScope === 'sidebar'
+      const scripts = project.scripts ? project.scripts.map((script) => ({ ...script })) : []
+      projectMetas.push({
+        kind: 'project_meta',
+        key,
+        name: project.name,
+        ...(identity.rawFolder ? { folderName: identity.rawFolder } : {}),
+        ...(identity.repoId ? { repoId: identity.repoId } : {}),
+        ...(syncIcon !== undefined ? { icon: syncIcon } : {}),
+        scripts,
+        ...(!isGlobalPin && project.pinnedAt !== undefined ? { pinnedAt: project.pinnedAt } : {}),
+        ...(resolvedGroupName !== undefined ? { groupName: resolvedGroupName } : {}),
+      })
+    }
+    return projectMetas
   }
 
   /** 将远端增量变更按域应用到真实 Store 并刷新实时事件；单条失败降级告警不阻断其余项。 */
@@ -309,6 +337,22 @@ export class AgentHostSyncBridge {
     const outcomes: HostSyncApplyOutcomes = {}
     let customSkillsTouched = false
     let pluginsTouched = false
+
+    if (request.providerMoves && request.providerMoves.length > 0) {
+      const moveOutcomes: HostSyncApplyItemOutcome[] = []
+      for (const { fromId, toId } of request.providerMoves) {
+        try {
+          if (!this.deps.moveProvider) throw new Error('unsupported')
+          await this.deps.moveProvider(fromId, toId)
+          moveOutcomes.push({ status: 'applied' })
+        } catch (error) {
+          const reason = errorMessage(error)
+          warnings.push(`Failed to move model provider "${fromId}": ${reason}`)
+          moveOutcomes.push({ status: 'failed', reason })
+        }
+      }
+      outcomes.providerMoves = moveOutcomes
+    }
 
     // 1. 自建纯文本 Skill 落盘与清理
     if (request.customSkillUpserts && request.customSkillUpserts.length > 0) {
@@ -462,7 +506,7 @@ export class AgentHostSyncBridge {
 
     // 4. Routines 定时任务模板更新、新建与删除
     const resolveProjectByName = (projectName: string): string | null =>
-      this.matchLocalProjectByName(projectName, projectIdentities)
+      matchLocalProjectByName(projectName, projectIdentities)
 
     if (request.routineUpserts && request.routineUpserts.length > 0) {
       const routineOutcomes: HostSyncApplyItemOutcome[] = []
@@ -507,6 +551,7 @@ export class AgentHostSyncBridge {
       const providerOutcomes: HostSyncApplyItemOutcome[] = []
       for (const provider of request.providerUpserts) {
         try {
+          if (pluginProvider(provider.id)) throw new Error('It belongs to a plugin')
           const res = await this.deps.providers.syncUpsertStructure(provider)
           if (res.warning) warnings.push(res.warning)
           if (res.status === 'skipped') {
@@ -528,6 +573,7 @@ export class AgentHostSyncBridge {
       const providerDeleteOutcomes: HostSyncApplyItemOutcome[] = []
       for (const providerId of request.providerDeletes) {
         try {
+          if (pluginProvider(providerId)) throw new Error('It belongs to a plugin')
           await this.deps.providers.syncRemoveStructure(providerId)
         } catch (error) {
           const reason = errorMessage(error)
@@ -679,7 +725,7 @@ export class AgentHostSyncBridge {
         }
       } else {
         for (const meta of request.projectMetaUpserts) {
-          const matchedPath = this.matchLocalProject(
+          const matchedPath = matchLocalProject(
             {
               folderName: meta.folderName,
               projectName: meta.name,
@@ -693,11 +739,20 @@ export class AgentHostSyncBridge {
             continue
           }
           try {
+            const incomingIcon =
+              meta.icon?.kind === 'image' && !meta.icon.dataUrl ? undefined : meta.icon
+            const localProject = projectIdentities.find(
+              (identity) => identity.project.path === matchedPath,
+            )?.project
+            const locallyGlobalPinned =
+              localProject?.pinnedAt != null && localProject.pinScope === 'sidebar'
             await this.deps.applyProjectMeta(matchedPath, {
               name: meta.name,
-              ...(meta.icon !== undefined ? { icon: meta.icon } : {}),
+              ...(incomingIcon !== undefined ? { icon: incomingIcon } : {}),
               ...(meta.scripts !== undefined ? { scripts: meta.scripts } : {}),
-              ...(meta.pinnedAt !== undefined ? { pinnedAt: meta.pinnedAt } : {}),
+              ...(!locallyGlobalPinned && meta.pinnedAt !== undefined
+                ? { pinnedAt: meta.pinnedAt }
+                : {}),
               ...(meta.groupName !== undefined ? { groupName: meta.groupName } : {}),
             })
             projectMetaOutcomes.push({ status: 'applied' })
@@ -768,7 +823,7 @@ export class AgentHostSyncBridge {
     if (ref.layer === 'bot') {
       return ref.botId ? { layer: 'bot', botId: ref.botId } : null
     }
-    const matchedPath = this.matchLocalProject(
+    const matchedPath = matchLocalProject(
       {
         folderName: ref.folderName,
         projectName: ref.projectName,
@@ -778,160 +833,5 @@ export class AgentHostSyncBridge {
       identities,
     )
     return matchedPath ? { layer: 'project', project: matchedPath } : null
-  }
-
-  /**
-   * Resolves a portable project reference to a unique local unarchived project path.
-   * Disambiguates shared folder basenames via Git repo identity, disambiguated projectKey, and
-   * display name; returns `null` (deferring safely) whenever multiple candidates remain ambiguous.
-   */
-  private matchLocalProject(
-    ref: {
-      folderName?: string | null
-      projectName?: string | null
-      projectKey?: string | null
-      repoId?: string | null
-    },
-    identities: readonly ProjectIdentity[],
-  ): string | null {
-    if (identities.length === 0) return null
-
-    const normalizedRepo = ref.repoId ? normalizePortableRepoId(ref.repoId) : null
-    const normalizedFolder = ref.folderName ? normalizePortableProjectLabel(ref.folderName) : ''
-    const normalizedName = ref.projectName ? normalizePortableProjectLabel(ref.projectName) : ''
-    const normalizedKey = ref.projectKey ? normalizePortableProjectLabel(ref.projectKey) : ''
-    const refFolderBaseKey = normalizedFolder ? portableProjectKeyForLabel(normalizedFolder) : ''
-
-    const compatible = normalizedRepo
-      ? identities.filter((item) => !item.repoId || item.repoId === normalizedRepo)
-      : identities
-    if (compatible.length === 0) return null
-
-    const pickUnique = (initial: readonly ProjectIdentity[]): string | null => {
-      let candidates = initial
-      if (candidates.length === 1) return candidates[0]!.project.path
-      if (candidates.length === 0) return null
-      if (normalizedRepo) {
-        const byRepo = candidates.filter((item) => item.repoId === normalizedRepo)
-        if (byRepo.length === 1) return byRepo[0]!.project.path
-        if (byRepo.length > 1) candidates = byRepo
-      }
-      if (normalizedKey) {
-        const byDisambig = candidates.filter((item) => item.disambiguatedKeys.has(normalizedKey))
-        if (byDisambig.length === 1) return byDisambig[0]!.project.path
-        if (byDisambig.length > 1) candidates = byDisambig
-      }
-      if (normalizedName) {
-        const byName = candidates.filter((item) => item.normalizedName === normalizedName)
-        if (byName.length === 1) return byName[0]!.project.path
-      }
-      return null
-    }
-
-    if (normalizedRepo) {
-      const byRepo = compatible.filter((item) => item.repoId === normalizedRepo)
-      if (byRepo.length > 0) {
-        return pickUnique(byRepo)
-      }
-    }
-
-    if (normalizedKey) {
-      const byDisambiguated = compatible.filter((item) => item.disambiguatedKeys.has(normalizedKey))
-      if (byDisambiguated.length > 0) {
-        return pickUnique(byDisambiguated)
-      }
-    }
-
-    const isDisambiguatedKey = Boolean(
-      normalizedKey && refFolderBaseKey && normalizedKey !== refFolderBaseKey,
-    )
-    if (isDisambiguatedKey) {
-      if (normalizedFolder && normalizedName && normalizedName !== normalizedFolder) {
-        const byFolderAndName = compatible.filter(
-          (item) =>
-            item.normalizedFolder === normalizedFolder && item.normalizedName === normalizedName,
-        )
-        if (byFolderAndName.length === 1) return byFolderAndName[0]!.project.path
-      }
-      return null
-    }
-
-    if (normalizedFolder) {
-      const byFolder = compatible.filter((item) => item.normalizedFolder === normalizedFolder)
-      if (byFolder.length > 0) {
-        return pickUnique(byFolder)
-      }
-    }
-
-    if (normalizedKey) {
-      const byKey = compatible.filter(
-        (item) =>
-          item.normalizedFolder === normalizedKey ||
-          item.baseKey === normalizedKey ||
-          item.activeKey === normalizedKey,
-      )
-      if (byKey.length > 0) {
-        return pickUnique(byKey)
-      }
-    }
-
-    if (normalizedName) {
-      const byName = compatible.filter((item) => item.normalizedName === normalizedName)
-      if (byName.length > 0) {
-        return pickUnique(byName)
-      }
-    }
-
-    for (const candidate of [normalizedFolder, normalizedName, normalizedKey]) {
-      if (!candidate) continue
-      const cross = compatible.filter(
-        (item) => item.normalizedName === candidate || item.normalizedFolder === candidate,
-      )
-      if (cross.length > 0) {
-        return pickUnique(cross)
-      }
-    }
-
-    for (const candidate of [normalizedKey, normalizedFolder, normalizedName]) {
-      if (!candidate) continue
-      const matched = this.matchLocalProjectByName(candidate, compatible)
-      if (matched) return matched
-    }
-
-    return null
-  }
-
-  /** Matches a portable project name or key to a unique local unarchived project, returning `null` if missing or ambiguous. */
-  private matchLocalProjectByName(
-    projectName: string,
-    identities: readonly ProjectIdentity[],
-  ): string | null {
-    const target = normalizePortableProjectLabel(projectName)
-    if (!target) return null
-
-    const byName = identities.filter((item) => item.normalizedName === target)
-    if (byName.length === 1) return byName[0]!.project.path
-    if (byName.length > 1) return null
-
-    const byFolder = identities.filter((item) => item.normalizedFolder === target)
-    if (byFolder.length === 1) return byFolder[0]!.project.path
-    if (byFolder.length > 1) return null
-
-    const targetKey = portableProjectKeyForLabel(target)
-    const byKey = identities.filter(
-      (item) =>
-        (item.activeKey.length > 0 &&
-          (item.activeKey === target || item.activeKey === targetKey)) ||
-        (item.baseKey.length > 0 && (item.baseKey === target || item.baseKey === targetKey)) ||
-        item.disambiguatedKeys.has(target),
-    )
-    if (byKey.length === 1) return byKey[0]!.project.path
-    if (byKey.length > 1) return null
-
-    const byNameKey = identities.filter((item) => {
-      const nameKey = portableProjectKeyForLabel(item.rawName)
-      return nameKey.length > 0 && (nameKey === target || nameKey === targetKey)
-    })
-    return byNameKey.length === 1 ? byNameKey[0]!.project.path : null
   }
 }

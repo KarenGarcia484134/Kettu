@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type { NoProject, Project, ProjectGroup, SessionSummary } from './agent-host'
 import { projectGroupCollapseKey } from './project-groups'
+import { latestActivityOf } from './session-pin'
 import {
   applyRevealPlanToViewState,
   checkSessionRevealAvailability,
   computeSessionRevealPlan,
   hostGroupKey,
   noProjectGroupKey,
+  pickPreferredRevealRowIndex,
   SIDEBAR_PINNED_GROUP,
   SIDEBAR_ROWS_SHOWN,
 } from './sidebar-reveal'
@@ -282,7 +284,7 @@ describe('computeSessionRevealPlan', () => {
     sessionsById['child-of-s6'] = makeSession({
       id: 'child-of-s6',
       parentId: 's6',
-      updatedAt: 20_000,
+      updatedAt: 9_000,
     })
 
     const visiblePlan = computeSessionRevealPlan({
@@ -313,6 +315,84 @@ describe('computeSessionRevealPlan', () => {
       expandParentIds: ['s6'],
       showAllRowsKey: '/workspace/alpha',
     })
+  })
+
+  it('ranks a row by the latest activity anywhere under it (#9061)', () => {
+    const project = makeProject({ path: '/workspace/alpha' })
+    const truncated = (
+      id: string,
+      under: (Partial<SessionSummary> & { id: string })[],
+      options: { root?: Partial<SessionSummary>; tasks?: Record<string, TaskSummary> } = {},
+    ) => {
+      const root = options.root ?? {}
+      const sessions = [
+        ...Array.from({ length: SIDEBAR_ROWS_SHOWN + 2 }, (_, i) =>
+          makeSession({ id: `s${i}`, updatedAt: 10_000 - i, ...(root.scratch ? root : {}) }),
+        ),
+        makeSession({ id: 'old', updatedAt: 1, ...root }),
+        ...under.map((s) =>
+          makeSession({ ...(root.scratch ? root : {}), ...s, updatedAt: s.updatedAt ?? 1 }),
+        ),
+      ]
+      const plan = computeSessionRevealPlan({
+        sessionId: id,
+        sessionsById: Object.fromEntries(sessions.map((s) => [s.id, s])),
+        projects: [project],
+        tasks: options.tasks,
+      })
+      if (!plan.ok) throw new Error(plan.reason)
+      return plan.showAllRowsKey !== null
+    }
+    const child = { id: 'child', parentId: 'old' }
+    const agent = { id: 'agent', parentId: 'child', origin: 'subagent' as const }
+    const deep = { id: 'deep', parentId: 'agent', origin: 'subagent' as const, updatedAt: 20_000 }
+
+    expect(truncated('old', [child, agent])).toBe(true)
+    expect(truncated('old', [child, agent, deep])).toBe(false)
+    expect(truncated('old', [child, agent, { ...deep, archivedAt: 5 }])).toBe(true)
+    expect(truncated('old', [{ ...child, archivedAt: 5 }, agent, deep])).toBe(true)
+
+    const scratch = { scratch: true, projectPath: '/scratch/one' }
+    expect(truncated('old', [child, agent], { root: scratch })).toBe(true)
+    expect(truncated('old', [child, agent, deep], { root: scratch })).toBe(false)
+
+    const task = makeTask({ id: 'task', updatedAt: 1, from: { sessionId: 'old' } as never })
+    expect(truncated('old', [child, agent], { tasks: { task } })).toBe(true)
+    expect(truncated('old', [child, agent, deep], { tasks: { task } })).toBe(false)
+
+    const work = {
+      origin: 'bot_work' as const,
+      bot: { botId: 'b1', botName: 'Bot', visibility: 'project' } as SessionSummary['bot'],
+    }
+    const other = { id: 'other', ...work }
+    expect(truncated('old', [other, child, agent], { root: work })).toBe(true)
+    expect(truncated('old', [other, child, agent, deep], { root: work })).toBe(false)
+  })
+
+  it('ends on a parent cycle and on a missing parent when ranking rows (#9061)', () => {
+    const byId: Record<string, SessionSummary> = Object.fromEntries(
+      [
+        makeSession({ id: 'a', parentId: 'b', updatedAt: 5 }),
+        makeSession({ id: 'b', parentId: 'a', updatedAt: 9 }),
+        makeSession({ id: 'orphan', parentId: 'gone', updatedAt: 7 }),
+      ].map((s) => [s.id, s]),
+    )
+    let reads = 0
+    const latest = latestActivityOf((id) => {
+      reads++
+      return Object.values(byId).filter((s) => s.parentId === id)
+    })
+    expect(latest(byId.a!)).toBe(9)
+    expect(latest(byId.b!)).toBe(9)
+    expect(latest(byId.orphan!)).toBe(7)
+    expect(latest(byId.a!)).toBe(9)
+    expect(reads).toBe(3)
+    const plan = computeSessionRevealPlan({
+      sessionId: 'orphan',
+      sessionsById: byId,
+      projects: [makeProject({ path: '/workspace/alpha' })],
+    })
+    expect(plan.ok).toBe(true)
   })
 
   it('omits showAllRowsKey when only one row sits past SIDEBAR_ROWS_SHOWN', () => {
@@ -425,7 +505,7 @@ describe('computeSessionRevealPlan', () => {
       sessionsById: scratchSessions,
       projects: [pinnedProject],
       hosts: [null, REMOTE_HOST_ID],
-      globalPins: true,
+      flat: true,
     })
     expect(multiHostTopPinnedPlan.ok && multiHostTopPinnedPlan.expandCollapsedKeys).toEqual([
       SIDEBAR_PINNED_GROUP,
@@ -449,7 +529,7 @@ describe('computeSessionRevealPlan', () => {
       projects: [pinnedProject],
       projectGroups: { '': [{ id: 'grp-ignored-while-pinned', name: 'G', order: 0 }] },
       hosts: [null, REMOTE_HOST_ID],
-      globalPins: true,
+      flat: true,
     })
     expect(pinnedProjGlobalPlan.ok && pinnedProjGlobalPlan.expandCollapsedKeys).toEqual([
       SIDEBAR_PINNED_GROUP,
@@ -818,6 +898,169 @@ describe('computeSessionRevealPlan', () => {
     })
     expect(revealUnshiftedCustom.ok && revealUnshiftedCustom.showAllRowsKey).toBeNull()
   })
+
+  it('excludes globally pinned sessions from project and No-project truncation counts', () => {
+    const project = makeProject({ path: '/workspace/alpha' })
+    const sessionsById: Record<string, SessionSummary> = {
+      gp0: makeSession({
+        id: 'gp0',
+        updatedAt: 20_000,
+        createdAt: 20_000,
+        pinnedAt: 100,
+        pinScope: 'global',
+      }),
+      'scratch-gp0': makeSession({
+        id: 'scratch-gp0',
+        projectPath: '/scratch/dir-gp0',
+        scratch: true,
+        updatedAt: 20_000,
+        createdAt: 20_000,
+        pinnedAt: 100,
+        pinScope: 'global',
+      }),
+    }
+    // Globally pinned sessions leave their project and No-project groups, so 6 unpinned rows
+    // (only 1 past SIDEBAR_ROWS_SHOWN = 5, below MIN_HIDDEN_ROWS = 2) are NOT truncated.
+    for (let i = 0; i < SIDEBAR_ROWS_SHOWN + 1; i++) {
+      sessionsById[`u${i}`] = makeSession({
+        id: `u${i}`,
+        updatedAt: 10_000 - i * 100,
+        createdAt: 10_000 - i * 100,
+      })
+      sessionsById[`scratch-u${i}`] = makeSession({
+        id: `scratch-u${i}`,
+        projectPath: `/scratch/dir-${i}`,
+        scratch: true,
+        updatedAt: 10_000 - i * 100,
+        createdAt: 10_000 - i * 100,
+      })
+    }
+
+    // Locating the globally pinned session targets Pinned.
+    const pinnedPlan = computeSessionRevealPlan({
+      sessionId: 'gp0',
+      sessionsById,
+      projects: [project],
+    })
+    expect(pinnedPlan).toEqual({
+      ok: true,
+      targetSessionId: 'gp0',
+      resolvedViaParent: false,
+      hostId: null,
+      expandCollapsedKeys: [SIDEBAR_PINNED_GROUP],
+      expandParentIds: [],
+      showAllRowsKey: null,
+    })
+
+    // u4 is at index 4 (within the 5 visible rows) because gp0 is only in Pinned.
+    const projectSibling = computeSessionRevealPlan({
+      sessionId: 'u4',
+      sessionsById,
+      projects: [project],
+    })
+    expect(projectSibling.ok && projectSibling.showAllRowsKey).toBeNull()
+
+    // scratch-u4 is also within the visible rows because scratch-gp0 is only in Pinned.
+    const scratchSibling = computeSessionRevealPlan({
+      sessionId: 'scratch-u4',
+      sessionsById,
+      projects: [project],
+    })
+    expect(scratchSibling.ok && scratchSibling.showAllRowsKey).toBeNull()
+  })
+
+  it('reports status-filtered when hidden by active status filters and bypasses the 5-row limit when matched', () => {
+    const project = makeProject({ path: '/workspace/alpha' })
+    const sessionsById: Record<string, SessionSummary> = {}
+    for (let i = 0; i < SIDEBAR_ROWS_SHOWN + 3; i++) {
+      sessionsById[`s${i}`] = makeSession({
+        id: `s${i}`,
+        updatedAt: 10_000 - i * 100,
+        createdAt: 10_000 - i * 100,
+        attention: i === SIDEBAR_ROWS_SHOWN + 2 ? 'unread' : 'none',
+      })
+    }
+
+    expect(
+      checkSessionRevealAvailability({
+        sessionId: 's0',
+        sessionsById,
+        projects: [project],
+        sessionStatusFilters: ['unread'],
+      }),
+    ).toBe('status-filtered')
+
+    const matchingDeep = computeSessionRevealPlan({
+      sessionId: `s${SIDEBAR_ROWS_SHOWN + 2}`,
+      sessionsById,
+      projects: [project],
+      sessionStatusFilters: ['unread'],
+    })
+    expect(matchingDeep.ok).toBe(true)
+    expect(matchingDeep.ok && matchingDeep.showAllRowsKey).toBeNull()
+  })
+
+  it('answers status filters the same from a child lookup, without scanning every session (#8468)', () => {
+    const projects = [makeProject({ path: '/workspace/alpha' })]
+    const sessions = [
+      makeSession({ id: 'idle' }),
+      makeSession({ id: 'idle-old', parentId: 'idle', status: 'running', archivedAt: 5 }),
+      makeSession({ id: 'root' }),
+      makeSession({ id: 'agent', parentId: 'root', origin: 'subagent' }),
+      makeSession({ id: 'nested', parentId: 'agent', status: 'running' }),
+      makeSession({ id: 'asks' }),
+      makeSession({ id: 'asks-agent', parentId: 'asks', origin: 'subagent', permissionCount: 1 }),
+    ]
+    const sessionsById = Object.fromEntries(sessions.map((s) => [s.id, s]))
+    const unscannable = new Proxy(sessionsById, {
+      ownKeys: () => {
+        throw new Error('scanned every session')
+      },
+    })
+    const childrenOf = (parentId: string) => sessions.filter((s) => s.parentId === parentId)
+
+    const check = (sessionId: string, filter: 'running' | 'waiting', indexed: boolean) =>
+      checkSessionRevealAvailability({
+        sessionId,
+        sessionsById: indexed ? unscannable : sessionsById,
+        ...(indexed ? { childrenOf } : {}),
+        projects,
+        sessionStatusFilters: [filter],
+      })
+    for (const indexed of [false, true]) {
+      expect(check('idle', 'running', indexed)).toBe('status-filtered')
+      expect(check('root', 'running', indexed)).toBe('ok')
+      expect(check('nested', 'running', indexed)).toBe('ok')
+      expect(check('asks', 'waiting', indexed)).toBe('ok')
+      expect(check('root', 'waiting', indexed)).toBe('status-filtered')
+    }
+  })
+})
+
+describe('pickPreferredRevealRowIndex', () => {
+  it('prefers the row in Pinned rows over Needs you and project duplicates', () => {
+    expect(pickPreferredRevealRowIndex([])).toBe(-1)
+
+    // Even when a pinned project folder's duplicate row appears before the Pinned rows list in DOM.
+    expect(
+      pickPreferredRevealRowIndex([
+        { inPinnedRows: false, inNeedsYou: true },
+        { inPinnedRows: false, inNeedsYou: false },
+        { inPinnedRows: true, inNeedsYou: false },
+      ]),
+    ).toBe(2)
+
+    // For non-globally-pinned sessions, skips Needs you and chooses the project row.
+    expect(
+      pickPreferredRevealRowIndex([
+        { inPinnedRows: false, inNeedsYou: true },
+        { inPinnedRows: false, inNeedsYou: false },
+      ]),
+    ).toBe(1)
+
+    // Falls back to the first match when only Needs you is mounted.
+    expect(pickPreferredRevealRowIndex([{ inPinnedRows: false, inNeedsYou: true }])).toBe(0)
+  })
 })
 
 describe('applyRevealPlanToViewState', () => {
@@ -862,5 +1105,71 @@ describe('applyRevealPlanToViewState', () => {
       plan,
     )
     expect(noop).toEqual({ changed: false })
+  })
+})
+
+describe('computeSessionRevealPlan primary-path precedence (#8361)', () => {
+  it('reveals sessions under Project B primary path and excludes them from Project A row truncation', () => {
+    const projectA = makeProject({
+      path: '/data/hdsp-metadata',
+      name: 'hdsp-metadata',
+      folders: ['/data/hdsp-metadata', '/data/hdsp-agent', '/data/hdsp-ops'],
+    })
+    const projectB = makeProject({
+      path: '/data/hdsp-ops',
+      name: 'hdsp-ops',
+    })
+    const projects = [projectA, projectB]
+
+    // Project A has 4 own sessions (under the 5-row fold threshold); Project B has 4 newer sessions
+    // whose path is also listed in Project A's extra folders.
+    const sessionsById: Record<string, SessionSummary> = {
+      'a-1': makeSession({ id: 'a-1', projectPath: '/data/hdsp-metadata', updatedAt: 400 }),
+      'a-2': makeSession({ id: 'a-2', projectPath: '/data/hdsp-agent', updatedAt: 300 }),
+      'a-3': makeSession({ id: 'a-3', projectPath: '/data/hdsp-metadata', updatedAt: 200 }),
+      'a-4': makeSession({ id: 'a-4', projectPath: '/data/hdsp-metadata', updatedAt: 100 }),
+      'b-1': makeSession({ id: 'b-1', projectPath: '/data/hdsp-ops', updatedAt: 900 }),
+      'b-2': makeSession({ id: 'b-2', projectPath: '/data/hdsp-ops', updatedAt: 800 }),
+      'b-3': makeSession({ id: 'b-3', projectPath: '/data/hdsp-ops', updatedAt: 700 }),
+      'b-4': makeSession({ id: 'b-4', projectPath: '/data/hdsp-ops', updatedAt: 600 }),
+    }
+    const tasks: Record<string, TaskSummary> = {
+      'tb-1': makeTask({ id: 'tb-1', projectPath: '/data/hdsp-ops', updatedAt: 950 }),
+    }
+
+    // Revealing a session in Project B expands ONLY Project B, not Project A.
+    const revealB = computeSessionRevealPlan({
+      sessionId: 'b-1',
+      sessionsById,
+      projects,
+      tasks,
+    })
+    expect(revealB).toEqual({
+      ok: true,
+      targetSessionId: 'b-1',
+      resolvedViaParent: false,
+      hostId: null,
+      expandCollapsedKeys: ['/data/hdsp-ops'],
+      expandParentIds: [],
+      showAllRowsKey: null,
+    })
+
+    // Revealing the oldest session in Project A does NOT trigger showAllRowsKey because Project B's
+    // sessions and tasks are not counted inside Project A's rows.
+    const revealA = computeSessionRevealPlan({
+      sessionId: 'a-4',
+      sessionsById,
+      projects,
+      tasks,
+    })
+    expect(revealA).toEqual({
+      ok: true,
+      targetSessionId: 'a-4',
+      resolvedViaParent: false,
+      hostId: null,
+      expandCollapsedKeys: ['/data/hdsp-metadata'],
+      expandParentIds: [],
+      showAllRowsKey: null,
+    })
   })
 })

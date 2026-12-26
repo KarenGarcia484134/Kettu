@@ -1,12 +1,19 @@
-import type { UpdateStatus } from '@shared/updates'
+import { isUpdateSilenced, isUpdateSkipped, type UpdateStatus } from '@shared/updates'
 import { i18n } from '@renderer/lib/i18n'
 
 /** The app's update notice, shown only when there is something to do. */
 export type AppUpdateNotice =
   // waiting: the restart waits for this many working sessions to finish.
   | { kind: 'ready'; version: string; waiting: number | null; beta?: boolean }
-  // moves: on a read-only volume, Update moves the app to Applications first.
-  | { kind: 'available'; version: string; moves: boolean; beta?: boolean }
+  // moves: Update moves the app to Applications first, off a read-only volume or, with
+  // offSystemVolume, off a disk other than the startup disk.
+  | {
+      kind: 'available'
+      version: string
+      moves: boolean
+      offSystemVolume?: true
+      beta?: boolean
+    }
   | { kind: 'moving'; version: string; beta?: boolean }
   | { kind: 'link'; version: string; beta?: boolean }
   | { kind: 'downloading'; version: string; percent: number; beta?: boolean }
@@ -26,8 +33,8 @@ export function appUpdateNotice(
   // A newer release replacing a ready update keeps its notice up as the download.
   if (
     state.kind === 'downloading' &&
-    (state.manual || state.replaces) &&
-    status.dismissed !== state.version
+    (state.manual || (state.replaces && !isUpdateSkipped(status, state.replaces))) &&
+    !isUpdateSilenced(status, state.version)
   )
     return {
       kind: 'downloading',
@@ -35,7 +42,7 @@ export function appUpdateNotice(
       percent: state.percent,
       ...(beta ? { beta: true } : {}),
     }
-  if (state.kind === 'ready' && status.dismissed !== state.version)
+  if (state.kind === 'ready' && !isUpdateSilenced(status, state.version))
     return {
       kind: 'ready',
       version: state.version,
@@ -44,12 +51,13 @@ export function appUpdateNotice(
         : null,
       ...(beta ? { beta: true } : {}),
     }
-  if (state.kind === 'available' && status.dismissed !== state.version) {
+  if (state.kind === 'available' && !isUpdateSilenced(status, state.version)) {
     return state.mode === 'install'
       ? {
           kind: 'available',
           version: state.version,
           moves: status.readOnly,
+          ...(status.offSystemVolume ? { offSystemVolume: true } : {}),
           ...(beta ? { beta: true } : {}),
         }
       : { kind: 'link', version: state.version, ...(beta ? { beta: true } : {}) }
@@ -110,7 +118,13 @@ export function appUpdateText(notice: AppUpdateNotice): AppUpdateText {
       )
     }
     case 'available': {
-      const note = i18n.t(notice.moves ? 'updates:app.moveNote' : 'updates:app.updateNote')
+      const note = i18n.t(
+        notice.offSystemVolume
+          ? 'updates:app.moveDiskNote'
+          : notice.moves
+            ? 'updates:app.moveNote'
+            : 'updates:app.updateNote',
+      )
       return text(
         i18n.t('updates:app.available', { version }),
         note,

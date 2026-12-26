@@ -1,13 +1,17 @@
 // Pure parsers for the machine-readable output of git, gh, and glab.
 
-import type {
-  BranchGraphRef,
-  BranchGraphRefKind,
-  ChangedFile,
-  ChangeStatus,
-  GitLabRepository,
-  GitRemoteHost,
-  PushTarget,
+import {
+  gitlabFullPath,
+  sameGithubRepository,
+  sameGitlabProject,
+  type BranchGraphRef,
+  type BranchGraphRefKind,
+  type ChangedFile,
+  type ChangeStatus,
+  type CommitCoAuthor,
+  type GitLabRepository,
+  type GitRemoteHost,
+  type PushTarget,
 } from '@shared/git'
 import { LocalizedError } from '../localized-error'
 
@@ -180,15 +184,109 @@ function remoteUrls(entries: readonly [string, string][]): Map<string, string> {
 }
 
 // A single-valued setting: the last entry wins, as in git.
-function lastValue(entries: readonly [string, string][], key: string): string | undefined {
+export function lastValue(entries: readonly [string, string][], key: string): string | undefined {
   let value: string | undefined
   for (const [k, v] of entries) if (k === key) value = v
   return value
 }
 
+/** The remotes by name, those with only a `pushurl` too, since git can push to them. */
+function remoteNames(entries: readonly [string, string][]): Set<string> {
+  const names = new Set<string>()
+  for (const [key] of entries) {
+    const remote = /^remote\.(.+)\.(?:url|pushurl)$/.exec(key)
+    if (remote) names.add(remote[1]!)
+  }
+  return names
+}
+
+/** `url` after git's `url.<base>.insteadof` or `.pushinsteadof`: the longest prefix wins. */
+function rewriteUrl(
+  entries: readonly [string, string][],
+  url: string,
+  setting: 'insteadof' | 'pushinsteadof',
+): string {
+  let base = ''
+  let prefix = ''
+  for (const [key, value] of entries) {
+    if (!key.startsWith('url.') || !key.endsWith(`.${setting}`)) continue
+    if (value.length <= prefix.length || !url.startsWith(value)) continue
+    prefix = value
+    base = key.slice('url.'.length, -setting.length - 1)
+  }
+  return prefix === '' ? url : base + url.slice(prefix.length)
+}
+
+type RemoteRepository = Pick<Extract<PushTarget, { kind: 'remote' }>, 'github' | 'gitlab'>
+
 /**
- * Where Push sends `branch`, from the entries of `remote.<name>.url`, `branch.<name>.remote`,
- * `.merge` and `.pushremote`, `remote.pushdefault` and `push.default`, as `git push` would.
+ * The repositories fetches from and pushes to `remote` reach. Git pushes to each `pushurl`, else
+ * to what `pushinsteadof` makes of the `url`s, else to the `url`s. Of several push addresses the
+ * fetched repository counts when it is one of them, else the first on a known host.
+ */
+function remoteRepositories(
+  entries: readonly [string, string][],
+  remote: string,
+  gitlabOptions?: ParseGitlabRemoteOptions,
+): { fetch: RemoteRepository; push: RemoteRepository } {
+  const parse = (url: string): RemoteRepository => ({
+    github: parseGithubRemote(url),
+    gitlab: parseGitlabRemote(url, gitlabOptions),
+  })
+  // An address may be rewritten to a proxy or an SSH alias, which names no known host: then the
+  // other spelling tells the repository.
+  const firstKnown = (...urls: string[]): RemoteRepository =>
+    urls.map(parse).find(isKnown) ?? { github: null, gitlab: null }
+  const values = (key: string): string[] => {
+    let list: string[] = []
+    // An empty value clears those before it.
+    for (const [k, v] of entries) if (k === key) list = v === '' ? [] : [...list, v]
+    return list
+  }
+
+  const urls = values(`remote.${remote}.url`)
+  const fetch = firstKnown(...urls.slice(0, 1))
+  const path = fetch.github ? `${fetch.github.owner}/${fetch.github.repo}` : fetch.gitlab?.fullPath
+  // `git@github-work:owner/repo` is how an SSH configuration picks a key for the same repository.
+  const isAlias = (url: string): boolean => {
+    const address = url.toLowerCase().replace(/(?:\.git)?\/?$/, '')
+    return (
+      path !== undefined && ['/', ':'].some((mark) => address.endsWith(mark + path.toLowerCase()))
+    )
+  }
+
+  let pushes = values(`remote.${remote}.pushurl`).map((url) => {
+    const known = firstKnown(rewriteUrl(entries, url, 'insteadof'), url)
+    return !isKnown(known) && isAlias(url) ? fetch : known
+  })
+  if (pushes.length === 0) {
+    pushes = urls.flatMap((url) => {
+      const rewritten = rewriteUrl(entries, url, 'pushinsteadof')
+      return rewritten === url ? [] : [firstKnown(rewritten, url)]
+    })
+  }
+  if (pushes.length === 0) {
+    // The same address as for a fetch, so it is read the same way first.
+    pushes = urls.map((url) => firstKnown(url, rewriteUrl(entries, url, 'insteadof')))
+  }
+  const push = pushes.find((repository) => isSameRepository(repository, fetch)) ??
+    pushes.find(isKnown) ?? { github: null, gitlab: null }
+  return { fetch, push }
+}
+
+function isKnown({ github, gitlab }: RemoteRepository): boolean {
+  return github !== null || !!gitlab
+}
+
+function isSameRepository(a: RemoteRepository, b: RemoteRepository): boolean {
+  if (a.github && b.github) return sameGithubRepository(a.github, b.github)
+  return !!a.gitlab && !!b.gitlab && sameGitlabProject(a.gitlab, b.gitlab)
+}
+
+/**
+ * Where Push sends `branch`, from the entries of `remote.<name>.url` and `.pushurl`,
+ * `url.<base>.insteadof` and `.pushinsteadof`, `branch.<name>.remote`, `.merge` and
+ * `.pushremote`, `remote.pushdefault` and `push.default`, as `git push` would.
  * The one difference: with no upstream and no `origin`, an only remote is used.
  */
 export function resolvePushTarget(
@@ -197,23 +295,22 @@ export function resolvePushTarget(
   gitlabOptions?: ParseGitlabRemoteOptions,
   remoteBranchExists = false,
 ): PushTarget {
-  const urls = remoteUrls(entries)
+  const names = remoteNames(entries)
   const upstreamRemote = lastValue(entries, `branch.${branch}.remote`)
   const merge = lastValue(entries, `branch.${branch}.merge`)
   const remote =
     lastValue(entries, `branch.${branch}.pushremote`) ??
     lastValue(entries, 'remote.pushdefault') ??
     upstreamRemote ??
-    (urls.has('origin') ? 'origin' : urls.size === 1 ? [...urls.keys()][0] : undefined)
+    (names.has('origin') ? 'origin' : names.size === 1 ? [...names][0] : undefined)
   if (remote === '.') return { kind: 'localUpstream' }
-  if (urls.size === 0) return { kind: 'noRemote' }
-  const url = remote === undefined ? undefined : urls.get(remote)
-  if (remote === undefined || url === undefined) return { kind: 'unknownRemote' }
+  if (names.size === 0) return { kind: 'noRemote' }
+  if (remote === undefined || !names.has(remote)) return { kind: 'unknownRemote' }
+  const { fetch, push } = remoteRepositories(entries, remote, gitlabOptions)
   const to = (name: string, setUpstream: boolean): PushTarget => ({
     kind: 'remote',
     remote,
-    github: parseGithubRemote(url),
-    gitlab: parseGitlabRemote(url, gitlabOptions),
+    ...push,
     branch: name,
     setUpstream,
   })
@@ -227,12 +324,42 @@ export function resolvePushTarget(
   const mode = lastValue(entries, 'push.default') ?? 'simple'
   if (mode === 'upstream' || mode === 'tracking') return to(upstreamBranch, false)
   if (upstreamBranch === branch || mode === 'current') return to(branch, false)
-  return { kind: 'otherName', upstream: `${remote}/${upstreamBranch}` }
+  const elsewhere = isKnown(push) && !isSameRepository(push, fetch)
+  return {
+    kind: 'otherName',
+    upstream: `${remote}/${upstreamBranch}`,
+    ...(elsewhere ? push : {}),
+  }
 }
 
 export interface GithubRepo {
   owner: string
   repo: string
+}
+
+/**
+ * The repository gh works with in this folder when it is not told: the one `gh repo set-default`
+ * or a fork's clone recorded, else its first remote on GitHub, `upstream` before `github` before
+ * `origin`. For a clone of a fork this is the repository it was forked from.
+ */
+export function resolveGhBaseRepository(entries: readonly [string, string][]): GithubRepo | null {
+  const rank = (name: string): number => {
+    const index = ['upstream', 'github', 'origin'].indexOf(name.toLowerCase())
+    return index === -1 ? 3 : index
+  }
+  const remotes = [...remoteUrls(entries)]
+    .flatMap(([name, url]) => {
+      const github = parseGithubRemote(url)
+      return github ? [{ name, github }] : []
+    })
+    .sort((a, b) => rank(a.name) - rank(b.name))
+  for (const { name, github } of remotes) {
+    const resolved = lastValue(entries, `remote.${name}.gh-resolved`)
+    if (resolved === 'base') return github
+    const named = /^(?:github\.com\/)?([\w.-]+)\/([\w.-]+)$/i.exec(resolved ?? '')
+    if (named) return { owner: named[1]!, repo: named[2]! }
+  }
+  return remotes[0]?.github ?? null
 }
 
 const GITHUB_PATH = /^\/?([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/
@@ -383,7 +510,7 @@ function indexKnownGitlabHosts(knownHosts: Iterable<string | KnownGitlabHost> | 
 
 function parseGitlabPath(
   rawPath: string,
-): { namespace: string; repo: string; projectPath: string } | null {
+): { namespace: string; repo: string; fullPath: string } | null {
   if (!rawPath || rawPath.includes('?') || rawPath.includes('#')) return null
   const stripped = rawPath.replace(/^\//, '').replace(/\/$/, '')
   if (!stripped) return null
@@ -411,7 +538,7 @@ function parseGitlabPath(
 
   const repo = normalized[normalized.length - 1]!
   const namespace = normalized.slice(0, -1).join('/')
-  return { namespace, repo, projectPath: `${namespace}/${repo}` }
+  return { namespace, repo, fullPath: `${namespace}/${repo}` }
 }
 
 /**
@@ -500,7 +627,8 @@ export function parseGitlabRemote(
     glabHost,
     namespace: path.namespace,
     repo: path.repo,
-    projectPath: path.projectPath,
+    fullPath: path.fullPath,
+    projectPath: path.fullPath,
   }
 }
 
@@ -524,7 +652,7 @@ export function parseGitRemote(
     return {
       provider: 'gitlab',
       ...gitlab,
-      webUrl: `${gitlab.webOrigin}/${gitlab.projectPath}`,
+      webUrl: `${gitlab.webOrigin}/${gitlabFullPath(gitlab)}`,
     }
   }
   return null
@@ -646,6 +774,11 @@ export function withLineCounts(files: ChangedFile[], numstat: NumstatEntry[]): C
   })
 }
 
+/** Normalizes a repository-relative path for case- and Unicode-normalization alias matching. */
+export function foldGitPath(path: string): string {
+  return path.normalize('NFD').toLowerCase()
+}
+
 export interface PorcelainFiles {
   /** In git's order. */
   files: ChangedFile[]
@@ -656,6 +789,12 @@ export interface PorcelainFiles {
    * exact same-path untracked file (`?`) in the working tree (e.g. after `git rm --cached`).
    */
   stagedDeletedWithUntracked: Set<string>
+  /**
+   * Non-submodule staged deletions (`1 D.`) mapped to non-directory untracked paths (`?`) sharing
+   * the same case/Unicode-folded path (exact matches and potential filesystem aliases). Callers
+   * must verify non-exact aliases against disk before treating them as the same directory entry.
+   */
+  stagedDeletedUntrackedCandidates: Map<string, string[]>
 }
 
 /** Lists the changed files of `git status --porcelain=v2 -z`. */
@@ -730,10 +869,22 @@ export function parsePorcelainFiles(output: string): PorcelainFiles {
     }
   }
   const stagedDeletedWithUntracked = new Set<string>()
-  for (const path of stagedDeleted) {
-    if (untracked.has(path)) stagedDeletedWithUntracked.add(path)
+  const stagedDeletedUntrackedCandidates = new Map<string, string[]>()
+  if (stagedDeleted.size > 0 && untracked.size > 0) {
+    const untrackedByFolded = new Map<string, string[]>()
+    for (const path of untracked) {
+      const folded = foldGitPath(path)
+      const bucket = untrackedByFolded.get(folded)
+      if (bucket) bucket.push(path)
+      else untrackedByFolded.set(folded, [path])
+    }
+    for (const path of stagedDeleted) {
+      if (untracked.has(path)) stagedDeletedWithUntracked.add(path)
+      const candidates = untrackedByFolded.get(foldGitPath(path))
+      if (candidates) stagedDeletedUntrackedCandidates.set(path, [...candidates])
+    }
   }
-  return { files, submodules, stagedDeletedWithUntracked }
+  return { files, submodules, stagedDeletedWithUntracked, stagedDeletedUntrackedCandidates }
 }
 
 export interface PorcelainEntries {
@@ -796,6 +947,8 @@ export interface CommitHeader {
   parents: string[]
   authorName: string
   authorEmail: string
+  /** Co-authors parsed from trailing `Co-authored-by: Name <email>` trailers. */
+  coAuthors: CommitCoAuthor[]
   /** Seconds since the epoch. */
   time: number
   subject: string
@@ -803,6 +956,90 @@ export interface CommitHeader {
 }
 
 const OID_RE = /^[0-9a-f]{40,64}$/
+const CO_AUTHORED_BY_RE = /^co-authored-by\s*:\s*(.+)$/i
+// Standard Git trailer lines: `Token: value`, `Token #123`, or `(cherry picked from commit ...)`.
+const TRAILER_LINE_RE =
+  /^(?:[A-Za-z][A-Za-z0-9-]*\s*:\s*\S.*|[A-Za-z][A-Za-z0-9-]*\s+#\d+.*|\(cherry picked from commit [0-9a-f]+\))$/i
+const CO_AUTHOR_IDENTITY_RE = /^(.*?)<\s*([^<>\s@]+@[^<>\s@]+)\s*>\s*$/
+
+function parseCoAuthorTrailer(line: string): CommitCoAuthor | null {
+  const match = CO_AUTHORED_BY_RE.exec(line.trim())
+  if (!match) return null
+  const identity = CO_AUTHOR_IDENTITY_RE.exec(match[1]!.trim())
+  if (!identity) return null
+  const email = identity[2]!.trim()
+  let name = identity[1]!.trim()
+  if (name.length >= 2 && name.startsWith('"') && name.endsWith('"')) {
+    name = name.slice(1, -1).trim()
+  }
+  if (!name || !email) return null
+  return { name, email }
+}
+
+/**
+ * Extracts `Co-authored-by: Name <email>` trailers from the commit message's trailing trailer
+ * block in order, omitting the commit author's own e-mail and repeats (compared case-insensitively),
+ * and returns the message body with those trailer lines removed.
+ */
+export function parseCommitCoAuthors(
+  rawBody: string,
+  authorEmail: string,
+): { body: string; coAuthors: CommitCoAuthor[] } {
+  const normalized = rawBody.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  const lines = normalized.split('\n')
+
+  let paraEnd = lines.length - 1
+  while (paraEnd >= 0 && lines[paraEnd]!.trim() === '') paraEnd--
+  if (paraEnd < 0) return { body: '', coAuthors: [] }
+
+  let paraStart = paraEnd
+  while (paraStart > 0 && lines[paraStart - 1]!.trim() !== '') paraStart--
+
+  let trailerStart = paraEnd + 1
+  let idx = paraEnd
+  while (idx >= paraStart) {
+    let head = idx
+    while (head > paraStart && /^[ \t]+\S/.test(lines[head]!)) head--
+    const trimmed = lines[head]!.trim()
+    if (CO_AUTHORED_BY_RE.test(trimmed) || TRAILER_LINE_RE.test(trimmed)) {
+      trailerStart = head
+      idx = head - 1
+      continue
+    }
+    break
+  }
+
+  if (trailerStart > paraEnd) {
+    return { body: normalized.trim(), coAuthors: [] }
+  }
+
+  const seenEmails = new Set<string>()
+  const normalizedAuthor = authorEmail.trim().toLowerCase()
+  if (normalizedAuthor) seenEmails.add(normalizedAuthor)
+
+  const coAuthors: CommitCoAuthor[] = []
+  const strippedIndices = new Set<number>()
+
+  for (let i = trailerStart; i <= paraEnd; i++) {
+    const parsed = parseCoAuthorTrailer(lines[i]!)
+    if (!parsed) continue
+    strippedIndices.add(i)
+    const key = parsed.email.toLowerCase()
+    if (seenEmails.has(key)) continue
+    seenEmails.add(key)
+    coAuthors.push(parsed)
+  }
+
+  if (strippedIndices.size === 0) {
+    return { body: normalized.trim(), coAuthors: [] }
+  }
+
+  const kept = lines.filter((_, i) => !strippedIndices.has(i))
+  return {
+    body: kept.join('\n').trim(),
+    coAuthors,
+  }
+}
 
 /**
  * Extracts the commit OID for `expectedRef` from
@@ -832,16 +1069,20 @@ function parseParentOids(raw: string): string[] {
 export function parseCommitHeader(output: string): CommitHeader | null {
   const [oid, parentsRaw, authorName, authorEmail, time, ...rest] = output.split('\0')
   if (!oid || !OID_RE.test(oid.trim())) return null
-  const message = rest.join('\0').replace(/\r\n/g, '\n').trim()
+  const message = rest.join('\0').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
   const newline = message.indexOf('\n')
+  const trimmedEmail = (authorEmail ?? '').trim()
+  const rawBody = newline < 0 ? '' : message.slice(newline + 1)
+  const { body, coAuthors } = parseCommitCoAuthors(rawBody, trimmedEmail)
   return {
     oid: oid.trim(),
     parents: parseParentOids(parentsRaw ?? ''),
     authorName: authorName ?? '',
-    authorEmail: authorEmail ?? '',
+    authorEmail: trimmedEmail,
+    coAuthors,
     time: Number(time) || 0,
     subject: newline < 0 ? message : message.slice(0, newline).trim(),
-    body: newline < 0 ? '' : message.slice(newline + 1).trim(),
+    body,
   }
 }
 
@@ -850,26 +1091,44 @@ export interface GraphLogEntry {
   parents: string[]
   authorName: string
   authorEmail: string
+  /** Co-authors parsed from trailing `Co-authored-by: Name <email>` trailers. */
+  coAuthors: CommitCoAuthor[]
   /** Seconds since the epoch. */
   time: number
   subject: string
+  /** Populated when the log format includes `--shortstat` after `\x1f`. */
+  insertions?: number
+  deletions?: number
 }
 
-/** Parses `git log --format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x1e`. */
+/**
+ * Parses `git log --format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s%x00%b%x1e` (or the 6-field form
+ * without `%b`, or the `%x1e...%x1f` form followed by `--shortstat`).
+ */
 export function parseBranchGraphLog(output: string): GraphLogEntry[] {
   const entries: GraphLogEntry[] = []
   for (const rawRecord of output.split('\x1e')) {
     const record = rawRecord.replace(/^\r?\n+|\r?\n+$/g, '')
     if (!record) continue
-    const [oid, parentsRaw, authorName, authorEmail, time, ...subjectRest] = record.split('\0')
+    const statSep = record.lastIndexOf('\x1f')
+    const metaPart = statSep >= 0 ? record.slice(0, statSep) : record
+    const statPart = statSep >= 0 ? record.slice(statSep + 1) : null
+    const [oid, parentsRaw, authorName, authorEmail, time, subject = '', ...bodyRest] =
+      metaPart.split('\0')
     if (!oid || !OID_RE.test(oid.trim()) || time === undefined) continue
+    const trimmedEmail = (authorEmail ?? '').trim()
+    const rawBody = bodyRest.length > 0 ? bodyRest.join('\0') : ''
+    const { coAuthors } = rawBody ? parseCommitCoAuthors(rawBody, trimmedEmail) : { coAuthors: [] }
+    const stats = statPart !== null ? parseShortstat(statPart) : null
     entries.push({
       oid: oid.trim(),
       parents: parseParentOids(parentsRaw ?? ''),
       authorName: authorName ?? '',
-      authorEmail: (authorEmail ?? '').trim(),
+      authorEmail: trimmedEmail,
+      coAuthors,
       time: Number(time) || 0,
-      subject: subjectRest.join('\0').replace(/\r$/, ''),
+      subject: subject.replace(/\r$/, ''),
+      ...(stats !== null ? { insertions: stats.insertions, deletions: stats.deletions } : {}),
     })
   }
   return entries
@@ -889,14 +1148,25 @@ function compareGraphRefs(a: BranchGraphRef, b: BranchGraphRef): number {
   return a.name.localeCompare(b.name)
 }
 
+function matchRemoteName(remoteRefRest: string, sortedRemotes: readonly string[]): string {
+  for (const remote of sortedRemotes) {
+    if (remoteRefRest.startsWith(`${remote}/`)) return remote
+  }
+  const slash = remoteRefRest.indexOf('/')
+  return slash > 0 ? remoteRefRest.slice(0, slash) : remoteRefRest
+}
+
 /**
- * Parses `git for-each-ref --format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00`
- * for `refs/heads`, `refs/remotes`, and `refs/tags`, grouping refs by their target commit OID.
+ * Parses `git for-each-ref` output formatted with
+ * `%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00` (optionally followed by
+ * `%(upstream)%00%(upstream:trackshort)%00`) for `refs/heads`, `refs/remotes`, and `refs/tags`,
+ * grouping refs by their target commit OID.
  */
 export function parseBranchGraphRefs(
   output: string,
   currentBranch: string | null,
   detachedHeadOid: string | null,
+  remotes: readonly string[] = [],
 ): Map<string, BranchGraphRef[]> {
   const byOid = new Map<string, BranchGraphRef[]>()
   const pushRef = (oid: string, ref: BranchGraphRef): void => {
@@ -905,24 +1175,67 @@ export function parseBranchGraphRefs(
     else byOid.set(oid, [ref])
   }
 
+  interface ParsedRemoteRef {
+    fullRef: string
+    name: string
+    remote: string
+    branch: string
+    targetOid: string
+  }
+
+  const sortedRemotes = [...remotes].sort((a, b) => b.length - a.length)
+  const localByName = new Map<string, string>()
+  const coveredRemoteRefs = new Set<string>()
+  const upstreamByLocal = new Map<string, { upstream: string; localOid: string }>()
+  const parsedRemotes: ParsedRemoteRef[] = []
+
   for (const rawRecord of output.split(/\0\r?\n/)) {
     const record = rawRecord.replace(/^\r?\n+/, '')
     if (!record) continue
-    const [refname = '', oid = '', peeledOid = '', symref = ''] = record.split('\0')
+    const [refname = '', oid = '', peeledOid = '', symref = '', upstream = '', trackShort = ''] =
+      record.split('\0')
     if (symref !== '') continue
     const targetOid = (peeledOid || oid).trim()
     if (!OID_RE.test(targetOid)) continue
 
     if (refname.startsWith('refs/heads/')) {
       const name = refname.slice('refs/heads/'.length)
+      localByName.set(name, targetOid)
       pushRef(targetOid, { name, kind: 'local', current: name === currentBranch })
+      if (upstream.startsWith('refs/remotes/')) {
+        if (trackShort === '=' || trackShort === '>') {
+          coveredRemoteRefs.add(upstream)
+        } else {
+          upstreamByLocal.set(upstream, { upstream, localOid: targetOid })
+        }
+      }
     } else if (refname.startsWith('refs/remotes/')) {
       const name = refname.slice('refs/remotes/'.length)
-      pushRef(targetOid, { name, kind: 'remote', current: false })
+      const remote = matchRemoteName(name, sortedRemotes)
+      const branch = name.startsWith(`${remote}/`) ? name.slice(remote.length + 1) : name
+      parsedRemotes.push({ fullRef: refname, name, remote, branch, targetOid })
     } else if (refname.startsWith('refs/tags/')) {
       const name = refname.slice('refs/tags/'.length)
       pushRef(targetOid, { name, kind: 'tag', current: false })
     }
+  }
+
+  const remoteCount =
+    remotes.length > 0 ? remotes.length : new Set(parsedRemotes.map((entry) => entry.remote)).size
+
+  for (const entry of parsedRemotes) {
+    const tracked = upstreamByLocal.get(entry.fullRef)
+    const covered =
+      coveredRemoteRefs.has(entry.fullRef) ||
+      (tracked !== undefined && tracked.localOid === entry.targetOid) ||
+      (remoteCount <= 1 && localByName.get(entry.branch) === entry.targetOid)
+    pushRef(entry.targetOid, {
+      name: entry.name,
+      kind: 'remote',
+      current: false,
+      remote: entry.remote,
+      ...(covered ? { coveredByLocal: true } : {}),
+    })
   }
 
   if (detachedHeadOid && OID_RE.test(detachedHeadOid)) {

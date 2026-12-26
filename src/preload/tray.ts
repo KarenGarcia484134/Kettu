@@ -48,6 +48,7 @@ const api: TrayPanelApi = {
   themes: {
     get: () => invoke('themes:get'),
     onChanged: subscribe('themes:changed'),
+    readComponents: (id) => invoke('themes:read-components', id),
   },
   remote: {
     status: () => invoke('remote:status'),
@@ -65,6 +66,7 @@ const api: TrayPanelApi = {
   } as TrayPanelApi['agents'],
   tray: {
     open: (target) => send('tray:open', target),
+    restart: () => send('tray:restart'),
     quit: () => send('tray:quit'),
     hide: () => send('tray:hide'),
     resize: (height) => send('tray:resize', height),

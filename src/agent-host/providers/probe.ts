@@ -11,6 +11,7 @@ import {
   normalizeProtocolEndpointUrl,
   normalizeProviderEndpoints,
   splitGeminiEndpoint,
+  type ModelPrice,
   type ModelReasoningLevel,
   type ProviderAuthKind,
   type ProviderDiscoveredModel,
@@ -23,8 +24,10 @@ import {
   type ProviderTestResult,
 } from '@shared/providers'
 import { createRedactor } from '@shared/log/redact'
+import { hostFetch } from '../network'
 import type { Fetch } from '../proxy-fetch'
 import { readLimited } from '../registry'
+import { readModelPages } from './model-list-pages'
 
 const PROBE_TIMEOUT_MS = 15_000
 const LOCAL_MODELS_REFRESH_TIMEOUT_MS = 5_000
@@ -211,6 +214,32 @@ function parsePositiveInt(value: unknown): number | null {
   return null
 }
 
+/** A price per token, in dollars, as the decimal text or number a listing gives; per million here. */
+function perMillion(value: unknown): number | undefined {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return undefined
+  const amount = Number(value)
+  // A router that picks the model itself answers -1.
+  if (!Number.isFinite(amount) || amount < 0) return undefined
+  return Number((amount * 1_000_000).toPrecision(9))
+}
+
+/** What a listing with `pricing: { prompt, completion }` charges for a model. */
+function listedPrice(value: unknown): ModelPrice | null {
+  if (!isRecord(value)) return null
+  const input = perMillion(value.prompt)
+  const output = perMillion(value.completion)
+  if (input === undefined || output === undefined) return null
+  const cacheRead = perMillion(value.input_cache_read)
+  const cacheWrite = perMillion(value.input_cache_write)
+  return {
+    currency: 'USD',
+    input,
+    output,
+    ...(cacheRead !== undefined ? { cacheRead } : {}),
+    ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+  }
+}
+
 function extractDiscoveredModels(body: unknown): ProviderDiscoveredModel[] | null {
   let list: unknown[] | null = null
   if (Array.isArray(body)) {
@@ -290,9 +319,11 @@ function extractDiscoveredModels(body: unknown): ProviderDiscoveredModel[] | nul
       const unique = [...new Set(item.protocols)]
       if (unique.length > 0) protocols = unique
     }
+    const price = listedPrice(item.pricing)
     out.push({
       id,
       ...(name ? { name } : {}),
+      ...(price ? { price } : {}),
       contextWindow,
       ...(maxOutputTokens !== null ? { maxOutputTokens } : {}),
       ...(reasoning !== undefined ? { reasoning } : {}),
@@ -511,6 +542,45 @@ function looksLikeAuthBody(bodyText: string): boolean {
   )
 }
 
+const VALIDATION_ERROR_CODES: ReadonlySet<unknown> = new Set([
+  'invalid_request',
+  'invalid_request_error',
+])
+
+const MISSING_PROBE_FIELD_RE =
+  /\b(?:messages|input)\b['"`]?:?\s+(?:field\s+|parameter\s+)?(?:(?:is|are)\s+)?(?:required|missing)\b|\bmissing\s+(?:required\s+)?(?:(?:field|param|parameter|argument)s?\b:?\s*)?['"`]?(?:messages|input)\b|缺少(?:必填|必要|必需)?(?:的)?(?:字段|参数)?[:：]?\s*['"`]?(?:messages|input)\b/i
+
+const ACCOUNT_ERROR_RE =
+  /authenti|authoriz|\bapi[_\s-]?key\b|\btoken\b|credential|permission|forbidden|access denied|balance|quota|credit|billing|payment|令牌|密钥|鉴权|认证|权限|余额|额度|欠费/i
+
+/**
+ * Whether an HTTP 500 body plainly says the probe's own missing `messages`/`input` was rejected.
+ * Some relays answer a failed parameter check with 500; anything ambiguous stays a failure.
+ */
+function isValidationErrorBody(bodyText: string): boolean {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(bodyText)
+  } catch {
+    return false
+  }
+  if (!isRecord(parsed)) return false
+  const error = isRecord(parsed.error) ? parsed.error : parsed
+  const message = [error.message, parsed.error, parsed.message].find(
+    (value) => typeof value === 'string',
+  )
+  if (!VALIDATION_ERROR_CODES.has(error.code) && !MISSING_PROBE_FIELD_RE.test(message ?? '')) {
+    return false
+  }
+  return !(
+    ACCOUNT_ERROR_RE.test(bodyText) ||
+    looksLikeAuthBody(bodyText) ||
+    INSUFFICIENT_BALANCE_BODY_RE.test(bodyText) ||
+    looksUnsupportedBody(bodyText) ||
+    looksModelSpecificProbeError(bodyText)
+  )
+}
+
 const HTML_CONTENT_TYPE_RE = /\b(?:text\/html|application\/xhtml\+xml)\b/i
 const HTML_DOCUMENT_BODY_RE = /^\s*<(?:!doctype|html)\b/i
 const HTML_PROBE_ERROR_MESSAGE = 'Endpoint returned an HTML page instead of an API response.'
@@ -641,7 +711,7 @@ async function runMinimalProbe(
           : { model, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }
 
   try {
-    const response = await (options.fetch ?? fetch)(url, {
+    const response = await (options.fetch ?? hostFetch)(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
@@ -745,12 +815,19 @@ async function runMinimalProbe(
 interface SingleProbeOutcome {
   result: ProviderProtocolTestResult
   models: ProviderDiscoveredModel[]
+  /** The parsed answer of a model list. */
+  body?: unknown
+  /** The service may have models that are not in `models`. */
+  modelsPartial?: boolean
   networkFailed?: boolean
   noModelsEndpoint?: boolean
   modelRejected?: boolean
 }
 
-type ModelsUrlProbeState = 'ok' | 'no_models_endpoint' | 'failed' | 'skipped'
+type ModelsUrlProbeState = 'ok' | 'partial' | 'no_models_endpoint' | 'failed' | 'skipped'
+
+const listedState = (probe: SingleProbeOutcome): ModelsUrlProbeState =>
+  probe.modelsPartial ? 'partial' : 'ok'
 
 function recordModelsUrlState(
   states: Map<string, ModelsUrlProbeState>,
@@ -759,7 +836,7 @@ function recordModelsUrlState(
 ): void {
   const prev = states.get(url)
   if (prev === 'ok') return
-  if (next === 'ok' || next === 'failed') {
+  if (next === 'ok' || next === 'partial' || next === 'failed') {
     states.set(url, next)
     return
   }
@@ -799,7 +876,7 @@ async function probeInferenceRoute(
   const body =
     probeModelId && protocol !== 'gemini' ? JSON.stringify({ model: probeModelId }) : '{}'
   try {
-    const response = await (options.fetch ?? fetch)(url, {
+    const response = await (options.fetch ?? hostFetch)(url, {
       method: 'POST',
       headers,
       body,
@@ -849,7 +926,12 @@ async function probeInferenceRoute(
         },
       }
     }
-    if (response.ok || response.status === 400 || response.status === 422) {
+    if (
+      response.ok ||
+      response.status === 400 ||
+      response.status === 422 ||
+      (response.status === 500 && isValidationErrorBody(bodyText))
+    ) {
       if (looksLikeHtmlResponse(response, bodyText)) {
         return {
           models: [],
@@ -976,14 +1058,28 @@ async function probeInferenceRouteWithCandidates(
   return lastOutcome
 }
 
+/** Reads a protocol's model list; all of its pages share the time one request has. */
 async function probeModelsRoute(
   protocol: ProviderProtocol,
   baseUrl: string,
   options: ProbeProviderOptions,
   isLocal: boolean,
 ): Promise<SingleProbeOutcome> {
+  const signal = AbortSignal.timeout(options.timeoutMs ?? PROBE_TIMEOUT_MS)
+  return readModelPages(modelsEndpointUrl(baseUrl, protocol), protocol, (url) =>
+    probeModelsPage(protocol, baseUrl, url, options, isLocal, signal),
+  )
+}
+
+async function probeModelsPage(
+  protocol: ProviderProtocol,
+  baseUrl: string,
+  url: string,
+  options: ProbeProviderOptions,
+  isLocal: boolean,
+  signal: AbortSignal,
+): Promise<SingleProbeOutcome> {
   const started = Date.now()
-  const url = modelsEndpointUrl(baseUrl, protocol)
   const effectiveAuthKind = isLocal && !options.apiKey ? 'none' : options.authKind
   const headers = buildProviderAuthHeaders(
     protocol,
@@ -992,10 +1088,10 @@ async function probeModelsRoute(
     options.headers,
   )
   try {
-    const response = await (options.fetch ?? fetch)(url, {
+    const response = await (options.fetch ?? hostFetch)(url, {
       method: 'GET',
       headers,
-      signal: AbortSignal.timeout(options.timeoutMs ?? PROBE_TIMEOUT_MS),
+      signal,
     })
     const latencyMs = Date.now() - started
     if (
@@ -1124,6 +1220,7 @@ async function probeModelsRoute(
     if (models === null) {
       return {
         models: [],
+        body: parsed,
         result: {
           protocol,
           status: 'error',
@@ -1137,6 +1234,7 @@ async function probeModelsRoute(
     }
     return {
       models,
+      body: parsed,
       result: {
         protocol,
         status: 'ok',
@@ -1175,6 +1273,7 @@ async function probeSingleBaseUrl(options: ProbeProviderOptions): Promise<Provid
   const detectedEndpoints: ProviderEndpoints = {}
   let models: ProviderDiscoveredModel[] = []
   let modelsOk = false
+  let modelsPartial = false
   let modelsLatency: number | null = null
 
   // Step 1: Try reading `/v1/models` once to fetch models and catch network / balance failures early.
@@ -1231,6 +1330,7 @@ async function probeSingleBaseUrl(options: ProbeProviderOptions): Promise<Provid
   }
   if (modelsProbe.result.status === 'ok') {
     modelsOk = true
+    modelsPartial = modelsProbe.modelsPartial === true
     models = modelsProbe.models
     modelsLatency = modelsProbe.result.latencyMs
   }
@@ -1293,7 +1393,7 @@ async function probeSingleBaseUrl(options: ProbeProviderOptions): Promise<Provid
       isLocal,
       latencyMs: inferenceLatency ?? modelsLatency,
       models,
-      modelsComplete: modelsOk,
+      modelsComplete: modelsOk && !modelsPartial,
       httpStatus: 200,
       message: null,
       protocols,
@@ -1308,7 +1408,7 @@ async function probeSingleBaseUrl(options: ProbeProviderOptions): Promise<Provid
       errorKind: authFailure.errorKind ?? 'auth_invalid',
       isLocal,
       latencyMs: authFailure.latencyMs,
-      models: [],
+      models: modelsOk ? models : [],
       httpStatus: authFailure.httpStatus ?? null,
       message: authFailure.error ?? null,
       protocols,
@@ -1322,7 +1422,7 @@ async function probeSingleBaseUrl(options: ProbeProviderOptions): Promise<Provid
       errorKind: 'auth_forbidden',
       isLocal,
       latencyMs: firstForbidden.latencyMs,
-      models: [],
+      models: modelsOk ? models : [],
       httpStatus: firstForbidden.httpStatus ?? 403,
       message: firstForbidden.error ?? null,
       protocols,
@@ -1479,7 +1579,7 @@ export async function testProviderConnection(
         if (modelsProbe.result.status === 'ok') {
           anyModelsOk = true
           models = mergeDiscoveredModels(models, modelsProbe.models)
-          recordModelsUrlState(modelsUrlStates, modelsUrl, 'ok')
+          recordModelsUrlState(modelsUrlStates, modelsUrl, listedState(modelsProbe))
         } else if (modelsProbe.noModelsEndpoint) {
           recordModelsUrlState(modelsUrlStates, modelsUrl, 'no_models_endpoint')
         } else {
@@ -1509,7 +1609,7 @@ export async function testProviderConnection(
         modelsUrlStates,
         modelsUrl,
         probe.result.status === 'ok'
-          ? 'ok'
+          ? listedState(probe)
           : probe.noModelsEndpoint
             ? 'no_models_endpoint'
             : 'failed',
@@ -1604,7 +1704,7 @@ export async function testProviderConnection(
       errorKind: authFailure.errorKind ?? 'auth_invalid',
       isLocal,
       latencyMs: authFailure.latencyMs,
-      models: [],
+      models: anyModelsOk ? models : [],
       httpStatus: authFailure.httpStatus ?? null,
       message: authFailure.error ?? null,
       protocols,
@@ -1617,7 +1717,7 @@ export async function testProviderConnection(
       errorKind: 'auth_forbidden',
       isLocal,
       latencyMs: firstForbidden.latencyMs,
-      models: [],
+      models: anyModelsOk ? models : [],
       httpStatus: firstForbidden.httpStatus ?? 403,
       message: firstForbidden.error ?? null,
       protocols,
@@ -1728,7 +1828,7 @@ export async function fetchProviderModels(
     }
     if (probe.result.status === 'ok') {
       succeededUrls.add(modelsUrl)
-      recordModelsUrlState(modelsUrlStates, modelsUrl, 'ok')
+      recordModelsUrlState(modelsUrlStates, modelsUrl, listedState(probe))
       models = mergeDiscoveredModels(models, probe.models)
       if (probe.result.latencyMs !== null) {
         bestLatency =

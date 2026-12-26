@@ -1,7 +1,9 @@
 // affectUI Pro - licensed under https://www.affectui.com/license, not under this project's open-source license. Don't copy it out of this project.
 "use client";
 
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactElement, type ReactNode, type SyntheticEvent } from "react";
+import { useLiveHighlight } from "@renderer/lib/use-live-highlight";
+import { useTabRow } from "@renderer/lib/use-tab-row";
 
 /*
  * Command Menu (Clean) – search and run anything from one field, in a single self-contained file.
@@ -30,7 +32,14 @@ export type Command = {
   keywords?: string;
   /** A quiet value at the row's end, e.g. "2 h ago" or "On" */
   trail?: string;
+  /** Keeps the row visible while skipping it for keyboard selection and activation */
+  disabled?: boolean;
+  /** What it is, for a drawing of the app's own */
+  kind?: string;
 };
+
+/** A command's words with what was typed marked in them, for a drawing of the app's own */
+export type CommandWords = { icon: ReactNode; label: ReactNode; hint: ReactNode; detail: ReactNode; keys: readonly string[] };
 
 export type CommandScope = { id: string; label: string; count?: number };
 
@@ -62,12 +71,16 @@ export type CommandMenuProps = {
   ask?: boolean;
   /** Shown in the list when there is nothing to show */
   empty?: ReactNode;
+  /** Optional status or alert strip shown below the list and above the footer */
+  status?: ReactNode;
   /** Replaces the hints in the last row */
   hints?: ReactNode;
   /** Names the field, the scopes and the list for screen readers, for translation */
   labels?: { input?: string; scopes?: string; list?: string };
   /** Marks the matches in a row's name and hint, in place of the typed text's first match */
   mark?: (text: string) => ReactNode;
+  /** Draws a row in the app's own way; it keeps what a press on `row` does */
+  drawItem?: (row: ReactElement<ComponentProps<"button">>, command: Command, words: CommandWords) => ReactNode;
   className?: string;
 };
 
@@ -341,19 +354,31 @@ type ItemProps = {
   mod: string;
   q: string;
   mark?: (text: string) => ReactNode;
+  drawItem?: CommandMenuProps["drawItem"];
   on: { current: { move: (cmd: Row) => void; run: (cmd: Row) => void } };
 };
 
 /** One row – memoized, so moving the highlight through thousands of commands only redraws two rows */
-const Item = memo(function Item({ cmd, domId, selected, ran, mod, q, mark, on }: ItemProps) {
+const Item = memo(function Item({ cmd, domId, selected, ran, mod, q, mark, drawItem, on }: ItemProps) {
   const keys = cmd.n ? [mod, String(cmd.n)] : cmd.keys;
-  return (
+  const words = (text: string) => (mark ? mark(text) : <Highlight text={text} query={q} />);
+  const icon = cmd.logo ? (
+    <span className="ui-cmc__logo" data-letter={initial(cmd.label)} onErrorCapture={onBroken}>
+      {cmd.logo}
+    </span>
+  ) : (
+    <span className="ui-cmc__icon" data-letter={initial(cmd.label)} onErrorCapture={onBroken}>
+      {cmd.icon}
+    </span>
+  );
+  const row = (
     <button
       id={domId}
       data-key={cmd.key}
       type="button"
       role="option"
       aria-selected={selected}
+      aria-disabled={cmd.disabled || undefined}
       data-ran={ran || undefined}
       className="ui-cmc__item"
       data-detail={cmd.detail ? "" : undefined}
@@ -361,27 +386,19 @@ const Item = memo(function Item({ cmd, domId, selected, ran, mod, q, mark, on }:
       onMouseMove={() => on.current.move(cmd)}
       onClick={() => on.current.run(cmd)}
     >
-      {cmd.logo ? (
-        <span className="ui-cmc__logo" data-letter={initial(cmd.label)} onErrorCapture={onBroken}>
-          {cmd.logo}
-        </span>
-      ) : (
-        <span className="ui-cmc__icon" data-letter={initial(cmd.label)} onErrorCapture={onBroken}>
-          {cmd.icon}
-        </span>
-      )}
+      {icon}
       <span className="ui-cmc__text">
         <span className="ui-cmc__name" dir="auto" title={cmd.label}>
-          {mark ? mark(cmd.label) : <Highlight text={cmd.label} query={q} />}
+          {words(cmd.label)}
         </span>
         {cmd.hint && (
           <span className="ui-cmc__hint" dir="auto" title={cmd.hint}>
-            {mark ? mark(cmd.hint) : <Highlight text={cmd.hint} query={q} />}
+            {words(cmd.hint)}
           </span>
         )}
         {cmd.detail && (
           <span className="ui-cmc__detail" dir="auto">
-            {mark ? mark(cmd.detail) : <Highlight text={cmd.detail} query={q} />}
+            {words(cmd.detail)}
           </span>
         )}
       </span>
@@ -395,6 +412,14 @@ const Item = memo(function Item({ cmd, domId, selected, ran, mod, q, mark, on }:
       )}
     </button>
   );
+  if (!drawItem) return row;
+  return drawItem(row, cmd, {
+    icon,
+    label: words(cmd.label),
+    hint: cmd.hint && words(cmd.hint),
+    detail: cmd.detail && words(cmd.detail),
+    keys: keys ?? [],
+  });
 });
 
 const isMac = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -414,19 +439,23 @@ export function CommandMenu({
   filter = true,
   ask = true,
   empty,
+  status,
   hints,
   labels,
   mark,
+  drawItem,
   className,
 }: CommandMenuProps) {
   const id = "ui-cmc" + useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const input = useRef<HTMLInputElement>(null);
-  const scopesRef = useRef<HTMLDivElement>(null);
+  const scopesRef = useTabRow(scope);
   const listRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
   const [listHeight, setListHeight] = useState(0);
   const [query, setQuery] = useState(initialQuery);
-  const [active, setActive] = useState<string | null>(null);
+  // Kettu: running a row that expands its group goes on from where that row was: in the whole list when
+  // the group grows in place, in the group alone when it opens in a scope of its own
+  const [from, setFrom] = useState<{ run: number; id: string; index: number; inGroup: number; scope?: string }>({ run: 0, id: "", index: 0, inGroup: 0 });
   const [ran, setRan] = useState<{ id: string; label: string } | null>(null);
   const [pill, setPill] = useState<{ y: number; h: number } | null>(null);
   // The highlight shows while the pointer is over the list or the keyboard moves – leaving the list fades it out
@@ -467,8 +496,24 @@ export function CommandMenu({
     return result;
   }, [all, q, filter, ask]);
   const order = useMemo(() => shown.flatMap((g) => g.commands), [shown]);
-  const suggestions = order.filter((c) => c.n);
-  const current = order.find((c) => c.key === active) ?? order[0];
+  const selectable = useMemo(() => order.filter((c) => !c.disabled), [order]);
+  const suggestions = selectable.filter((c) => c.n);
+  // Kettu: the rows' own ids, since their keys are places, which change as sessions are sorted again
+  const ids = useMemo(() => {
+    const seen = new Map<string, number>();
+    return selectable.map((c) => {
+      const count = seen.get(c.id) ?? 0;
+      seen.set(c.id, count + 1);
+      return `${count}:${c.id}`;
+    });
+  }, [selectable]);
+  const kept = ids.indexOf(from.id);
+  const live = useLiveHighlight({
+    list: `${scope ?? ""}\0${q}\0${from.run}`,
+    keys: ids,
+    start: kept >= 0 ? kept : Math.min(scope === from.scope ? from.index : from.inGroup, selectable.length - 1),
+  });
+  const current = selectable[live.active];
 
   // Keyboard moves keep the active row in view; the mouse never scrolls the list
   const byKeyboard = useRef(false);
@@ -476,7 +521,7 @@ export function CommandMenu({
   // The highlight glides to the active row
   useLayoutEffect(() => {
     const list = listRef.current;
-    const row = list?.querySelector<HTMLElement>(`[data-key="${current?.key}"]`);
+    const row = current ? list?.querySelector<HTMLElement>(`[data-key="${current.key}"]`) : null;
     if (!list || !row) return setPill(null);
     setPill({ y: row.offsetTop, h: row.offsetHeight });
     if (!byKeyboard.current) return;
@@ -488,7 +533,7 @@ export function CommandMenu({
     const bottom = row.offsetTop + row.offsetHeight + pad;
     if (top < list.scrollTop) list.scrollTop = top;
     else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
-  }, [current?.key, order.length]);
+  }, [current?.key, order.length, selectable.length]);
 
   // The list's height follows its rows (up to its max height), so searching makes the menu glide smaller, not jump
   useLayoutEffect(() => {
@@ -524,12 +569,6 @@ export function CommandMenu({
     if (autoFocus) input.current?.focus();
   }, [autoFocus]);
 
-  useEffect(() => {
-    scopesRef.current
-      ?.querySelector<HTMLElement>('[aria-selected="true"]')
-      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [scope]);
-
   // A short confirmation in the last row after running a command
   useEffect(() => {
     if (!ran) return;
@@ -538,7 +577,11 @@ export function CommandMenu({
   }, [ran]);
 
   const run = (cmd: Row) => {
-    setActive(cmd.key);
+    if (cmd.disabled) return;
+    const index = Math.max(0, selectable.findIndex((c) => c.key === cmd.key));
+    const group = shown.find((g) => g.commands.some((c) => c.key === cmd.key));
+    const inGroup = Math.max(0, group?.commands.filter((c) => !c.disabled).findIndex((c) => c.key === cmd.key) ?? 0);
+    setFrom({ run: from.run + 1, id: ids[index] ?? "", index, inGroup, scope });
     setRan({ id: cmd.key, label: cmd.key === "ask" ? `Asked the assistant about “${q}”` : cmd.label });
     if (cmd.key === "ask") onRun?.("ask", q);
     else onRun?.(cmd.id);
@@ -548,21 +591,23 @@ export function CommandMenu({
   const on = useRef({ move: (_: Row) => {}, run: (_: Row) => {} });
   on.current = {
     move: (cmd) => {
+      if (cmd.disabled) return;
       setLit(true);
-      if (cmd.key !== current?.key) setActive(cmd.key);
+      live.highlight(selectable.findIndex((c) => c.key === cmd.key));
     },
     run: (cmd) => {
+      if (cmd.disabled) return;
       run(cmd);
       input.current?.focus({ preventScroll: true });
     },
   };
 
   const move = (step: number) => {
-    if (!order.length || !current) return;
+    if (!selectable.length || !current) return;
     byKeyboard.current = true;
     setLit(true);
-    const i = order.findIndex((c) => c.key === current.key);
-    setActive(order[(i + step + order.length) % order.length].key);
+    const i = selectable.findIndex((c) => c.key === current.key);
+    live.highlight((i + step + selectable.length) % selectable.length);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
@@ -571,26 +616,31 @@ export function CommandMenu({
       move(e.key === "ArrowDown" ? 1 : -1);
     } else if (e.key === "Enter" && current && !e.nativeEvent.isComposing && e.keyCode !== 229) {
       e.preventDefault();
-      run(current);
+      if (!live.takeLost()) run(current);
     } else if (e.key === "Tab" && scopes?.length) {
       // With scopes, Tab moves to the next scope and Shift Tab to the one before
       e.preventDefault();
       const i = Math.max(0, scopes.findIndex((s) => s.id === scope));
       const next = scopes[(i + (e.shiftKey ? scopes.length - 1 : 1)) % scopes.length];
-      setActive(null);
+      setFrom({ run: from.run, id: "", index: 0, inGroup: 0 });
       onScopeChange?.(next.id);
     } else if (e.key === "Tab" && shown.length > 1) {
       // Tab jumps to the first row of the next section, Shift Tab to the previous one
-      e.preventDefault();
-      const g = shown.findIndex((group) => group.commands.some((c) => c.key === current?.key));
-      const next = e.shiftKey ? (g <= 0 ? shown.length - 1 : g - 1) : (g + 1) % shown.length;
-      byKeyboard.current = true;
-      setLit(true);
-      setActive(shown[next].commands[0].key);
+      const groupsWithSelectable = shown
+        .map((group) => group.commands.filter((c) => !c.disabled))
+        .filter((commands) => commands.length > 0);
+      if (groupsWithSelectable.length > 1) {
+        e.preventDefault();
+        const g = groupsWithSelectable.findIndex((commands) => commands.some((c) => c.key === current?.key));
+        const next = e.shiftKey ? (g <= 0 ? groupsWithSelectable.length - 1 : g - 1) : (g + 1) % groupsWithSelectable.length;
+        byKeyboard.current = true;
+        setLit(true);
+        live.highlight(selectable.indexOf(groupsWithSelectable[next][0]));
+      }
     } else if (e.key === "Escape") {
       if (query) {
         setQuery("");
-        setActive(null);
+        setFrom({ run: from.run, id: "", index: 0, inGroup: 0 });
         onQueryChange?.("");
       } else onClose?.();
     } else if ((e.metaKey || e.ctrlKey) && /^[1-5]$/.test(e.key)) {
@@ -627,7 +677,7 @@ export function CommandMenu({
             aria-activedescendant={current ? `${id}-${current.key}` : undefined}
             onChange={(e) => {
               setQuery(e.target.value);
-              setActive(null);
+              setFrom({ run: from.run, id: "", index: 0, inGroup: 0 });
               onQueryChange?.(e.target.value);
             }}
             onKeyDown={onKeyDown}
@@ -639,8 +689,8 @@ export function CommandMenu({
           </kbd>
         </label>
 
-        {scopes?.length ? (() => {
-          const tabs = (
+        {scopes?.length ? (
+          <div className="ui-cmc__scopes-bar">
             <div ref={scopesRef} className="ui-cmc__scopes" role="tablist" aria-label={labels?.scopes ?? "Search in"}>
               {scopes.map((s) => (
                 <button
@@ -652,7 +702,7 @@ export function CommandMenu({
                   className="ui-cmc__scope"
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
-                    setActive(null);
+                    setFrom({ run: from.run, id: "", index: 0, inGroup: 0 });
                     onScopeChange?.(s.id);
                   }}
                 >
@@ -661,14 +711,9 @@ export function CommandMenu({
                 </button>
               ))}
             </div>
-          );
-          return scopesEnd ? (
-            <div className="ui-cmc__scopes-bar">
-              {tabs}
-              <div className="ui-cmc__scopes-end">{scopesEnd}</div>
-            </div>
-          ) : tabs;
-        })() : null}
+            {scopesEnd && <div className="ui-cmc__scopes-end">{scopesEnd}</div>}
+          </div>
+        ) : null}
 
         <div
           ref={listRef}
@@ -699,6 +744,7 @@ export function CommandMenu({
                   mod={mod}
                   q={q}
                   mark={mark}
+                  drawItem={drawItem}
                   on={on}
                 />
               ))}
@@ -707,6 +753,8 @@ export function CommandMenu({
           {!shown.length && empty}
           </div>
         </div>
+
+        {status}
 
         {/* The last row of the panel, under a hairline: a hint, or what just ran */}
         <footer className="ui-cmc__foot" aria-live="polite">
@@ -768,25 +816,29 @@ const css = /* css */ `
   /* One column that can shrink – a long confirmation never widens the menu */
   grid-template-columns: minmax(0, 1fr);
   width: 100%;
-  max-width: 600px;
-  font-family: "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  font-size: 13px;
-  line-height: 20px;
+  max-width: calc(600px * var(--ui-scale));
+  font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: calc(13px * var(--ui-scale));
+  line-height: calc(20px * var(--ui-scale));
   font-weight: 400;
   color: var(--ui-cmc-ink);
   -webkit-font-smoothing: antialiased;
 }
 .ui-cmc *, .ui-cmc *::before, .ui-cmc *::after { box-sizing: border-box; }
+/* Kettu: the element resets sit in the base layer, under Tailwind's utilities, since the empty state
+   and the alerts hold buttons of Kettu's own. */
+@layer base {
 :where(.ui-cmc) button { margin: 0; padding: 0; border: 0; background: none; font: inherit; color: inherit; cursor: pointer; }
 :where(.ui-cmc) svg { display: block; flex: none; }
+}
 
 /* One white panel: search, results and the last row – the edge is a shadow, not a border */
 .ui-cmc__card { overflow: hidden; border-radius: 12px; background: var(--ui-cmc-card); box-shadow: var(--ui-cmc-shadow); }
 
 /* Search row */
-.ui-cmc__search { display: flex; align-items: center; gap: 12px; height: 48px; padding: 0 12px 0 14px; border-bottom: 0.5px solid var(--ui-cmc-line); cursor: text; }
+.ui-cmc__search { display: flex; align-items: center; gap: 12px; height: calc(48px * var(--ui-scale)); padding: 0 12px 0 14px; border-bottom: 0.5px solid var(--ui-cmc-line); cursor: text; }
 .ui-cmc__search > svg { width: 16px; height: 16px; fill: none; stroke: var(--ui-cmc-icon); stroke-width: 1.1; stroke-linecap: round; }
-.ui-cmc__search input { flex: 1; min-width: 0; height: 20px; padding: 0; border: 0; background: transparent; font: inherit; font-size: 13px; line-height: 20px; color: var(--ui-cmc-ink); caret-color: var(--ui-cmc-accent); outline: none; }
+.ui-cmc__search input { flex: 1; min-width: 0; height: calc(20px * var(--ui-scale)); padding: 0; border: 0; background: transparent; font: inherit; font-size: calc(13px * var(--ui-scale)); line-height: calc(20px * var(--ui-scale)); color: var(--ui-cmc-ink); caret-color: var(--ui-cmc-accent); outline: none; }
 .ui-cmc__search input::placeholder { color: var(--ui-cmc-faint); }
 .ui-cmc__search input:focus-visible { outline: none; }
 .ui-cmc__enter svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.1; stroke-linecap: round; stroke-linejoin: round; }
@@ -794,17 +846,17 @@ const css = /* css */ `
 /* Results */
 /* Scopes: a row of quiet tabs under the field, the chosen one on a soft fill */
 .ui-cmc__scopes { display: flex; gap: 2px; padding: 8px; overflow-x: auto; scrollbar-width: none; box-shadow: inset 0 -0.5px 0 var(--ui-cmc-line); margin-bottom: 4px; }
-.ui-cmc__scope { display: inline-flex; flex: none; align-items: center; gap: 5px; height: 26px; padding: 0 9px; border-radius: 7px; font-size: 12.5px; color: var(--ui-cmc-muted); transition: background-color 140ms ease, color 140ms ease; }
+.ui-cmc__scope { display: inline-flex; flex: none; align-items: center; gap: 5px; height: calc(26px * var(--ui-scale)); padding: 0 9px; border-radius: 7px; font-size: calc(12.5px * var(--ui-scale)); color: var(--ui-cmc-muted); transition: background-color 140ms ease, color 140ms ease; }
 .ui-cmc__scope:hover { color: var(--ui-cmc-ink); }
 .ui-cmc__scope[aria-selected="true"] { background: var(--ui-cmc-chip, rgba(0, 0, 0, 0.05)); color: var(--ui-cmc-ink); }
 :where(.dark, [data-theme="dark"]) .ui-cmc__scope[aria-selected="true"] { background: rgba(255, 255, 255, 0.08); }
-.ui-cmc__scope-count { font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--ui-cmc-faint, var(--ui-cmc-muted)); }
-.ui-cmc__trail { flex: none; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--ui-cmc-muted); }
+.ui-cmc__scope-count { font-size: calc(11.5px * var(--ui-scale)); font-variant-numeric: tabular-nums; color: var(--ui-cmc-faint, var(--ui-cmc-muted)); }
+.ui-cmc__trail { flex: none; font-size: calc(12px * var(--ui-scale)); font-variant-numeric: tabular-nums; color: var(--ui-cmc-muted); }
 .ui-cmc__hints { display: flex; align-items: center; gap: 14px; }
 .ui-cmc__hints > span { display: inline-flex; align-items: center; gap: 4px; }
 .ui-cmc__list { position: relative; max-height: 360px; padding: 0 4px 4px; overflow-y: auto; scrollbar-width: thin; transition: height 320ms var(--ui-cmc-ease); }
 .ui-cmc__group { display: flex; flex-direction: column; }
-.ui-cmc__label { padding: 10px 8px 4px; overflow-wrap: anywhere; font-size: 10px; font-weight: 500; line-height: 16px; letter-spacing: 0.5px; text-transform: uppercase; color: var(--ui-cmc-muted); }
+.ui-cmc__label { padding: 10px 8px 4px; overflow-wrap: anywhere; font-size: calc(10px * var(--ui-scale)); font-weight: 500; line-height: calc(16px * var(--ui-scale)); letter-spacing: 0.5px; text-transform: uppercase; color: var(--ui-cmc-muted); }
 /* With text typed, the assistant row sits on top without a label */
 .ui-cmc__group:first-child:not(:has(.ui-cmc__label)) { padding-top: 4px; }
 /* The highlight follows the active row */
@@ -820,7 +872,7 @@ const css = /* css */ `
   transition: transform 90ms ease-out, height 90ms ease-out, opacity 140ms ease;
 }
 .ui-cmc__pill[data-lit] { opacity: 1; }
-.ui-cmc__item { position: relative; display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 8px; border-radius: 6px; text-align: start; }
+.ui-cmc__item { position: relative; display: flex; align-items: center; gap: 10px; height: calc(36px * var(--ui-scale)); padding: 0 8px; border-radius: 6px; text-align: start; }
 .ui-cmc__logo {
   display: grid;
   place-items: center;
@@ -838,7 +890,7 @@ const css = /* css */ `
 .ui-cmc__logo img { width: 12px; height: 12px; object-fit: contain; }
 .ui-cmc__icon img { width: 16px; height: 16px; object-fit: contain; }
 .ui-cmc__logo[data-broken] > *, .ui-cmc__icon[data-broken] > * { display: none; }
-.ui-cmc__logo[data-broken]::after, .ui-cmc__icon[data-broken]::after { content: attr(data-letter); font-size: 10px; font-weight: 600; line-height: 1; color: var(--ui-cmc-text); }
+.ui-cmc__logo[data-broken]::after, .ui-cmc__icon[data-broken]::after { content: attr(data-letter); font-size: calc(10px * var(--ui-scale)); font-weight: 600; line-height: 1; color: var(--ui-cmc-text); }
 .ui-cmc__icon { display: grid; place-items: center; flex: none; width: 20px; height: 20px; color: var(--ui-cmc-icon); transition: color 140ms ease; }
 .ui-cmc__glyph { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.1; stroke-linecap: round; stroke-linejoin: round; }
 .ui-cmc__glyph path { vector-effect: non-scaling-stroke; }
@@ -854,14 +906,14 @@ const css = /* css */ `
   display: inline-grid;
   place-items: center;
   min-width: 20px;
-  height: 20px;
+  height: calc(20px * var(--ui-scale));
   padding: 0 5px;
   border-radius: 5px;
   box-shadow: inset 0 0 0 0.5px var(--ui-cmc-line-strong);
   font-family: inherit;
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-scale));
   font-weight: 500;
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--ui-cmc-muted);
   transition: color 140ms ease;
 }
@@ -877,11 +929,11 @@ const css = /* css */ `
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  height: 40px;
+  height: calc(40px * var(--ui-scale));
   padding: 0 12px;
   border-top: 0.5px solid var(--ui-cmc-line);
-  font-size: 12px;
-  line-height: 16px;
+  font-size: calc(12px * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   color: var(--ui-cmc-muted);
 }
 .ui-cmc__foot > span { display: inline-flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
@@ -894,14 +946,14 @@ const css = /* css */ `
 /* Narrow (phones): no shortcut keys or hints – there's no keyboard to use them with */
 @container (max-width: 480px) {
   .ui-cmc__item .ui-cmc__keys, .ui-cmc__foot > .ui-cmc__foot-right, .ui-cmc__foot > .ui-cmc__tip, .ui-cmc__enter, .ui-cmc__hint { display: none; }
-  .ui-cmc__item { height: 40px; }
+  .ui-cmc__item { height: calc(40px * var(--ui-scale)); }
   .ui-cmc__list { max-height: 360px; }
   .ui-cmc__foot:not(:has(.ui-cmc__done)) { display: none; }
 }
 /* Touch screens: taller rows */
 @media (hover: none) and (pointer: coarse) {
-  .ui-cmc__item { height: 44px; }
-  .ui-cmc__search { height: 52px; }
+  .ui-cmc__item { height: calc(44px * var(--ui-scale)); }
+  .ui-cmc__search { height: calc(52px * var(--ui-scale)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .ui-cmc *, .ui-cmc *::before, .ui-cmc *::after { animation: none !important; transition: none !important; }

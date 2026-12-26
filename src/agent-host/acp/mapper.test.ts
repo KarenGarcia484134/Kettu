@@ -10,6 +10,7 @@ import {
   type ThreadEntry,
   type ThreadState,
 } from '@shared/thread'
+import { ANTIGRAVITY } from '../agents/antigravity'
 import { promptBlocks } from '../connection'
 import {
   addTokenTotals,
@@ -31,9 +32,11 @@ import {
   mapModelUsage,
   mapPermissionOptions,
   mapPermissionToolCall,
+  mapCommands,
   mapSessionUpdate,
   mapTokenTotals,
 } from './mapper'
+import { mapV2Commands } from './v2/mapper'
 import {
   allowedLimit,
   coverWithExtraUsage,
@@ -189,8 +192,13 @@ describe('message chunks', () => {
       }),
     ).toMatchObject({ name: 'my clip.webm' })
     expect(contentRef(blob('Audio/Ogg'))).toMatchObject({ kind: 'audio', mimeType: 'Audio/Ogg' })
-    // Pictures and text in a resource stay as they were, and so does a sound without its bytes.
     expect(contentRef(blob('image/png'))).toEqual({
+      kind: 'image',
+      mimeType: 'image/png',
+      data: 'AAAAAA==',
+    })
+    // A drawing with markup stays as it was, and so does a sound without its bytes.
+    expect(contentRef(blob('image/svg+xml'))).toEqual({
       kind: 'unsupported',
       label: 'Embedded resource file:///out/x',
     })
@@ -745,7 +753,7 @@ describe('tool calls', () => {
         status: 'completed',
         content: [
           { type: 'markdown', markdown: 'ok\nall passed\n' },
-          { type: 'diff', path: '/repo/a.ts', oldText: 'a\n', newText: 'b\n' },
+          { type: 'diff', path: '/repo/a.ts', oldText: 'a\n', newText: 'b\n', oldEol: 'crlf' },
           { type: 'diff', path: '/repo/new.ts', oldText: null, newText: 'new' },
         ],
         locations: [{ path: '/repo/b.ts' }],
@@ -1199,6 +1207,84 @@ describe('session-level updates', () => {
       { name: 'send-lark-progress', description: 'Progress' },
       { name: 'send-lark-review', description: 'Review', inputHint: '<pr>' },
       { name: 'send-lark-synchronous', description: 'Synchronous' },
+    ])
+  })
+
+  it('marks the commands the agent stacks, but no skill or control command', () => {
+    const commands = [
+      { name: 'plan', description: 'Plan' },
+      { name: 'grill-me', description: 'Interview' },
+      { name: 'learn', description: 'A skill of the same name' },
+      { name: 'compact', description: 'Compact' },
+    ]
+    const names = ANTIGRAVITY.stackableCommands
+    expect(mapCommands(commands, new Set(['learn']), names)).toEqual([
+      { name: 'plan', description: 'Plan', stackable: true },
+      { name: 'grill-me', description: 'Interview', stackable: true },
+      { name: 'learn', description: 'A skill of the same name', kind: 'skill' },
+      { name: 'compact', description: 'Compact' },
+    ])
+    const typed = commands.map((command) => ({ ...command, type: 'command' as const }))
+    expect(mapV2Commands(typed, undefined, names).map((c) => c.stackable ?? false)).toEqual([
+      true,
+      true,
+      true,
+      false,
+    ])
+    expect(mapCommands(commands).some((command) => command.stackable)).toBe(false)
+  })
+
+  it('tags plugin and metadata-declared skills without misclassifying built-in commands (#7234)', () => {
+    const skills = new Set(['plugin-bare-skill', 'kit:plugin-qualified-skill'])
+    const mapped = mapSessionUpdate(
+      {
+        sessionUpdate: 'available_commands_update',
+        availableCommands: [
+          { name: 'compact', description: 'Compact context' },
+          { name: 'clear', description: 'Clear history' },
+          { name: 'plugin-bare-skill', description: 'From agy plugin' },
+          { name: 'kit:plugin-qualified-skill', description: 'Qualified plugin skill' },
+          { name: 'meta-kind', description: 'Kind meta', _meta: { kind: 'skill' } },
+          { name: 'meta-source', description: 'Source meta', _meta: { source: 'skill' } },
+          { name: 'meta-type', description: 'Type meta', _meta: { type: 'skill' } },
+          { name: 'meta-category', description: 'Category meta', _meta: { category: 'skill' } },
+          { name: 'meta-flag', description: 'Flag meta', _meta: { isSkill: true } },
+          { name: 'dup-upgraded', description: 'First copy without meta' },
+          {
+            name: 'dup-upgraded',
+            description: 'Duplicate carrying skill meta',
+            _meta: { kind: 'skill' },
+          },
+        ],
+      },
+      {
+        thread: threadFromSnapshot({
+          session: { ...baseSession, agentId: 'antigravity', status: 'ready' },
+          entries: [],
+          seq: 0,
+        }),
+        hasEntry: () => false,
+        replaying: false,
+        cancelling: false,
+        scope: newTurnScope(),
+        now: 1,
+        nextId: () => 'e:1',
+        sessionIdFor: () => null,
+      },
+      skills,
+    )
+    const patch = mapped.patches.find((p) => p.op === 'session.update')
+    expect(patch && patch.op === 'session.update' ? patch.changes.commands : []).toEqual([
+      { name: 'compact', description: 'Compact context' },
+      { name: 'clear', description: 'Clear history' },
+      { name: 'plugin-bare-skill', description: 'From agy plugin', kind: 'skill' },
+      { name: 'kit:plugin-qualified-skill', description: 'Qualified plugin skill', kind: 'skill' },
+      { name: 'meta-kind', description: 'Kind meta', kind: 'skill' },
+      { name: 'meta-source', description: 'Source meta', kind: 'skill' },
+      { name: 'meta-type', description: 'Type meta', kind: 'skill' },
+      { name: 'meta-category', description: 'Category meta', kind: 'skill' },
+      { name: 'meta-flag', description: 'Flag meta', kind: 'skill' },
+      { name: 'dup-upgraded', description: 'First copy without meta', kind: 'skill' },
     ])
   })
 
@@ -1764,6 +1850,155 @@ describe('extensions and helpers', () => {
     expect(mergeReadLimits(known, [], 10)).toEqual(known)
   })
 
+  it('prevents stale lower reads from regressing higher readings within the same active reset window when monotonic is enabled, while allowing drops after reset', () => {
+    const resetsAt = 1_798_185_600_000
+    const now = resetsAt - 3_600_000
+    const liveWarning: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 90,
+      resetsAt,
+      state: 'warning',
+      observedAt: now - 5_000,
+    }
+    const staleRead: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 50,
+      resetsAt,
+      state: 'ok',
+      observedAt: now,
+    }
+    // Same active reset window: stale lower read from an earlier response must not regress 90% warning down to 50%.
+    expect(
+      mergeReadLimit(liveWarning, staleRead, now, {
+        monotonic: true,
+        responseAt: liveWarning.observedAt - 1_000,
+      }),
+    ).toEqual(liveWarning)
+    // Tolerance for minute-vs-second rounding on resetsAt within the same window.
+    expect(
+      mergeReadLimit(liveWarning, { ...staleRead, resetsAt: resetsAt + 15_000 }, now, {
+        monotonic: true,
+        responseAt: liveWarning.observedAt - 1_000,
+      }),
+    ).toEqual(liveWarning)
+
+    // Higher read in the same active window still advances usedPercent while preserving warning.
+    const higherRead: PlanLimit = { ...staleRead, usedPercent: 95 }
+    expect(
+      mergeReadLimit(liveWarning, higherRead, now, {
+        monotonic: true,
+        responseAt: liveWarning.observedAt - 1_000,
+      }),
+    ).toEqual({
+      ...higherRead,
+      state: 'warning',
+    })
+
+    // Fresh response (>= before.observedAt) in the same window lets reached 100% recover to 20% ok.
+    const liveReached: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 100,
+      resetsAt,
+      state: 'reached',
+      extraUsage: true,
+      observedAt: now - 5_000,
+    }
+    const recoveredRead: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 20,
+      resetsAt,
+      state: 'ok',
+      observedAt: now,
+    }
+    expect(
+      mergeReadLimit(liveReached, recoveredRead, now, {
+        monotonic: true,
+        responseAt: liveReached.observedAt + 1_000,
+      }),
+    ).toEqual(recoveredRead)
+
+    // Without a response timestamp, a read with a percentage still clears reached (#1341).
+    expect(mergeReadLimit(liveReached, recoveredRead, now, { monotonic: true })).toEqual(
+      recoveredRead,
+    )
+
+    // Fresh response (>= before.observedAt) in the same window lets 90% warning drop to 10% (5-hour and weekly).
+    const upgradedFiveHour: PlanLimit = { ...staleRead, usedPercent: 10 }
+    expect(
+      mergeReadLimit(liveWarning, upgradedFiveHour, now, {
+        monotonic: true,
+        responseAt: liveWarning.observedAt + 1_000,
+      }),
+    ).toMatchObject({ window: 'five_hour', usedPercent: 10 })
+
+    const weeklyResetsAt = resetsAt + 6 * 86_400_000
+    const liveWeeklyWarning: PlanLimit = {
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 90,
+      resetsAt: weeklyResetsAt,
+      state: 'warning',
+      observedAt: now - 5_000,
+    }
+    const upgradedWeekly: PlanLimit = {
+      window: 'seven_day',
+      label: 'Weekly',
+      usedPercent: 10,
+      resetsAt: weeklyResetsAt,
+      state: 'ok',
+      observedAt: now,
+    }
+    expect(
+      mergeReadLimit(liveWeeklyWarning, upgradedWeekly, now, {
+        monotonic: true,
+        responseAt: liveWeeklyWarning.observedAt + 1_000,
+      }),
+    ).toMatchObject({ window: 'seven_day', usedPercent: 10 })
+
+    // Once the window resets by wall clock, usage drops cleanly to the new window's reading.
+    const afterReset = resetsAt + 1_000
+    const resetRead: PlanLimit = {
+      window: 'five_hour',
+      label: '5-hour',
+      usedPercent: 10,
+      resetsAt: resetsAt + 5 * 3_600_000,
+      state: 'ok',
+      observedAt: afterReset,
+    }
+    expect(
+      mergeReadLimit(liveWarning, resetRead, afterReset, {
+        monotonic: true,
+        responseAt: liveWarning.observedAt - 1_000,
+      }),
+    ).toEqual(resetRead)
+
+    // Even before local clock passes resetsAt, a new reset timestamp lets usage drop and clears warning.
+    expect(
+      mergeReadLimit(liveWarning, resetRead, now, {
+        monotonic: true,
+        responseAt: liveWarning.observedAt - 1_000,
+      }),
+    ).toEqual(resetRead)
+
+    // mergeReadLimits forwards monotonic protection across windows.
+    expect(
+      mergeReadLimits([liveWarning], [staleRead], now, {
+        monotonic: true,
+        responseAt: liveWarning.observedAt - 1_000,
+      }),
+    ).toEqual([liveWarning])
+    expect(
+      mergeReadLimits([liveWarning], [resetRead], afterReset, {
+        monotonic: true,
+        responseAt: liveWarning.observedAt - 1_000,
+      }),
+    ).toEqual([resetRead])
+  })
+
   describe('extra usage', () => {
     // A rate limit event while the plan refuses requests and extra usage lets them through.
     const inUse = {
@@ -2266,6 +2501,7 @@ describe('extensions and helpers', () => {
           path: '/repo/struct.ts',
           oldText: 'a\nb\n',
           newText: 'a\nc\n',
+          oldEol: 'crlf',
           oldStart: 42,
           newStart: 42,
           oldLineCount: 100,
@@ -2460,6 +2696,111 @@ describe('entry ID collision isolation across turns and trimmed windows (#5221)'
         { path: '/c%3A/Users/Administrator/My%20Docs/notes.md', line: 12 },
         { path: '/C:/Users/Administrator/.gemini/rules/AGENTS.md' },
       ],
+    })
+  })
+
+  it('derives locations from diff content or patch rawInput when an edit call omits locations (#8118)', () => {
+    const fromDiff = run([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'edit-diff',
+        title: 'Edit file',
+        kind: 'edit',
+        status: 'pending',
+        locations: [],
+        content: [{ type: 'diff', path: '/repo/docs/guide.md', oldText: 'a', newText: 'b' }],
+      },
+    ])
+    expect(fromDiff.thread.byId['t:edit-diff']).toMatchObject({
+      toolKind: 'edit',
+      locations: [{ path: '/repo/docs/guide.md' }],
+    })
+
+    const fromPatch = run([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'edit-patch',
+        title: 'apply_patch',
+        kind: 'edit',
+        status: 'pending',
+        rawInput: {
+          patchText: '*** Begin Patch\n*** Update File: src/app.ts\n@@\n-a\n+b\n*** End Patch',
+        },
+      },
+    ])
+    expect(fromPatch.thread.byId['t:edit-patch']).toMatchObject({
+      toolKind: 'edit',
+      locations: [{ path: 'src/app.ts' }],
+    })
+  })
+
+  it('preserves full PowerShell hook command, exit code, and stderr from rawOutput when failed ACP updates omit content (#7029)', () => {
+    const fullCommand =
+      'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\\Users\\alice\\hooks\\check-workflow.ps1"'
+    const stderr =
+      'File C:\\Users\\alice\\hooks\\check-workflow.ps1 cannot be loaded because running scripts is disabled on this system.'
+    const mapped = run([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'hook-fail-1',
+        title: 'Hook failed: powershell.exe -NoProfile -NonInterac…',
+        kind: 'other',
+        status: 'failed',
+        locations: [],
+        content: [],
+        rawOutput: {
+          hookEvent: 'PreToolUse',
+          command: fullCommand,
+          exitCode: 1,
+          stderr,
+          stdout: 'hook init',
+        },
+      },
+    ])
+
+    const entry = mapped.thread.byId['t:hook-fail-1']
+    expect(entry).toMatchObject({
+      kind: 'tool',
+      status: 'failed',
+      rawInput: fullCommand,
+    })
+    if (entry?.kind === 'tool') {
+      const markdown = entry.content[0]?.type === 'markdown' ? entry.content[0].markdown : ''
+      expect(markdown).toContain('Hook: PreToolUse')
+      expect(markdown).toContain('Exit code: 1')
+      expect(markdown).toContain(stderr)
+      expect(markdown).toContain('hook init')
+    }
+  })
+
+  it('promotes string rawOutput on failed tool_call_update without overwriting explicit content (#7029)', () => {
+    const mapped = run([
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'fail-str',
+        title: 'Hook failed: powershell.exe -NoProfile -NonInteractive -Command "exit 1"',
+        kind: 'other',
+        status: 'failed',
+        rawOutput: 'powershell.exe exited with code 1: access denied',
+      },
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'fail-explicit',
+        title: 'Hook failed: check.ps1',
+        kind: 'other',
+        status: 'failed',
+        content: [{ type: 'content', content: { type: 'text', text: 'explicit stderr' } }],
+        rawOutput: 'ignored fallback',
+      },
+    ])
+
+    expect(mapped.thread.byId['t:fail-str']).toMatchObject({
+      status: 'failed',
+      content: [{ type: 'markdown', markdown: 'powershell.exe exited with code 1: access denied' }],
+    })
+    expect(mapped.thread.byId['t:fail-explicit']).toMatchObject({
+      status: 'failed',
+      content: [{ type: 'markdown', markdown: 'explicit stderr' }],
     })
   })
 })

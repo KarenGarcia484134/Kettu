@@ -9,10 +9,12 @@ import {
   treeOf,
   type ProcessControl,
   type ProcessId,
+  type ProcessRow,
   type StopFailure,
   type ToolOptions,
   type TreeRoot,
 } from './process-tree'
+import { QUIT_TREES_WAIT_MS } from './quit'
 import type { AgentProcessesFile, JsonFile, LogFn } from './storage'
 
 export interface AgentTreesOptions {
@@ -27,9 +29,6 @@ export interface AgentTreesOptions {
   log: LogFn
 }
 
-// Main kills the host 6 s after `host:shutdown`, and the stops before `close` can take a listing,
-// the 2 s EOF wait and a taskkill: the longest quit adds up to 5.25 s.
-const CLOSE_WAIT_MS = 1_250
 const POSIX_NOTE_MS = 10_000
 const WIN32_NOTE_BASE_MS = 30_000
 const WIN32_NOTE_MAX_MS = 240_000
@@ -54,6 +53,8 @@ export class AgentTrees {
   /** Processes asked to stop, kept until the grace ends; the last run's until they are asked. */
   private readonly stopping = new Set<TreeRoot[]>()
   private leftovers: TreeRoot[] = []
+  /** What `load` read, kept to tell the last run's processes from others. */
+  private lastRun: readonly TreeRoot[] = []
   private readonly reaping = new Map<string, Promise<void>>()
   private leftoverStop: Promise<void> = Promise.resolve()
   private listingFailure: string | null = null
@@ -61,10 +62,28 @@ export class AgentTrees {
 
   constructor(private readonly options: AgentTreesOptions) {}
 
+  /** Lists and ends processes. */
+  get control(): ProcessControl {
+    return this.options.control
+  }
+
   /** Reads what the last host left; `stopLeftovers` stops it. */
   async load(): Promise<void> {
     this.leftovers = (await this.options.file.load()).processes
+    this.lastRun = this.leftovers
     if (this.leftovers.length > 0) this.stopping.add(this.leftovers)
+  }
+
+  /** Whether this run started the process, or noted it in the tree of an agent that runs. */
+  startedNow(row: ProcessRow): boolean {
+    return [...this.running.values()].some(
+      ({ root, members }) => isProcess(row, root) || members.some((id) => isProcess(row, id)),
+    )
+  }
+
+  /** Whether the last run had recorded the process. */
+  leftByLastRun(row: ProcessRow): boolean {
+    return this.lastRun.some((id) => isProcess(row, id))
   }
 
   launched(root: ProcessId): void {
@@ -310,7 +329,7 @@ export class AgentTrees {
    * grace, or was still being listed, stays recorded for the next host.
    */
   async close(): Promise<void> {
-    const waitMs = this.options.closeWaitMs ?? CLOSE_WAIT_MS
+    const waitMs = this.options.closeWaitMs ?? QUIT_TREES_WAIT_MS
     let timer: ReturnType<typeof setTimeout> | undefined
     const late = new Promise<boolean>(
       (resolve) => (timer = setTimeout(() => resolve(true), waitMs)),

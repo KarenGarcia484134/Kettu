@@ -6,9 +6,9 @@
 
 import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   NATIVE_PLUGIN_HANDSHAKE_TYPE,
-  REMOTE_DESKTOP_PLUGIN_ID,
   type NativePluginHandshakeFrame,
   type NativePluginRunState,
 } from '@shared/native-plugins'
@@ -18,6 +18,7 @@ import type { LaneTarget } from '@shared/remote/data-lane'
 import type { PairedDevice } from '@shared/remote/device'
 import type { MuxStream } from '@shared/remote/stream-mux'
 import {
+  REMOTE_DESKTOP_ID,
   encodeRemoteDesktopControlMessage,
   isRemoteDesktopDisplay,
   REMOTE_DESKTOP_CONTROL_CHANNEL,
@@ -34,7 +35,6 @@ import {
   PluginStreamBus,
   type NativePluginSocketBinding,
 } from '../../remote-host/plugin-stream-bus'
-import { materializeRemoteDesktopHelperApp } from '../native-plugins/helper-app'
 import {
   allocateNativePluginDataSocketPath,
   generateNativePluginSessionToken,
@@ -45,11 +45,14 @@ import {
   type NativePluginLogger,
   type NativeProcessSpawner,
 } from '../native-plugins/host'
+import { MacInput } from './mac-input'
 
 const READY_TIMEOUT_MS = 10_000
 const STDIO_RPC_TIMEOUT_MS = 10_000
 const SOCKET_CONNECT_TIMEOUT_MS = 5_000
 const QUIT_WAIT_MS = 1_000
+/** A program that hangs must not keep the rest from being closed. */
+const RELEASE_WAIT_MS = 1_000
 const CONTROL_INIT_WINDOW = 262_144
 const VIDEO_INIT_WINDOW = 1_048_576
 const MAX_LINE_BYTES = 1_048_576
@@ -78,7 +81,8 @@ export interface RemoteDesktopPluginBridge {
   readonly state: RemoteDesktopPluginState
   onStateChange(listener: (state: RemoteDesktopPluginState) => void): () => void
   onRunStateChange(listener: (runState: NativePluginRunState) => void): () => void
-  ensureStarted(binaryPath: string, version?: string): Promise<RemoteDesktopPluginState>
+  /** `assertAllowed` throws when the program may not start; it is asked right before the start. */
+  ensureStarted(binaryPath: string, assertAllowed?: () => void): Promise<RemoteDesktopPluginState>
   probe(): Promise<RemoteDesktopPluginState>
   requestPermission(permission: RemoteDesktopPermissionKind): Promise<RemoteDesktopPluginState>
   openViewerStreams(params: {
@@ -97,9 +101,6 @@ export interface LocalRemoteDesktopPluginBridgeOptions {
   spawnProcess?: NativeProcessSpawner
   /** Optional external PluginStreamBus (defaults to an isolated local bus for this plugin). */
   streamBus?: PluginStreamBus
-  /** Optional runtime permission check backed by `ClientNativePluginHost.hasPermission`. */
-  hasPermission?: (permission: string) => boolean
-  materializeHelperApp?: typeof materializeRemoteDesktopHelperApp
   readyTimeoutMs?: number
   rpcTimeoutMs?: number
   socketConnectTimeoutMs?: number
@@ -399,12 +400,9 @@ export class LocalRemoteDesktopPluginBridge implements RemoteDesktopPluginBridge
           })
         },
         permissions: {
-          isEnabled: (id) => id === REMOTE_DESKTOP_PLUGIN_ID,
+          isEnabled: (id) => id === REMOTE_DESKTOP_ID,
           hasPermission: (id, permission) =>
-            id === REMOTE_DESKTOP_PLUGIN_ID &&
-            (options.hasPermission
-              ? options.hasPermission(permission)
-              : permission === 'remote.stream'),
+            id === REMOTE_DESKTOP_ID && permission === 'remote.stream',
         },
         log: (level, message) => {
           if (level === 'error') this.log.error(message)
@@ -438,13 +436,16 @@ export class LocalRemoteDesktopPluginBridge implements RemoteDesktopPluginBridge
     }
   }
 
-  async ensureStarted(binaryPath: string, version?: string): Promise<RemoteDesktopPluginState> {
+  async ensureStarted(
+    binaryPath: string,
+    assertAllowed?: () => void,
+  ): Promise<RemoteDesktopPluginState> {
     if (this.proc && this.startedBinary === binaryPath && this._runState.state === 'running') {
       return this.state
     }
     if (this.starting) return this.starting
 
-    this.starting = this.startInternal(binaryPath, version).finally(() => {
+    this.starting = this.startInternal(binaryPath, assertAllowed).finally(() => {
       this.starting = null
     })
     return this.starting
@@ -537,6 +538,11 @@ export class LocalRemoteDesktopPluginBridge implements RemoteDesktopPluginBridge
     const queuedControl: RemoteDesktopPluginToHostControl[] = []
     const queuedVideo: Uint8Array[] = []
     let closed = false
+    let leaving = false
+    let entered = false
+    const write = (message: RemoteDesktopHostToPluginControl): Promise<void> =>
+      controlStream.write(encodeRemoteDesktopControlMessage(message))
+    const macInput = this.platform === 'darwin' ? new MacInput(write) : null
 
     const notifyClose = (error?: PortError): void => {
       if (closed) return
@@ -580,28 +586,11 @@ export class LocalRemoteDesktopPluginBridge implements RemoteDesktopPluginBridge
       notifyClose(error)
     })
 
-    const checkControlPermission = (): void => {
-      if (this.options.hasPermission && !this.options.hasPermission('desktop.control')) {
-        throw new PortRequestError({
-          code: 'forbidden',
-          message: `Plugin ${REMOTE_DESKTOP_PLUGIN_ID} lacks required permission "desktop.control"`,
-        })
-      }
-    }
-
     return {
       async sendControl(message: RemoteDesktopHostToPluginControl): Promise<void> {
-        if (closed) return
-        if (
-          message.type === 'input' ||
-          message.type === 'input.releaseAll' ||
-          (message.type === 'session.start' && message.mode === 'control') ||
-          (message.type === 'session.setMode' && message.mode === 'control')
-        ) {
-          checkControlPermission()
-        }
-        const encoded = encodeRemoteDesktopControlMessage(message)
-        await controlStream.write(encoded)
+        if (closed || leaving) return
+        if (message.type === 'input') entered = true
+        await (macInput ? macInput.send(message) : write(message))
       },
       onControl(listener: (message: RemoteDesktopPluginToHostControl) => void): () => void {
         controlListeners.add(listener)
@@ -639,6 +628,18 @@ export class LocalRemoteDesktopPluginBridge implements RemoteDesktopPluginBridge
       },
       async close(): Promise<void> {
         if (closed) return
+        // `rd.disconnectAll` and `quit` reach the program another way and may overtake what is still
+        // on its way here, and then a key stays down. So this waits until the program has taken it
+        // all: it answers the end of the control stream with the end of the video.
+        if (macInput && entered && !leaving) {
+          leaving = true
+          const taken = new Promise<void>((resolve) => videoStream.onEnd(resolve))
+          const released = macInput
+            .release()
+            .then(() => controlStream.end())
+            .then(() => Promise.race([taken, videoStream.done]))
+          await Promise.race([released.catch(() => {}), delay(RELEASE_WAIT_MS)])
+        }
         await Promise.all([
           controlStream.cancel().catch(() => {}),
           videoStream.cancel().catch(() => {}),
@@ -710,36 +711,41 @@ export class LocalRemoteDesktopPluginBridge implements RemoteDesktopPluginBridge
 
   private async startInternal(
     binaryPath: string,
-    version?: string,
+    assertAllowed?: () => void,
   ): Promise<RemoteDesktopPluginState> {
     if (this.proc) {
       await this.stop()
     }
 
     this.setRunState({ state: 'starting' })
-    const materialize = this.options.materializeHelperApp ?? materializeRemoteDesktopHelperApp
-    const materialized = await materialize(binaryPath, {
-      version,
-      platform: this.platform,
-    })
-
     const socketPath = allocateNativePluginDataSocketPath({
       platform: this.platform,
       socketDir: this.options.socketDir ?? join(process.cwd(), '.kettu-rd-sockets'),
     })
     const token = generateNativePluginSessionToken()
-    const binding = await this.bus.bindNativePluginSocket(REMOTE_DESKTOP_PLUGIN_ID, {
+    const binding = await this.bus.bindNativePluginSocket(REMOTE_DESKTOP_ID, {
       socketPath,
       token,
+      // For `RemoteDrag`, whose push of the pointer goes out while Windows holds the main thread.
+      writesAtOnce: this.platform === 'win32',
     })
     this.binding = binding
+
+    try {
+      assertAllowed?.()
+    } catch (error) {
+      await Promise.resolve(binding.dispose()).catch(() => {})
+      this.binding = null
+      this.setRunState({ state: 'off' })
+      throw error
+    }
 
     const spawnFn = this.options.spawnProcess ?? spawnManagedNativeProcess
     const env = sanitizedNativeEnv({ platform: this.platform })
 
     let child: ManagedNativeProcess
     try {
-      child = await spawnFn(materialized.executablePath, env)
+      child = await spawnFn(binaryPath, env)
     } catch (error) {
       await Promise.resolve(binding.dispose()).catch(() => {})
       this.binding = null
@@ -819,7 +825,7 @@ export class LocalRemoteDesktopPluginBridge implements RemoteDesktopPluginBridge
     const handshake: NativePluginHandshakeFrame = {
       type: NATIVE_PLUGIN_HANDSHAKE_TYPE,
       protocolVersion: REMOTE_DESKTOP_IPC_PROTOCOL_VERSION,
-      pluginId: REMOTE_DESKTOP_PLUGIN_ID,
+      pluginId: REMOTE_DESKTOP_ID,
       streamBus: {
         socketPath: binding.socketPath,
         tokenHex: Buffer.from(binding.token).toString('hex'),
@@ -976,7 +982,7 @@ export class LocalRemoteDesktopPluginBridge implements RemoteDesktopPluginBridge
     const streamId = this.nextLocalStreamId++
     const target: LaneTarget = {
       kind: 'plugin',
-      pluginId: REMOTE_DESKTOP_PLUGIN_ID,
+      pluginId: REMOTE_DESKTOP_ID,
       channel,
     }
     const pair = createMemoryMuxStreamPair(streamId, target, meta, initWindow)

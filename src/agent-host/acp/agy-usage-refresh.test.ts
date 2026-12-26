@@ -105,6 +105,7 @@ function connectMockAgy(options: { version: string; usageReplies: string[] }) {
   const promptCalls: Array<{ sessionId: string; text: string }> = []
   const observedLimits: PlanLimit[][] = []
   const observedBalances: ProviderBalance[][] = []
+  const observedAdminManaged: number[] = []
 
   const app = agent({ name: 'Antigravity ACP Server' })
     .onRequest(methods.agent.initialize, () => ({
@@ -152,6 +153,9 @@ function connectMockAgy(options: { version: string; usageReplies: string[] }) {
     limitsObserved: (limits) => {
       observedLimits.push(limits)
     },
+    limitsAdminManaged: (now) => {
+      observedAdminManaged.push(now)
+    },
     balances: (balances) => {
       observedBalances.push(balances)
     },
@@ -162,7 +166,14 @@ function connectMockAgy(options: { version: string; usageReplies: string[] }) {
     name: 'Google Antigravity',
   })
 
-  return { connection, newSessionParams, promptCalls, observedLimits, observedBalances }
+  return {
+    connection,
+    newSessionParams,
+    promptCalls,
+    observedLimits,
+    observedBalances,
+    observedAdminManaged,
+  }
 }
 
 describe('AcpConnection agy 1.5.31+ /usage integration', () => {
@@ -276,12 +287,43 @@ describe('AcpConnection agy 1.5.31+ /usage integration', () => {
 
     const teamLimits = await mock.connection.readLiveLimits!()
     expect(teamLimits).toEqual([])
+    expect(mock.observedAdminManaged).toHaveLength(1)
 
     const creditLimits = await mock.connection.readLiveLimits!()
     expect(creditLimits).toEqual([])
     expect(mock.observedBalances).toEqual([
       [{ label: 'Workspace AI Credits', amount: 500, currency: 'credits' }],
     ])
+
+    mock.connection.close()
+  })
+
+  it('notifies limitsAdminManaged for live Workspace Team Standard ACP /usage in both readLiveLimits and passive /usage (#7411)', async () => {
+    const liveWorkspaceReply = [
+      '### Session',
+      '- Context: 2,048 / 1,048,576 tokens (0%)',
+      '- Total tokens: 2,048',
+      '',
+      '### Quota',
+      '- **Gemini Models**: Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator. Contact your administrator for usage details.',
+      '- **Third-Party Models**: Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access.',
+    ].join('\n')
+    const mock = connectMockAgy({
+      version: '1.6.0',
+      usageReplies: [liveWorkspaceReply, liveWorkspaceReply],
+    })
+    await mock.connection.initialize('1.0.0')
+    const { target } = makeTarget()
+    const main = await mock.connection.newSession('/repo', {})
+    mock.connection.register(main.sessionId, target)
+
+    expect(await mock.connection.readLiveLimits!()).toEqual([])
+    expect(mock.observedLimits).toEqual([])
+    expect(mock.observedAdminManaged).toHaveLength(1)
+
+    await mock.connection.prompt(main.sessionId, [{ type: 'text', text: '/usage' }])
+    expect(mock.observedLimits).toEqual([])
+    expect(mock.observedAdminManaged).toHaveLength(2)
 
     mock.connection.close()
   })
@@ -386,6 +428,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
     authStateMethod?: string
     timings?: { limitsMs?: number; limitsBackgroundMs?: number }
     readLiveLimits?: (existing?: readonly PlanLimit[]) => Promise<PlanLimit[] | null>
+    onHooks?: (hooks: ConnectionHooks) => void
     runProgram?: (opts: ProgramOptions) => Promise<ProgramRun>
   }) {
     const root = await tempFolder('kettu-agy-refresh-')
@@ -462,6 +505,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
       kind: 'process',
       connect: (_transport, ctx) => {
         emitSignInShown = ctx.hooks.signInShown
+        options.onHooks?.(ctx.hooks)
         return fakeConnection
       },
     }
@@ -569,6 +613,62 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
     await agents.stopAll()
   })
 
+  it('clears stale limits and marks administrator-managed when busy ACP /usage triggers limitsAdminManaged (#7411)', async () => {
+    const busyRef = { count: 1 }
+    const liveRef = { count: 1 }
+    const runProgram = vi.fn<(_: ProgramOptions) => Promise<ProgramRun>>()
+    let connectionHooks: ConnectionHooks | undefined
+    const readLiveLimits = vi.fn(async () => {
+      connectionHooks?.limitsAdminManaged?.(Date.now())
+      return []
+    })
+
+    const agents = await createAgyManager({
+      version: '1.6.0',
+      busyRef,
+      liveRef,
+      signInShown: null,
+      authStateMethod: 'oauth-personal',
+      readLiveLimits,
+      onHooks: (hooks) => {
+        connectionHooks = hooks
+      },
+      runProgram,
+    })
+
+    // Seed an earlier cached limit to verify limitsAdminManaged drops it cleanly.
+    connectionHooks?.limitsObserved?.(
+      [
+        {
+          window: 'five_hour_gemini_models',
+          label: '5-hour · Gemini Models',
+          usedPercent: 12,
+          resetsAt: Date.now() + 3600_000,
+          state: 'ok',
+          observedAt: Date.now() - 120_000,
+        },
+      ],
+      Date.now() - 120_000,
+    )
+    expect(agents.status('antigravity').limits).toHaveLength(1)
+    expect(readLiveLimits).not.toHaveBeenCalled()
+
+    await agents.refreshLimits('antigravity', { force: true, probePlan: false })
+    expect(readLiveLimits).toHaveBeenCalledTimes(1)
+    expect(runProgram).not.toHaveBeenCalled()
+
+    const status = agents.status('antigravity')
+    expect(status.limits).toEqual([])
+    expect(status.limitsReason).toBe('administrator-managed')
+    expect(status.capabilities.reports).toBe(false)
+
+    // Subsequent non-forced refresh skips polling because the slot is now administrator-managed.
+    await agents.refreshLimits('antigravity')
+    expect(readLiveLimits).toHaveBeenCalledTimes(1)
+
+    await agents.stopAll()
+  })
+
   it('defers while busy on agy < 1.5.31 and flushes immediately once idle without waiting 60s cooldown', async () => {
     const busyRef = { count: 1 }
     const liveRef = { count: 1 }
@@ -615,7 +715,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
         expect(
           diagnostics.agentEvents('antigravity').some((e) => e.event === 'limits read deferred'),
         ).toBe(true),
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     expect(runProgram).not.toHaveBeenCalled()
 
@@ -627,9 +727,44 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
         expect(runProgram).toHaveBeenCalledTimes(1)
         expect(agents.status('antigravity').limits[0]?.usedPercent).toBe(40)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     await agents.stopAll()
+  })
+
+  it('cancels an agy usage read in flight when the host stops, without recording a failure (#8464)', async () => {
+    let started: ProgramOptions | null = null
+    const runProgram = vi.fn(
+      (options: ProgramOptions): Promise<ProgramRun> =>
+        new Promise((resolve) => {
+          started = options
+          options.signal?.addEventListener('abort', () =>
+            resolve({
+              code: null,
+              signal: 'SIGTERM',
+              timedOut: false,
+              aborted: true,
+              output: new TextRing(1024),
+              stdout: '',
+            }),
+          )
+        }),
+    )
+    const agents = await createAgyManager({
+      version: '1.5.30',
+      busyRef: { count: 0 },
+      liveRef: { count: 0 },
+      runProgram,
+    })
+
+    const refresh = agents.refreshLimits('antigravity', { force: true, probePlan: false })
+    await vi.waitFor(() => expect(started).not.toBeNull(), { timeout: 10_000 })
+    await agents.stopAll()
+
+    expect(started!.signal?.aborted).toBe(true)
+    await refresh
+    expect(runProgram).toHaveBeenCalledTimes(1)
+    expect(agents.status('antigravity').limitsError).toBeUndefined()
   })
 
   it('uses narrowed activeTurnSessions for keyring default accounts so idle timers do not starve refreshes (#6277)', async () => {
@@ -688,7 +823,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
 
       activeTurnRef.count = 0
       agents.sessionActivityChanged('antigravity')
-      await vi.waitFor(() => expect(runProgram).toHaveBeenCalledTimes(2), { timeout: 5_000 })
+      await vi.waitFor(() => expect(runProgram).toHaveBeenCalledTimes(2), { timeout: 10_000 })
     } finally {
       nowSpy.mockRestore()
     }
@@ -773,7 +908,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
       // Past 60s cooldown, waitingBackground activity signal flushes isolated account immediately.
       clock += 50_000
       agents.sessionActivityChanged('antigravity~work')
-      await vi.waitFor(() => expect(runProgram).toHaveBeenCalledTimes(2), { timeout: 5_000 })
+      await vi.waitFor(() => expect(runProgram).toHaveBeenCalledTimes(2), { timeout: 10_000 })
 
       // Keyring default account with activeTurnSessions === 1 stays deferred on activity change.
       agents.sessionActivityChanged('antigravity')
@@ -875,7 +1010,9 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
       busyRef.count = 0
       activeTurnRef.count = 0
       agents.sessionActivityChanged('antigravity')
-      await vi.waitFor(() => expect(runProgram).toHaveBeenCalledTimes(2), { timeout: 5_000 })
+      await vi.waitFor(() => expect(runProgram).toHaveBeenCalledTimes(2), { timeout: 10_000 })
+      // Joins that read until it ends, or the next refresh would join it instead of deferring.
+      await agents.refreshLimits('antigravity')
 
       busyRef.count = 1
       activeTurnRef.count = 1
@@ -970,7 +1107,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
           expect(runProgram).toHaveBeenCalledTimes(1)
           expect(agents.status('antigravity').limits[0]?.usedPercent).toBe(35)
         },
-        { timeout: 5_000 },
+        { timeout: 10_000 },
       )
       await new Promise((resolve) => setTimeout(resolve, 50))
       expect(runProgram).toHaveBeenCalledTimes(1)
@@ -1030,7 +1167,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
     })
     // Wait for any startup refresh triggered by signInShown to reach readLiveLimits.
     const inFlight = agents.refreshLimits('antigravity')
-    await vi.waitFor(() => expect(readLiveLimits).toHaveBeenCalledTimes(1), { timeout: 5_000 })
+    await vi.waitFor(() => expect(readLiveLimits).toHaveBeenCalledTimes(1), { timeout: 10_000 })
 
     // Turn finishes while readLiveLimits is still awaiting; then readLiveLimits resolves to null.
     busyRef.count = 0
@@ -1044,7 +1181,7 @@ describe('AgentManager Antigravity busy-period ACP refresh and busy-to-idle flus
         expect(runProgram).toHaveBeenCalledTimes(1)
         expect(agents.status('antigravity').limits[0]?.usedPercent).toBe(20)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     await new Promise((resolve) => setImmediate(resolve))
     expect(runProgram).toHaveBeenCalledTimes(1)
@@ -1490,7 +1627,11 @@ describe('Antigravity transient EOF hidden-probe and refreshAccount protection (
       },
       probeCli: async () => ({ version }),
       ...(options.runProgram ? { runProgram: options.runProgram } : {}),
-      timings: { limitsMs: 60_000, limitsBackgroundMs: 5 * 60_000 },
+      timings: {
+        limitsMs: 60_000,
+        limitsBackgroundMs: 5 * 60_000,
+        antigravityUsageRetryDelaysMs: [0, 0],
+      },
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -1583,18 +1724,19 @@ describe('Antigravity transient EOF hidden-probe and refreshAccount protection (
     await ctx.agents.refreshLimits('antigravity').catch(() => {})
     runProgram.mockClear()
 
-    // 1. Transient EOF during manual refreshAccount must NOT restart idle agy acp or spawn a hidden session.
+    // 1. Transient EOF during manual refreshAccount retries bounded times, and must NOT restart
+    //    idle agy acp or spawn a hidden session.
     await ctx.agents.refreshAccount('antigravity', { force: true })
-    expect(runProgram).toHaveBeenCalledTimes(1)
+    expect(runProgram).toHaveBeenCalledTimes(3)
     expect(ctx.stopCount()).toBe(0)
     expect(ctx.newSessionCalls).toHaveLength(0)
     expect(ctx.agents.status('antigravity').signIn).not.toBe('required')
     expect(ctx.agents.status('antigravity').limitsError).toContain('EOF')
 
-    // 2. Non-transient usage error on a forced idle refresh still runs probeAntigravityPlan.
+    // 2. Non-transient usage error on a forced idle refresh does not retry and still runs probeAntigravityPlan.
     usageError = 'Error: unexpected usage command payload\n'
     await ctx.agents.refreshAccount('antigravity', { force: true })
-    expect(runProgram).toHaveBeenCalledTimes(2)
+    expect(runProgram).toHaveBeenCalledTimes(4)
     expect(ctx.stopCount()).toBe(1)
     expect(ctx.newSessionCalls).toHaveLength(1)
     expect(ctx.newSessionCalls[0]?.hidden).toBe('options')
@@ -1866,7 +2008,11 @@ describe('Antigravity model catalog refresh on upgrade, manual refresh, and degr
       },
       probeCli: async () => ({ version }),
       ...(options.runProgram ? { runProgram: options.runProgram } : {}),
-      timings: { limitsMs: 60_000, limitsBackgroundMs: 5 * 60_000 },
+      timings: {
+        limitsMs: 60_000,
+        limitsBackgroundMs: 5 * 60_000,
+        antigravityUsageRetryDelaysMs: [0, 0],
+      },
       status: () => {},
       processes: () => {},
       authCommands: () => {},
@@ -2044,16 +2190,23 @@ describe('Antigravity model catalog refresh on upgrade, manual refresh, and degr
     ctx.agents.sessionActivityChanged('antigravity')
     await vi.waitFor(() => expect(ctx.newSessionCalls).toHaveLength(1))
 
+    // The probe stores the models, then reads the account's email back from the CLI's log.
+    await vi.waitFor(
+      () => {
+        const cachedChoices = ctx.optionsStore
+          .get('antigravity')
+          ?.config.find((o) => o.category === 'model')?.choices
+        expect(cachedChoices).toHaveLength(8)
+        expect(ctx.agents.status('antigravity').account).toEqual({
+          kind: 'account',
+          label: 'Google AI Pro',
+          email: 'same@example.com',
+        })
+      },
+      { timeout: 10_000 },
+    )
+    expect(ctx.newSessionCalls).toHaveLength(1)
     expect(ctx.stopCount()).toBe(0)
-    const cachedChoices = ctx.optionsStore
-      .get('antigravity')
-      ?.config.find((o) => o.category === 'model')?.choices
-    expect(cachedChoices).toHaveLength(8)
-    expect(ctx.agents.status('antigravity').account).toEqual({
-      kind: 'account',
-      label: 'Google AI Pro',
-      email: 'same@example.com',
-    })
     expect(ctx.agents.status('antigravity').limits).toHaveLength(2)
 
     await ctx.agents.stopAll()

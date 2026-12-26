@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import type { OnBeforeRequestListenerDetails, Session, WebContents, WebFrameMain } from 'electron'
 import { describe, expect, it, vi } from 'vitest'
 import { GENUI_FRAME_MAX_HTML_BYTES } from '@shared/genui'
+import { PLUGIN_FRAME_HEADER_CSP } from '@shared/plugin-frame/policy'
 import { mayOpenWindow } from '../artifacts/guards'
 import { isPermissionAllowed } from '../permissions'
 import { isRevoked, watchSubframes } from '../subframes'
@@ -96,7 +97,36 @@ class FakeContents extends EventEmitter {
 const asContents = (c: FakeContents) => c as unknown as WebContents
 const asFrame = (f: FakeFrame) => f as unknown as WebFrameMain
 
+describe('a plugin’s own page', () => {
+  it('is served under its own policy, with every connection refused', () => {
+    const frames = new GenUiFrames()
+    const win = asContents(new FakeContents(1))
+    const { headers } = respondGenUi(new Request(frames.open(win, '<p>', 'plugin')), frames)
+    expect(headers.get('Content-Security-Policy')).toBe(PLUGIN_FRAME_HEADER_CSP)
+    expect(headers.get('Connection-Allowlist')).toBe('()')
+    const card = respondGenUi(new Request(frames.open(win, '<p>')), frames)
+    expect(card.headers.get('Content-Security-Policy')).toBe(GENUI_FRAME_CSP)
+    const large = 'x'.repeat(GENUI_FRAME_MAX_HTML_BYTES + 1)
+    expect(() => frames.open(win, large)).toThrow('exceeds')
+    expect(() => frames.open(win, large, 'plugin')).not.toThrow()
+  })
+})
+
 describe('GenUiFrames registry and protocol', () => {
+  it('passes on app shortcuts typed in a card and in a page of a plugin, and no others', () => {
+    const frames = new GenUiFrames()
+    const win = asContents(new FakeContents(1))
+    const at = (url: string) =>
+      asFrame({ url, origin: url.replace(/\/$/, ''), parent: null } as unknown as FakeFrame)
+    const card = frames.open(win, '<p>')
+    expect(frames.passesKeys(at(card))).toBe(true)
+    expect(frames.passesKeys(at(frames.open(win, '<p>', 'plugin')))).toBe(true)
+    expect(frames.passesKeys(at('https://example.com/'))).toBe(false)
+    expect(frames.passesKeys(null)).toBe(false)
+    frames.close(win, card)
+    expect(frames.passesKeys(at(card))).toBe(false)
+  })
+
   it('issues unique per-window isolated URLs and serves them with strict offline CSP headers', async () => {
     const frames = new GenUiFrames()
     const winA = new FakeContents(1)

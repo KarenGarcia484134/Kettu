@@ -7,7 +7,6 @@
 // - View 3 (`done`): 820px natural-day grouped audit trail with one-click Reopen
 
 import {
-  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -17,18 +16,16 @@ import {
   type ReactNode,
 } from 'react'
 import {
-  Archive01Icon,
+  Archive03Icon,
   ArrowDown01Icon,
   ArrowLeft01Icon,
   ArrowRight01Icon,
   ArrowUpRight01Icon,
   CheckmarkCircle02Icon,
+  Clock01Icon,
   ComputerIcon,
   GitBranchIcon,
-  Layers01Icon,
-  RefreshIcon,
   SidebarRightIcon,
-  Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
@@ -67,30 +64,48 @@ import {
   type OverviewUndoFailure,
   type OverviewUndoTarget,
 } from '@shared/home-inbox'
+import {
+  createImeCompositionGuard,
+  isImeComposingKeyEvent,
+  resolveOverviewBlockingCardCaptureKey,
+} from '@shared/ime-guard'
 import { Dropdown, Icon, type MenuItem } from '@renderer/components/affect/app-shell'
-import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { useRefresh } from '@renderer/components/refresh'
+import { RefreshIcon as RefreshMark } from '@renderer/components/refresh-icon'
 import { SegmentedControl } from '@renderer/components/segmented-control'
 import { Button } from '@renderer/components/ui/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
-import { BotAvatar } from '@renderer/features/bots/bot-avatar'
+import { deliveryBaseName } from '@renderer/features/bots/bot-tasks'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
 import { DecisionFullCard } from '@renderer/features/session/decision/decision-card'
+import { PausedTitle } from '@renderer/components/paused-title'
 import { answeredBy, respondToPermission } from '@renderer/features/session/entries/helpers'
-import { useCornered } from '@renderer/features/shell/corner'
-import { CornerControlsSpace } from '@renderer/features/shell/top-bar'
-import { TaskRing } from '@renderer/features/tasks/task-ring'
+import {
+  openReminded,
+  openTimeMenu,
+  sessionTimeAsk,
+  type TimeAsk,
+} from '@renderer/features/reminders/model'
+import { reminderTimeShort } from '@renderer/features/reminders/times'
+import { useCaptioned, useCornered } from '@renderer/features/shell/corner'
+import { SHEET_HEAD } from '@renderer/features/shell/sheet'
+import { CaptionSpace, CornerControlsSpace } from '@renderer/features/shell/top-bar'
 import { eventOriginTarget } from '@renderer/lib/affect-popover'
-import { basename, longAgo, shortAgo } from '@renderer/lib/format'
-import { errorMessage, host } from '@renderer/lib/host'
+import { basename, longAgo } from '@renderer/lib/format'
+import { errorMessage, host, resolveRecordTargetHost, sessionKeyForHost } from '@renderer/lib/host'
+import { sendErrorMessage } from '@renderer/lib/send-once'
+import { sendNote } from './send-note'
 import { hostPath } from '@renderer/lib/host-paths'
-import { isMod, isWeb } from '@renderer/lib/platform'
+import { pageGlide } from '@renderer/lib/row-glide'
+import { isMod } from '@renderer/lib/platform'
 import {
   queryProtectedEntryControl,
   queryProtectedOverlayLayers,
 } from '@renderer/lib/protected-surface'
 import { useNow } from '@renderer/lib/use-now'
+import { pageIcon } from '@renderer/features/sidebar/sidebar-pages'
+import { cn } from '@renderer/lib/utils'
 import { useAgentInboxStore } from '@renderer/stores/agent-inbox'
 import { agentName } from '@renderer/stores/agents'
 import { refreshHostArtifacts } from '@renderer/stores/artifacts'
@@ -126,9 +141,15 @@ import {
 } from './inbox-model'
 import { OverviewAlertStrip } from './overview-alerts'
 import { PanoramaView } from './panorama-view'
+import { QueueChunks } from './queue-chunks'
+import { QueueReminderRow, ReminderDetail } from './reminders'
+import { useHandledReminders, useReminders, type RemindedSession } from './use-reminders'
+import { HomeMark, QueueBlockingRow, QueueBotDeliveryRow, QueueMessageRow } from './queue-rows'
 import { ResolvedView, type ResolvedHistoryEntry } from './resolved-view'
+import { useTopbarFit } from './topbar-fit'
 import { useReviewContextChips, type ContextDrawerSubject } from './use-context-drawer'
 import { openRequestSession, refreshSessionRequests, useInboxRequests } from './use-inbox-requests'
+import { blockingAnswerKey, stageItem, useStagePause } from './use-stage-pause'
 import {
   matchesOverviewHostFilter,
   useOverviewTaskRows,
@@ -139,6 +160,8 @@ import {
   type ReviewFilterKind,
 } from './use-overview'
 import './overview.css'
+
+const glideQueue = pageGlide('.k-ov-q-row', '[data-selected], [data-checked]')
 
 const ANSWERED_HOLD_MS = 1200
 const MESSAGE_SENT_MS = 1100
@@ -164,6 +187,15 @@ type UnifiedReviewItem =
       group: OverviewDecisionGroup
       category: ReviewCategory
       request: BotRequest
+      hostId: string | null
+      askedAt: number
+    }
+  | {
+      kind: 'reminder'
+      key: string
+      group: OverviewDecisionGroup
+      category: ReviewCategory
+      item: RemindedSession
       hostId: string | null
       askedAt: number
     }
@@ -229,6 +261,7 @@ export default function OverviewPage() {
   const namesHosts = useNamesHosts()
   const hostName = useHostName()
   const cornered = useCornered()
+  const captioned = useCaptioned()
   const remotes = useHostsStore(otherHosts)
 
   const sessionsLoaded = useSessionsStore((s) => s.loaded)
@@ -259,15 +292,15 @@ export default function OverviewPage() {
   const setDrawerTab = useOverviewUiStore((s) => s.setDrawerTab)
   const openDrawer = useOverviewUiStore((s) => s.openDrawer)
   const toggleDrawer = useOverviewUiStore((s) => s.toggleDrawer)
-  const deferredBlocking = useOverviewUiStore((s) => s.deferredBlocking)
+  const deferredUntil = useOverviewUiStore((s) => s.deferredBlocking)
   const deferBlocking = useOverviewUiStore((s) => s.deferBlocking)
   const recentDoneBlocking = useOverviewUiStore((s) => s.recentDoneBlocking)
   const recordDoneBlocking = useOverviewUiStore((s) => s.recordDoneBlocking)
   const resetSeq = useViewStore((s) => s.sidebarResetSeq.overview)
 
-  // Effective host filter drops stale remote IDs and ignores filtering on single-host / web.
+  // Effective host filter drops stale remote IDs and ignores filtering with one host.
   const effectiveHostFilter = useMemo(() => {
-    if (!namesHosts || isWeb || rawHostFilter === null) return null
+    if (!namesHosts || rawHostFilter === null) return null
     if (rawHostFilter === THIS_COMPUTER) return THIS_COMPUTER
     return remotes.some((h) => h.id === rawHostFilter) ? rawHostFilter : null
   }, [namesHosts, rawHostFilter, remotes])
@@ -289,15 +322,26 @@ export default function OverviewPage() {
   const [undoing, setUndoing] = useState(false)
   const [narrow, setNarrow] = useState(false)
   const [narrowView, setNarrowView] = useState<'list' | 'detail'>('list')
+  const [enlargedDecisionIme] = useState(createImeCompositionGuard)
 
   const rootRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  // A ref rather than an effect: the list mounts only once the items load and the tab shows.
+  const attachList = useCallback((list: HTMLDivElement) => {
+    listRef.current = list
+    const detach = glideQueue(list)
+    return () => {
+      listRef.current = null
+      detach?.()
+    }
+  }, [])
   const detailRef = useRef<HTMLElement>(null)
   const replyRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null)
   const headRef = useRef<HTMLHeadingElement>(null)
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const holdEpochRef = useRef(0)
   const undoInFlightEpochRef = useRef<number | null>(null)
+  const archivingReportsRef = useRef(false)
   const mountedRef = useRef(true)
   const msgSentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const prevResetSeqRef = useRef(resetSeq)
@@ -371,6 +415,15 @@ export default function OverviewPage() {
     () =>
       liveBlocking.filter((item) => matchesOverviewHostFilter(item.hostId, effectiveHostFilter)),
     [liveBlocking, effectiveHostFilter],
+  )
+
+  const dueReminders = useReminders('due', effectiveHostFilter)
+  const handledReminders = useHandledReminders(effectiveHostFilter)
+
+  // What was put off stays at the end of the queue until its time.
+  const deferredBlocking = useMemo(
+    () => Object.fromEntries(Object.entries(deferredUntil).filter(([, until]) => until > now)),
+    [deferredUntil, now],
   )
 
   const orderedLiveBlocking = useMemo(
@@ -447,6 +500,17 @@ export default function OverviewPage() {
         askedAt: entry.askedAt,
       })
     }
+    for (const item of dueReminders) {
+      out.push({
+        kind: 'reminder',
+        key: item.key,
+        group: 'delivery',
+        category: 'delivery',
+        item,
+        hostId: item.hostId,
+        askedAt: item.askedAt,
+      })
+    }
     for (const item of openMessages) {
       out.push({
         kind: 'message',
@@ -459,7 +523,7 @@ export default function OverviewPage() {
       })
     }
     return out
-  }, [blockingList, pendingBotDeliveries, openMessages, agentInboxHosts])
+  }, [blockingList, pendingBotDeliveries, dueReminders, openMessages, agentInboxHosts])
 
   const allGrouped = useMemo(
     () => groupOverviewDecisions(allReviewItems, (entry) => entry.group),
@@ -526,8 +590,11 @@ export default function OverviewPage() {
         at: item.answeredAt,
       })
     }
+    for (const item of handledReminders) {
+      out.push({ kind: 'blocking-done', key: item.key, item, at: item.answeredAt })
+    }
     return out.sort((a, b) => b.at - a.at || a.key.localeCompare(b.key))
-  }, [doneMessages, agentInboxHosts, recentDoneBlocking, effectiveHostFilter])
+  }, [doneMessages, agentInboxHosts, recentDoneBlocking, handledReminders, effectiveHostFilter])
 
   // ---- Batch safe permission selection ----
   const safePermissions = useMemo(
@@ -632,6 +699,31 @@ export default function OverviewPage() {
     )
     return match?.item ?? null
   }, [enlargedKey, enlargedBlockingDecision, allReviewItems])
+
+  const batchKept = batchKeys.length > 0
+  const stageShown = () => {
+    if (tab !== 'review') return null
+    if (enlargedBlockingDecision) {
+      const { item } = enlargedBlockingDecision
+      return stageItem({ kind: 'blocking', key: item.key, item })
+    }
+    if (enlargedMessagePick) {
+      const key = messageKey(enlargedMessagePick.id)
+      return stageItem({ kind: 'message', key, item: enlargedMessagePick })
+    }
+    if (picking) return { kind: 'batch' as const }
+    const hold = answeredHold ?? messageSentHold
+    if (!hold) return selectedReview ? stageItem(selectedReview) : null
+    const answerKey = answeredHold?.item ? blockingAnswerKey(answeredHold.item) : null
+    return { kind: 'hold' as const, key: hold.key, answerKey, nextKey: hold.nextKey }
+  }
+  const stagePause = useStagePause({
+    stage: detailRef,
+    shown: stageShown(),
+    picked: pickedOpen,
+    view: [tab, queueFilter, rawHostFilter, resetSeq, enlargedKey, batchKept].join(),
+    busy: batchBusy || archivingReports,
+  })
 
   // ---- Tag label & tone helpers ----
   const blockingTagOf = useCallback(
@@ -868,6 +960,11 @@ export default function OverviewPage() {
       else openBotChat(req.botId, botsById[req.botId]?.mainSessionId ?? null, null)
       return
     }
+    if (selectedReview.kind === 'reminder') {
+      const { reminder } = selectedReview.item
+      openReminded(reminder.sessionId, reminder.id)
+      return
+    }
     openMessageSession(selectedReview.item)
   }, [selectedReview, openMessageSession, botsById])
 
@@ -985,7 +1082,7 @@ export default function OverviewPage() {
       const answerLabel =
         action === 'merge'
           ? req.delivery?.base
-            ? t('workbench.stage.botDeliveryMerge', { base: req.delivery.base })
+            ? t('workbench.stage.botDeliveryMerge', { base: deliveryBaseName(req.delivery.base) })
             : t('workbench.stage.botDeliveryMergeAny')
           : action === 'push_pr'
             ? t('workbench.stage.botDeliveryPushPr')
@@ -1019,32 +1116,57 @@ export default function OverviewPage() {
     [nextReviewKeyAfter, recordDoneBlocking, setPicked, t],
   )
 
-  const handleLaterSelected = useCallback(async () => {
+  const handleLaterSelected = useCallback(() => {
     if (!selectedReview || answeredHold || messageSentHold) return
-    const nextKey = nextReviewKeyAfter(selectedReview.key)
-    if (flatVisibleQueue.length < 2) {
-      toast(t('home.nudgeOnlyOne'))
+    const { key } = selectedReview
+    const goOn = () => setPicked('review', nextReviewKeyAfter(key))
+    const anchor = detailRef.current?.querySelector('[aria-keyshortcuts="L"]') ?? null
+    if (selectedReview.kind === 'reminder') {
+      const { reminder, title } = selectedReview.item
+      const thenGoOn = (ask: TimeAsk): TimeAsk => ({
+        ...ask,
+        pick: async (choice) => {
+          const next = await ask.pick(choice)
+          if (next) return thenGoOn(next)
+          goOn()
+          return null
+        },
+      })
+      openTimeMenu(thenGoOn(sessionTimeAsk(reminder.sessionId, title)), anchor)
       return
     }
-    if (selectedReview.kind === 'blocking' || selectedReview.kind === 'bot_delivery') {
-      deferBlocking(selectedReview.key)
-      if (nextKey) setPicked('review', nextKey)
-      toast(t('home.movedToEnd'))
-      return
-    }
-    try {
-      await useAgentInboxStore.getState().later(selectedReview.item.id)
-      if (nextKey) setPicked('review', nextKey)
-      toast(t('home.movedToEnd'))
-    } catch (caught) {
-      toast(errorMessage(caught))
-    }
+    const message = selectedReview.kind === 'message' ? selectedReview.item : null
+    const until = message ? message.laterAt : deferredBlocking[key]
+    openTimeMenu(
+      {
+        subject:
+          selectedReview.kind === 'bot_delivery'
+            ? selectedReview.request.delivery?.summary || selectedReview.request.title
+            : selectedReview.item.title,
+        note: false,
+        ...(until !== undefined ? { current: { at: until } } : {}),
+        pick: ({ at }) => {
+          const put = async () => {
+            if (message) await useAgentInboxStore.getState().later(message.id, at)
+            else deferBlocking(key, at)
+          }
+          void put().then(
+            () => {
+              goOn()
+              toast(t('home.movedToEnd', { time: reminderTimeShort(at) }))
+            },
+            (caught: unknown) => toast(errorMessage(caught)),
+          )
+        },
+      },
+      anchor,
+    )
   }, [
     selectedReview,
     answeredHold,
     messageSentHold,
     nextReviewKeyAfter,
-    flatVisibleQueue.length,
+    deferredBlocking,
     deferBlocking,
     setPicked,
     t,
@@ -1070,23 +1192,102 @@ export default function OverviewPage() {
     [msgBusyId, setQueueFilter, setTab, setPicked, t],
   )
 
-  const handleArchiveReports = useCallback(async () => {
-    if (archivingReports || archivableReportsCount === 0) return
-    setArchivingReports(true)
-    try {
-      const targetHostId = overviewHostFilterTarget(effectiveHostFilter)
-      const count = await useAgentInboxStore
-        .getState()
-        .archiveReports(targetHostId === undefined ? {} : { hostId: targetHostId })
-      if (count > 0) {
-        toast(t('workbench.topbar.archivedReportsToast', { count }))
+  const runArchiveReports = useCallback(
+    async function execute(target?: {
+      hostId?: string | null
+      hostIds?: ReadonlyArray<string | null>
+    }) {
+      if (archivingReportsRef.current) return
+      archivingReportsRef.current = true
+      if (mountedRef.current) setArchivingReports(true)
+      try {
+        const options =
+          target !== undefined
+            ? target
+            : (() => {
+                const targetHostId = overviewHostFilterTarget(effectiveHostFilter)
+                return targetHostId === undefined ? {} : { hostId: targetHostId }
+              })()
+        const result = await useAgentInboxStore.getState().archiveReports(options)
+        if (result.failedHosts.length === 0) {
+          if (result.archived > 0) {
+            toast(t('workbench.topbar.archivedReportsToast', { count: result.archived }))
+          }
+          return
+        }
+        const failed = result.failedHosts
+        const failedHostIds = failed.map((entry) => entry.hostId)
+        const retryAction = {
+          label: t('inbox.retry'),
+          onClick: () => void execute({ hostIds: failedHostIds }),
+        }
+        if (result.archived > 0) {
+          if (failed.length === 1) {
+            const only = failed[0]!
+            const detail = only.error.trim()
+            toast(
+              t('workbench.topbar.archiveReportsPartialHostToast', {
+                count: result.archived,
+                host: hostName(only.hostId),
+              }),
+              retryAction,
+              {
+                tone: 'warning',
+                ...(detail ? { description: detail } : {}),
+              },
+            )
+          } else {
+            toast(
+              t('workbench.topbar.archiveReportsPartialHostsToast', {
+                archived: result.archived,
+                count: failed.length,
+              }),
+              retryAction,
+              {
+                tone: 'warning',
+                description: failed.map((entry) => hostName(entry.hostId)).join(t('separator')),
+              },
+            )
+          }
+          return
+        }
+        if (failed.length === 1) {
+          const only = failed[0]!
+          const detail = only.error.trim()
+          const title =
+            namesHosts || only.hostId !== null
+              ? t('workbench.topbar.archiveReportsFailedHostToast', {
+                  host: hostName(only.hostId),
+                })
+              : t('workbench.topbar.archiveReportsFailedToast')
+          toast(title, retryAction, {
+            tone: 'warning',
+            ...(detail ? { description: detail } : {}),
+          })
+        } else {
+          toast(
+            t('workbench.topbar.archiveReportsFailedHostsToast', { count: failed.length }),
+            retryAction,
+            {
+              tone: 'warning',
+              description: failed.map((entry) => hostName(entry.hostId)).join(t('separator')),
+            },
+          )
+        }
+      } catch (caught) {
+        toast(errorMessage(caught), undefined, { tone: 'warning' })
+      } finally {
+        archivingReportsRef.current = false
+        if (mountedRef.current) setArchivingReports(false)
       }
-    } catch (caught) {
-      toast(errorMessage(caught))
-    } finally {
-      setArchivingReports(false)
-    }
-  }, [archivingReports, archivableReportsCount, effectiveHostFilter, t])
+    },
+    [effectiveHostFilter, hostName, namesHosts, t],
+  )
+
+  const handleArchiveReports = useCallback(async () => {
+    if (archivingReportsRef.current || archivableReportsCount === 0) return
+    await runArchiveReports()
+  }, [archivableReportsCount, runArchiveReports])
 
   const handleRefreshPanorama = useCallback(() => {
     const targetHosts = resolveOverviewRefreshHosts(
@@ -1352,12 +1553,8 @@ export default function OverviewPage() {
       const prompt = t('inbox.answered.undoPrompt')
       const summary = await undoOverviewSessions(
         hold.targets,
-        (sessionId) =>
-          host('sessions.prompt', {
-            sessionId,
-            content: [{ type: 'text', text: prompt }],
-          }),
-        errorMessage,
+        (sessionId) => sendNote(sessionId, prompt),
+        sendErrorMessage,
       )
       const nextHold = applyOverviewUndoResult(hold, summary)
       if (summary.status === 'ok') {
@@ -1418,7 +1615,7 @@ export default function OverviewPage() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+      if (event.defaultPrevented || isImeComposingKeyEvent(event)) return
       const view = useViewStore.getState()
       if (
         view.main.kind !== 'overview' ||
@@ -1459,6 +1656,10 @@ export default function OverviewPage() {
         isSentAnimation: messageSentHold !== null,
       })
       if (!action) return
+      if (stagePause.dropsKey(action, event)) {
+        event.preventDefault()
+        return
+      }
 
       switch (action.type) {
         case 'undo':
@@ -1498,7 +1699,8 @@ export default function OverviewPage() {
             idx < 0 ? 0 : Math.max(0, Math.min(visibleKeys.length - 1, idx + action.delta))
           const nextKey = visibleKeys[nextIdx]!
           selectRow(nextKey)
-          scrollRowIntoView(nextKey)
+          // Once it is drawn: the part of the queue it is in may not have been.
+          requestAnimationFrame(() => scrollRowIntoView(nextKey))
           return
         }
         case 'clear-batch':
@@ -1516,7 +1718,7 @@ export default function OverviewPage() {
           return
         case 'later':
           event.preventDefault()
-          void handleLaterSelected()
+          handleLaterSelected()
           return
         case 'pick-option': {
           if (selectedReview?.kind === 'message' && selectedReview.item.options) {
@@ -1636,6 +1838,7 @@ export default function OverviewPage() {
     markActed,
     handleBatchRespond,
     sendMessageAnswer,
+    stagePause,
   ])
 
   // ---- Context Drawer subject & clickable body chips ----
@@ -1655,7 +1858,10 @@ export default function OverviewPage() {
         sessionId: req.sessionId,
         workSessionId:
           req.source === 'entry' && req.entry.kind === 'bot_work_request'
-            ? req.entry.workSessionId
+            ? sessionKeyForHost(
+                req.entry.workSessionId,
+                resolveRecordTargetHost(req.hostId, req.entry.workHostId),
+              )
             : null,
         taskId: req.summary.task?.taskId ?? null,
         projectPath: req.projectPath,
@@ -1671,6 +1877,15 @@ export default function OverviewPage() {
         projectPath: req.projectPath,
         hostId: req.targetHostId ?? null,
         delivery: req.delivery ?? null,
+      }
+    }
+    if (selectedReview.kind === 'reminder') {
+      const { summary } = selectedReview.item
+      return {
+        sessionId: summary.id,
+        taskId: summary.task?.taskId ?? null,
+        projectPath: summary.projectPath,
+        hostId: selectedReview.hostId,
       }
     }
     const msg = selectedReview.item
@@ -1727,9 +1942,9 @@ export default function OverviewPage() {
     }
   }, [answeredHold, flatVisibleQueue])
 
-  // ---- Host filter dropdown choices (multi-host desktop only) ----
+  // ---- Host filter dropdown choices (with several hosts) ----
   const hostMenuItems = useMemo<MenuItem[]>(() => {
-    if (!namesHosts || isWeb) return []
+    if (!namesHosts) return []
     const current = effectiveHostFilter ?? ALL_HOSTS_MENU
     return [
       {
@@ -1813,6 +2028,8 @@ export default function OverviewPage() {
   const showDetail = !narrow || narrowView === 'detail'
   const canToggleContext =
     tab === 'review' && !picking && Boolean(selectedReview) && !answeredHold && !messageSentHold
+  const canArchiveReports = tab === 'review' && archivableReportsCount > 0
+  const topbarRef = useTopbarFit(`${tab} ${canArchiveReports} ${canToggleContext}`)
 
   // Build selected review item's top source header + semantic title block.
   const renderSelectedHeader = (entry: UnifiedReviewItem): ReactNode => {
@@ -1915,6 +2132,47 @@ export default function OverviewPage() {
       )
     }
 
+    if (entry.kind === 'reminder') {
+      const { summary, title } = entry.item
+      const bot = summary.bot ? botsById[summary.bot.botId] : undefined
+      return (
+        <>
+          <SourceBar
+            mark={
+              <HomeMark
+                size={14}
+                agentId={summary.agentId}
+                agentHostId={entry.hostId}
+                botId={bot?.id ?? null}
+              />
+            }
+            agentLabel={bot?.name ?? agentName(summary.agentId, entry.hostId)}
+            sessionTitle={
+              summary.scratch ? ts('project.noProject') : basename(hostPath(summary.projectPath))
+            }
+            branch={summary.branch ?? null}
+            hostLabel={
+              (namesHosts && effectiveHostFilter === null) || entry.hostId !== null
+                ? hostName(entry.hostId)
+                : null
+            }
+            timeText={t('reminder.cameDue', { ago: longAgo(entry.askedAt, now) })}
+            openLabel={t('workbench.stage.openSession')}
+            onOpen={openSelectedOrigin}
+          />
+          <div className="k-ov-detail-kicker">
+            <span className="k-ov-pill">
+              <Icon icon={Clock01Icon} size={12} />
+              {t('reminder.tag')}
+            </span>
+          </div>
+          <h2 ref={headRef} className="k-ov-detail-title" tabIndex={-1} dir="auto">
+            {title}
+          </h2>
+        </>
+      )
+    }
+
     const msg = entry.item
     const tag = messageTagOf(msg)
     const summary = sessionsById[msg.sessionId]
@@ -1962,18 +2220,28 @@ export default function OverviewPage() {
   }
 
   return (
-    <div ref={rootRef} className="k-ov" data-narrow={narrow || undefined}>
-      {/* ---------- 1. Unified 44px 3-Column Native TopBar ---------- */}
+    <div
+      ref={rootRef}
+      data-kettu-region="overview"
+      className="k-ov"
+      data-narrow={narrow || undefined}
+    >
+      {/* ---------- 1. 3-Column Head in the Title Row ---------- */}
       <header
+        ref={topbarRef}
         data-kettu-region="topbar"
-        className="k-ov-topbar app-region-drag"
+        data-corner-head=""
+        className={cn('k-ov-topbar app-region-drag', SHEET_HEAD)}
         data-cornered={cornered || undefined}
       >
         <div className="k-ov-topbar__left">
           {cornered && <CornerControlsSpace />}
+          <span className="k-ov-topbar__icon">
+            <Icon icon={pageIcon('overview')} size={16} />
+          </span>
           <h1 className="k-ov-topbar__title">{t('title')}</h1>
-          {namesHosts && !isWeb && hostMenuItems.length > 0 && (
-            <div className="app-region-no-drag">
+          {namesHosts && hostMenuItems.length > 0 && (
+            <div>
               <Dropdown
                 align="start"
                 items={hostMenuItems}
@@ -1996,7 +2264,7 @@ export default function OverviewPage() {
           )}
         </div>
 
-        <div className="k-ov-topbar__center app-region-no-drag">
+        <div className="k-ov-topbar__center">
           <SegmentedControl<OverviewTab>
             aria-label={t('workbench.tabsLabel')}
             value={tab}
@@ -2009,17 +2277,18 @@ export default function OverviewPage() {
           />
         </div>
 
-        <div className="k-ov-topbar__right app-region-no-drag">
-          {tab === 'review' && archivableReportsCount > 0 && (
+        <div className="k-ov-topbar__right">
+          {canArchiveReports && (
             <Button
               variant="ghost"
               size="sm"
               disabled={archivingReports}
+              aria-label={t('workbench.topbar.archiveReports')}
               title={t('workbench.topbar.archiveReportsHint')}
               onClick={() => void handleArchiveReports()}
             >
-              <Icon icon={Archive01Icon} size={14} />
-              <span>{t('workbench.topbar.archiveReports')}</span>
+              <Icon icon={Archive03Icon} size={14} />
+              <span className="k-ov-archive__label">{t('workbench.topbar.archiveReports')}</span>
             </Button>
           )}
           {canToggleContext && (
@@ -2027,12 +2296,13 @@ export default function OverviewPage() {
               variant="quiet"
               size="sm"
               aria-pressed={drawerOpen}
+              aria-label={t('workbench.topbar.context')}
               aria-keyshortcuts="I"
               title={`${t('workbench.topbar.contextHint')} (I)`}
               onClick={toggleDrawer}
             >
               <Icon icon={SidebarRightIcon} size={14} />
-              <span>{t('workbench.topbar.context')}</span>
+              <span className="k-ov-context__label">{t('workbench.topbar.context')}</span>
             </Button>
           )}
           {tab === 'panorama' && (
@@ -2043,14 +2313,10 @@ export default function OverviewPage() {
               title={t('workbench.topbar.refresh')}
               onClick={handleRefreshPanorama}
             >
-              <span
-                className={refresh.phase === 'turning' ? 'inline-flex animate-spin' : 'inline-flex'}
-                aria-hidden="true"
-              >
-                <Icon icon={refresh.phase === 'done' ? Tick02Icon : RefreshIcon} size={15} />
-              </span>
+              <RefreshMark phase={refresh.phase} className="size-[15px]" />
             </Button>
           )}
+          {captioned && <CaptionSpace />}
         </div>
       </header>
 
@@ -2100,7 +2366,7 @@ export default function OverviewPage() {
                   </div>
                 ) : (
                   <div
-                    ref={listRef}
+                    ref={attachList}
                     className="k-ov-queue-scroll"
                     role="listbox"
                     aria-label={t('workbench.tabs.review')}
@@ -2167,42 +2433,56 @@ export default function OverviewPage() {
                             {visibleGrouped.delivery.length}
                           </span>
                         </div>
-                        {visibleGrouped.delivery.map((entry) => {
-                          const remoteHost =
-                            namesHosts && effectiveHostFilter === null
-                              ? hostName(entry.hostId)
-                              : null
-                          if (entry.kind === 'bot_delivery') {
+                        <QueueChunks entries={visibleGrouped.delivery} activeKey={activeKey}>
+                          {(entry) => {
+                            const remoteHost =
+                              namesHosts && effectiveHostFilter === null
+                                ? hostName(entry.hostId)
+                                : null
+                            if (entry.kind === 'bot_delivery') {
+                              return (
+                                <QueueBotDeliveryRow
+                                  key={entry.key}
+                                  rowKey={entry.key}
+                                  request={entry.request}
+                                  selected={!picking && entry.key === activeKey}
+                                  remoteHost={remoteHost}
+                                  now={now}
+                                  onSelect={selectRow}
+                                />
+                              )
+                            }
+                            if (entry.kind === 'reminder') {
+                              return (
+                                <QueueReminderRow
+                                  key={entry.key}
+                                  item={entry.item}
+                                  selected={!picking && entry.key === activeKey}
+                                  remoteHost={remoteHost}
+                                  now={now}
+                                  onSelect={selectRow}
+                                />
+                              )
+                            }
+                            if (entry.kind !== 'message') return null
+                            const tag = messageTagOf(entry.item)
                             return (
-                              <QueueBotDeliveryRow
+                              <QueueMessageRow
                                 key={entry.key}
                                 rowKey={entry.key}
-                                request={entry.request}
+                                msg={entry.item}
+                                msgHostId={entry.hostId}
                                 selected={!picking && entry.key === activeKey}
+                                sending={messageSentHold?.key === entry.key}
+                                tagLabel={tag.label}
+                                tagTone={tag.tone}
                                 remoteHost={remoteHost}
                                 now={now}
                                 onSelect={selectRow}
                               />
                             )
-                          }
-                          if (entry.kind !== 'message') return null
-                          const tag = messageTagOf(entry.item)
-                          return (
-                            <QueueMessageRow
-                              key={entry.key}
-                              rowKey={entry.key}
-                              msg={entry.item}
-                              msgHostId={entry.hostId}
-                              selected={!picking && entry.key === activeKey}
-                              sending={messageSentHold?.key === entry.key}
-                              tagLabel={tag.label}
-                              tagTone={tag.tone}
-                              remoteHost={remoteHost}
-                              now={now}
-                              onSelect={selectRow}
-                            />
-                          )
-                        })}
+                          }}
+                        </QueueChunks>
                       </section>
                     )}
 
@@ -2214,29 +2494,31 @@ export default function OverviewPage() {
                             {visibleGrouped.failure.length}
                           </span>
                         </div>
-                        {visibleGrouped.failure.map((entry) => {
-                          if (entry.kind !== 'message') return null
-                          const tag = messageTagOf(entry.item)
-                          const remoteHost =
-                            namesHosts && effectiveHostFilter === null
-                              ? hostName(entry.hostId)
-                              : null
-                          return (
-                            <QueueMessageRow
-                              key={entry.key}
-                              rowKey={entry.key}
-                              msg={entry.item}
-                              msgHostId={entry.hostId}
-                              selected={!picking && entry.key === activeKey}
-                              sending={messageSentHold?.key === entry.key}
-                              tagLabel={tag.label}
-                              tagTone={tag.tone}
-                              remoteHost={remoteHost}
-                              now={now}
-                              onSelect={selectRow}
-                            />
-                          )
-                        })}
+                        <QueueChunks entries={visibleGrouped.failure} activeKey={activeKey}>
+                          {(entry) => {
+                            if (entry.kind !== 'message') return null
+                            const tag = messageTagOf(entry.item)
+                            const remoteHost =
+                              namesHosts && effectiveHostFilter === null
+                                ? hostName(entry.hostId)
+                                : null
+                            return (
+                              <QueueMessageRow
+                                key={entry.key}
+                                rowKey={entry.key}
+                                msg={entry.item}
+                                msgHostId={entry.hostId}
+                                selected={!picking && entry.key === activeKey}
+                                sending={messageSentHold?.key === entry.key}
+                                tagLabel={tag.label}
+                                tagTone={tag.tone}
+                                remoteHost={remoteHost}
+                                now={now}
+                                onSelect={selectRow}
+                              />
+                            )
+                          }}
+                        </QueueChunks>
                       </section>
                     )}
 
@@ -2288,7 +2570,9 @@ export default function OverviewPage() {
                 ref={detailRef}
                 className="k-ov-stage"
                 aria-label={t('workbench.tabs.review')}
+                {...stagePause.handlers}
               >
+                <PausedTitle pause={stagePause.pause} />
                 {narrow && (
                   <div className="k-ov-narrow-bar">
                     <Button variant="ghost" size="xs" onClick={() => setNarrowView('list')}>
@@ -2301,6 +2585,9 @@ export default function OverviewPage() {
                 {enlargedBlockingDecision ? (
                   <div
                     className="k-ov-enlarged-wrap"
+                    onCompositionStart={() => enlargedDecisionIme.onCompositionStart()}
+                    onCompositionEnd={() => enlargedDecisionIme.onCompositionEnd()}
+                    onBlur={() => enlargedDecisionIme.reset()}
                     onClickCapture={(event) => {
                       const btn = (event.target as HTMLElement | null)?.closest('button')
                       if (btn?.closest('.ks-dec__actions')) {
@@ -2308,12 +2595,18 @@ export default function OverviewPage() {
                       }
                     }}
                     onKeyDownCapture={(event) => {
-                      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                      if (
+                        resolveOverviewBlockingCardCaptureKey(event, {
+                          isDecision: true,
+                          imeGuard: enlargedDecisionIme,
+                        }) === 'acted'
+                      ) {
                         markActed(enlargedBlockingDecision.item)
                       }
                     }}
                   >
                     <DecisionFullCard
+                      key={enlargedBlockingDecision.item.key}
                       sessionId={enlargedBlockingDecision.item.sessionId}
                       entry={enlargedBlockingDecision.entry}
                       agentName={enlargedBlockingDecision.agentDisplay}
@@ -2496,7 +2789,7 @@ export default function OverviewPage() {
                         onMarkActed={(hint, note) =>
                           markActed(selectedReview.item as InboxEntryItem, hint, note)
                         }
-                        onLater={() => void handleLaterSelected()}
+                        onLater={() => handleLaterSelected()}
                         onEnlarge={
                           selectedReview.item.entry.kind === 'decision'
                             ? () => setEnlargedKey(selectedReview.key)
@@ -2512,7 +2805,7 @@ export default function OverviewPage() {
                         onMarkActed={(hint) =>
                           markActed(selectedReview.item as InboxSuggestionItem, hint)
                         }
-                        onLater={() => void handleLaterSelected()}
+                        onLater={() => handleLaterSelected()}
                       />
                     ) : selectedReview.item.source === 'task' ? (
                       <HomeBlockingTaskBody
@@ -2520,7 +2813,7 @@ export default function OverviewPage() {
                         item={selectedReview.item}
                         header={renderSelectedHeader(selectedReview)}
                         contextChips={contextChipsNode}
-                        onLater={() => void handleLaterSelected()}
+                        onLater={() => handleLaterSelected()}
                       />
                     ) : (
                       <div className="k-ov-stage-scroll">
@@ -2540,10 +2833,18 @@ export default function OverviewPage() {
                       header={renderSelectedHeader(selectedReview)}
                       contextChips={contextChipsNode}
                       replyRef={replyRef}
-                      onLater={() => void handleLaterSelected()}
+                      onLater={() => handleLaterSelected()}
                       onActed={(action, note) =>
                         handleBotDeliveryActed(selectedReview.request, action, note)
                       }
+                    />
+                  ) : selectedReview.kind === 'reminder' ? (
+                    <ReminderDetail
+                      key={selectedReview.key}
+                      item={selectedReview.item}
+                      header={renderSelectedHeader(selectedReview)}
+                      contextChips={contextChipsNode}
+                      onLater={() => handleLaterSelected()}
                     />
                   ) : (
                     <HomeAgentMessageBody
@@ -2558,7 +2859,7 @@ export default function OverviewPage() {
                       onSend={() => sendMessageAnswer(selectedReview.item)}
                       onDecline={() => void finishMessageAction(selectedReview.item, 'decline')}
                       onArchive={() => void finishMessageAction(selectedReview.item, 'archive')}
-                      onLater={() => void handleLaterSelected()}
+                      onLater={() => handleLaterSelected()}
                       onEnlarge={
                         selectedReview.item.options?.some((o) => Boolean(o.preview))
                           ? () => setEnlargedKey(selectedReview.key)
@@ -2687,334 +2988,3 @@ function SourceBar({
     </div>
   )
 }
-
-/* ---------- Agent / Bot / Workflow Mark ---------- */
-
-const HomeMark = memo(function HomeMark({
-  size,
-  agentId,
-  agentHostId = null,
-  botId,
-  sessionId,
-  fallbackBotFromSession = true,
-  task,
-}: {
-  size: number
-  agentId?: InboxEntryItem['agentId'] | null
-  agentHostId?: string | null
-  botId?: string | null
-  sessionId?: string | null
-  fallbackBotFromSession?: boolean
-  task?: Extract<InboxRequestItem, { source: 'task' }>['task']
-}) {
-  const fallbackAgentId = useSessionsStore((s) =>
-    !task && !agentId && sessionId ? (s.byId[sessionId]?.agentId ?? null) : null,
-  )
-  const fallbackBotId = useSessionsStore((s) =>
-    !task && fallbackBotFromSession && !botId && sessionId
-      ? (s.byId[sessionId]?.bot?.botId ?? null)
-      : null,
-  )
-  const resolvedAgentId = agentId ?? fallbackAgentId
-  const resolvedBotId = botId ?? fallbackBotId
-  const bot = useBotsStore((s) => (resolvedBotId ? s.byId[resolvedBotId] : undefined))
-
-  if (task) return <TaskRing task={task} size={size} />
-  if (bot) {
-    return (
-      <BotAvatar
-        avatar={bot.avatar}
-        name={bot.name}
-        botId={bot.id}
-        size={size >= 18 ? 20 : 16}
-        surface="sidebar"
-      />
-    )
-  }
-  if (resolvedAgentId) {
-    return <AgentMark agent={resolvedAgentId} size={size} hostId={agentHostId} />
-  }
-  return <Icon icon={Layers01Icon} size={size} />
-})
-
-/* ---------- Queue Rows (2-line compact, ZERO left colored stripe) ---------- */
-
-const QueueBlockingRow = memo(function QueueBlockingRow({
-  item,
-  selected,
-  checked,
-  sending,
-  tagLabel,
-  tagTone,
-  projectLabel,
-  remoteHost,
-  now,
-  onSelect,
-  onToggleBatch,
-}: {
-  item: InboxRequestItem
-  selected: boolean
-  checked: boolean
-  sending: boolean
-  tagLabel: string
-  tagTone: HomeTagTone
-  projectLabel: string
-  remoteHost: string | null
-  now: number
-  onSelect: (key: string) => void
-  onToggleBatch: (key: string) => void
-}) {
-  const batchable = item.source === 'entry' && isBatchEligible(item)
-  const botId = item.source !== 'task' ? (item.summary.bot?.botId ?? null) : null
-  const dotTone = tagTone === 'danger' ? 'danger' : 'waiting'
-
-  return (
-    <div
-      data-home-row-key={item.key}
-      role="option"
-      tabIndex={0}
-      aria-selected={selected || checked}
-      data-selected={selected || undefined}
-      data-batchable={batchable || undefined}
-      data-checked={checked || undefined}
-      data-sending={sending || undefined}
-      className="k-ov-q-row"
-      title={item.title}
-      onClick={() => onSelect(item.key)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          onSelect(item.key)
-        }
-      }}
-    >
-      <span
-        className="k-ov-q-row__slot"
-        onClick={
-          batchable
-            ? (e) => {
-                e.stopPropagation()
-                onToggleBatch(item.key)
-              }
-            : undefined
-        }
-      >
-        <span className="k-ov-q-row__mark">
-          {sending ? (
-            <Icon icon={Tick02Icon} size={14} />
-          ) : item.source === 'task' ? (
-            <HomeMark size={16} task={item.task} />
-          ) : (
-            <HomeMark
-              size={14}
-              agentId={item.agentId}
-              agentHostId={item.agentHostId}
-              botId={botId}
-            />
-          )}
-        </span>
-        {batchable && (
-          <span
-            role="checkbox"
-            aria-checked={checked}
-            aria-label={item.title}
-            className="k-ov-q-row__check"
-            data-checked={checked || undefined}
-          >
-            {checked && <Icon icon={Tick02Icon} size={11} stroke={2.6} />}
-          </span>
-        )}
-      </span>
-
-      <div className="k-ov-q-row__content">
-        <div className="k-ov-q-row__top">
-          <span className="k-ov-q-row__title" data-mono={item.monoTitle || undefined} dir="auto">
-            {item.title}
-          </span>
-          <span className="k-ov-q-row__time k-ov-mono k-ov-num">{shortAgo(item.askedAt, now)}</span>
-        </div>
-        <div className="k-ov-q-row__sub">
-          <span className="k-ov-q-row__kind" data-danger={tagTone === 'danger' || undefined}>
-            <span className="k-ov-dot" data-tone={dotTone} aria-hidden="true" />
-            <span>{tagLabel}</span>
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="truncate" dir="auto">
-            {projectLabel}
-          </span>
-          {remoteHost && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="truncate">{remoteHost}</span>
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  )
-})
-
-const QueueBotDeliveryRow = memo(function QueueBotDeliveryRow({
-  rowKey,
-  request,
-  selected,
-  remoteHost,
-  now,
-  onSelect,
-}: {
-  rowKey: string
-  request: BotRequest
-  selected: boolean
-  remoteHost: string | null
-  now: number
-  onSelect: (key: string) => void
-}) {
-  const { t } = useTranslation('overview')
-  const askedAt = request.delivery?.reportedAt ?? request.endedAt ?? request.updatedAt
-  const title = request.delivery?.summary || request.title
-
-  return (
-    <div
-      data-home-row-key={rowKey}
-      role="option"
-      tabIndex={0}
-      aria-selected={selected}
-      data-selected={selected || undefined}
-      className="k-ov-q-row"
-      title={title}
-      onClick={() => onSelect(rowKey)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          onSelect(rowKey)
-        }
-      }}
-    >
-      <span className="k-ov-q-row__slot">
-        <span className="k-ov-q-row__mark">
-          <HomeMark
-            size={16}
-            agentId={request.agentId}
-            agentHostId={request.targetHostId ?? null}
-            botId={request.botId}
-          />
-        </span>
-      </span>
-
-      <div className="k-ov-q-row__content">
-        <div className="k-ov-q-row__top">
-          <span className="k-ov-q-row__title" dir="auto">
-            {title}
-          </span>
-          <span className="k-ov-q-row__time k-ov-mono k-ov-num">{shortAgo(askedAt, now)}</span>
-        </div>
-        <div className="k-ov-q-row__sub">
-          <span className="k-ov-q-row__kind">
-            <span className="k-ov-dot" data-tone="primary" aria-hidden="true" />
-            <span>{t('workbench.stage.botDeliveryTag')}</span>
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="truncate" dir="auto">
-            {request.projectName}
-          </span>
-          {remoteHost && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="truncate">{remoteHost}</span>
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  )
-})
-
-const QueueMessageRow = memo(function QueueMessageRow({
-  rowKey,
-  msg,
-  msgHostId,
-  selected,
-  sending,
-  tagLabel,
-  tagTone,
-  remoteHost,
-  now,
-  onSelect,
-}: {
-  rowKey: string
-  msg: AgentInboxItem
-  msgHostId: string | null
-  selected: boolean
-  sending: boolean
-  tagLabel: string
-  tagTone: HomeTagTone
-  remoteHost: string | null
-  now: number
-  onSelect: (key: string) => void
-}) {
-  const dotTone = tagTone === 'danger' ? 'danger' : msg.unread ? 'primary' : 'ok'
-  const projectLabel = msg.projectPath ? basename(hostPath(msg.projectPath)) : msg.taskTitle
-
-  return (
-    <div
-      data-home-row-key={rowKey}
-      role="option"
-      tabIndex={0}
-      aria-selected={selected}
-      data-selected={selected || undefined}
-      data-sending={sending || undefined}
-      className="k-ov-q-row"
-      title={msg.title}
-      onClick={() => onSelect(rowKey)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          onSelect(rowKey)
-        }
-      }}
-    >
-      <span className="k-ov-q-row__slot">
-        <span className="k-ov-q-row__mark">
-          {sending ? (
-            <Icon icon={Tick02Icon} size={14} />
-          ) : (
-            <HomeMark
-              size={14}
-              agentId={msg.agentId}
-              agentHostId={msgHostId}
-              botId={msg.botId}
-              sessionId={msg.sessionId}
-            />
-          )}
-        </span>
-      </span>
-
-      <div className="k-ov-q-row__content">
-        <div className="k-ov-q-row__top">
-          <span className="k-ov-q-row__title" dir="auto">
-            {msg.title}
-          </span>
-          <span className="k-ov-q-row__time k-ov-mono k-ov-num">
-            {shortAgo(msg.createdAt, now)}
-          </span>
-        </div>
-        <div className="k-ov-q-row__sub">
-          <span className="k-ov-q-row__kind" data-danger={tagTone === 'danger' || undefined}>
-            <span className="k-ov-dot" data-tone={dotTone} aria-hidden="true" />
-            <span>{tagLabel}</span>
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="truncate" dir="auto">
-            {projectLabel}
-          </span>
-          {remoteHost && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="truncate">{remoteHost}</span>
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  )
-})

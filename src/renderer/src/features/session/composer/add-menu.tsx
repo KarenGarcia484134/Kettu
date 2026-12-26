@@ -2,7 +2,6 @@ import {
   ArrowMoveDownRightIcon,
   AtIcon,
   Attachment01Icon,
-  BubbleChatQuestionIcon,
   Camera01Icon,
   CommandLineIcon,
   ComputerIcon,
@@ -18,13 +17,13 @@ import {
 import type { SlashCommand } from '@shared/thread'
 import type { ComposerAddSection } from '@renderer/components/affect/chat-composer'
 import { formatShortcut, isWeb } from '@renderer/lib/platform'
-import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { useBrowserStore } from '@renderer/stores/browser'
 import { isHostOnline, useOtherHost } from '@renderer/stores/hosts'
 import { shownSidePane, useViewStore } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { usePhoneWindow } from '@renderer/features/shell/narrow'
+import { useComposerItems } from '@renderer/features/slots/composer-items'
 import { insertSign } from './mentions'
 import type { PromptBoxState } from './use-prompt-box'
 
@@ -41,7 +40,6 @@ export function useAddMenu({
   delegateDisabled,
   onCrossHostDelegate,
   crossHostDelegateDisabled,
-  onSideChat,
 }: {
   box: PromptBoxState
   agentName: string
@@ -55,10 +53,8 @@ export function useAddMenu({
   /** Why cross-host delegation cannot be used right now (e.g. all paired computers offline). */
   crossHostDelegateDisabled?: string
   /** Opens the session's side chat; absent where there is none. */
-  onSideChat?: () => void
 }): { sections: ComposerAddSection[]; onAttach: (id: string) => void; disabled?: string } {
   const { t } = useTranslation('composer')
-  const sideChatShortcut = useFormattedShortcut('sideChat')
   const phone = usePhoneWindow()
   const { disabled, attachmentsDisabled, full, hostId, remote, source, editor, update, sidePanel } =
     box
@@ -72,13 +68,28 @@ export function useAddMenu({
   const targetConnection = targetHost?.connection ?? null
   const targetOnline = isRemoteTarget ? isHostOnline(targetConnection) : true
   const targetConnecting = targetConnection?.state === 'connecting'
-  const webFolderSupported = !isWeb || webFolderAttachments !== false
-  const webFileSupported = !isWeb || webFileAttachments !== false
+  // Only the page's own host is asked; another says no when it is too old, as in the desktop app.
+  const onHome = isWeb && hostId === null
+  const webFolderSupported = !onHome || webFolderAttachments !== false
+  const webFileSupported = !onHome || webFileAttachments !== false
   const browserPanel = sidePanel
-  const hasPage = useBrowserStore((s) => {
+  const browserPage = useBrowserStore((s) => {
     const page = browserPanel ? s.bySession[browserPanel] : undefined
     // A released tab keeps its address for the pane, with no live page behind it.
-    return !!page?.url && !page.tabs.find((tab) => tab.id === page.selected)?.released
+    if (!page?.url || page.tabs.find((tab) => tab.id === page.selected)?.released) {
+      return 'none' as const
+    }
+    if (page.loading) return 'loading' as const
+    if (page.notice?.kind === 'unresponsive') return 'unresponsive' as const
+    if (
+      page.notice?.kind === 'crashed' ||
+      page.notice?.kind === 'load-failed' ||
+      page.notice?.kind === 'cert-error'
+    ) {
+      return 'unavailable' as const
+    }
+    if (page.pageReady === false) return 'none' as const
+    return 'ready' as const
   })
   // Only a page in front draws a frame to capture; verify this session's browser is displayed.
   const pageShown = useViewStore(
@@ -119,11 +130,18 @@ export function useAddMenu({
   const folderDisabled = isRemoteTarget ? !targetOnline || !webFolderSupported || full : full
   const shot = full
     ? t('attachments.atMost')
-    : !hasPage
+    : browserPage === 'none'
       ? t('attachments.noPage')
       : !pageShown
         ? t('attachments.openBrowser')
-        : undefined
+        : browserPage === 'loading'
+          ? t('attachments.pageLoading')
+          : browserPage === 'unresponsive'
+            ? t('attachments.pageUnresponsive')
+            : browserPage === 'unavailable'
+              ? t('attachments.pageUnavailable')
+              : undefined
+  const added = useComposerItems(box)
   const rawSections: ComposerAddSection[] = [
     {
       rows: [
@@ -201,7 +219,7 @@ export function useAddMenu({
           : []),
       ],
     },
-    ...(onDelegate || onCrossHostDelegate || onSideChat
+    ...(onDelegate || onCrossHostDelegate
       ? [
           {
             rows: [
@@ -227,20 +245,11 @@ export function useAddMenu({
                     },
                   ]
                 : []),
-              ...(onSideChat
-                ? [
-                    {
-                      id: 'side-chat',
-                      label: t('attachments.sideChat'),
-                      icon: <Glyph icon={BubbleChatQuestionIcon} />,
-                      shortcut: sideChatShortcut,
-                    },
-                  ]
-                : []),
             ],
           },
         ]
       : []),
+    ...(added.section ? [added.section] : []),
   ]
   const sections = filterAddSectionsForAttachmentPolicy(rawSections, attachmentsDisabled)
   /** Types `sign` at the caret, as a word of its own, which opens its list. */
@@ -251,7 +260,7 @@ export function useAddMenu({
     update(next.text, next.caret)
   }
   const onAttach = (id: string) => {
-    if (attachmentsDisabled && isAttachmentAddAction(id)) return
+    if (added.pick(id) || (attachmentsDisabled && isAttachmentAddAction(id))) return
     if (id === 'files' || id === 'folder') box.pick(id)
     else if (id === 'remote-files') box.openRemoteFilePicker()
     else if (id === 'artifact') box.openArtifactPicker()
@@ -260,7 +269,6 @@ export function useAddMenu({
     else if (id === 'commands') startWord('/')
     else if (id === 'delegate') onDelegate?.()
     else if (id === 'cross-host-delegate') onCrossHostDelegate?.()
-    else if (id === 'side-chat') onSideChat?.()
     // The menu hands the focus back to its button; the text takes it after that.
     if (id === 'mention' || id === 'commands') requestAnimationFrame(() => box.focus())
   }

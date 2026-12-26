@@ -9,7 +9,7 @@ import type {
   SwarmMemberColorKey,
   SwarmMemberInfo,
 } from '@shared/swarm'
-import type { ConfigOption, SlashCommand, ThreadState } from '@shared/thread'
+import type { ConfigOption, ThreadState } from '@shared/thread'
 import { shownChoice } from '@renderer/features/session/composer/model-list'
 
 /** Safe control action routed to the Coordinator composer (never writes disk directly). */
@@ -132,28 +132,6 @@ export function isSwarmBoardCommand(text: string): boolean {
   return SWARM_BOARD_CMD_RE.test(text)
 }
 
-/** Returns true when a slash command belongs to the pinned multi-agent group. */
-export function isMultiAgentSlashCommand(command: Pick<SlashCommand, 'name'>): boolean {
-  const name = command.name.trim().toLowerCase()
-  return name === 'swarm' || name === 'swarm board'
-}
-
-/** Moves `/swarm board` and `/swarm` to the top of the slash command menu while preserving other order. */
-export function prioritizeSlashCommands(commands: readonly SlashCommand[]): SlashCommand[] {
-  const multiAgent: SlashCommand[] = []
-  const others: SlashCommand[] = []
-  for (const command of commands) {
-    if (isMultiAgentSlashCommand(command)) multiAgent.push(command)
-    else others.push(command)
-  }
-  if (multiAgent.length === 0) return [...commands]
-  multiAgent.sort((a, b) => {
-    const score = (name: string) => (name.toLowerCase() === 'swarm board' ? 0 : 1)
-    return score(a.name) - score(b.name)
-  })
-  return [...multiAgent, ...others]
-}
-
 /** Worker sub-session footer bar mode. */
 export type SwarmWorkerBarMode = 'direct' | 'killed' | 'readonly'
 
@@ -190,19 +168,24 @@ export function swarmMemberInitial(name: string): string {
   return (char ?? '?').toUpperCase()
 }
 
-export interface ResolvedSwarmModelLabel {
-  name: string
-  detail: string | null
+/** The model and effort a Swarm worker's raw id stands for in its Coordinator's menus. */
+export interface SwarmModelRead {
+  id: string
+  choice: NonNullable<ConfigOption['choices']>[number] | null
+  /** The effort the id ends with, when it does. */
+  effort: string | null
 }
 
 /**
- * Resolves a Swarm worker's raw model id (e.g. `gemini-4-neon-xhigh`) against the parent
- * Coordinator's model & thought-level config choices into a friendly trigger label.
+ * Reads a Swarm worker's raw model id (e.g. `gemini-4-neon-xhigh`) against the parent
+ * Coordinator's model & thought-level config choices. `served` tells the ids of the model provider
+ * the Coordinator is on, which its own choices do not list.
  */
-export function resolveSwarmModelLabel(
+export function readSwarmModel(
   config: readonly ConfigOption[] | undefined,
   rawModelId: string | null | undefined,
-): ResolvedSwarmModelLabel | null {
+  served: (id: string) => boolean = () => false,
+): SwarmModelRead | null {
   const id = rawModelId?.trim()
   if (!id) return null
   const modelChoices = config?.find((o) => o.category === 'model')?.choices ?? []
@@ -217,20 +200,21 @@ export function resolveSwarmModelLabel(
         (choice.modelId && choice.modelId.toLowerCase() === lower) ||
         (choice.modelId && canonicalClaudeModel(choice.modelId) === canonical),
     )
-    if (!matched) return null
-    return shownChoice(modelChoices, matched.value)?.name ?? matched.name
+    return matched ? (shownChoice(modelChoices, matched.value) ?? matched) : null
   }
 
   const exact = findModel(id)
-  if (exact) return { name: exact, detail: null }
+  if (exact || served(id)) return { id, choice: exact, effort: null }
 
   const lowerId = id.toLowerCase()
   for (const effort of effortChoices) {
     const suffix = `-${effort.value.toLowerCase()}`
     if (!lowerId.endsWith(suffix) || id.length <= suffix.length) continue
-    const baseName = findModel(id.slice(0, -suffix.length))
-    if (baseName) return { name: baseName, detail: effort.name }
+    const base = id.slice(0, -suffix.length)
+    const choice = findModel(base)
+    if (choice) return { id, choice, effort: effort.name }
+    if (served(base)) return { id: base, choice: null, effort: effort.name }
   }
 
-  return { name: id, detail: null }
+  return { id, choice: null, effort: null }
 }

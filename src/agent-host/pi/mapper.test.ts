@@ -228,25 +228,47 @@ describe('tool calls', () => {
     })
   })
 
-  it('show a write as a new file while nobody read what it replaced', () => {
+  it('marks a write as beforeUnknown while nobody read what it replaced, and clean when confirmed absent', () => {
     expect(entries[3]).toMatchObject({
       toolKind: 'edit',
       title: "Write file 'out.txt'",
       content: [
+        {
+          type: 'diff',
+          path: '/work/app/out.txt',
+          oldText: null,
+          newText: 'made by pi\n',
+          beforeUnknown: true,
+        },
+      ],
+    })
+    const call = 'call_96ddf24f0313431db56cca5b'
+    const confirmedNew = run(tools, { before: { [call]: null } }).entries[3]
+    expect(confirmedNew).toMatchObject({
+      content: [
         { type: 'diff', path: '/work/app/out.txt', oldText: null, newText: 'made by pi\n' },
       ],
     })
+    if (confirmedNew?.kind === 'tool' && confirmedNew.content[0]?.type === 'diff') {
+      expect(confirmedNew.content[0].beforeUnknown).toBeUndefined()
+    }
   })
 
-  it('show a write against the text its file held before', () => {
+  it('show a write against the text its file held before, keeping unchanged writes as no-op edits', () => {
     const call = 'call_96ddf24f0313431db56cca5b'
     const withBefore = run(tools, { before: { [call]: 'older\n' } }).entries[3]
     expect(withBefore).toMatchObject({
       content: [{ type: 'diff', oldText: 'older\n', newText: 'made by pi\n' }],
     })
-    // What a late read finds is what the call wrote, which says nothing of the file before.
+    const withCrlf = run(tools, { before: { [call]: 'older\r\n' } }).entries[3]
+    expect(withCrlf).toMatchObject({
+      content: [{ type: 'diff', oldText: 'older\n', newText: 'made by pi\n', oldEol: 'crlf' }],
+    })
+    // An unchanged write to an existing file must never turn into oldText: null (which undo deletes).
     const sameAsWritten = run(tools, { before: { [call]: 'made by pi\n' } }).entries[3]
-    expect(sameAsWritten).toMatchObject({ content: [{ type: 'diff', oldText: null }] })
+    expect(sameAsWritten).toMatchObject({
+      content: [{ type: 'diff', oldText: 'made by pi\n', newText: 'made by pi\n' }],
+    })
   })
 
   it('show a command with its output fenced', () => {
@@ -415,7 +437,7 @@ describe('other events', () => {
         type: 'extension_ui_request',
         id: 'n1',
         method: 'notify',
-        message: 'MCP servers need attention:\n  docs: failed',
+        message: 'MCP servers need attention:\n  docs: failed: HTTP 500\nRun /mcp to fix.',
         notifyType: 'warning',
       },
       { type: 'session_info_changed', name: 'Refactor auth' },
@@ -425,8 +447,8 @@ describe('other events', () => {
       {
         kind: 'notice',
         severity: 'warning',
-        title: 'MCP servers need attention:',
-        description: 'docs: failed',
+        title: 'MCP servers need attention',
+        description: 'docs: failed: HTTP 500',
       },
     ])
     expect(thread.session.title).toBe('Refactor auth')
@@ -732,6 +754,38 @@ describe('the usage', () => {
       },
     )
     expect(applyPatches(fresh(), cancellingOut!.patches).session.lastRequest).toBeUndefined()
+  })
+})
+
+describe('output speed', () => {
+  /** Each unknown event moves the clock 10 ms. */
+  const wait = (ms: number) => Array.from({ length: ms / 10 }, () => ({ type: 'tick' }))
+  const speedOf = (before: unknown[], reasoning?: number) => {
+    const message = { role: 'assistant', timestamp: 5, content: [], stopReason: 'stop' }
+    const usage = { input: 10, output: 500, cacheRead: 0, cacheWrite: 0, reasoning }
+    const update = { type: 'text_delta', contentIndex: 1, delta: 'Hi' }
+    const { thread } = run([
+      { type: 'turn_start' },
+      ...wait(1_000),
+      { type: 'message_start', message },
+      ...before,
+      ...wait(1_000),
+      { type: 'message_update', assistantMessageEvent: update },
+      ...wait(1_000),
+      { type: 'message_end', message: { ...message, usage: { ...usage, totalTokens: 510 } } },
+    ])
+    return thread.session.speed!.last
+  }
+
+  it('counts thinking after the first output only once its block started', () => {
+    const update = { type: 'thinking_start', contentIndex: 0 }
+    const started = speedOf([{ type: 'message_update', assistantMessageEvent: update }], 300)
+    expect(started).toMatchObject({ firstTokenMs: 1_020, streamedTokens: 500 })
+    // Counted but never shown: it came before the text.
+    const hidden = speedOf([], 300)
+    expect(hidden).toMatchObject({ firstTokenMs: 2_020, streamedTokens: 200 })
+    // Not counted either, so whether there was any is unknown.
+    expect(speedOf([]).streamedTokens).toBeUndefined()
   })
 })
 
@@ -1441,5 +1495,53 @@ describe('pi-subagents tool semantics and subagent-notify custom messages (#5556
       userCtx,
     )
     expect(clearedOut?.effects).toEqual([{ kind: 'title', title: null }])
+  })
+})
+
+describe('reports of background work (#10219)', () => {
+  const report =
+    '<background-task-notification><status>killed</status></background-task-notification>'
+  const reply = (id: string, stopReason: string) => ({
+    role: 'assistant',
+    timestamp: Number(id),
+    content: [{ type: 'text', text: `Reply ${id}` }],
+    stopReason,
+  })
+  const resumed = (effects: readonly MapperEffect[]) =>
+    effects.filter((effect) => effect.kind === 'roundResumed')
+
+  it('opens a round, live and in history, without showing its own text', () => {
+    const messages = [
+      reply('1', 'stop'),
+      { role: 'custom', customType: 'bg', content: report, display: true },
+      { role: 'user', content: [{ type: 'text', text: report }] },
+      reply('2', 'stop'),
+    ]
+    const live = run(messages.map((message) => ({ type: 'message_end', message })))
+    const history = run(
+      messages.map((message, i) => ({ type: 'message', id: `p${i}`, parentId: null, message })),
+      { replaying: true },
+    )
+    for (const { entries, effects } of [live, history]) {
+      expect(rows(entries)).toEqual([
+        ['agent', 'Reply 1'],
+        ['agent', 'Reply 2'],
+      ])
+      expect(resumed(effects)).toEqual([
+        { kind: 'roundResumed', background: true },
+        { kind: 'roundResumed', background: true },
+      ])
+    }
+  })
+
+  it('takes another message as a new round only after a reply', () => {
+    const note = { role: 'custom', customType: 'note', content: 'Go on', display: false }
+    const of = (stopReason: string) =>
+      resumed(
+        run([reply('1', stopReason), note].map((message) => ({ type: 'message_end', message })))
+          .effects,
+      )
+    expect(of('stop')).toEqual([{ kind: 'roundResumed', background: false }])
+    expect(of('toolUse')).toEqual([])
   })
 })

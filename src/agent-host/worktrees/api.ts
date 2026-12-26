@@ -5,8 +5,10 @@ import type {
   WorktreeInspection,
   WorktreeKeptRepository,
   WorktreeRepositoryRecord,
+  WorktreeSavedCommits,
 } from '@shared/git'
 import type { WorktreeRecord } from '../storage'
+import type { AgentDirCopy } from './agent-copies'
 
 /** What a new worktree is made from; every path canonical, every name unchecked. */
 export interface WorktreeRequest {
@@ -51,11 +53,30 @@ export interface AddRepositoryRequest {
  */
 export type WorktreeBranchRemoval = 'keep' | 'delete' | 'discard'
 
+export interface RemoveWorktreeOptions {
+  branch: WorktreeBranchRemoval
+  /** What was seen before: anything changed since stops the removal. */
+  expected: WorktreeInspection
+  /**
+   * The user saw what `expected` says would be lost and agreed. Without it a worktree that holds
+   * anything not kept elsewhere is refused, so a cleanup nobody was asked about never takes work.
+   */
+  confirmed?: true
+  /** Refuses a branch that is pushed but not merged too. */
+  onlySettled?: true
+  /** Without `confirmed`: finishes a removal that passed the check and left part of the folder. */
+  finishLeftover?: true
+  /** Asked once the removal's turn has come, after its checks and right before it deletes. */
+  stillWanted?: () => boolean
+}
+
 /** Outcome of removing a worktree or task folder. */
 export interface RemoveWorktreeResult {
   branchDeleted: boolean
   /** Repositories left behind in a task folder (for example, due to uncommitted changes). */
   kept?: WorktreeKeptRepository[]
+  /** Commits nothing else led to, and the refs that keep them for now. */
+  saved?: WorktreeSavedCommits[]
 }
 
 /** A new worktree's branch to name again, from a slug a model wrote. */
@@ -157,18 +178,26 @@ export interface WorktreeGit {
   remove(
     projectPath: string,
     record: WorktreeRecord,
-    options: { branch: WorktreeBranchRemoval; expected: WorktreeInspection },
+    options: RemoveWorktreeOptions,
   ): Promise<RemoveWorktreeResult>
   /** Adds another source repository to an existing task-folder worktree on the same branch. */
   addRepository(request: AddRepositoryRequest): Promise<WorktreeRepositoryRecord>
-  /** Puts the worktree back at its path from its branch, after pruning git's stale entry. */
+  /**
+   * Puts the worktree back at its path from its branch, after pruning git's stale entry. Resolves to
+   * the agent config folders it copied again.
+   */
   recreate(
     projectPath: string,
     record: WorktreeRecord,
     options?: RecreateWorktreeOptions,
-  ): Promise<void>
-  /** Drops git's entries for worktrees whose folders are gone. */
+  ): Promise<AgentDirCopy[]>
+  /**
+   * Drops git's entries for worktrees whose folders are gone, not those on a drive that is not
+   * there.
+   */
   prune(projectPath: string, record?: WorktreeRecord): Promise<void>
+  /** Drops the refs of removed commits whose time is over. */
+  sweepSaved?(repoPath: string): Promise<void>
   /** Verifies that the worktree folder(s) on disk retain valid linked `.git` metadata. */
   isIntact?(record: WorktreeRecord): Promise<boolean>
 }

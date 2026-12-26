@@ -2,12 +2,16 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { EMBED_BYTES, embedsText, readTextThumb } from '@shared/attachments'
+import { ATTACHMENT_IMAGE_TILE_LAYOUT } from '@shared/attachment-tile-layout'
 import type { AgentId } from '@shared/thread'
+import type { AttachmentRemovalKey } from '@shared/composer-attachments'
 import { bytes } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
+import { isMod } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import {
+  draftAttachments,
   selectDraft,
   useAttachmentsStore,
   type DraftAttachment,
@@ -17,7 +21,6 @@ import { AttachmentTile, type TileView } from '../attachments/attachment-tile'
 import { openAttachmentPath } from '../attachments/open-attachment'
 import type { TextDialogTarget } from '../attachments/text-dialog'
 import { draftKey } from '../media/viewer-items'
-import { removeAttachment } from './attachments'
 
 const EASE_OUT_QUART = [0.165, 0.84, 0.44, 1] as const
 
@@ -35,8 +38,12 @@ export function AttachmentTray({
   onOpen,
   onPasteAsText,
   onError,
+  onRemove,
+  onUndo,
+  removalKey,
   onLeave,
   hidden,
+  selected = null,
   className,
 }: {
   draft: string
@@ -53,10 +60,17 @@ export function AttachmentTray({
   /** Puts a pasted text back in the box, in place of its tile. */
   onPasteAsText: (key: string, text: string) => void
   onError: (message: string) => void
+  /** Removes an attachment so that it can be undone, and says so. */
+  onRemove: (item: DraftAttachment) => void
+  /** Undoes the newest removal; returns the key of what came back, or null. */
+  onUndo: () => string | null
+  removalKey: AttachmentRemovalKey
   /** Focus leaves the row, as when its last tile is removed. */
   onLeave: () => void
   /** The keys of the attachments a chip in the text stands for, which need no tile. */
   hidden?: ReadonlySet<string>
+  /** The attachment Backspace in the empty box has selected, which another press removes. */
+  selected?: string | null
   className?: string
 }) {
   const { t } = useTranslation('composer')
@@ -92,6 +106,14 @@ export function AttachmentTray({
       if (el && el.scrollHeight > el.clientHeight) el.scrollTop = el.scrollHeight
     })
   }, [items, t])
+
+  // The row scrolls, so the selected tile may be out of view.
+  useEffect(() => {
+    if (selected === null) return
+    row.current
+      ?.querySelector(`[data-key="${CSS.escape(selected)}"]`)
+      ?.scrollIntoView({ block: 'nearest' })
+  }, [selected])
 
   // By key: a removed tile stays in the row while it fades out, so an index could land on it.
   const focusTile = (key: string, i: number) => {
@@ -137,15 +159,34 @@ export function AttachmentTray({
   const remove = (i: number) => {
     const item = items[i]
     if (!item) return
-    removeAttachment(draft, item.key)
-    setAnnouncement(t('attachments.announceRemoved', { name: item.name }))
+    onRemove(item)
     // The next tile takes focus, or the text after the last one.
     if (i === items.length - 1) onLeave()
     else focusTile(items[i + 1]!.key, i)
   }
 
+  const undo = () => {
+    const key = onUndo()
+    if (key === null) return
+    const at = draftAttachments(draft)
+      .filter((item) => !hidden?.has(item.key))
+      .findIndex((item) => item.key === key)
+    if (at !== -1) focusTile(key, at)
+  }
+
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (isMod(event) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'z') {
+      event.preventDefault()
+      undo()
+      return
+    }
     const last = items.length - 1
+    const removing = removalKey.press(event)
+    if (removing !== null) {
+      event.preventDefault()
+      if (removing === 'remove') remove(index)
+      return
+    }
     switch (event.key) {
       case 'ArrowRight':
         focusAt(Math.min(last, index + 1))
@@ -158,10 +199,6 @@ export function AttachmentTray({
         break
       case 'End':
         focusAt(last)
-        break
-      case 'Backspace':
-      case 'Delete':
-        remove(index)
         break
       case 'Enter':
       case ' ':
@@ -204,14 +241,15 @@ export function AttachmentTray({
                     : { opacity: 0, scale: 0.9, transition: { duration: 0.12 } }
                 }
                 transition={{ duration: 0.2, ease: EASE_OUT_QUART }}
-                className="shrink-0 self-start"
+                className={ATTACHMENT_IMAGE_TILE_LAYOUT.small.wrapperClass}
               >
                 <AttachmentTile
                   view={view(item)}
                   role="option"
                   data-key={item.key}
                   data-viewer-key={item.kind === 'image' ? draftKey(draft, item.key) : undefined}
-                  aria-selected={i === index}
+                  selected={item.key === selected}
+                  aria-selected={selected === null ? i === index : item.key === selected}
                   aria-label={`${item.name}, ${view(item).tooltip.split('\n').at(-1)}`}
                   tabIndex={i === index ? 0 : -1}
                   onFocus={() => setActive(i)}
@@ -251,7 +289,8 @@ function draftView(
   ]
     .filter(Boolean)
     .join(' · ')
-  const noImages = item.kind === 'image' && !takes.images
+  const animated = item.attachment?.animated === true
+  const noImages = item.kind === 'image' && !takes.images && !animated
   const note =
     item.status === 'failed'
       ? (item.error ?? t('attachments.cannotRead'))
@@ -267,13 +306,15 @@ function draftView(
             ? item.attachment && embedsText(item.attachment) && takes.text
               ? t('attachments.sentWithContents')
               : t('attachments.sentAsFileLink', { agent: agentName })
-            : noImages
-              ? t('attachments.sentAsLink', { agent: agentName })
-              : item.scaled
-                ? t('attachments.sentScaled', {
-                    size: `${item.scaled.width} × ${item.scaled.height}`,
-                  })
-                : t('attachments.sentAsImage')
+            : animated
+              ? t('attachments.sentAsFileLink', { agent: agentName })
+              : noImages
+                ? t('attachments.sentAsLink', { agent: agentName })
+                : item.scaled
+                  ? t('attachments.sentScaled', {
+                      size: `${item.scaled.width} × ${item.scaled.height}`,
+                    })
+                  : t('attachments.sentAsImage')
   return {
     name: item.name,
     kind: item.kind,

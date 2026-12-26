@@ -6,13 +6,19 @@ import { randomBytes } from 'node:crypto'
 import { addLogSecret } from '@shared/log/process-log'
 import type { HostedContext } from '../driver'
 import { t } from '../i18n'
+import { loopbackFetch } from '../network'
 import type { ServerEvent, ServerInfo } from './protocol'
 
 const START_TIMEOUT_MS = 20_000
+/** How long a server that failed to start gets to exit by itself before its process is stopped. */
+const FAILED_EXIT_MS = 500
 const REQUEST_TIMEOUT_MS = 60_000
 /** OpenCode sends a heartbeat comment every 15 s; a stream quiet for three has stalled. */
 const QUIET_STREAM_MS = 45_000
 const USER = 'opencode'
+const LF = 0x0a
+const CR = 0x0d
+const BOM = 0xfeff
 
 /** A request the server refused, with the `_tag` its error body names. */
 export class ServerError extends Error {
@@ -48,35 +54,77 @@ export type StartServer = (context: HostedContext, signal?: AbortSignal) => Prom
 
 /** The `data` of each event a server-sent event stream completes, chunk by chunk. */
 export class SseParser {
-  private buffer = ''
+  private lineBuffer = ''
+  private dataLines: string[] = []
+  private trailingCr = false
+  private started = false
 
-  private extract(block: string): string | null {
-    const data = block
-      .split('\n')
-      .flatMap((line) => (line.startsWith('data:') ? [line.slice(5).replace(/^ /, '')] : []))
-    return data.length > 0 ? data.join('\n') : null
+  private processLine(line: string, events: string[]): void {
+    if (line === '') {
+      if (this.dataLines.length > 0) {
+        events.push(this.dataLines.join('\n'))
+        this.dataLines = []
+      }
+      return
+    }
+    if (line.startsWith(':')) return
+    const colon = line.indexOf(':')
+    const field = colon < 0 ? line : line.slice(0, colon)
+    if (field !== 'data') return
+    let value = colon < 0 ? '' : line.slice(colon + 1)
+    if (value.startsWith(' ')) value = value.slice(1)
+    this.dataLines.push(value)
   }
 
   push(chunk: string): string[] {
-    this.buffer += chunk.replace(/\r\n?/g, '\n')
+    if (chunk === '') return []
     const events: string[] = []
-    for (;;) {
-      const end = this.buffer.indexOf('\n\n')
-      if (end < 0) return events
-      const block = this.buffer.slice(0, end)
-      this.buffer = this.buffer.slice(end + 2)
-      const data = this.extract(block)
-      if (data !== null) events.push(data)
+    let start = 0
+    if (!this.started) {
+      this.started = true
+      if (chunk.charCodeAt(0) === BOM) start = 1
+    } else if (this.trailingCr) {
+      this.trailingCr = false
+      // Drop the LF half of a CRLF pair split across the previous chunk boundary.
+      if (chunk.charCodeAt(0) === LF) start = 1
     }
+    for (let i = start; i < chunk.length; i++) {
+      const code = chunk.charCodeAt(i)
+      if (code === CR || code === LF) {
+        const segment = chunk.slice(start, i)
+        const line = this.lineBuffer === '' ? segment : this.lineBuffer + segment
+        this.lineBuffer = ''
+        this.processLine(line, events)
+        if (code === CR) {
+          if (i + 1 < chunk.length) {
+            if (chunk.charCodeAt(i + 1) === LF) i++
+          } else {
+            this.trailingCr = true
+          }
+        }
+        start = i + 1
+      }
+    }
+    if (start < chunk.length) {
+      this.lineBuffer += chunk.slice(start)
+    }
+    return events
   }
 
   /** Emits any remaining buffered event block when the stream closes without a trailing blank line. */
   flush(): string[] {
-    if (this.buffer === '') return []
-    const tail = this.buffer
-    this.buffer = ''
-    const data = this.extract(tail)
-    return data !== null ? [data] : []
+    const events: string[] = []
+    this.trailingCr = false
+    this.started = false
+    if (this.lineBuffer !== '') {
+      this.processLine(this.lineBuffer, events)
+      this.lineBuffer = ''
+    }
+    if (this.dataLines.length > 0) {
+      events.push(this.dataLines.join('\n'))
+      this.dataLines = []
+    }
+    return events
   }
 }
 
@@ -98,7 +146,11 @@ function errorOf(status: number, text: string): ServerError {
   return new ServerError(status, tag, message || t('opencode.answered', { status }))
 }
 
-export function httpApi(url: string, password: string, fetcher: typeof fetch = fetch): ServerApi {
+export function httpApi(
+  url: string,
+  password: string,
+  fetcher: typeof fetch = loopbackFetch,
+): ServerApi {
   const authorization = `Basic ${Buffer.from(`${USER}:${password}`).toString('base64')}`
   return {
     async request<T>(
@@ -192,20 +244,33 @@ export const startServer: StartServer = async (context, signal) => {
   const { spec, env } = context
   const password = randomBytes(32).toString('base64url')
   addLogSecret(password)
+  const launchArgs = context.def.launch.kind === 'binary' ? context.def.launch.args : []
+  const at = spec.args.length - launchArgs.length
+  const prefix =
+    at > 0 && launchArgs.every((word, index) => spec.args[at + index] === word)
+      ? spec.args.slice(0, at)
+      : []
+  const abandoned = new AbortController()
   const child = context.spawn({
     command: spec.command,
-    args: ['serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'],
+    args: [...prefix, 'serve', '--stdio', '--hostname', '127.0.0.1', '--port', '0'],
     env: { ...env, ...spec.env, OPENCODE_PASSWORD: password },
-    ...(signal ? { signal } : {}),
+    signal: signal ? AbortSignal.any([signal, abandoned.signal]) : abandoned.signal,
   })
   const exited = new Promise<void>((resolve) => child.once('exit', () => resolve()))
   const stop = (): void => {
     child.stdin?.end()
   }
+  // An aborted process no longer reports how it exited, so one that crashed gets to do so first.
+  const abandon = (): void => {
+    stop()
+    const timer = setTimeout(() => abandoned.abort(), FAILED_EXIT_MS)
+    void exited.then(() => clearTimeout(timer))
+  }
   const url = await new Promise<string>((resolve, reject) => {
     let buffer = ''
     const timer = setTimeout(
-      () => reject(new Error('OpenCode did not start its server')),
+      () => settle(new Error('OpenCode did not start its server')),
       START_TIMEOUT_MS,
     )
     const settle = (result: string | Error): void => {
@@ -227,7 +292,7 @@ export const startServer: StartServer = async (context, signal) => {
     void exited.then(() => settle(new Error('OpenCode exited before its server listened')))
     child.once('error', (error) => settle(error))
   }).catch((error: unknown) => {
-    stop()
+    abandon()
     throw error
   })
   // Whatever it prints later is not read, and must not fill the pipe.
@@ -238,7 +303,7 @@ export const startServer: StartServer = async (context, signal) => {
     if (typeof info?.version !== 'string') throw new Error('OpenCode did not name its version')
     return { api, version: info.version, exited, stop }
   } catch (error) {
-    stop()
+    abandon()
     throw error
   }
 }

@@ -1,15 +1,14 @@
 import { useRef, useState, type CSSProperties } from 'react'
 import {
-  Archive01Icon,
+  Archive03Icon,
   Delete02Icon,
   LinkSquare02Icon,
   PencilEdit02Icon,
-  PinIcon,
-  PinOffIcon,
   StopCircleIcon,
-  ViewIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { sessionPinScope } from '@shared/session-pin'
+import { planPinMenu } from '@shared/sidebar-pin-model'
 import type { TaskSummary } from '@shared/workflow'
 import {
   AlertDialog,
@@ -28,28 +27,19 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { toast } from '@renderer/components/ui/toast'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
-import { errorMessage, host } from '@renderer/lib/host'
-import { i18n } from '@renderer/lib/i18n'
+import { useHostLabel } from '@renderer/features/sidebar/host-label'
+import { runPinTask, useHasHostLayer } from '@renderer/features/sidebar/pin-actions'
+import { PinMenuEntry } from '@renderer/features/sidebar/pin-menu'
+import { UnreadMenuItem } from '@renderer/features/sidebar/unread-menu-item'
+import { errorMessage, host, taskHost } from '@renderer/lib/host'
+import { resolveInlineRenameValue } from '@shared/inline-rename'
+import { useRenameCaret, type CaretPoint } from '@renderer/lib/rename-caret'
 import { cn } from '@renderer/lib/utils'
+import { isAway, useOtherHost } from '@renderer/stores/hosts'
+import { hostSupportsSidebarPins, useProjectsStore } from '@renderer/stores/projects'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { openTask, useViewStore } from '@renderer/stores/view'
-import { updateTask } from './actions'
-
-/** Archives with a toast that undoes it. */
-function archiveTask(task: TaskSummary): void {
-  void updateTask(task.id, { archived: true }).then(
-    () =>
-      toast(
-        i18n.t('tasks:menu.archived', { title: task.title }),
-        {
-          label: i18n.t('sidebar:row.undo'),
-          onClick: () => void updateTask(task.id, { archived: false }).catch(() => {}),
-        },
-        { icon: Archive01Icon },
-      ),
-    () => {},
-  )
-}
+import { archiveTask, updateTask } from './actions'
 
 /**
  * A task's actions, for its row's context and More menus and its page's More menu: open, pin,
@@ -69,6 +59,19 @@ export function TaskMenuItems({
   onDelete: () => void
 }) {
   const { t } = useTranslation(['tasks', 'sidebar'])
+  const hostId = taskHost(task.id)
+  const hostLabel = useHostLabel(hostId)
+  const away = isAway(useOtherHost(hostId)?.connection ?? null)
+  const hasHostLayer = useHasHostLayer()
+  const supportsSidebarPins = useProjectsStore((s) => hostSupportsSidebarPins(s.noProjects, hostId))
+  const pinPlan = planPinMenu({
+    kind: 'task',
+    scope: sessionPinScope(task),
+    hasHostLayer,
+    hostSupportsSidebarPins: supportsSidebarPins,
+    canProjectPin: true,
+    away,
+  })
   const inFront = useViewStore(
     (s) => !s.settings.open && s.main.kind === 'task' && s.main.taskId === task.id,
   )
@@ -82,19 +85,16 @@ export function TaskMenuItems({
             {t('sidebar:row.open')}
           </DropdownMenuItem>
         )}
-        <DropdownMenuItem
-          onClick={() => void updateTask(task.id, { pinned: !task.pinnedAt }).catch(() => {})}
-        >
-          <MenuGlyph icon={task.pinnedAt ? PinOffIcon : PinIcon} />
-          {task.pinnedAt ? t('sidebar:row.unpin') : t('sidebar:row.pin')}
-        </DropdownMenuItem>
-        <DropdownMenuItem
-          disabled={inFront}
-          onClick={() => void updateTask(task.id, { unread: !task.unread }).catch(() => {})}
-        >
-          <MenuGlyph icon={ViewIcon} />
-          {task.unread ? t('sidebar:row.markRead') : t('sidebar:row.markUnread')}
-        </DropdownMenuItem>
+        <PinMenuEntry
+          plan={pinPlan}
+          hostName={hostLabel}
+          onChoose={(nextPlace) => void runPinTask(task, nextPlace, hasHostLayer)}
+        />
+        <UnreadMenuItem
+          targets={[{ hostId: taskHost(task.id), shown: inFront }]}
+          unread={!task.unread}
+          onMark={() => void updateTask(task.id, { unread: !task.unread }).catch(() => {})}
+        />
         {onRename && (
           <DropdownMenuItem onClick={onRename}>
             <MenuGlyph icon={PencilEdit02Icon} />
@@ -112,7 +112,7 @@ export function TaskMenuItems({
         ) : (
           <>
             <DropdownMenuItem onClick={() => archiveTask(task)}>
-              <MenuGlyph icon={Archive01Icon} />
+              <MenuGlyph icon={Archive03Icon} />
               {t('sidebar:row.archive')}
             </DropdownMenuItem>
             <DropdownMenuItem variant="destructive" onClick={onDelete}>
@@ -131,77 +131,53 @@ export function CancelTaskDialog({
   task,
   open,
   onOpenChange,
+  onCancelStart,
+  onCancelled,
+  onCancelSettled,
 }: {
   task: TaskSummary
   open: boolean
   onOpenChange: (open: boolean) => void
+  onCancelStart?: (task: TaskSummary) => boolean | void
+  onCancelled?: (task: TaskSummary) => void
+  onCancelSettled?: (task: TaskSummary) => void
 }) {
   const { t } = useTranslation(['tasks', 'common'])
+  const inFlightIdsRef = useRef<Set<string>>(new Set())
   const cancel = async () => {
+    const target = task
+    if (inFlightIdsRef.current.has(target.id)) return
+    if (onCancelStart?.(target) === false) {
+      onOpenChange(false)
+      return
+    }
+    inFlightIdsRef.current.add(target.id)
     onOpenChange(false)
     try {
-      const view = await host('tasks.cancel', { taskId: task.id })
-      useTasksStore.getState().receive(view, useTasksStore.getState().hosts[task.id] ?? null)
+      await useTasksStore
+        .getState()
+        .request(taskHost(target.id), () => host('tasks.cancel', { taskId: target.id }))
+      onCancelled?.(target)
     } catch (error) {
       toast(errorMessage(error))
+    } finally {
+      inFlightIdsRef.current.delete(target.id)
+      onCancelSettled?.(target)
     }
   }
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent className="gap-3.5 px-5.5 data-[size=default]:sm:max-w-105">
+      <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{t('menu.cancelTitle', { title: task.title })}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {task.branch ? t('menu.cancelBodyBranch') : t('menu.cancelBody')}
+          </AlertDialogDescription>
         </AlertDialogHeader>
-        <AlertDialogDescription className="text-small text-tertiary">
-          {task.branch ? t('menu.cancelBodyBranch') : t('menu.cancelBody')}
-        </AlertDialogDescription>
-        <AlertDialogFooter className="pt-1">
-          <AlertDialogCancel>{t('menu.keepRunning')}</AlertDialogCancel>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
           <AlertDialogAction variant="destructive" onClick={() => void cancel()}>
             {t('menu.cancelConfirm')}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-  )
-}
-
-/** Deletes an ended task with its steps' sessions, after a confirmation. */
-export function DeleteTaskDialog({
-  task,
-  open,
-  onOpenChange,
-  onDeleted,
-}: {
-  task: TaskSummary
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  onDeleted?: () => void
-}) {
-  const { t } = useTranslation(['tasks', 'sidebar', 'common'])
-  const remove = async () => {
-    onOpenChange(false)
-    try {
-      await host('tasks.delete', { taskId: task.id })
-      useTasksStore.getState().removed(task.id)
-      onDeleted?.()
-    } catch (error) {
-      toast(errorMessage(error))
-    }
-  }
-  return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent className="gap-3.5 px-5.5 data-[size=default]:sm:max-w-105">
-        <AlertDialogHeader>
-          <AlertDialogTitle>{t('sidebar:row.deleteTitle', { title: task.title })}</AlertDialogTitle>
-        </AlertDialogHeader>
-        <AlertDialogDescription className="text-small text-tertiary">
-          {task.branch ? t('menu.deleteBodyBranch', { branch: task.branch }) : t('menu.deleteBody')}
-        </AlertDialogDescription>
-        <AlertDialogFooter className="pt-1">
-          <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={() => void remove()}>
-            {t('sidebar:row.delete')}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -212,27 +188,37 @@ export function DeleteTaskDialog({
 /** The task's title as a text field: Enter or a blur saves it, Esc leaves it as it was. */
 export function TaskTitleField({
   task,
+  caretAt,
   onDone,
   className,
   style,
 }: {
   task: TaskSummary
+  /** Where the title was pressed to rename it. */
+  caretAt: CaretPoint | null
   onDone: (restoreFocus: boolean) => void
   className?: string
   style?: CSSProperties
 }) {
   const { t } = useTranslation('tasks')
+  const [openedWith] = useState(task.title)
   const [error, setError] = useState<string | null>(null)
   const field = useRef<HTMLInputElement>(null)
+  useRenameCaret(field, caretAt)
   // Enter, Esc and the blur that follows can all land on one edit; only the first counts.
   const settled = useRef(false)
   const finish = async (value: string | null, restoreFocus: boolean) => {
     if (settled.current) return
     settled.current = true
-    const title = value?.trim() ?? ''
-    if (!title || title === task.title) return onDone(restoreFocus)
+    const resolved = resolveInlineRenameValue({
+      value,
+      openedWith,
+      current: task.title,
+      allowEmpty: false,
+    })
+    if (!resolved.commit) return onDone(restoreFocus)
     try {
-      await updateTask(task.id, { title })
+      await updateTask(task.id, { title: resolved.value })
       onDone(restoreFocus)
     } catch (err) {
       settled.current = false
@@ -247,13 +233,12 @@ export function TaskTitleField({
       aria-label={t('menu.renameTitle')}
       aria-invalid={error !== null}
       title={error ?? undefined}
-      defaultValue={task.title}
+      defaultValue={openedWith}
       maxLength={120}
       autoComplete="off"
       spellCheck={false}
       className={cn('min-w-0 outline-none', className)}
       style={style}
-      onFocus={(event) => event.currentTarget.select()}
       onChange={() => setError(null)}
       onBlur={(event) => void finish(error ? null : event.currentTarget.value, false)}
       onKeyDown={(event) => {

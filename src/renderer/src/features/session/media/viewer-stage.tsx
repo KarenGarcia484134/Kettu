@@ -311,6 +311,7 @@ export function StageItem({
                 ref={clip}
                 src={shown.src}
                 controls
+                playsInline
                 preload="metadata"
                 aria-label={alt}
                 onLoadedMetadata={(event) => {
@@ -346,7 +347,9 @@ export function StageItem({
           <p className="text-ui font-medium">
             {t(shown.video ? 'viewer.unavailableVideo' : 'viewer.unavailable')}
           </p>
-          <p className="max-w-md text-meta break-words text-muted-foreground">{shown.message}</p>
+          <p className="max-w-[calc(28rem*var(--ui-scale))] text-meta break-words text-muted-foreground">
+            {shown.message}
+          </p>
           <Button
             variant="outline"
             size="sm"

@@ -2,13 +2,7 @@
 // 彻底剥离密钥/凭据/本机路径/记忆/会话等红线数据，并在远端条目应用到本地前执行校验与安全降级。
 
 import { basename } from 'node:path'
-import {
-  harnessOf,
-  isDefaultAgent,
-  isHarnessId,
-  type AgentId,
-  type HarnessId,
-} from '@shared/agents'
+import { harnessOf, isHarnessId, type AgentId, type HarnessId } from '@shared/agents'
 import {
   botSyncMode,
   isBotSyncMode,
@@ -16,26 +10,39 @@ import {
   type BotAvatar,
   type BotSyncMode,
 } from '@shared/bots'
+import { syncedBotTools } from '@shared/bot-tools'
 import {
   disambiguatedPortableProjectKey,
+  isPortableAgent,
   normalizePortableProjectLabel,
   normalizePortableRepoId,
   type HostSyncInstalledPlugin,
   type HostSyncMemoryEntry,
+  type HostSyncDeletedMemory,
+  type HostSyncMemoryProject,
   type HostSyncProjectMetaItem,
+  type SyncedModelEdits,
   type SyncUnavailableScope,
 } from '@shared/config-sync-bridge'
 import {
   CONFIG_SYNC_DOMAINS,
+  decodeSyncItemId,
   DEFAULT_SYNC_OPTIONAL_DOMAINS,
   type ConfigSyncDomain,
   type SyncOptionalDomains,
 } from '@shared/config-sync'
+import { syncedModelEdits } from '@shared/model-edits'
 import type { KettuBuiltinGroup } from '@shared/kettu-builtin'
+import { syncedKeptRuns } from '@shared/kept-runs'
 import { HANDLE, LISTING_ID, VERSION } from '@shared/market-publish'
 import type { MarketServer, MarketSkill, McpRun, McpSpec, McpValue } from '@shared/marketplace'
 import type { McpProjects } from '@shared/mcp-insight'
-import type { InstalledKettuPlugin, PluginSettingValue } from '@shared/plugins'
+import {
+  declaredSettings,
+  type InstalledKettuPlugin,
+  type PluginSettingValue,
+} from '@shared/plugins'
+import { settingTravels } from '@shared/plugin-settings'
 import { normalizeMemoryProvidersConfig, type MemoryProvidersConfig } from '@shared/plugin-memory'
 import {
   PROVIDER_PROTOCOLS,
@@ -55,6 +62,7 @@ import type {
   Schedule,
   TimeLimitMinutes,
 } from '@shared/routines'
+import { routineHoldOf } from '@shared/routine-hold'
 import type { HostRelayRoute } from '@shared/remote/hosts'
 import { isOwnRelayId } from '@shared/remote/relay'
 import type { OwnRelayConfig, RelayRoutingMode, SettingsFile } from '@shared/settings'
@@ -62,13 +70,12 @@ import type {
   ManagedSshServer,
   SshCredentialMeta,
   SshCredentialSecret,
-  SshHostKey,
   SshServerTier,
   SshSignInMode,
 } from '@shared/ssh-vault'
 import {
   BUILTIN_THEME_ID,
-  parseThemeFile,
+  parseStandaloneThemeFile,
   serializeThemeManifest,
   THEME_ID,
   THEME_PACKAGE_MAX_BYTES,
@@ -94,6 +101,8 @@ import {
   type ThemeTweak,
 } from '@shared/theme-tweaks'
 import type { WorkflowDefaultStepAgent } from '@shared/workflow'
+import { keepSplitParts, splitSetting, withoutSplitParts } from './split-settings'
+import { portableHostKey, type PortableHostKey } from './ssh-bookmarks'
 
 /** 单个自定义 Skill 文件的体积上限（128 KB）。 */
 export const MAX_SKILL_FILE_BYTES = 128 * 1024
@@ -108,16 +117,21 @@ export const MAX_THEME_TWEAK_SYNC_BYTES = THEME_PACKAGE_MAX_BYTES
 /** Item id prefix used for per-theme tweaks inside the `themes` sync domain. */
 export const THEME_TWEAK_SYNC_PREFIX = 'tweak:'
 
-/** 允许跨机同步的 settings 白名单字段（采用点分键以便字段级 LWW 合并）。 */
+/**
+ * 允许跨机同步的 settings 白名单字段（采用点分键以便字段级 LWW 合并）。
+ * What a setting here gains after a release needs a key of its own: see `SPLIT_SETTINGS`.
+ */
 export const PORTABLE_SETTINGS_KEYS = [
   'general.language',
   'general.defaultAgent',
+  'general.defaultAgentUnset',
   'general.sendKey',
   'general.runningSend',
   'general.restoreLastSession',
   'general.newSessionList',
   'general.confirmQuitWhileRunning',
   'general.background',
+  'general.minimizeOnClose',
   'general.trayIcon',
   'general.sessionTitles',
   'general.promptSuggestions',
@@ -126,7 +140,11 @@ export const PORTABLE_SETTINGS_KEYS = [
   'general.autoSwitchAccountOnLimit',
   'general.autoArchiveFinishedSessions',
   'general.autoArchiveFinishedBotWork',
+  // Note: general.archiveInactiveConfirmedDays stays local-only, so a computer that gets this choice
+  // from another archives nothing until its own user saw how many sessions would go.
+  'general.archiveInactiveDays',
   'general.documentProjectFiles',
+  'general.replyCards',
   'general.lightModel',
   'general.localizeUpstreamTitles',
   'general.sessionTitleConstraints',
@@ -134,33 +152,44 @@ export const PORTABLE_SETTINGS_KEYS = [
   'appearance.theme',
   'appearance.colorTheme',
   'appearance.themeMix',
+  'appearance.themeComponents',
+  'appearance.trustInKettuLook',
   'appearance.appIcon',
+  'appearance.appIcon.choice',
   // Note: appearance.macSyncAppBundleIcon stays local-only because writing custom icon metadata
   // onto a macOS .app bundle affects strict codesign verification and must be opted into per Mac.
   // Note: appearance.trayIconStyle and appearance.trayIconColor stay local-only so a Windows
   // colored tray choice does not overwrite a macOS monochrome template preference across machines.
+  // Note: appearance.backgroundMotion and appearance.powerSaving stay local-only: they depend on
+  // what each computer can spare.
+  // Note: appearance.uiSize stays local-only: it depends on each computer's screen.
   'appearance.effortStyle',
   'appearance.effortGlow',
+  'appearance.effortTranslated',
   'appearance.textSize',
   'appearance.codeSize',
+  'appearance.codeLigatures',
   'appearance.conversationWidth',
   'appearance.codeBlockWrap',
   'appearance.codeBlockExpand',
   'appearance.reduceMotion',
   'appearance.zoom',
   'appearance.alwaysOnTop',
+  'appearance.sidebarStyle',
   'appearance.sidebarHover',
   'appearance.sidebarAutoFollow',
   'appearance.sidebarActivityTime',
   'appearance.closeSidePanelWithLastTab',
-  'appearance.sidebarPins',
+  'appearance.sidebarArrangement',
   'appearance.projectSort',
   'appearance.thisComputerName',
   'appearance.sidebarOrder',
   'appearance.sidebarHidden',
+  'appearance.pluginSlots',
   'appearance.trayWidgets',
   'appearance.fonts',
   'thread.outlineSummaries',
+  'thread.autoTranslateThoughts',
   'thread.promptCacheExpiryNotice',
   'thread.promptCacheDropNotice',
   'thread.guidedQuestions',
@@ -179,12 +208,16 @@ export const PORTABLE_SETTINGS_KEYS = [
   'notifications.turnEnded',
   'notifications.error',
   'notifications.routines',
+  'notifications.subSessions',
   'notifications.botWork',
   'notifications.updates',
   'notifications.planLimits',
+  'notifications.plugins',
+  'notifications.pluginKinds',
   'notifications.sound',
   'notifications.soundTiming',
   'notifications.sounds',
+  'notifications.toastDuration',
   'notifications.badge',
   'notifications.island',
   'terminal.fontSize',
@@ -203,22 +236,40 @@ export const PORTABLE_SETTINGS_KEYS = [
   'workflow.customModelTiers',
   'startModes',
   'idleSessions',
+  'idleSessions.compact',
   'startedSessions',
   'bots',
   'usage.sidebar',
   'usage.limits',
   'usage.tokenUnit',
+  'usage.turnDisplay',
   'usage.indicators',
+  'usage.indicators.cacheHit',
   'updates.automatic',
   'updates.source',
   // Note: updates.channel stays machine-local so opting one computer into beta never switches
   // other synced computers away from stable.
   'updates.autoUpdateSafeExtensions',
+  'updates.checkAgents',
   'memory.providers',
 ] as const
 
 export type PortableSettingKey = (typeof PORTABLE_SETTINGS_KEYS)[number]
 const PORTABLE_SETTINGS_SET = new Set<string>(PORTABLE_SETTINGS_KEYS)
+
+/** Portable settings without a default: clearing one removes its key from the settings. */
+const CLEARABLE_SETTINGS_KEYS: ReadonlySet<string> = new Set<PortableSettingKey>([
+  'terminal.fontFamily',
+])
+
+/**
+ * Whether a synced value marks its setting as cleared. The mark is `null` rather than a `deleted`
+ * record because 0.1.94 and earlier apply it, while they would answer a `deleted` one by uploading
+ * their own value again.
+ */
+export function isClearedSetting(key: string, value: unknown): boolean {
+  return value === null && CLEARABLE_SETTINGS_KEYS.has(key)
+}
 
 const BINARY_EXTENSIONS = new Set([
   '.exe',
@@ -521,6 +572,8 @@ export interface PortableBotPersonaItem {
   notify?: Bot['notify']
   collab?: Bot['collab']
   showWorkInProjects?: Bot['showWorkInProjects']
+  ownTools?: Bot['ownTools']
+  installedTools?: boolean
   syncMode?: BotSyncMode
   homeHostId?: string | null
   homeHostName?: string | null
@@ -543,6 +596,9 @@ export interface PortableRoutineItem {
   reportPolicy?: Routine['reportPolicy']
   timeLimitMinutes: TimeLimitMinutes
   keptRunSessions: Routine['keptRunSessions']
+  keepAllRunSessions?: boolean
+  /** The turn that made or changed it, null for the owner's own; an older Kettu omits it. */
+  hold?: Routine['hold'] | null
   /** 远端模板恒为 false，跨机应用时绝不允许自动激活重复触发。 */
   enabled: false
 }
@@ -560,7 +616,7 @@ export interface PortableSshBookmarkItem {
   signIn?: SshSignInMode
   credentialId?: string
   jumpServerId?: string
-  hostKey?: SshHostKey
+  hostKey?: PortableHostKey
 }
 
 export interface PortableSshCredentialItem {
@@ -591,6 +647,8 @@ export interface PortableProviderModel {
   reasoningLevels?: readonly NonNullable<ProviderModel['reasoningLevels']>[number][]
   protocols?: readonly ProviderProtocol[]
   price: ModelPrice | null
+  /** The user took the price out (see `ProviderModel.priceCleared`). */
+  priceCleared?: boolean
   enabled: boolean
   recommended?: boolean
   source: ProviderModel['source']
@@ -604,12 +662,20 @@ export interface PortableModelProviderItem {
   providerKind: ProviderKind
   presetId: string | null
   followPresetUpdates: boolean
+  /** Whether the addresses are the user's own and not the preset's; 0.1.94 and earlier omit it. */
+  endpointsModified?: boolean
+  /** The preset's route the user chose. */
+  routeId?: string
   endpoints: ProviderEndpoints
   authKind: ProviderAuthKind
   headers: Record<string, string>
   currency: string | null
   budget: ProviderBudget | null
   models: PortableProviderModel[]
+  /** True once the user has ticked or unticked a model (see `ModelProvider.modelsPicked`). */
+  modelsPicked?: boolean
+  /** What the user edited of the models (see `ProviderModel`); 0.1.99 and earlier omit it. */
+  modelEdits?: SyncedModelEdits[]
   needsCredentials: boolean
 }
 
@@ -620,7 +686,12 @@ export type PortableOptionalItem =
   | PortableSshCredentialItem
   | PortableModelProviderItem
 
-/** 轻量跨端客户端偏好键白名单（Desktop / Web / Mobile 共享，单对象解密即用）。 */
+/**
+ * 轻量跨端客户端偏好键白名单（Desktop / Web / Mobile 共享，单对象解密即用）。
+ * Never add a key. The object syncs as one item, which a released version sends back without the
+ * keys it does not know, and the two versions then answer each other without end. A new setting
+ * syncs through `PORTABLE_SETTINGS_KEYS`.
+ */
 export const CLIENT_PREFS_KEYS = [
   'general.language',
   'general.defaultAgent',
@@ -642,8 +713,16 @@ export const CLIENT_PREFS_KEYS = [
 
 export type PortableMemoryItem = HostSyncMemoryEntry
 
+export interface PortableProviderKeyItem {
+  kind: 'provider_key'
+  providerId: string
+  apiKey: string
+  /** The addresses the key was entered for; absent when unknown, as from 0.1.94 and earlier. */
+  addresses?: string[]
+}
+
 export type PortableSecretItem =
-  | { kind: 'provider_key'; providerId: string; apiKey: string }
+  | PortableProviderKeyItem
   | { kind: 'mcp_values'; serverId: string; values: Record<string, string> }
   | { kind: 'mcp_oauth'; serverId: string; state: string }
   | { kind: 'agent_env'; agentId: string; env: Record<string, string> }
@@ -692,6 +771,8 @@ export interface PortableClientPrefsItem {
 /** 仅允许经显式 `secrets` 域端到端加密（HKDF 独立子密钥）的凭据库输入。 */
 export interface LocalSecretsVaultInput {
   providerKeys?: Record<string, string>
+  /** The addresses each provider key was entered for, where known. */
+  providerKeyAddresses?: Record<string, string[]>
   mcpValues?: Record<string, Record<string, string>>
   mcpOauth?: Record<string, string>
   agentEnv?: Record<string, Record<string, string>>
@@ -767,6 +848,10 @@ export interface LocalSyncInput {
   }
   /** 结构化全量记忆输入（Global / Project / Bot），导出至 `memory` 域。 */
   memories?: HostSyncMemoryEntry[]
+  /** The memories that are gone because they were deleted. */
+  deletedMemories?: HostSyncDeletedMemory[]
+  /** The open projects, by which a memory from another computer finds its own. */
+  memoryProjects?: HostSyncMemoryProject[]
   /** Memory backend routing config (`defaultBackend` + `layerOverrides`), exported under `settings`. */
   memoryProviders?: MemoryProvidersConfig
   /** 结构化 E2EE 凭据库输入，仅导出至独立 HKDF 子密钥加密的 `secrets` 域。 */
@@ -804,6 +889,18 @@ export interface SkippedSensitiveSyncItem {
   itemId: string
 }
 
+export function memoryItemId({
+  layer,
+  id,
+  projectKey,
+  botId,
+}: Pick<HostSyncMemoryEntry, 'layer' | 'id' | 'projectKey' | 'botId'>): string {
+  if (layer === 'global') return `global:${id}`
+  return layer === 'project'
+    ? `project:${projectKey || 'default'}:${id}`
+    : `bot:${botId || 'default'}:${id}`
+}
+
 export interface ExportedSyncItems {
   settings: Record<string, unknown>
   themes: Record<string, PortableThemeItem>
@@ -823,8 +920,10 @@ export interface ExportedSyncItems {
   unavailableScopes?: SyncUnavailableScope[]
   /** 仅当本地存在加载失败的主题文件时附带，用于跳过对应主题的删除墓碑判定。 */
   failedThemeIds?: string[]
-  /** Items skipped due to secret-like content so sync never tombstones remote copies. */
+  /** Items on disk that cannot be exported (secret-like content or size) so sync never tombstones remote copies. */
   skippedSensitiveItems?: SkippedSensitiveSyncItem[]
+  /** The memories that are gone because they were deleted. */
+  deletedMemories?: HostSyncDeletedMemory[]
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -842,15 +941,44 @@ function defaultProjectNormalizer(absolutePath: string): PortableProjectRef | nu
   return { kind: 'name', value: name }
 }
 
+const AGENT_ENV_PREFIX = 'agent-env:'
+
+/** Whether a secret is the environment of an agent added on some device, which never syncs. */
+export function isAddedAgentEnv(itemId: string): boolean {
+  const logical = decodeSyncItemId(itemId) ?? itemId
+  return (
+    logical.startsWith(AGENT_ENV_PREFIX) && !isPortableAgent(logical.slice(AGENT_ENV_PREFIX.length))
+  )
+}
+
 function filterPortableAgents(agents: 'all' | AgentId[]): 'all' | HarnessId[] {
-  if (agents === 'all') return 'all'
-  const out: HarnessId[] = []
-  for (const id of agents) {
-    if (isDefaultAgent(id) && isHarnessId(id) && !out.includes(id)) {
-      out.push(id)
-    }
-  }
-  return out
+  return agents === 'all' ? 'all' : [...new Set(agents.filter(isPortableAgent))]
+}
+
+function agentOfModelKey(key: string): string {
+  const colon = key.indexOf(':')
+  return colon < 0 ? key : key.slice(0, colon)
+}
+
+/** The settings kept as one item per agent, with how an item's key names its agent. */
+const AGENT_KEYED_SETTINGS: ReadonlyMap<string, (itemKey: string) => string> = new Map<
+  PortableSettingKey,
+  (itemKey: string) => string
+>([
+  ['startModes', (itemKey) => itemKey],
+  ['workflow.customModels', (itemKey) => itemKey],
+  ['workflow.customModelTiers', agentOfModelKey],
+])
+
+/** The items of an agent-keyed setting that sync (`portable`), or those that stay on this device. */
+function agentItems(
+  value: Record<string, unknown>,
+  agentOf: (itemKey: string) => string,
+  portable: boolean,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(value).filter(([itemKey]) => isPortableAgent(agentOf(itemKey)) === portable),
+  )
 }
 
 function sanitizePinnedAgentObject(value: unknown): unknown {
@@ -900,8 +1028,20 @@ export function extractPortableSettings(
   const out: Record<string, unknown> = {}
 
   for (const key of PORTABLE_SETTINGS_KEYS) {
-    const raw = getNestedValue(settings, key)
-    if (raw === undefined) continue
+    const split = splitSetting(key)
+    const raw = split
+      ? split.read(getNestedValue(settings, split.parent))
+      : getNestedValue(settings, key)
+    if (raw === undefined) {
+      // Only a missing key is cleared: a value that cannot leave this device is left out instead.
+      if (
+        CLEARABLE_SETTINGS_KEYS.has(key) &&
+        isRecord(getNestedValue(settings, key.slice(0, key.lastIndexOf('.'))))
+      ) {
+        out[key] = null
+      }
+      continue
+    }
 
     if (key === 'general.defaultAgent') {
       if (raw === null) {
@@ -922,25 +1062,9 @@ export function extractPortableSettings(
       continue
     }
 
-    if (key === 'workflow.customModels' || key === 'startModes') {
-      if (!isRecord(raw)) continue
-      const filtered: Record<string, unknown> = {}
-      for (const [agentKey, val] of Object.entries(raw)) {
-        if (isHarnessId(agentKey)) filtered[agentKey] = cloneJson(val)
-      }
-      out[key] = filtered
-      continue
-    }
-
-    if (key === 'workflow.customModelTiers') {
-      if (!isRecord(raw)) continue
-      const filtered: Record<string, unknown> = {}
-      for (const [compoundKey, val] of Object.entries(raw)) {
-        const colon = compoundKey.indexOf(':')
-        const agentKey = colon >= 0 ? compoundKey.slice(0, colon) : compoundKey
-        if (isHarnessId(agentKey)) filtered[compoundKey] = cloneJson(val)
-      }
-      out[key] = filtered
+    const agentOf = AGENT_KEYED_SETTINGS.get(key)
+    if (agentOf) {
+      if (isRecord(raw)) out[key] = cloneJson(agentItems(raw, agentOf, true))
       continue
     }
 
@@ -950,7 +1074,8 @@ export function extractPortableSettings(
       continue
     }
 
-    out[key] = cloneJson(raw)
+    const value = withoutSplitParts(key, raw)
+    if (value !== undefined) out[key] = cloneJson(value)
   }
 
   return out
@@ -964,9 +1089,28 @@ export function applyPortableSettings<T extends Record<string, unknown>>(
   portable: Record<string, unknown>,
 ): T {
   const next = cloneJson(currentSettings)
-  for (const [key, value] of Object.entries(portable)) {
+  // A part goes into its setting after the setting itself.
+  const entries = Object.entries(portable).toSorted(
+    ([a], [b]) => Number(splitSetting(a) !== undefined) - Number(splitSetting(b) !== undefined),
+  )
+  for (const [key, value] of entries) {
     if (!PORTABLE_SETTINGS_SET.has(key) || value === undefined) continue
-    setNestedValue(next, key, value)
+    const split = splitSetting(key)
+    if (split) {
+      const setting = getNestedValue(next, split.parent)
+      if (setting !== undefined) setNestedValue(next, split.parent, split.with(setting, value))
+      continue
+    }
+    const agentOf = AGENT_KEYED_SETTINGS.get(key)
+    if (agentOf && isRecord(value)) {
+      const current = getNestedValue(next, key)
+      setNestedValue(next, key, {
+        ...agentItems(value, agentOf, true),
+        ...(isRecord(current) ? agentItems(current, agentOf, false) : {}),
+      })
+      continue
+    }
+    setNestedValue(next, key, keepSplitParts(key, value, getNestedValue(next, key)))
   }
   return next
 }
@@ -1219,8 +1363,8 @@ export function sanitizeThemeItem(
   }
   const rawSource = input.rawJson ?? (input.theme ? serializeThemeManifest(input.theme) : null)
   if (!rawSource) return null
-  const parsed = parseThemeFile(rawSource)
-  if (!parsed.ok || parsed.assetRefs.length > 0) return null
+  const parsed = parseStandaloneThemeFile(rawSource)
+  if (!parsed.ok) return null
   return {
     kind: 'custom',
     id: input.id,
@@ -1479,10 +1623,13 @@ export function sanitizePluginItem(
     source = { kind: 'github', url }
   }
 
+  const declared = plugin.contents ? declaredSettings(plugin.contents) : []
   const secretSettingKeys = new Set<string>(
-    (plugin.contents?.settings ?? [])
-      .filter((setting) => setting.type === 'secret')
-      .map((setting) => setting.key),
+    declared.filter((setting) => setting.type === 'secret').map((setting) => setting.key),
+  )
+  // A path, an agent or a shortcut is this computer's own.
+  const localKeys = new Set(
+    declared.filter((setting) => !settingTravels(setting.type)).map((setting) => setting.key),
   )
 
   const cleanValues: Record<string, PluginSettingValue> = {}
@@ -1492,10 +1639,9 @@ export function sanitizePluginItem(
       strippedSecretSetting = true
       continue
     }
-    if (typeof val !== 'string' && typeof val !== 'boolean') {
-      continue
-    }
-    if (typeof val === 'string' && looksLikeSecretValue(val)) {
+    if (localKeys.has(key) || val === null) continue
+    const texts = Array.isArray(val) ? val : typeof val === 'string' ? [val] : []
+    if (texts.some((text) => looksLikeSecretValue(text))) {
       strippedSecretSetting = true
       continue
     }
@@ -1572,6 +1718,7 @@ export function sanitizeBotPersona(
     ...(bot.notify !== undefined ? { notify: cloneJson(bot.notify) } : {}),
     ...(bot.collab !== undefined ? { collab: cloneJson(bot.collab) } : {}),
     ...(bot.showWorkInProjects === true ? { showWorkInProjects: true } : {}),
+    ...syncedBotTools(bot),
     syncMode,
     ...(syncMode === 'single_host' && cleanHostId !== null ? { homeHostId: cleanHostId } : {}),
     ...(syncMode === 'single_host' && cleanHostName !== null
@@ -1628,7 +1775,8 @@ export function sanitizeRoutineTemplate(routine: Routine): PortableRoutineItem {
       : {}),
     ...(routine.reportPolicy !== undefined ? { reportPolicy: routine.reportPolicy } : {}),
     timeLimitMinutes: routine.timeLimitMinutes,
-    keptRunSessions: routine.keptRunSessions,
+    ...syncedKeptRuns(routine),
+    hold: routineHoldOf(routine),
     enabled: false,
   }
 }
@@ -1681,8 +1829,9 @@ export function sanitizeSshCredential(cred: SshCredentialMeta): PortableSshCrede
 }
 
 /**
- * Exports SSH bookmark metadata (host/port/user/alias/hostKey plus portable `signIn` and
- * `credentialId` references), stripping private keys, passwords, and local config paths.
+ * Exports SSH bookmark metadata (host/port/user/alias/host key plus portable `signIn` and
+ * `credentialId` references), stripping private keys, passwords, local config paths, and when and
+ * where this computer verified the host key.
  */
 export function sanitizeSshBookmark(
   server: ManagedSshServer,
@@ -1703,6 +1852,7 @@ export function sanitizeSshBookmark(
       options.portableCredentialIds.has(rawCredentialId))
       ? rawCredentialId
       : undefined
+  const hostKey = portableHostKey(server.hostKey)
   return {
     kind: 'ssh_bookmark',
     id: server.id,
@@ -1716,7 +1866,7 @@ export function sanitizeSshBookmark(
     ...(signIn ? { signIn } : {}),
     ...(credentialId ? { credentialId } : {}),
     ...(server.jumpServerId ? { jumpServerId: server.jumpServerId } : {}),
-    ...(server.hostKey ? { hostKey: cloneJson(server.hostKey) } : {}),
+    ...(hostKey ? { hostKey } : {}),
   }
 }
 
@@ -1740,6 +1890,20 @@ export function sanitizeOwnRelay(entry: OwnRelayConfig): PortableOwnRelayItem | 
 }
 
 /** 导出模型服务商结构（仅在用户显式开启可选开关时调用；仅保留端点/模型/价格，绝不携带 API Key）。 */
+export function portableProviderKey(
+  vault: LocalSecretsVaultInput,
+  providerId: string,
+  apiKey: string,
+): PortableProviderKeyItem {
+  const addresses = vault.providerKeyAddresses?.[providerId] ?? []
+  return {
+    kind: 'provider_key',
+    providerId,
+    apiKey,
+    ...(addresses.length > 0 ? { addresses: [...addresses] } : {}),
+  }
+}
+
 export function sanitizeModelProviderStructure(provider: ModelProvider): PortableModelProviderItem {
   const endpoints: ProviderEndpoints = {}
   for (const protocol of PROVIDER_PROTOCOLS) {
@@ -1764,6 +1928,7 @@ export function sanitizeModelProviderStructure(provider: ModelProvider): Portabl
     ...(model.reasoningLevels !== undefined ? { reasoningLevels: [...model.reasoningLevels] } : {}),
     ...(model.protocols !== undefined ? { protocols: [...model.protocols] } : {}),
     price: model.price ? cloneJson(model.price) : null,
+    ...(model.priceCleared && !model.price ? { priceCleared: true } : {}),
     enabled: Boolean(model.enabled),
     ...(model.recommended !== undefined ? { recommended: model.recommended } : {}),
     source: model.source,
@@ -1777,12 +1942,16 @@ export function sanitizeModelProviderStructure(provider: ModelProvider): Portabl
     providerKind: provider.kind,
     presetId: provider.presetId,
     followPresetUpdates: Boolean(provider.followPresetUpdates),
+    ...(provider.presetId ? { endpointsModified: provider.endpointsModified === true } : {}),
+    ...(provider.presetId && provider.routeId ? { routeId: provider.routeId } : {}),
     endpoints,
     authKind: provider.authKind,
     headers,
     currency: provider.currency,
     budget: provider.budget ? cloneJson(provider.budget) : null,
     models,
+    ...(provider.modelsPicked ? { modelsPicked: true } : {}),
+    modelEdits: syncedModelEdits(provider.models),
     needsCredentials: provider.authKind !== 'none',
   }
 }
@@ -2096,6 +2265,7 @@ export function exportPortableWorkspace(
         maxTotalBytes: options.maxSkillTotalBytes,
       })
       if (!clean) {
+        skippedSensitiveItems.push({ domain: 'skills', itemId: `custom:${custom.id}` })
         warnings.push(`Skipped unsafe or oversized custom skill: ${custom.id}`)
         continue
       }
@@ -2112,9 +2282,7 @@ export function exportPortableWorkspace(
       const builtin = input.mcp.kettuBuiltin
       const candidate: PortableMcpItem = {
         kind: 'kettu_builtin',
-        off: (builtin.off ?? []).filter(
-          (id): id is HarnessId => isDefaultAgent(id) && isHarnessId(id),
-        ),
+        off: (builtin.off ?? []).filter(isPortableAgent),
         disabledGroups: [...new Set(builtin.disabledGroups ?? [])],
         disabledTools: [...new Set(builtin.disabledTools ?? [])],
       }
@@ -2135,6 +2303,7 @@ export function exportPortableWorkspace(
   if (enabledDomains.has('workflows')) {
     for (const wf of input.workflows ?? []) {
       if (wf.content.includes('\0') || Buffer.byteLength(wf.content, 'utf8') > maxWorkflowBytes) {
+        skippedSensitiveItems.push({ domain: 'workflows', itemId: wf.id })
         warnings.push(`Skipped oversized or binary workflow: ${wf.id}`)
         continue
       }
@@ -2163,6 +2332,10 @@ export function exportPortableWorkspace(
         entry.content.includes('\0') ||
         Buffer.byteLength(entry.content, 'utf8') > maxCommandRoleBytes
       ) {
+        skippedSensitiveItems.push({
+          domain: 'commands-roles',
+          itemId: `${entry.kind}:${entry.id}`,
+        })
         warnings.push(`Skipped oversized or binary ${entry.kind}: ${entry.id}`)
         continue
       }
@@ -2314,15 +2487,12 @@ export function exportPortableWorkspace(
         )
         const cloned = cloneJson(entry)
         if (resolvedKey !== rawKey) cloned.projectKey = resolvedKey
-        const itemId = `project:${resolvedKey}:${entry.id}`
+        const itemId = memoryItemId(cloned)
         const checked = acceptExportedItem('memory', itemId, cloned, 'memory item')
         if (checked) memory[itemId] = checked
         continue
       }
-      const itemId =
-        entry.layer === 'global'
-          ? `global:${entry.id}`
-          : `bot:${entry.botId || 'default'}:${entry.id}`
+      const itemId = memoryItemId(entry)
       const checked = acceptExportedItem('memory', itemId, cloneJson(entry), 'memory item')
       if (checked) memory[itemId] = checked
     }
@@ -2334,7 +2504,7 @@ export function exportPortableWorkspace(
     const vault = input.secretsVault
     for (const [providerId, apiKey] of Object.entries(vault.providerKeys ?? {})) {
       if (providerId && apiKey) {
-        secrets[`provider-key:${providerId}`] = { kind: 'provider_key', providerId, apiKey }
+        secrets[`provider-key:${providerId}`] = portableProviderKey(vault, providerId, apiKey)
       }
     }
     for (const [serverId, values] of Object.entries(vault.mcpValues ?? {})) {
@@ -2352,8 +2522,8 @@ export function exportPortableWorkspace(
       }
     }
     for (const [agentId, env] of Object.entries(vault.agentEnv ?? {})) {
-      if (agentId && Object.keys(env).length > 0) {
-        secrets[`agent-env:${agentId}`] = { kind: 'agent_env', agentId, env: { ...env } }
+      if (isPortableAgent(agentId) && Object.keys(env).length > 0) {
+        secrets[`${AGENT_ENV_PREFIX}${agentId}`] = { kind: 'agent_env', agentId, env: { ...env } }
       }
     }
     for (const [pluginId, values] of Object.entries(vault.pluginSecrets ?? {})) {
@@ -2554,6 +2724,7 @@ export function exportPortableWorkspace(
     ...(unavailableScopes ? { unavailableScopes } : {}),
     ...(failedThemeIds && failedThemeIds.length > 0 ? { failedThemeIds } : {}),
     ...(skippedSensitiveItems.length > 0 ? { skippedSensitiveItems } : {}),
+    ...(input.deletedMemories ? { deletedMemories: input.deletedMemories } : {}),
   }
 
   // Second line of defense: assert zero sensitive leaks only across enabled domains.

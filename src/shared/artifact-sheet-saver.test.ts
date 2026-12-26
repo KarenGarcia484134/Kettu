@@ -460,7 +460,7 @@ describe('sheet viewer save & unmount flush controller (#6464)', () => {
     saver.dispose()
   })
 
-  it('clears previously reported kept span when a subsequent edit grows beyond BOOK_KEPT_CHARS', () => {
+  it('keeps the newest text when an edit grows beyond BOOK_KEPT_CHARS (#10516)', () => {
     const v1 = sheetJson({ A1: 'a' })
     let gridText = v1
     const keptReports: Array<BookKept | null | undefined> = []
@@ -480,8 +480,419 @@ describe('sheet viewer save & unmount flush controller (#6464)', () => {
 
     gridText = sheetJson({ A1: 'x'.repeat(BOOK_KEPT_CHARS + 100) })
     saver.markEdited(true)
-    expect(keptReports.at(-1)).toBeNull()
+    expect(applyBookKept({ version: 1, text: v1 }, keptReports.at(-1)!)).toEqual({
+      kind: 'patched',
+      text: gridText,
+    })
     saver.dispose()
+  })
+})
+
+describe('sheet save queue across versions, failures and reverts', () => {
+  const A = sheetJson({ A1: 'A' })
+  const B = sheetJson({ A1: 'B' })
+  const C = sheetJson({ A1: 'C' })
+  const D = sheetJson({ A1: 'D' })
+  const X = sheetJson({ A1: 'X' })
+  const Y = sheetJson({ A1: 'Y' })
+
+  /** A saver on a grid the test types into, whose writes wait until the test answers them. */
+  function harness() {
+    vi.useFakeTimers()
+    let gridText = A
+    const writes: Array<{ base: number; text: string }> = []
+    const answers: Array<(result: SheetWriteResult) => void> = []
+    const states: Array<{ state: BookSaveState; undo: boolean; kept?: BookKept | null }> = []
+    const saver = createSheetSaveController({
+      readSnapshot: (baseline) => ({ text: gridText, unchanged: gridText === baseline }),
+      write: (base, text) => {
+        writes.push({ base, text })
+        const gate = deferred<SheetWriteResult>()
+        answers.push(gate.resolve)
+        return gate.promise
+      },
+      onSaveState: (state, _version, undo, kept) => states.push({ state, undo, kept }),
+      onRestored: (loaded) => {
+        gridText = loaded.text
+      },
+    })
+    saver.attach()
+    const load = (version: number, text: string) => {
+      expect(saver.syncLoaded({ version, text })).toBe('load')
+      gridText = text
+    }
+    load(1, A)
+    return {
+      saver,
+      writes,
+      states,
+      load,
+      edit: (text: string) => {
+        gridText = text
+        saver.markEdited(true)
+      },
+      /** Answers the nth write, from 0, and lets what follows it run. */
+      answer: async (index: number, result: SheetWriteResult) => {
+        answers[index]!(result)
+        await vi.advanceTimersByTimeAsync(0)
+      },
+    }
+  }
+
+  it('undoes only to the version loaded last, never across a version switch (#8712)', async () => {
+    const { saver, writes, states, load, edit, answer } = harness()
+    edit(B)
+    void saver.flushIfScheduled()
+    await answer(0, { ok: true, version: 2 })
+
+    load(5, X)
+    edit(Y)
+    // Nothing of this version is saved yet, so an undo has nothing to do and keeps the edit.
+    await saver.undo()
+    void saver.flushIfScheduled()
+    await answer(1, { ok: true, version: 6 })
+    expect(states.at(-1)).toMatchObject({ state: 'saved', undo: true })
+
+    void saver.undo()
+    await answer(2, { ok: true, version: 7 })
+    expect(writes).toEqual([
+      { base: 1, text: B },
+      { base: 5, text: Y },
+      { base: 6, text: X },
+    ])
+    expect(saver.shown()).toEqual({ version: 7, text: X })
+    saver.dispose()
+  })
+
+  it.each([
+    ['a plain flush', false, { ok: true, version: 2 }],
+    ['an urgent flush', true, { ok: true, version: 2 }],
+    ['a plain flush after the old save fails', false, { ok: false, code: 'conflict' }],
+    ['an urgent flush after the old save fails', true, { ok: false, code: 'conflict' }],
+  ] as const)(
+    'saves edits made after a version switch on the new version with %s (#8713)',
+    async (_name, urgent, first) => {
+      const { saver, writes, states, load, edit, answer } = harness()
+      edit(B)
+      void saver.flushIfScheduled()
+
+      load(5, X)
+      edit(Y)
+      void (urgent ? saver.flushUrgent() : saver.flushIfScheduled())
+      await answer(0, first)
+      expect(writes).toEqual([
+        { base: 1, text: B },
+        { base: 5, text: Y },
+      ])
+
+      await answer(1, { ok: true, version: 6 })
+      expect(saver.shown()).toEqual({ version: 6, text: Y })
+      expect(states.at(-1)).toEqual({ state: 'saved', undo: true, kept: null })
+
+      // Autosave goes on for the edits that follow.
+      edit(D)
+      await vi.advanceTimersByTimeAsync(SHEET_SAVE_AFTER_MS)
+      expect(writes.at(-1)).toEqual({ base: 6, text: D })
+      expect(writes).toHaveLength(3)
+      saver.dispose()
+    },
+  )
+
+  it('keeps the drafts of both versions when each waits for the same save (#8713)', async () => {
+    const { saver, writes, load, edit, answer } = harness()
+    edit(B)
+    void saver.flushIfScheduled()
+    edit(C)
+    load(5, X)
+    edit(Y)
+    saver.dispose()
+
+    await answer(0, { ok: true, version: 2 })
+    await answer(1, { ok: true, version: 3 })
+    expect(writes).toEqual([
+      { base: 1, text: B },
+      { base: 2, text: C },
+      { base: 5, text: Y },
+    ])
+  })
+
+  it('saves an edit of the new version made while an undo was still being written (#8713)', async () => {
+    const { saver, writes, load, edit, answer } = harness()
+    edit(B)
+    void saver.flushIfScheduled()
+    await answer(0, { ok: true, version: 2 })
+    void saver.undo()
+
+    load(5, X)
+    edit(Y)
+    await vi.advanceTimersByTimeAsync(SHEET_SAVE_AFTER_MS)
+    await answer(1, { ok: true, version: 3 })
+    expect(writes).toEqual([
+      { base: 1, text: B },
+      { base: 2, text: A },
+      { base: 5, text: Y },
+    ])
+    expect(saver.shown()).toEqual({ version: 5, text: X })
+    saver.dispose()
+  })
+
+  it.each([
+    ['queued', true],
+    ['still resting', false],
+  ])('keeps the newest draft, %s, when a save fails (#8714)', async (_name, urgent) => {
+    const { saver, writes, states, edit, answer } = harness()
+    edit(B)
+    void saver.flushIfScheduled()
+    edit(C)
+    if (urgent) void saver.flushUrgent()
+    await answer(0, { ok: false, code: 'failed' })
+
+    expect(writes).toEqual([{ base: 1, text: B }])
+    expect(states.at(-1)).toEqual({
+      state: 'failed',
+      undo: false,
+      kept: bookKeptOf(A, C, 1, false),
+    })
+
+    void saver.retry()
+    expect(writes.at(-1)).toEqual({ base: 1, text: C })
+    expect(writes).toHaveLength(2)
+    saver.dispose()
+  })
+
+  it('drops a queued draft once the edit is back to what is being saved (#8715)', async () => {
+    const { saver, writes, states, edit, answer } = harness()
+    edit(B)
+    void saver.flushIfScheduled()
+    edit(C)
+    void saver.flushUrgent()
+    edit(B)
+    void saver.flushUrgent()
+    await answer(0, { ok: true, version: 2 })
+
+    expect(writes).toEqual([{ base: 1, text: B }])
+    expect(saver.shown()).toEqual({ version: 2, text: B })
+    expect(states.at(-1)).toEqual({ state: 'saved', undo: true, kept: null })
+    saver.dispose()
+  })
+
+  it('saves an edit made after a draft was queued as the last version (#8715)', async () => {
+    const { saver, writes, edit, answer } = harness()
+    edit(B)
+    void saver.flushIfScheduled()
+    edit(C)
+    void saver.flushUrgent()
+    edit(D)
+    void saver.flushIfScheduled()
+    await answer(0, { ok: true, version: 2 })
+    await answer(1, { ok: true, version: 3 })
+    await answer(writes.length - 1, { ok: true, version: 4 })
+
+    expect(writes.at(-1)?.text).toBe(D)
+    expect(saver.shown()?.text).toBe(D)
+    saver.dispose()
+  })
+})
+
+describe('what a sheet says it has not saved (#10237)', () => {
+  function sheet() {
+    let text = 'before'
+    let version = 1
+    const states: [string, number | null][] = []
+    const saver = createSheetSaveController({
+      readSnapshot: (baseline) => ({ text, unchanged: text === baseline }),
+      write: async () => ({ ok: true, version: ++version }),
+      onSaveState: (state, saved) => states.push([state, saved]),
+    })
+    saver.syncLoaded({ version: 1, text })
+    return { saver, states, type: (next: string) => (text = next) }
+  }
+
+  it('counts a cell still being typed in, past the save of an earlier one', async () => {
+    vi.useFakeTimers()
+    const { saver, states, type } = sheet()
+    type('one')
+    saver.markEdited(true)
+    saver.markTyping(true)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(states).toEqual([
+      ['editing', null],
+      ['saving', null],
+      ['saved', 2],
+      ['editing', null],
+    ])
+    // Entered as the viewer is asked to save.
+    type('two')
+    saver.markEdited(true)
+    saver.markTyping(false)
+    await saver.retry()
+    expect(states.at(-1)).toEqual(['saved', 3])
+  })
+
+  it('holds nothing once a cell is left as it was, or an edit is taken back', () => {
+    const { saver, states } = sheet()
+    saver.markTyping(true)
+    saver.markTyping(false)
+    expect(states).toEqual([
+      ['editing', null],
+      ['saved', 1],
+    ])
+    const again = sheet()
+    again.type('one')
+    again.saver.markEdited(true)
+    again.type('before')
+    again.saver.markEdited(true)
+    expect(again.states.at(-1)).toEqual(['saved', 1])
+  })
+})
+
+describe('an edit that did not save (#10516)', () => {
+  const large = (value: string) => sheetJson({ A1: value, B1: 'x'.repeat(BOOK_KEPT_CHARS * 2) })
+
+  /** An artifact's versions, and frames that show it one after another. */
+  function host() {
+    vi.useFakeTimers()
+    const versions = [sheetJson({ A1: 'first' })]
+    const link = { down: false }
+    const kept = { now: null as BookKept | null }
+    const frame = () => {
+      let grid = versions.at(-1)!
+      const states: BookSaveState[] = []
+      const saver = createSheetSaveController({
+        readSnapshot: (baseline) => ({ text: grid, unchanged: grid === baseline }),
+        write: async (base, text) => {
+          if (link.down) return { ok: false, code: 'failed' }
+          if (base !== versions.length) return { ok: false, code: 'conflict' }
+          return { ok: true, version: versions.push(text) }
+        },
+        readVersion: async (version) => versions[version - 1] ?? null,
+        onSaveState: (state, _version, _undo, now) => {
+          states.push(state)
+          if (state === 'saved') kept.now = null
+          else if (now) kept.now = now
+        },
+        onRestored: (loaded) => (grid = loaded.text),
+      })
+      saver.attach()
+      const load = () => {
+        const loaded = { version: versions.length, text: versions.at(-1)! }
+        if (saver.syncLoaded(loaded) === 'load') grid = loaded.text
+      }
+      load()
+      return {
+        saver,
+        states,
+        load,
+        grid: () => grid,
+        edit: async (text: string) => {
+          grid = text
+          saver.markEdited(true)
+          await vi.advanceTimersByTimeAsync(SHEET_SAVE_AFTER_MS)
+        },
+        restore: async () => {
+          const outcome = saver.restoreKept(kept.now!, {
+            canEdit: true,
+            isHead: true,
+            applyWorkbook: (text) => {
+              grid = text
+              return true
+            },
+          })
+          await vi.advanceTimersByTimeAsync(0)
+          return outcome
+        },
+      }
+    }
+    return { versions, link, kept, frame }
+  }
+
+  it('is there whole in the next frame after a small and then a large one, and goes once saved', async () => {
+    const { versions, link, kept, frame } = host()
+    link.down = true
+    const first = frame()
+    await first.edit(sheetJson({ A1: 'small' }))
+    await first.edit(large('newest'))
+    expect(first.states.at(-1)).toBe('failed')
+    first.saver.dispose()
+
+    const second = frame()
+    expect(await second.restore()).toBe('applied')
+    expect(second.grid()).toBe(large('newest'))
+    expect(second.states.at(-1)).toBe('failed')
+    link.down = false
+    await second.saver.retry()
+    expect(versions.at(-1)).toBe(large('newest'))
+    expect(kept.now).toBeNull()
+  })
+
+  it('outlives a newer version, in the frame and in the next one, until Retry writes it', async () => {
+    const { versions, link, kept, frame } = host()
+    link.down = true
+    const first = frame()
+    await first.edit(large('mine'))
+    link.down = false
+    versions.push(sheetJson({ A1: 'theirs' }))
+    first.load()
+    expect(first.grid()).toBe(versions[1])
+    // A later edit saves, which says nothing of the one that waits.
+    await first.edit(sheetJson({ A1: 'theirs', C1: 1 }))
+    expect(versions).toHaveLength(3)
+    expect(first.states.at(-1)).toBe('conflict')
+    expect(kept.now).not.toBeNull()
+    first.saver.dispose()
+
+    const second = frame()
+    expect(await second.restore()).toBe('conflict')
+    expect(kept.now).not.toBeNull()
+    await second.saver.retry()
+    expect(second.grid()).toBe(large('mine'))
+    expect(versions.at(-1)).toBe(large('mine'))
+    expect(second.states.at(-1)).toBe('saved')
+    expect(kept.now).toBeNull()
+  })
+
+  it('stays when Retry cannot read the version it was made on', async () => {
+    const { versions, link, kept, frame } = host()
+    link.down = true
+    const first = frame()
+    await first.edit(large('mine'))
+    first.saver.dispose()
+    link.down = false
+    versions.push(sheetJson({ A1: 'theirs' }))
+    versions[0] = 'gone'
+    const second = frame()
+    await second.restore()
+    await second.saver.retry()
+    expect(second.states.at(-1)).toBe('conflict')
+    expect(kept.now).not.toBeNull()
+    expect(versions).toHaveLength(2)
+  })
+
+  it('is found in a version its window did not see land, with others after it', async () => {
+    const { versions, link, kept, frame } = host()
+    link.down = true
+    const first = frame()
+    await first.edit(large('mine'))
+    first.saver.dispose()
+    versions.push(large('mine'), sheetJson({ A1: 'later' }))
+    const second = frame()
+    await second.restore()
+    expect(second.states).toEqual(['conflict', 'saved'])
+    expect(kept.now).toBeNull()
+  })
+
+  it('is told anew when it was typed while an earlier one saved', async () => {
+    const { link, kept, frame } = host()
+    const { saver, states, edit } = frame()
+    void edit(sheetJson({ A1: 'one' }))
+    await vi.advanceTimersByTimeAsync(SHEET_SAVE_AFTER_MS)
+    link.down = true
+    await edit(large('two'))
+    expect(states.at(-1)).toBe('failed')
+    expect(applyBookKept(saver.shown()!, kept.now!)).toEqual({
+      kind: 'patched',
+      text: large('two'),
+    })
   })
 })
 

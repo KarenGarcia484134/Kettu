@@ -3,20 +3,28 @@ import { collectWorkflowStepSessions, hasWorkflowSessionWaiting } from '@shared/
 import {
   isActivelyRunning,
   isWaitingBackground,
+  showsFailure,
   type Project,
   type SessionSummary,
 } from '@shared/agent-host'
+import { botWorkInActivity } from '@shared/bot-open-work'
 import {
   botChatOfSession,
   botChats,
   botDefaultChat,
   botRequestChatSession,
   isBotRequestAwaitingApproval,
-  isBotWorkProjectVisible,
   type BotRequest,
   type BotView,
 } from '@shared/bots'
+import {
+  activityVisibleOrder,
+  completedKey,
+  type ActivityOrderNode,
+} from '@shared/completed-selection'
 import { canArchiveSession } from '@shared/session-archive'
+import { resolveParentRowExpansion } from '@shared/sidebar-collapsed'
+import { getProjectOwnershipIndex, type ProjectOwnershipIndex } from '@shared/project-ownership'
 import type { TaskSummary } from '@shared/workflow'
 import { projectNameHints } from '@renderer/features/session/project-names'
 import { taskRowStatus } from '@renderer/features/tasks/model'
@@ -146,8 +154,7 @@ function pathLeafName(path: string): string | null {
 }
 
 interface ProjectPathIndex {
-  byPrimaryPath: Map<string, Project>
-  byAnyPath: Map<string, Project>
+  ownership: ProjectOwnershipIndex<Project>
   visible: Project[]
   hints?: Map<string, string>
 }
@@ -158,22 +165,12 @@ function projectPathIndexOf(projects: readonly Project[]): ProjectPathIndex {
   let index = projectPathIndexes.get(projects)
   if (index) return index
 
-  const byPrimaryPath = new Map<string, Project>()
-  const byAnyPath = new Map<string, Project>()
+  const ownership = getProjectOwnershipIndex(projects)
   const visible: Project[] = []
   for (const project of projects) {
-    if (!byPrimaryPath.has(project.path)) byPrimaryPath.set(project.path, project)
-    if (!byAnyPath.has(project.path)) byAnyPath.set(project.path, project)
     if (!isProjectArchived(project)) visible.push(project)
   }
-  for (const project of projects) {
-    const folders = project.folders
-    if (!folders) continue
-    for (const folder of folders) {
-      if (!byAnyPath.has(folder)) byAnyPath.set(folder, project)
-    }
-  }
-  index = { byPrimaryPath, byAnyPath, visible }
+  index = { ownership, visible }
   projectPathIndexes.set(projects, index)
   return index
 }
@@ -185,12 +182,9 @@ function projectNameHintsOf(index: ProjectPathIndex): ReadonlyMap<string, string
 
 function lookupProjectForSession(
   index: ProjectPathIndex,
-  summary: Pick<SessionSummary, 'projectPath' | 'projectOwner'>,
+  summary: Pick<SessionSummary, 'projectPath' | 'projectOwner'> & { scratch?: boolean },
 ): Project | undefined {
-  return (
-    index.byAnyPath.get(summary.projectPath) ??
-    (summary.projectOwner ? index.byPrimaryPath.get(summary.projectOwner) : undefined)
-  )
+  return index.ownership.ownerForSession(summary)
 }
 
 function isSessionInArchivedProjectIndexed(
@@ -220,7 +214,7 @@ function resolveTaskProjectName(
   index: ProjectPathIndex,
   hints: ReadonlyMap<string, string>,
 ): string | null {
-  const project = index.byAnyPath.get(task.projectPath)
+  const project = index.ownership.ownerForPath(task.projectPath)
   if (!project) return pathLeafName(task.projectPath)
   const hint = hints.get(project.path)
   return hint ? `${project.name} · ${hint}` : project.name
@@ -228,7 +222,7 @@ function resolveTaskProjectName(
 
 /** Returns true when a workflow task belongs to an archived project. */
 function isTaskInArchivedProject(task: TaskSummary, index: ProjectPathIndex): boolean {
-  const project = index.byAnyPath.get(task.projectPath)
+  const project = index.ownership.ownerForPath(task.projectPath)
   return project !== undefined && isProjectArchived(project)
 }
 
@@ -343,12 +337,12 @@ function isUnreadCompletedSummary(
 ): boolean {
   // bot_work and subagent rows never emit independent unread completed items.
   if (summary.origin === 'bot_work' || summary.origin === 'subagent') return false
-  if (summary.origin === 'bot_main' && summary.empty === true) return false
+  if (summary.origin === 'bot_main' && summary.empty === true && !summary.manualUnread) return false
   return (
     summary.archivedAt == null &&
     summary.attention === 'unread' &&
-    summary.status !== 'failed' &&
-    !isNodeShown(summary, subagents, activeIds)
+    !showsFailure(summary) &&
+    (summary.manualUnread === true || !isNodeShown(summary, subagents, activeIds))
   )
 }
 
@@ -409,7 +403,7 @@ export function classifyActivityNode(
     const ownWaiting = node.own.permissionCount > 0 || hasWaitingSummary(node.summary)
 
     // 1. bot_work 存在不经 Bot 上报的直审非工具等待项，或其普通子会话在等用户审批时，直接进入 waiting。
-    if (directWaitingCount > 0 || waitingChild) {
+    if (directWaitingCount > 0 || waitingChild || node.summary.folderAsk) {
       return {
         bucket: 'waiting',
         status: {
@@ -501,8 +495,11 @@ function resolveEscalatedBotWork(
       if (!isBotRequestAwaitingApproval(req) || !req.sessionId) continue
       escalatedWorkIds.add(req.sessionId)
       const bot = bots?.[req.botId]
-      const targetMain = bot ? botRequestChatSession(bot, req) : null
-      if (targetMain) botMainByWorkId.set(req.sessionId, targetMain)
+      const targetMain = req.escalatedSessionId ?? (bot ? botRequestChatSession(bot, req) : null)
+      // A webhook's work asks in its own session, whatever else the Bot's chats wait for.
+      const asksItself = req.source.kind === 'webhook' ? req.sessionId : null
+      const asksIn = targetMain ?? asksItself
+      if (asksIn) botMainByWorkId.set(req.sessionId, asksIn)
     }
   }
   return { escalatedWorkIds, botMainByWorkId }
@@ -575,10 +572,8 @@ function forEachClassifiedActivitySession(
       botMainByWorkId,
     })
     if (!classified) continue
-    if (classified.bucket !== 'waiting') {
-      const bot = entry.node.summary.bot?.botId ? bots?.[entry.node.summary.bot.botId] : undefined
-      if (!isBotWorkProjectVisible(entry.node.summary, bot)) continue
-    }
+    const bot = entry.node.summary.bot?.botId ? bots?.[entry.node.summary.bot.botId] : undefined
+    if (!botWorkInActivity(classified.bucket, entry.node.summary, bot)) continue
     visit(entry.node, entry.hostId, classified)
   }
 }
@@ -902,6 +897,7 @@ function sameBackground(a: Background | null, b: Background | null): boolean {
     a.commands === b.commands &&
     a.subagents === b.subagents &&
     (a.monitors ?? 0) === (b.monitors ?? 0) &&
+    (a.workflows ?? 0) === (b.workflows ?? 0) &&
     (a.scheduled ?? 0) === (b.scheduled ?? 0) &&
     Boolean(a.unnamed) === Boolean(b.unnamed)
   )
@@ -982,27 +978,34 @@ export function sameActivityCounts(a: ActivityCounts, b: ActivityCounts): boolea
   )
 }
 
-/** Collects all non-archived unread session IDs (top-level, sub-sessions, and task step sessions) across `items`. */
+/**
+ * Collects all non-archived unread session IDs (top-level, sub-sessions, and task step sessions)
+ * across `items`; `keepMarked` leaves out those the user marked unread themselves.
+ */
 export function collectUnreadSessionIds(
   items: readonly (Pick<ActivitySession, 'node'> | ActivityItem)[],
   activeIds?: ReadonlySet<string>,
+  keepMarked = false,
 ): string[] {
   const ids: string[] = []
+  const collected = (summary: SessionSummary, subagents?: readonly SessionSummary[]): boolean =>
+    isUnreadCompletedSummary(summary, subagents, activeIds) &&
+    !(keepMarked && summary.manualUnread === true)
   for (const item of items) {
     if ('kind' in item && item.kind === 'task') {
       for (const session of item.stepSessions) {
-        if (isUnreadCompletedSummary(session, undefined, activeIds)) {
+        if (collected(session)) {
           ids.push(session.id)
         }
       }
       continue
     }
     const { node } = item
-    if (isUnreadCompletedSummary(node.summary, node.subagents, activeIds)) {
+    if (collected(node.summary, node.subagents)) {
       ids.push(node.summary.id)
     }
     for (const child of node.children) {
-      if (isUnreadCompletedSummary(child.summary, child.subagents, activeIds)) {
+      if (collected(child.summary, child.subagents)) {
         ids.push(child.summary.id)
       }
     }
@@ -1018,7 +1021,9 @@ export function collectUnreadTaskIds(
   const ids: string[] = []
   for (const item of items) {
     if (item.kind !== 'task') continue
-    if (item.task.archivedAt === null && item.task.unread && !activeTaskIds?.has(item.task.id)) {
+    const { task } = item
+    const shown = !task.manualUnread && activeTaskIds?.has(task.id)
+    if (task.archivedAt === null && task.unread && !shown) {
       ids.push(item.task.id)
     }
   }
@@ -1026,20 +1031,22 @@ export function collectUnreadTaskIds(
 }
 
 /**
- * Session IDs to mark read when opening a row in the Recently completed section: clears the opened
- * session itself when unread, or falls back to unread sub-sessions if a collapsed parent rolled
- * them up while already read itself.
+ * Session IDs to mark read when opening a row in the Recently completed section: the opened session
+ * itself, and with `rolledUp`, a collapsed parent whose dot stands for its sub-sessions as well,
+ * the unread ones among them.
  */
 export function unreadIdsForOpen(
   item: Pick<ActivitySession, 'node'>,
   opened: Pick<SessionSummary, 'id' | 'attention'>,
+  rolledUp: boolean,
   activeIds?: ReadonlySet<string>,
 ): string[] {
-  if (opened.attention === 'unread') return [opened.id]
-  if (opened.id === item.node.summary.id) {
-    return collectUnreadSessionIds([item], activeIds)
+  const ids = new Set<string>()
+  if (opened.attention === 'unread') ids.add(opened.id)
+  if (rolledUp && opened.id === item.node.summary.id) {
+    for (const id of collectUnreadSessionIds([item], activeIds, true)) ids.add(id)
   }
-  return []
+  return [...ids]
 }
 
 /** 收集可由用户忽略的非归档已中断会话 ID（跳过对用户只读的 bot_work 会话）。 */
@@ -1114,6 +1121,46 @@ export function collectArchivableCompletedTargets(
     taskIds,
     total: sessionIds.length + taskIds.length,
   }
+}
+
+/** The keys of the rows Completed's selection may pick: the ones Archive all takes, as listed. */
+export function completedPickOrder(items: readonly ActivityItem[]): string[] {
+  const { sessionIds, taskIds } = collectArchivableCompletedTargets(items)
+  const keys = new Set([
+    ...sessionIds.map((id) => completedKey('session', id)),
+    ...taskIds.map((id) => completedKey('task', id)),
+  ])
+  return items.map((item) => completedKey(item.kind, item.id)).filter((key) => keys.has(key))
+}
+
+/**
+ * The session rows of Activity's list as shown, with the sub-sessions of expanded ones. Rows that
+ * Completed's own selection picks, and Bot chats, stay out: a session row's menu never acts on
+ * them together with others.
+ */
+export function activityRangeOrder(
+  items: readonly ActivityItem[],
+  expandedParents: Readonly<Record<string, boolean>>,
+): string[] {
+  const picks = new Set(completedPickOrder(items))
+  const toNode = (node: SessionNode): ActivityOrderNode => {
+    const { expanded } = resolveParentRowExpansion({
+      hasChildren: node.children.length > 0,
+      userExpanded: expandedParents[node.summary.id],
+      childActive: node.children.some((child) => child.running || child.permissionCount > 0),
+      swarmActive: false,
+    })
+    return { id: node.summary.id, children: expanded ? node.children.map(toNode) : [] }
+  }
+  return activityVisibleOrder(
+    items.flatMap((item) =>
+      item.kind === 'session' &&
+      item.botRole !== 'main' &&
+      !picks.has(completedKey('session', item.id))
+        ? [toNode(item.node)]
+        : [],
+    ),
+  )
 }
 
 /** Counts activity items (sessions + workflow tasks) per bucket and overall. */

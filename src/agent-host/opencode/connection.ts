@@ -44,9 +44,11 @@ import {
   type SessionTarget,
 } from '../connection'
 import type { HostedContext } from '../driver'
+import { guideBlock } from '../guide/guide'
 import { t } from '../i18n'
 import type { OpenCodeSessions } from '../model-requests/opencode'
 import { pathKey } from '../paths'
+import { paced, ReplayGate } from '../replay-pace'
 import {
   addTokenTotals,
   toolEntryId,
@@ -69,6 +71,7 @@ import {
   type AgentInfo,
   type CommandInfo,
   type EventData,
+  reportsBackground,
   type EventType,
   type FormAnswer,
   type FormFieldInfo,
@@ -82,6 +85,7 @@ import {
   type SkillInfo,
   type StructuredError,
 } from './protocol'
+import { unsafeSavedPattern } from './saved-patterns'
 import {
   ServerError,
   locationQuery,
@@ -143,6 +147,8 @@ interface Turn {
   own: boolean
   /** How the turn's last request ended, where that names why the turn stopped. */
   finish: string | null
+  /** Whether the last completed step finished with `stop` rather than a tool call. */
+  answered?: boolean
   since: number
 }
 
@@ -192,6 +198,8 @@ interface Session {
   eventEpoch: number
   /** 运行中收到的尚未收到 `session.inbox.delivered` 的入队项 ID。 */
   midTurnInbox: Set<string>
+  /** The inbox items not yet delivered that report the end of background work. */
+  reports: Set<string>
   /** 已结束但尚未在父会话观测到对应 `<subagent>` 入队的子代理 ID。 */
   awaitingSubagents: Set<string>
   /** 先于子代理结束事件到达父会话的 `<subagent>` 入队子代理 ID（容忍乱序）。 */
@@ -412,7 +420,7 @@ export function formQuestions(form: FormInfo): PendingQuestion[] | null {
 
 /** The question card's answers as the form's: each answered field by its key. */
 export function questionAnswer(form: FormInfo, answer: PermissionAnswer): FormAnswer | null {
-  if (answer === 'cancelled' || 'values' in answer) return null
+  if (answer === 'cancelled' || 'values' in answer || 'unsupported' in answer) return null
   const result: FormAnswer = {}
   if ('optionId' in answer) {
     const first = form.fields[0]
@@ -570,6 +578,9 @@ export class OpenCodeConnection implements AgentConnection {
   private server: RunningServer | null = null
   private readonly sessions = new Map<string, Session>()
   private readonly targets = new Map<string, SessionTarget>()
+  private readonly gate = new ReplayGate((error) =>
+    this.hooks.log('error', `OpenCode event held by a replay: ${(error as Error).message}`),
+  )
   private readonly pending = new Map<string, Deferred[]>()
   private readonly unregistered = new Set<string>()
   private pendingCount = 0
@@ -807,6 +818,8 @@ export class OpenCodeConnection implements AgentConnection {
           ownTitles: 'sent',
           logout: false,
           steering: true,
+          quietSteering: true,
+          stepSteering: true,
           rewind: true,
           rewindFiles: true,
           mcpHttp: true,
@@ -1182,6 +1195,7 @@ export class OpenCodeConnection implements AgentConnection {
       counted: new Set(),
       eventEpoch: 0,
       midTurnInbox: new Set(),
+      reports: new Set(),
       awaitingSubagents: new Set(),
       reportedSubagents: new Set(),
       handoff: false,
@@ -1330,6 +1344,9 @@ export class OpenCodeConnection implements AgentConnection {
     options: SessionOptions,
   ): Promise<Session> {
     const info = await this.call<{ data: SessionInfo }>('GET', `/api/session/${sessionId}`)
+    if (options.folderMoved && !this.sameFolder(info.data.location.directory, cwd)) {
+      await this.call('POST', `/api/session/${sessionId}/move`, { directory: cwd })
+    }
     const session = this.open(sessionId, cwd, options, null)
     session.hidden = options.hidden !== undefined
     this.choose(session, info.data)
@@ -1355,9 +1372,20 @@ export class OpenCodeConnection implements AgentConnection {
   ): Promise<SessionSetup> {
     const session = await this.existing(sessionId, cwd, options)
     await this.applyProviderModel(session, options)
-    for (const message of await this.messages(sessionId)) {
-      this.deliver(sessionId, (ctx) => session.mapper.message(message, ctx))
-    }
+    const history = await this.messages(sessionId)
+    await this.gate.run(sessionId, async () => {
+      this.gate.seal(sessionId)
+      await paced(
+        history,
+        (message) => void this.deliver(sessionId, (ctx) => session.mapper.message(message, ctx)),
+        {
+          signal: options.signal,
+          check: () => {
+            if (this.done) throw new AgentRequestError('closed', 'OpenCode stopped')
+          },
+        },
+      )
+    })
     const config = await this.attach(session, options, false)
     void this.waiting(session)
     return { config }
@@ -1888,7 +1916,7 @@ export class OpenCodeConnection implements AgentConnection {
       !session.hidden && offer ? mentionedSkillIds(input.text, offer.skills, offer.commands) : []
     const ahead = session.ahead
     session.ahead = null
-    const text = ahead ? `<kettu-guide>\n${ahead}\n</kettu-guide>\n\n${input.text}` : input.text
+    const text = ahead ? `${guideBlock(ahead)}\n\n${input.text}` : input.text
     const body = (
       files: PromptFile[],
       said: string,
@@ -2336,6 +2364,8 @@ export class OpenCodeConnection implements AgentConnection {
         this.api.request<{ data?: Record<string, unknown> }>('GET', '/api/session/active'),
         readInbox(),
       ])
+      const replayed = this.gate.released(this.rootOf(session.id))
+      if (replayed) await replayed
       if (this.done || this.sessions.get(session.id) !== session) return
       const turn = session.turn
       if (!session.hidden) {
@@ -2438,6 +2468,13 @@ export class OpenCodeConnection implements AgentConnection {
     }
     const sessionId = sessionOf(event)
     if (!sessionId) return
+    const created = event.type === 'session.created' ? event.data : undefined
+    const parent = (created as EventData['session.created'] | undefined)?.parentID
+    const handle = (): void => this.onSessionEvent(sessionId, event)
+    if (!this.gate.keep(this.rootOf(parent ?? sessionId), handle)) handle()
+  }
+
+  private onSessionEvent(sessionId: string, event: ServerEvent): void {
     const data = <K extends EventType>(): EventData[K] => (event.data ?? {}) as EventData[K]
     if (event.type === 'session.created') this.created(data<'session.created'>())
     const session = this.sessions.get(sessionId)
@@ -2452,6 +2489,19 @@ export class OpenCodeConnection implements AgentConnection {
         session.eventEpoch++
         const { inboxID } = data<'session.inbox.delivered'>()
         if (typeof inboxID === 'string') session.midTurnInbox.delete(inboxID)
+        if (session.reports.delete(inboxID)) {
+          if (session.turn) session.turn.answered = false
+          this.deliver(session.id, {
+            patches: [],
+            effects: [{ kind: 'roundResumed', background: true }],
+          })
+        } else if (session.turn?.answered) {
+          session.turn.answered = false
+          this.deliver(session.id, {
+            patches: [],
+            effects: [{ kind: 'roundResumed', background: false }],
+          })
+        }
         return
       }
       case 'session.execution.started':
@@ -2471,6 +2521,7 @@ export class OpenCodeConnection implements AgentConnection {
         this.ended(session, 'failed', data<'session.execution.failed'>().error)
         break
       case 'session.step.started': {
+        if (session.turn) session.turn.answered = false
         const model = data<'session.step.started'>().model
         session.stepModel = model ? modelValue(model) : null
         // The context is the running model's, also for a subagent and after a switch.
@@ -2486,7 +2537,10 @@ export class OpenCodeConnection implements AgentConnection {
       case 'session.step.ended': {
         const step = data<'session.step.ended'>()
         this.count(session, step.assistantMessageID, null, step.tokens)
-        if (session.turn && step.finish) session.turn.finish = step.finish
+        if (session.turn && step.finish) {
+          session.turn.finish = step.finish
+          session.turn.answered = step.finish === 'stop'
+        }
         break
       }
       case 'session.step.failed': {
@@ -2615,6 +2669,9 @@ export class OpenCodeConnection implements AgentConnection {
    */
   private enqueued(session: Session, data: EventData['session.inbox.enqueued']): void {
     if (session.parentId || session.hidden) return
+    if (reportsBackground(data.item?.type, data.item?.payload?.metadata)) {
+      session.reports.add(data.inboxID)
+    }
     const childId = data.item?.payload?.metadata?.childID
     if (typeof childId === 'string' && childId !== '') {
       if (session.awaitingSubagents.has(childId)) {
@@ -2874,7 +2931,7 @@ export class OpenCodeConnection implements AgentConnection {
     const saved = (request.save ?? []).filter((pattern) => pattern !== '')
     const options: PermissionOption[] = [
       { id: OPTION.allow, name: t('permission.allowOnce'), kind: 'allow_once' },
-      ...(saved.length > 0
+      ...(saved.length > 0 && !saved.some((pattern) => unsafeSavedPattern(request.action, pattern))
         ? [
             {
               id: OPTION.always,

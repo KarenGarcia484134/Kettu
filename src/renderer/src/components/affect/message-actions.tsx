@@ -2,6 +2,7 @@
 "use client";
 
 import { Fragment, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { copyOrTell } from "@renderer/lib/clipboard";
 import { createImeCompositionGuard, shouldSubmitOnEnterKeyDown } from "@shared/ime-guard";
 
 /*
@@ -25,8 +26,12 @@ export type MessageActionsProps = {
   extraActions?: { key: string; tip: string; label: string; icon: ReactNode; onClick?: () => void; disabled?: boolean }[];
   /** Buttons of your own before the built-in ones, as `extraActions` */
   leadingActions?: { key: string; tip: string; label: string; icon: ReactNode; onClick?: () => void; disabled?: boolean }[];
+  /** Buttons after `extraActions` that come drawn, in this bar's classes */
+  slot?: ReactNode;
   /** Copy's words, for a translation */
   labels?: { copy?: string; copied?: string; copyMessage?: string };
+  /** Copy's icon and its copied state, instead of the built-in glyphs */
+  copyIcon?: { copy: ReactNode; copied: ReactNode };
   /** Quiet text at the end of the bar, e.g. when the message was sent */
   after?: ReactNode;
   /** The message text – copied to the clipboard by Copy and used to time Read aloud */
@@ -42,7 +47,7 @@ export type MessageActionsProps = {
   /** Called with the version index picked in the switcher */
   onVersionChange?: (index: number) => void;
   /** Called after Copy, with `text` */
-  onCopy?: (text?: string) => void;
+  onCopy?: (text?: string) => void | Promise<boolean>;
   /** Called when Regenerate is pressed – add a version and the switcher jumps to it */
   onRegenerate?: () => void;
   /** Keeps the regenerate arrow spinning while a new version is written */
@@ -180,8 +185,10 @@ export function MessageActions({
   className,
   extraActions = [],
   leadingActions = [],
+  slot,
   after,
   labels,
+  copyIcon,
 }: MessageActionsProps) {
   const uid = useId();
   const actions = cleanActions(actionsProp);
@@ -226,14 +233,12 @@ export function MessageActions({
     return () => window.clearTimeout(t);
   }, [copied]);
   const copy = () => {
-    try {
-      if (text !== undefined) navigator.clipboard?.writeText(text).catch(() => {});
-    } catch {
-      // No clipboard here (insecure page, old browser) – the check still confirms the press
-    }
-    onCopy?.(text);
-    setCopied(Date.now());
-    announce(labels?.copied ?? "Copied");
+    const took = text === undefined ? onCopy?.(text) : copyOrTell(text, () => void onCopy?.(text));
+    void Promise.resolve(took).then((ok) => {
+      if (ok === false) return;
+      setCopied(Date.now());
+      announce(labels?.copied ?? "Copied");
+    });
   };
 
   /* ----- Regenerate ----- */
@@ -362,10 +367,10 @@ export function MessageActions({
         children: (
           <span className="ui-mac__icon ui-mac__morph">
             <span className="ui-mac__layer" data-on={copied ? undefined : ""}>
-              <Glyph d={icons.copy} solid />
+              {copyIcon?.copy ?? <Glyph d={icons.copy} solid />}
             </span>
             <span className="ui-mac__layer ui-mac__layer--check" data-on={copied ? "" : undefined}>
-              <Glyph d={icons.check} solid />
+              {copyIcon?.copied ?? <Glyph d={icons.check} solid />}
             </span>
           </span>
         ),
@@ -513,6 +518,7 @@ export function MessageActions({
             children: <span className="ui-mac__icon">{a.icon}</span>,
           }),
         )}
+        {slot}
         {after && <span className="ui-mac__after">{after}</span>}
       </div>
 
@@ -626,10 +632,10 @@ const css = /* css */ `
   width: 100%;
   min-width: 0;
   container-type: inline-size;
-  font-family: "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  font-size: 13px;
+  font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: calc(13px * var(--ui-scale));
   font-weight: 400;
-  line-height: 20px;
+  line-height: calc(20px * var(--ui-scale));
   color: var(--ui-mac-ink);
   text-align: left;
   -webkit-font-smoothing: antialiased;
@@ -643,7 +649,7 @@ const css = /* css */ `
 
 /* ----- The bar: quiet until the message is hovered, something inside is focused or busy ----- */
 /* Wraps to a second row in a very narrow message instead of running out of it */
-.ui-mac__after { margin-left: 6px; font-size: 12px; line-height: 16px; color: var(--ui-mac-faint); white-space: nowrap; }
+.ui-mac__after { margin-left: 6px; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-mac-faint); white-space: nowrap; }
 .ui-mac__bar { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-height: 28px; transition: opacity 240ms ease; }
 .ui-mac[data-quiet] .ui-mac__bar { opacity: 0.6; }
 .ui-mac[data-quiet]:hover .ui-mac__bar,
@@ -653,7 +659,7 @@ const css = /* css */ `
 
 /* Ghost icon buttons; pressed takes the selected-tab look */
 .ui-mac__item { position: relative; display: inline-flex; flex: none; }
-.ui-mac__btn { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; color: var(--ui-mac-icon); transition: background-color 160ms ease, color 160ms ease, box-shadow 160ms ease; }
+.ui-mac__btn { display: grid; place-items: center; width: calc(28px * var(--ui-scale)); height: calc(28px * var(--ui-scale)); border-radius: 6px; color: var(--ui-mac-icon); transition: background-color 160ms ease, color 160ms ease, box-shadow 160ms ease; }
 .ui-mac__btn:hover { background: var(--ui-mac-wash); color: var(--ui-mac-ink); }
 .ui-mac__btn:active .ui-mac__icon { transform: scale(0.9); }
 .ui-mac__btn[aria-pressed="true"],
@@ -689,7 +695,7 @@ const css = /* css */ `
 .ui-mac__eq[data-on] i:nth-child(4) { animation-delay: -140ms; animation-duration: 820ms; }
 
 /* ----- Tooltips: a small white popover above the button – on hover after a beat, on keyboard focus, and briefly after Copy ----- */
-.ui-mac__tip { position: absolute; bottom: calc(100% + 6px); left: 50%; z-index: 3; display: block; width: max-content; padding: 2px 8px; border-radius: 6px; background: var(--ui-mac-card); box-shadow: var(--ui-mac-shadow-pop); font-size: 12px; font-weight: 500; line-height: 20px; color: var(--ui-mac-ink); white-space: nowrap; pointer-events: none; opacity: 0; transform: translate(-50%, 3px); transition: opacity 140ms ease, transform 200ms var(--ui-mac-ease); }
+.ui-mac__tip { position: absolute; bottom: calc(100% + 6px); left: 50%; z-index: 3; display: block; width: max-content; padding: 2px 8px; border-radius: 6px; background: var(--ui-mac-card); box-shadow: var(--ui-mac-shadow-pop); font-size: calc(12px * var(--ui-scale)); font-weight: 500; line-height: calc(20px * var(--ui-scale)); color: var(--ui-mac-ink); white-space: nowrap; pointer-events: none; opacity: 0; transform: translate(-50%, 3px); transition: opacity 140ms ease, transform 200ms var(--ui-mac-ease); }
 .ui-mac__btn:focus-visible + .ui-mac__tip,
 .ui-mac__item[data-flash] .ui-mac__tip { opacity: 1; transform: translate(-50%, 0); transition-delay: 0ms; }
 @media (hover: hover) {
@@ -701,11 +707,11 @@ const css = /* css */ `
 .ui-mac__versions { display: grid; grid-template-columns: 0fr; opacity: 0; transition: grid-template-columns 420ms var(--ui-mac-ease), opacity 220ms ease; }
 .ui-mac__versions[data-open] { grid-template-columns: 1fr; opacity: 1; transition: grid-template-columns 420ms var(--ui-mac-ease), opacity 320ms ease 100ms; }
 .ui-mac__versions-clip { display: flex; align-items: center; min-width: 0; overflow: hidden; padding-right: 2px; }
-.ui-mac__step { display: grid; flex: none; place-items: center; width: 20px; height: 28px; border-radius: 6px; color: var(--ui-mac-icon); transition: background-color 160ms ease, color 160ms ease, opacity 160ms ease; }
+.ui-mac__step { display: grid; flex: none; place-items: center; width: 20px; height: calc(28px * var(--ui-scale)); border-radius: 6px; color: var(--ui-mac-icon); transition: background-color 160ms ease, color 160ms ease, opacity 160ms ease; }
 .ui-mac__step[data-dir="prev"] .ui-mac__glyph { transform: scaleX(-1); }
 .ui-mac__step:hover:not(:disabled) { background: var(--ui-mac-wash); color: var(--ui-mac-ink); }
 .ui-mac__step:disabled { cursor: default; opacity: 0.45; }
-.ui-mac__count { display: inline-flex; align-items: center; gap: 2px; padding: 0 2px; font-size: 12px; line-height: 16px; color: var(--ui-mac-faint); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ui-mac__count { display: inline-flex; align-items: center; gap: 2px; padding: 0 2px; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-mac-faint); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ui-mac__count-now { color: var(--ui-mac-ink); font-weight: 500; }
 .ui-mac__count > .ui-mac__swap:last-child { color: var(--ui-mac-muted); }
 
@@ -719,24 +725,24 @@ const css = /* css */ `
 .ui-mac__fold[data-open] { grid-template-rows: 1fr; opacity: 1; transition: grid-template-rows 420ms var(--ui-mac-ease), opacity 320ms ease 80ms; }
 .ui-mac__clip { min-height: 0; overflow: hidden; margin: -3px; padding: 3px; }  /* the 3px keep hairlines and focus rings from being clipped */
 .ui-mac__panel { padding: 10px 8px 8px; }
-.ui-mac__panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; }
-.ui-mac__ask { font-size: 13px; font-weight: 500; line-height: 20px; color: var(--ui-mac-strong); }
-.ui-mac__close { display: grid; flex: none; place-items: center; width: 24px; height: 24px; margin-right: -4px; border-radius: 6px; color: var(--ui-mac-icon); transition: background-color 160ms ease, color 160ms ease; }
+.ui-mac__panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: calc(24px * var(--ui-scale)); }
+.ui-mac__ask { font-size: calc(13px * var(--ui-scale)); font-weight: 500; line-height: calc(20px * var(--ui-scale)); color: var(--ui-mac-strong); }
+.ui-mac__close { display: grid; flex: none; place-items: center; width: calc(24px * var(--ui-scale)); height: calc(24px * var(--ui-scale)); margin-right: -4px; border-radius: 6px; color: var(--ui-mac-icon); transition: background-color 160ms ease, color 160ms ease; }
 .ui-mac__close:hover { background: var(--ui-mac-wash); color: var(--ui-mac-ink); }
 .ui-mac__chips { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 /* Reasons: the tab-button look – a hairline, gray text; the picked one gets the gray fill */
-.ui-mac__chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; height: 28px; padding: 4px 10px; border-radius: 6px; box-shadow: inset 0 0 0 0.5px var(--ui-mac-line); font-size: 13px; font-weight: 500; line-height: 20px; color: var(--ui-mac-text); white-space: nowrap; transition: background-color 140ms ease, color 140ms ease, opacity 200ms ease; }
+.ui-mac__chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; height: calc(28px * var(--ui-scale)); padding: 4px 10px; border-radius: 6px; box-shadow: inset 0 0 0 0.5px var(--ui-mac-line); font-size: calc(13px * var(--ui-scale)); font-weight: 500; line-height: calc(20px * var(--ui-scale)); color: var(--ui-mac-text); white-space: nowrap; transition: background-color 140ms ease, color 140ms ease, opacity 200ms ease; }
 .ui-mac__chip:hover:not(:disabled) { background: var(--ui-mac-wash); color: var(--ui-mac-ink); }
 .ui-mac__chip[aria-pressed="true"], .ui-mac__chip[aria-pressed="true"]:hover:not(:disabled) { background: var(--ui-mac-fill); color: var(--ui-mac-ink); }
 .ui-mac__chip:disabled { cursor: default; }
 .ui-mac__chip:disabled:not([aria-pressed="true"]) { opacity: 0.45; }
 /* Send: the dark chip; once sent a soft green fill */
-.ui-mac__send { display: inline-flex; align-items: center; justify-content: center; min-width: 60px; height: 28px; margin-left: auto; padding: 0 10px; border-radius: 6px; background: var(--ui-mac-solid); font-size: 13px; font-weight: 500; line-height: 20px; color: var(--ui-mac-on-solid); white-space: nowrap; transition: background-color 220ms ease, color 220ms ease, opacity 200ms ease; }
+.ui-mac__send { display: inline-flex; align-items: center; justify-content: center; min-width: calc(60px * var(--ui-scale)); height: calc(28px * var(--ui-scale)); margin-left: auto; padding: 0 10px; border-radius: 6px; background: var(--ui-mac-solid); font-size: calc(13px * var(--ui-scale)); font-weight: 500; line-height: calc(20px * var(--ui-scale)); color: var(--ui-mac-on-solid); white-space: nowrap; transition: background-color 220ms ease, color 220ms ease, opacity 200ms ease; }
 .ui-mac__send:hover:not(:disabled):not([data-sent]) { background: var(--ui-mac-solid-hover); }
 .ui-mac__send:disabled { cursor: default; opacity: 0.3; }
 .ui-mac__send[data-sent] { cursor: default; background: var(--ui-mac-ok-bg); color: var(--ui-mac-ok); }
 .ui-mac__send .ui-mac__glyph { width: 14px; height: 14px; stroke-width: 1.5; }
-.ui-mac__input { display: block; width: 100%; height: 32px; margin-top: 8px; padding: 0 10px; border: 0; border-radius: 6px; background: var(--ui-mac-card); box-shadow: var(--ui-mac-shadow); font: inherit; font-size: 13px; line-height: 20px; color: var(--ui-mac-ink); outline: none; }
+.ui-mac__input { display: block; width: 100%; height: calc(32px * var(--ui-scale)); margin-top: 8px; padding: 0 10px; border: 0; border-radius: 6px; background: var(--ui-mac-card); box-shadow: var(--ui-mac-shadow); font: inherit; font-size: calc(13px * var(--ui-scale)); line-height: calc(20px * var(--ui-scale)); color: var(--ui-mac-ink); outline: none; }
 .ui-mac__input::placeholder { color: var(--ui-mac-faint); }
 
 /* ----- Message text that crossfades between versions (MessageText) ----- */
@@ -760,11 +766,11 @@ const css = /* css */ `
 
 @media (pointer: coarse) {
   .ui-mac[data-quiet] .ui-mac__bar { opacity: 1; }
-  .ui-mac__btn { width: 36px; height: 36px; }
-  .ui-mac__step { width: 28px; height: 36px; }
-  .ui-mac__chip, .ui-mac__send { height: 34px; padding-top: 7px; padding-bottom: 7px; }
-  .ui-mac__close { width: 32px; height: 32px; }
-  .ui-mac__input { height: 38px; }
+  .ui-mac__btn { width: calc(36px * var(--ui-scale)); height: calc(36px * var(--ui-scale)); }
+  .ui-mac__step { width: 28px; height: calc(36px * var(--ui-scale)); }
+  .ui-mac__chip, .ui-mac__send { height: calc(34px * var(--ui-scale)); padding-top: 7px; padding-bottom: 7px; }
+  .ui-mac__close { width: calc(32px * var(--ui-scale)); height: calc(32px * var(--ui-scale)); }
+  .ui-mac__input { height: calc(38px * var(--ui-scale)); }
 }
 
 @media (prefers-reduced-motion: reduce) {

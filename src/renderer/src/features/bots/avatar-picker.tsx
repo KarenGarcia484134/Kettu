@@ -1,16 +1,18 @@
 // Bot avatar picker: twelve origami animals, installed Bot avatar packs (multi-pack stacking
 // with optional 5-state expressions), 1-2 character monogram in eight palettes, or uploaded image.
 
-import { useEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { ArrowRight01Icon, ImageUploadIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
+  mergeAvatarPickerPacks,
   resolveAvatarLocalizedName,
   type AvatarPackAvatar,
   type InstalledAvatarPack,
 } from '@shared/avatar-packs'
+import { collectAvatarRigAssets } from '@shared/avatar-rig'
+import { BOT_AVATAR_EXT, BOT_AVATAR_TARGET_PX, encodeSquareAvatar } from '@shared/bot-avatar-image'
 import {
-  BOT_AVATAR_MAX_BYTES,
   BOT_AVATAR_PALETTES,
   BOT_AVATAR_PRESETS,
   botAvatarPreset,
@@ -23,10 +25,12 @@ import { Segmented, SetButton, SetInput } from '@renderer/features/settings/cont
 import {
   avatarPackHostKey,
   EMPTY_AVATAR_PACKS,
+  retainAvatarPackAssets,
   useAvatarPacksStore,
 } from '@renderer/stores/avatar-packs'
 import { openMarketplace } from '@renderer/stores/view'
 import { BotAvatar, BotPresetGlyph } from './bot-avatar'
+import { BotRig } from './bot-rig'
 import './bot-editor.css'
 
 type Tab = 'preset' | 'monogram' | 'upload'
@@ -43,14 +47,113 @@ const SWATCH_COLOR: Record<BotAvatarPalette, CSSProperties> = {
 }
 
 const TINTED_TILE_STYLE: Record<BotAvatarPalette, CSSProperties> = {
-  fox: { backgroundColor: 'var(--bot-avatar-fox-bg)', color: 'var(--bot-avatar-fox-fg)' },
-  slate: { backgroundColor: 'var(--bot-avatar-slate-bg)', color: 'var(--bot-avatar-slate-fg)' },
-  sage: { backgroundColor: 'var(--bot-avatar-sage-bg)', color: 'var(--bot-avatar-sage-fg)' },
-  indigo: { backgroundColor: 'var(--bot-avatar-indigo-bg)', color: 'var(--bot-avatar-indigo-fg)' },
-  amber: { backgroundColor: 'var(--bot-avatar-amber-bg)', color: 'var(--bot-avatar-amber-fg)' },
-  rose: { backgroundColor: 'var(--bot-avatar-rose-bg)', color: 'var(--bot-avatar-rose-fg)' },
-  cyan: { backgroundColor: 'var(--bot-avatar-cyan-bg)', color: 'var(--bot-avatar-cyan-fg)' },
-  plum: { backgroundColor: 'var(--bot-avatar-plum-bg)', color: 'var(--bot-avatar-plum-fg)' },
+  fox: {
+    backgroundColor: 'var(--bot-avatar-fox-bg)',
+    color: 'var(--bot-avatar-fox-fg)',
+    '--c': 'var(--bot-avatar-fox-paper)',
+  } as CSSProperties,
+  slate: {
+    backgroundColor: 'var(--bot-avatar-slate-bg)',
+    color: 'var(--bot-avatar-slate-fg)',
+    '--c': 'var(--bot-avatar-slate-paper)',
+  } as CSSProperties,
+  sage: {
+    backgroundColor: 'var(--bot-avatar-sage-bg)',
+    color: 'var(--bot-avatar-sage-fg)',
+    '--c': 'var(--bot-avatar-sage-paper)',
+  } as CSSProperties,
+  indigo: {
+    backgroundColor: 'var(--bot-avatar-indigo-bg)',
+    color: 'var(--bot-avatar-indigo-fg)',
+    '--c': 'var(--bot-avatar-indigo-paper)',
+  } as CSSProperties,
+  amber: {
+    backgroundColor: 'var(--bot-avatar-amber-bg)',
+    color: 'var(--bot-avatar-amber-fg)',
+    '--c': 'var(--bot-avatar-amber-paper)',
+  } as CSSProperties,
+  rose: {
+    backgroundColor: 'var(--bot-avatar-rose-bg)',
+    color: 'var(--bot-avatar-rose-fg)',
+    '--c': 'var(--bot-avatar-rose-paper)',
+  } as CSSProperties,
+  cyan: {
+    backgroundColor: 'var(--bot-avatar-cyan-bg)',
+    color: 'var(--bot-avatar-cyan-fg)',
+    '--c': 'var(--bot-avatar-cyan-paper)',
+  } as CSSProperties,
+  plum: {
+    backgroundColor: 'var(--bot-avatar-plum-bg)',
+    color: 'var(--bot-avatar-plum-fg)',
+    '--c': 'var(--bot-avatar-plum-paper)',
+  } as CSSProperties,
+}
+
+function PickerPackTile({
+  pack,
+  avatar,
+  active,
+  palette,
+  hostId,
+  avName,
+}: {
+  pack: InstalledAvatarPack
+  avatar: AvatarPackAvatar
+  active: boolean
+  palette: BotAvatarPalette
+  hostId: string | null
+  avName: string
+}) {
+  const hKey = avatarPackHostKey(hostId)
+  const rigPaths = useMemo(
+    () => (active && avatar.rig ? collectAvatarRigAssets(avatar.rig) : []),
+    [active, avatar.rig],
+  )
+  const allAssets = useAvatarPacksStore((s) => (rigPaths.length > 0 ? s.assets : null))
+  const ensureAsset = useAvatarPacksStore((s) => s.ensureAsset)
+
+  useEffect(() => {
+    if (rigPaths.length === 0) return
+    return retainAvatarPackAssets(rigPaths.map((rel) => `${hKey}:${pack.id}:${rel}`))
+  }, [rigPaths, hKey, pack.id])
+
+  useEffect(() => {
+    for (const rel of rigPaths) {
+      if (!allAssets?.[`${hKey}:${pack.id}:${rel}`]) {
+        void ensureAsset(pack.id, rel, hostId)
+      }
+    }
+  }, [rigPaths, allAssets, hKey, pack.id, hostId, ensureAsset])
+
+  const rigAssets = useMemo(() => {
+    if (rigPaths.length === 0 || !allAssets) return undefined
+    const map: Record<string, string> = {}
+    for (const rel of rigPaths) {
+      const url = allAssets[`${hKey}:${pack.id}:${rel}`]
+      if (url) map[rel] = url
+    }
+    return map
+  }, [rigPaths, allAssets, hKey, pack.id])
+  const rigReady =
+    active && Boolean(avatar.rig) && rigPaths.every((rel) => Boolean(rigAssets?.[rel]))
+
+  const previewUrl = pack.previews?.[avatar.id]
+  const tileStyle = avatar.mode === 'tinted' ? TINTED_TILE_STYLE[palette] : TINTED_TILE_STYLE.slate
+
+  return (
+    <span className="kbe-origami-btn__img overflow-hidden block" style={tileStyle}>
+      {rigReady && avatar.rig ? (
+        <BotRig rig={avatar.rig} state="idle" animate assets={rigAssets} />
+      ) : previewUrl ? (
+        <img
+          src={previewUrl}
+          alt={avName}
+          draggable={false}
+          className="h-full w-full object-cover"
+        />
+      ) : null}
+    </span>
+  )
 }
 
 export interface PendingAvatarUpload {
@@ -65,38 +168,64 @@ export interface PendingPackAvatarSelection {
   mode: AvatarPackAvatar['mode']
   palette?: BotAvatarPalette
   previewUrl: string | null
+  /** Host where the selected pack is installed (`null` for this computer / local host). */
+  sourceHostId?: string | null
+}
+
+function drawSquareCanvas(bitmap: ImageBitmap, size: number): HTMLCanvasElement | null {
+  const side = Math.min(bitmap.width, bitmap.height)
+  const sx = Math.floor((bitmap.width - side) / 2)
+  const sy = Math.floor((bitmap.height - side) / 2)
+  const canvas = document.createElement('canvas')
+  canvas.width = size
+  canvas.height = size
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  ctx.clearRect(0, 0, size, size)
+  ctx.drawImage(bitmap, sx, sy, side, side, 0, 0, size, size)
+  return canvas
+}
+
+function canvasHasTransparency(canvas: HTMLCanvasElement): boolean {
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return true
+  try {
+    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i]! < 255) return true
+    }
+    return false
+  } catch {
+    return true
+  }
 }
 
 /** Center-crops an uploaded image to 160x160 and compresses it to <= 64 KB on canvas. */
 async function compressSquareAvatar(file: File): Promise<PendingAvatarUpload | null> {
   const bitmap = await createImageBitmap(file)
   try {
-    const side = Math.min(bitmap.width, bitmap.height)
-    const sx = Math.floor((bitmap.width - side) / 2)
-    const sy = Math.floor((bitmap.height - side) / 2)
-    const target = 160
-    const canvas = document.createElement('canvas')
-    canvas.width = target
-    canvas.height = target
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return null
-    ctx.drawImage(bitmap, sx, sy, side, side, 0, 0, target, target)
-
-    const attempts: Array<{ mime: BotAvatarMimeType; quality: number }> = [
-      { mime: 'image/webp', quality: 0.85 },
-      { mime: 'image/webp', quality: 0.65 },
-      { mime: 'image/jpeg', quality: 0.75 },
-      { mime: 'image/jpeg', quality: 0.5 },
-    ]
-    for (const attempt of attempts) {
-      const dataUrl = canvas.toDataURL(attempt.mime, attempt.quality)
-      const base64 = dataUrl.split(',')[1] ?? ''
-      const approxBytes = Math.ceil((base64.length * 3) / 4)
-      if (approxBytes > 0 && approxBytes <= BOT_AVATAR_MAX_BYTES) {
-        return { mimeType: attempt.mime, dataBase64: base64, previewUrl: dataUrl }
-      }
-    }
-    return null
+    const primary = drawSquareCanvas(bitmap, BOT_AVATAR_TARGET_PX)
+    if (!primary) return null
+    const canvases = new Map<number, HTMLCanvasElement>([[BOT_AVATAR_TARGET_PX, primary]])
+    let transparent: boolean | null = null
+    return encodeSquareAvatar({
+      hasTransparency: () => {
+        transparent ??= canvasHasTransparency(primary)
+        return transparent
+      },
+      toDataURL: (size, mime, quality) => {
+        let canvas = canvases.get(size)
+        if (!canvas) {
+          const drawn = drawSquareCanvas(bitmap, size)
+          if (!drawn) return ''
+          canvas = drawn
+          canvases.set(size, canvas)
+        }
+        return quality === undefined ? canvas.toDataURL(mime) : canvas.toDataURL(mime, quality)
+      },
+    })
   } finally {
     bitmap.close()
   }
@@ -130,13 +259,23 @@ export function AvatarPicker({
   const prevKindRef = useRef(value.kind)
 
   const hKey = avatarPackHostKey(hostId)
-  const packs: InstalledAvatarPack[] = useAvatarPacksStore(
+  const localKey = avatarPackHostKey(null)
+  const targetPacks: InstalledAvatarPack[] = useAvatarPacksStore(
     (s) => s.packsByHost[hKey] ?? EMPTY_AVATAR_PACKS,
+  )
+  const localPacks: InstalledAvatarPack[] = useAvatarPacksStore(
+    (s) => s.packsByHost[localKey] ?? EMPTY_AVATAR_PACKS,
   )
   const refreshPacks = useAvatarPacksStore((s) => s.refresh)
 
+  const packEntries = useMemo(
+    () => mergeAvatarPickerPacks(hostId, targetPacks, localPacks),
+    [hostId, targetPacks, localPacks],
+  )
+
   useEffect(() => {
     void refreshPacks(hostId)
+    if (hostId !== null) void refreshPacks(null)
   }, [hostId, refreshPacks])
 
   useEffect(() => {
@@ -189,13 +328,17 @@ export function AvatarPicker({
         return
       }
       onUploadReady(compressed)
-      onChange({ kind: 'image', file: 'avatar.webp' })
+      onChange({ kind: 'image', file: `avatar.${BOT_AVATAR_EXT[compressed.mimeType]}` })
     } catch {
       setUploadError(t('avatar.uploadTooLarge'))
     }
   }
 
-  const pickPackCharacter = (pack: InstalledAvatarPack, av: AvatarPackAvatar) => {
+  const pickPackCharacter = (
+    pack: InstalledAvatarPack,
+    av: AvatarPackAvatar,
+    sourceHostId: string | null,
+  ) => {
     onUploadReady(null)
     const palette = av.mode === 'tinted' ? (av.defaultPalette ?? currentPalette) : undefined
     const previewUrl = pack.previews?.[av.id] ?? null
@@ -206,6 +349,7 @@ export function AvatarPicker({
         mode: av.mode,
         ...(palette ? { palette } : {}),
         previewUrl,
+        sourceHostId,
       })
     }
     onChange({
@@ -220,15 +364,16 @@ export function AvatarPicker({
 
   const handlePaletteChange = (palette: BotAvatarPalette) => {
     if (value.kind === 'pack') {
-      const pack = packs.find((p) => p.id === value.packId)
-      const av = pack?.avatars.find((a) => a.id === value.avatarId)
-      if (onPackSelect && pack && av && av.mode === 'tinted') {
+      const entry = packEntries.find((e) => e.pack.id === value.packId)
+      const av = entry?.pack.avatars.find((a) => a.id === value.avatarId)
+      if (onPackSelect && entry && av && av.mode === 'tinted') {
         onPackSelect({
-          packId: pack.id,
+          packId: entry.pack.id,
           avatarId: av.id,
           mode: av.mode,
           palette,
-          previewUrl: pack.previews?.[av.id] ?? null,
+          previewUrl: entry.pack.previews?.[av.id] ?? null,
+          sourceHostId: entry.sourceHostId,
         })
       }
       onChange({ ...value, palette })
@@ -273,7 +418,7 @@ export function AvatarPicker({
       <div className="kbe-subblock">
         {tab === 'preset' && (
           <div className="flex flex-col gap-3">
-            {packs.length > 0 && (
+            {packEntries.length > 0 && (
               <div className="flex items-center justify-between text-caption text-(--text-tertiary)">
                 <span className="font-medium text-(--text-secondary)">
                   {t('avatar.builtinOrigami')}
@@ -306,7 +451,7 @@ export function AvatarPicker({
               })}
             </div>
 
-            {packs.map((pack) => (
+            {packEntries.map(({ pack, sourceHostId }) => (
               <div
                 key={pack.id}
                 className="border-t border-(--border-subtle) pt-3 flex flex-col gap-2"
@@ -322,11 +467,6 @@ export function AvatarPicker({
                     const active =
                       value.kind === 'pack' && value.packId === pack.id && value.avatarId === av.id
                     const avName = resolveAvatarLocalizedName(av.name, av.locales, i18n.language)
-                    const previewUrl = pack.previews?.[av.id]
-                    const tileStyle =
-                      av.mode === 'tinted'
-                        ? TINTED_TILE_STYLE[currentPalette]
-                        : TINTED_TILE_STYLE.slate
                     return (
                       <button
                         key={av.id}
@@ -334,22 +474,17 @@ export function AvatarPicker({
                         title={avName}
                         aria-pressed={active}
                         data-active={active ? 'true' : undefined}
-                        onClick={() => pickPackCharacter(pack, av)}
+                        onClick={() => pickPackCharacter(pack, av, sourceHostId)}
                         className="kbe-origami-btn"
                       >
-                        <span
-                          className="kbe-origami-btn__img overflow-hidden block"
-                          style={tileStyle}
-                        >
-                          {previewUrl ? (
-                            <img
-                              src={previewUrl}
-                              alt={avName}
-                              draggable={false}
-                              className="h-full w-full object-cover"
-                            />
-                          ) : null}
-                        </span>
+                        <PickerPackTile
+                          pack={pack}
+                          avatar={av}
+                          active={active}
+                          palette={currentPalette}
+                          hostId={sourceHostId}
+                          avName={avName}
+                        />
                         <span className="kbe-origami-btn__name">{avName}</span>
                       </button>
                     )

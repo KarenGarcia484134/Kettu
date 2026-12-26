@@ -9,6 +9,7 @@ import {
   resolveBotPanelStatus,
   resolveBotRowRunningHeader,
   resolveBotTasksEmptyState,
+  resolveBotWorkingHost,
   shouldShowBotsSectionRunningBadge,
 } from './bot-sidebar-state'
 import enBotsLocale from './locales/en/bots.json'
@@ -116,6 +117,32 @@ describe('bot sidebar live working state & workflow attribution (#3981)', () => 
     expect(live.isLiveWorking).toBe(true)
     expect(live.liveWorkingCount).toBe(1)
     expect(live.effectiveStatus).toBe('running')
+  })
+
+  it('counts a chat as running while work its turn left behind goes on (#10150)', () => {
+    const bot = makeBot()
+    const live = (changes: Partial<SessionSummary>) =>
+      resolveBotLiveSidebarState({
+        bot,
+        openChats: bot.chats!,
+        chatSummaries: { 'main-s1': makeSummary('main-s1', changes) },
+        workSummaries: [],
+        hasPendingSend: false,
+        away: false,
+      })
+    const agents = live({ stillRunning: { commands: 0, subagents: 2, reportsBack: true } })
+    expect([agents.isLiveWorking, agents.liveWorkingCount, agents.liveForegroundCount]).toEqual([
+      true,
+      1,
+      0,
+    ])
+    expect(live({ workPending: true }).effectiveStatus).toBe('running')
+    expect(live({ status: 'running' }).liveForegroundCount).toBe(1)
+    // A timer set for later keeps no Bot busy.
+    const timer = live({
+      stillRunning: { commands: 0, subagents: 0, scheduled: 1, reportsBack: true },
+    })
+    expect(timer.isLiveWorking).toBe(false)
   })
 
   it('flips to working immediately when an open Bot chat session is running or starting', () => {
@@ -495,6 +522,17 @@ describe('bot right-panel status & empty-card consistency (#5879)', () => {
 
     expect(
       resolveBotPanelStatus({
+        offline: false,
+        paused: false,
+        status: 'idle',
+        workingTotal: 0,
+        totalWaiting: 0,
+        scheduledCount: 1,
+      }),
+    ).toBe('scheduled')
+
+    expect(
+      resolveBotPanelStatus({
         offline: true,
         paused: false,
         status: 'running',
@@ -598,5 +636,55 @@ describe('bot right-panel status & empty-card consistency (#5879)', () => {
     }
     expect(zhBotsLocale.tasks.openSession).toBe('打开会话')
     expect(enBotsLocale.tasks.openSession).toBe('Open session')
+  })
+})
+
+describe('resolveBotWorkingHost', () => {
+  const req = (
+    targetHostId: string | null,
+    targetHostName: string,
+    targetPlatform: 'darwin' | 'linux' | 'win32' = 'darwin',
+  ) => ({ targetHostId, targetHostName, targetPlatform })
+
+  it('hides the host chip when a Bot runs tasks on its own home host', () => {
+    expect(resolveBotWorkingHost([], null)).toBeNull()
+    expect(resolveBotWorkingHost([req(null, 'This Mac')], null)).toBeNull()
+    expect(
+      resolveBotWorkingHost(
+        [req('host-remote', 'Mac Mini'), req('host-remote', 'Mac Mini')],
+        'host-remote',
+      ),
+    ).toBeNull()
+  })
+
+  it('shows the target host chip only when all active tasks run on one other host', () => {
+    expect(
+      resolveBotWorkingHost([req('host-remote', 'Mac Mini'), req('host-remote', 'Mac Mini')], null),
+    ).toEqual({ hostId: 'host-remote', name: 'Mac Mini', platform: 'darwin' })
+
+    expect(
+      resolveBotWorkingHost([req(null, 'Studio Mac'), req(null, 'Studio Mac')], 'host-remote'),
+    ).toEqual({ hostId: null, name: 'Studio Mac', platform: 'darwin' })
+
+    expect(resolveBotWorkingHost([req('host-linux', 'DevBox', 'linux')], 'host-remote')).toEqual({
+      hostId: 'host-linux',
+      name: 'DevBox',
+      platform: 'linux',
+    })
+  })
+
+  it('hides the host chip when active tasks span multiple hosts', () => {
+    expect(
+      resolveBotWorkingHost(
+        [req('host-remote', 'Mac Mini'), req('host-linux', 'DevBox', 'linux')],
+        'host-remote',
+      ),
+    ).toBeNull()
+    expect(
+      resolveBotWorkingHost(
+        [req(null, 'Studio Mac'), req('host-linux', 'DevBox', 'linux')],
+        'host-remote',
+      ),
+    ).toBeNull()
   })
 })

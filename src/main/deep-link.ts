@@ -2,6 +2,7 @@
 
 import type { AppCommand } from '@shared/ipc'
 import { parseNavigationDeepLink } from '@shared/deep-links'
+import { parseMarketplaceLink } from '@shared/marketplace-links'
 import {
   KETTU_URL_SCHEME,
   extractDeepLinkSecrets,
@@ -98,6 +99,12 @@ export function createDeepLinkDispatcher(options: DeepLinkDispatcherOptions): De
       }
 
       const safeUrl = redactKettuDeepLink(rawUrl)
+      const listing = parseMarketplaceLink(rawUrl)
+      if (listing !== null) {
+        options.log.info('Received Marketplace listing deep link', { url: safeUrl })
+        dispatch({ kind: 'open-marketplace-listing', address: listing })
+        return true
+      }
       const navigation = parseNavigationDeepLink(rawUrl)
       if (navigation.ok) {
         if (navigation.target.kind === 'session') {
@@ -108,6 +115,32 @@ export function createDeepLinkDispatcher(options: DeepLinkDispatcherOptions): De
           dispatch({
             kind: 'open-session',
             sessionId: navigation.target.sessionId,
+            ...(navigation.target.hostId ? { hostId: navigation.target.hostId } : {}),
+            fromDeepLink: true,
+          })
+          return true
+        }
+        if (navigation.target.kind === 'artifact') {
+          options.log.info('Received artifact navigation deep link', {
+            url: safeUrl,
+            hasPlace: navigation.target.place !== null,
+          })
+          dispatch({
+            kind: 'open-artifact',
+            artifactId: navigation.target.artifactId,
+            ...(navigation.target.place ? { place: navigation.target.place } : {}),
+            fromDeepLink: true,
+          })
+          return true
+        }
+        if (navigation.target.kind === 'request') {
+          options.log.info('Received request navigation deep link', {
+            url: safeUrl,
+            hasHost: Boolean(navigation.target.hostId),
+          })
+          dispatch({
+            kind: 'open-request',
+            requestId: navigation.target.requestId,
             ...(navigation.target.hostId ? { hostId: navigation.target.hostId } : {}),
             fromDeepLink: true,
           })

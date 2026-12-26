@@ -237,7 +237,6 @@ html[data-theme='dark'] {
   display: block;
   font-size: calc(12.5px * var(--type-scale-small));
   font-weight: 550;
-  letter-spacing: -0.01em;
   line-height: 1.24;
   color: var(--tray-ink);
   white-space: nowrap;
@@ -280,7 +279,6 @@ html[data-theme='dark'] {
 .tray-bar-title {
   font-size: calc(12.5px * var(--type-scale-small));
   font-weight: 560;
-  letter-spacing: -0.01em;
   color: var(--tray-ink);
   white-space: nowrap;
 }
@@ -339,6 +337,34 @@ html[data-theme='dark'] {
   opacity: 1 !important;
   background: var(--tray-gear-hover);
   color: var(--tray-ink);
+}
+
+/* A plugin's tile: its value, and how far something is along the bottom edge */
+.tray-plugin-value {
+  flex-shrink: 0;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  font-variant-numeric: tabular-nums;
+  color: var(--tray-ink-2);
+}
+.tray-plugin-note {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tray-plugin-bar {
+  position: absolute;
+  inset: auto 12px 5px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--tray-divider);
+  overflow: hidden;
+}
+.tray-plugin-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--tray-accent);
 }
 
 /* 1x1 compact tile (50px) */
@@ -461,7 +487,6 @@ html[data-theme='dark'] {
   font-size: calc(22px * var(--type-scale-display));
   font-weight: 660;
   line-height: 1.04;
-  letter-spacing: -0.03em;
   color: var(--tray-ink);
 }
 .tray-usage-sub {
@@ -498,7 +523,6 @@ html[data-theme='dark'] {
 .tray-usage-2x2-val {
   font-size: calc(20px * var(--type-scale-display));
   font-weight: 660;
-  letter-spacing: -0.03em;
   line-height: 1.06;
   color: var(--tray-ink);
   margin-top: 4px;
@@ -523,7 +547,6 @@ html[data-theme='dark'] {
 .tray-usage-4x1-val {
   font-size: calc(15.5px * var(--type-scale-heading));
   font-weight: 660;
-  letter-spacing: -0.025em;
   color: var(--tray-ink);
 }
 

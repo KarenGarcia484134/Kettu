@@ -2,6 +2,7 @@
 // harness's own setting takes, never converted, since the context window changes with the model.
 
 import { AUTO_COMPACT_MAX, AUTO_COMPACT_MIN, harnessOf } from './agents'
+import { hostIsSince } from './project-menu'
 import type { AgentId, HarnessId } from './thread'
 
 /**
@@ -63,6 +64,39 @@ export function takesAutoCompact(id: AgentId): boolean {
   return compactSpec(harnessOf(id)) !== null
 }
 
+/** First host version that supports configuring Antigravity's idle `/compact` threshold. */
+export const AGY_AUTO_COMPACT_SINCE = '0.1.109'
+
+/** Default context share (%) at which Kettu proactively sends `/compact` on idle Antigravity turns. */
+export const AGY_AUTO_COMPACT_DEFAULT_PERCENT = 85
+
+/** Range and unit for Kettu's idle `/compact` threshold on Antigravity. */
+export const AGY_AUTO_COMPACT_SPEC: CompactSpec = { unit: 'percent', ...PERCENT }
+
+/**
+ * Whether a host reporting `version` supports configuring Antigravity's idle `/compact` threshold.
+ * Local desktop hosts (`remote = false`), dev/test builds (`0.0.0`), and hosts at or above
+ * `AGY_AUTO_COMPACT_SINCE` do; older remote/web hosts keep compacting at the fixed 85% default.
+ */
+export function hostSupportsAgyAutoCompact(
+  version: string | null | undefined,
+  remote: boolean,
+): boolean {
+  return !remote || hostIsSince(version, AGY_AUTO_COMPACT_SINCE)
+}
+
+/** Whether the agent's page configures Kettu's own idle `/compact` trigger rather than harness settings. */
+export function takesKettuAutoCompact(id: AgentId): boolean {
+  return harnessOf(id) === 'antigravity'
+}
+
+/** Whether a value is a valid stored Antigravity idle `/compact` threshold (whole percent 10..100 or false for off). */
+export function isAgyAutoCompactThreshold(value: unknown): value is number | false {
+  return (
+    value === false || (typeof value === 'number' && inCompactRange(AGY_AUTO_COMPACT_SPEC, value))
+  )
+}
+
 const TOKEN_STEPS = [
   100_000, 128_000, 200_000, 256_000, 272_000, 300_000, 400_000, 500_000, 750_000, 1_000_000,
 ]
@@ -96,10 +130,13 @@ export function parseCompactValue(unit: CompactUnit, text: string): number | nul
   return Math.round(Number(match[1]) * scale)
 }
 
-/** A value as Settings writes it: 272K, 1M, 1.5M, 85%. */
+/**
+ * A value as Settings writes it: 272K, 1M, 1.5M, 85%. One that a tenth of the unit cannot hold is
+ * written in full, such as 128001, so that two values never read the same.
+ */
 export function compactLabel(unit: CompactUnit, value: number): string {
-  if (unit === 'percent') return `${Math.round(value * 10) / 10}%`
-  if (value >= 1_000_000) return `${Math.round(value / 100_000) / 10}M`
-  if (value >= 1_000) return `${Math.round(value / 100) / 10}K`
+  if (unit === 'percent') return `${value}%`
+  if (value >= 1_000_000 && value % 100_000 === 0) return `${value / 1_000_000}M`
+  if (value >= 1_000 && value < 1_000_000 && value % 100 === 0) return `${value / 1_000}K`
   return String(value)
 }

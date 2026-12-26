@@ -13,16 +13,18 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { mediaKindOfName, type CarriedMedia } from '@shared/media'
+import { Button } from '@renderer/components/ui/button'
 import { Dialog, DialogPortal, DialogTitle } from '@renderer/components/ui/dialog'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { isLocallyOpenablePath } from '@renderer/features/files/wsl-local'
 import { PaneIcon, PanelButton } from '@renderer/features/shell/panel-button'
+import { ClipboardBlocked } from '@renderer/lib/clipboard-access'
 import { bytes as formatBytes, fileUrlPath, relativePath } from '@renderer/lib/format'
 import { errorMessage, host } from '@renderer/lib/host'
-import { hostOfPath } from '@renderer/lib/host-paths'
 import {
   fileManagerName,
   formatShortcut,
-  hasBand,
+  hasCaptionButtons,
   hostPlatform,
   isMod,
   isWeb,
@@ -39,8 +41,10 @@ import {
 import { openAttachmentPath } from '../attachments/open-attachment'
 import { BackgroundDots } from '../turn-dots'
 import { base64Bytes } from './carried'
+import { copyPicture, isSvgMimeType } from './copy-picture'
 import { openMedia, peekMedia, subscribeMedia, type OpenMediaOptions } from './grants'
 import { handleZoomKeys, type PictureControls } from './picture-zoom'
+import { playStopped } from './playback'
 import { showFileAction } from './show-file'
 import { placeOf } from './viewer-motion'
 import { draftItems, threadItems, viewerProbeOrder, type ViewerItem } from './viewer-items'
@@ -65,28 +69,11 @@ type Source =
       bytes: Uint8Array | null
     }
 
-// Main decodes these natively when it copies a picture; on desktop SVG also goes straight to main
-// for offscreen rasterization so SVGs with `<foreignObject>` never taint an OffscreenCanvas.
-const MAIN_DECODES = new Set(['image/png', 'image/jpeg'])
 const ACTION_DONE_MS = 1800
 const COPY_BUSY_DELAY_MS = 120
 const NOTICE_DONE_MS = 2500
 /** Caps background viewer probing so long remote threads stay well below host stream limits. */
 const MAX_VIEWER_PROBE_CONCURRENCY = 4
-
-function isSvgMimeType(mimeType: string): boolean {
-  return (mimeType.split(';')[0] ?? '').trim().toLowerCase() === 'image/svg+xml'
-}
-
-function isCanvasTaintError(error: unknown): boolean {
-  if (error instanceof DOMException) return error.name === 'SecurityError'
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'name' in error &&
-    (error as { name?: unknown }).name === 'SecurityError'
-  )
-}
 
 type ActionFeedback = 'idle' | 'busy' | 'done'
 
@@ -97,6 +84,8 @@ interface Notice {
   text: string
   /** What the system said of a failure. */
   detail?: string
+  /** Saving is offered in its place. */
+  save?: boolean
 }
 
 /** A file name's stem and its extension, which stays whole when the name is cut short. */
@@ -132,29 +121,6 @@ export function MediaViewer() {
 function base64Size(data: string): number {
   const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
   return Math.floor((data.length * 3) / 4) - padding
-}
-
-/**
- * A picture drawn again as PNG, at `size` or its own pixels: a file by its media URL, which answers
- * CORS so the canvas stays readable, or carried bytes. A new image that never showed draws its
- * first frame, so an animation copies as it starts.
- */
-async function drawnAsPng(source: string | Blob, size: Size | null): Promise<Uint8Array> {
-  const src = typeof source === 'string' ? source : URL.createObjectURL(source)
-  try {
-    const image = new Image()
-    image.crossOrigin = 'anonymous'
-    image.src = src
-    await image.decode()
-    const width = Math.max(1, Math.round(size?.width ?? image.naturalWidth))
-    const height = Math.max(1, Math.round(size?.height ?? image.naturalHeight))
-    const canvas = new OffscreenCanvas(width, height)
-    canvas.getContext('2d')!.drawImage(image, 0, 0, width, height)
-    const blob = await canvas.convertToBlob({ type: 'image/png' })
-    return new Uint8Array(await blob.arrayBuffer())
-  } finally {
-    if (typeof source !== 'string') URL.revokeObjectURL(src)
-  }
 }
 
 function sourceFromResult(result: Awaited<ReturnType<typeof openMedia>>): Source {
@@ -462,7 +428,11 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
     viewer.currentTime = inline.currentTime
     const playing = !inline.paused
     inline.pause()
-    if (playing) void viewer.play().catch(() => {})
+    if (!playing) return
+    viewer.play().catch((e: unknown) => {
+      if (!mounted.current || viewing.current !== key || playStopped(e)) return
+      say({ tone: 'failed', text: t('viewer.playFailed'), detail: errorMessage(e) })
+    })
   }
   const handBack = (playOn: boolean) => {
     const held = player.current
@@ -577,35 +547,15 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
     }, COPY_BUSY_DELAY_MS)
     void (async () => {
       try {
-        const media = ready.url ?? carried()
-        const isSvg = isSvgMimeType(ready.mimeType)
         // An SVG at the size the viewer fits it to; any other picture at its own pixels.
         const fitted =
-          isSvg && view.pixels && view.zoom
+          isSvgMimeType(ready.mimeType) && view.pixels && view.zoom
             ? {
                 width: Math.max(1, Math.round(view.pixels.width * view.zoom.fit)),
                 height: Math.max(1, Math.round(view.pixels.height * view.zoom.fit)),
               }
             : null
-        const mimeType = (ready.mimeType.split(';')[0] ?? '').trim().toLowerCase()
-        if (mimeType === 'image/png' || (!isWeb && (MAIN_DECODES.has(mimeType) || isSvg))) {
-          await window.kettu.media.copyImage(media, fitted ? { size: fitted } : undefined)
-        } else {
-          const source =
-            typeof media === 'string'
-              ? media
-              : new Blob([new Uint8Array(media.bytes)], { type: media.mimeType })
-          try {
-            await window.kettu.media.copyImage({
-              bytes: await drawnAsPng(source, fitted),
-              mimeType: 'image/png',
-              name,
-            })
-          } catch (error: unknown) {
-            if (!isCanvasTaintError(error) || (isWeb && !isSvg)) throw error
-            await window.kettu.media.copyImage(media, fitted ? { size: fitted } : undefined)
-          }
-        }
+        await copyPicture(ready.url ?? carried(), ready.mimeType, fitted)
         if (!mounted.current || copySeq.current !== seq || viewing.current !== key) return
         setCopyFeedback('done')
         setCopyTick((n) => n + 1)
@@ -616,10 +566,17 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
       } catch (e: unknown) {
         if (!mounted.current || copySeq.current !== seq || viewing.current !== key) return
         setCopyFeedback('idle')
-        say({ tone: 'failed', text: t('viewer.copyFailed'), detail: errorMessage(e) })
+        say(
+          e instanceof ClipboardBlocked
+            ? { tone: 'failed', text: t('common:clipboard.noPictures'), save: true }
+            : { tone: 'failed', text: t('viewer.copyFailed'), detail: errorMessage(e) },
+        )
       } finally {
-        clearTimeout(copyBusyTimer.current)
-        if (copySeq.current === seq) copyRunning.current = false
+        // A later copy, of the picture stepped to, has the timer by now.
+        if (copySeq.current === seq) {
+          clearTimeout(copyBusyTimer.current)
+          copyRunning.current = false
+        }
       }
     })()
   }
@@ -667,8 +624,8 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
     if (!path) return null
     const { projectPath } = request
     const inFiles = !!projectPath && relativePath(path, projectPath) !== path
-    // Neither a browser nor this computer has a file manager of another host's.
-    if (!inFiles && (isWeb || (!!projectPath && hostOfPath(projectPath) !== null))) return null
+    // Neither a browser nor this computer has a file manager of another host's (except local WSL 2 on Windows).
+    if (!inFiles && (isWeb || (!!projectPath && !isLocallyOpenablePath(projectPath)))) return null
     return {
       inFiles,
       show: () => openAttachmentPath({ type: 'file', uri }, projectPath),
@@ -804,16 +761,21 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
         onKeyDown={onKeyDown}
         className="fixed inset-0 z-50 flex flex-col text-foreground outline-none app-region-no-drag"
       >
+        {/* The band stays empty under the window controls, so their close is never beside the
+            viewer's own. */}
+        {hasCaptionButtons && (
+          <div aria-hidden className="h-(--title-row) shrink-0 app-region-drag" />
+        )}
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: closing ? 0 : 1 }}
           transition={fade}
-          // Level with the window controls: on macOS its controls sit below the gap above the
-          // sheets, as the sidebar header's do; elsewhere it is as tall as the band.
+          // On macOS level with the traffic lights: its controls sit below the gap above the
+          // sheets, as the sidebar header's do. Elsewhere it is a row of its own under the band.
           className={cn(
             'flex shrink-0 items-center gap-3 pr-2.5 pl-5 app-region-drag',
-            hasBand
-              ? 'h-(--title-bar) pr-[calc(100vw-env(titlebar-area-x,0px)-env(titlebar-area-width,100vw)+10px)]'
+            hasCaptionButtons
+              ? 'h-(--title-row)'
               : 'h-top-bar pl-[calc(36px+var(--traffic-lights))]',
           )}
         >
@@ -829,7 +791,11 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
                 <span className="truncate">{stem}</span>
                 {extension && <span className="shrink-0">{extension}</span>}
               </TooltipTrigger>
-              <TooltipContent side="bottom" align="start" className="max-w-md break-all">
+              <TooltipContent
+                side="bottom"
+                align="start"
+                className="max-w-[calc(28rem*var(--ui-scale))] break-all"
+              >
                 <span className="flex flex-col gap-0.5">
                   {name}
                   {facts && <span className="text-tooltip-fg/60 tabular">{facts}</span>}
@@ -972,7 +938,7 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
                   exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 4, scale: 0.97 }}
                   transition={{ duration: 0.16, ease: [0.2, 0.8, 0.2, 1] }}
                   className={cn(
-                    'max-w-xl rounded-xl bg-popover py-2 pr-3.5 pl-2.5 text-meta font-medium text-popover-foreground shadow-float ring-1',
+                    'max-w-[calc(36rem*var(--ui-scale))] rounded-xl bg-popover py-2 pr-3.5 pl-2.5 text-meta font-medium text-popover-foreground shadow-float ring-1',
                     closing ? 'pointer-events-none' : 'pointer-events-auto',
                     notice.tone === 'failed' ? 'ring-danger/35' : 'ring-success/30',
                     !(several || zoom) && 'mb-2',
@@ -1006,6 +972,11 @@ function ViewerLayer({ request, closing }: { request: ViewerRequest; closing: bo
                         <span className="font-normal text-muted-foreground"> {notice.detail}</span>
                       )}
                     </span>
+                    {notice.save && (
+                      <Button variant="outline" size="xs" onClick={save}>
+                        {t('common:clipboard.savePicture')}
+                      </Button>
+                    )}
                   </div>
                 </motion.div>
               )}

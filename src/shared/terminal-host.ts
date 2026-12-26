@@ -54,8 +54,25 @@ export interface TerminalInfo {
    * Optional on the wire so older hosts remain compatible.
    */
   waitingSource?: TerminalWaitingSource | null
+  /**
+   * Its command is not typed yet: the shell asks something as it starts, or still loads. It goes
+   * in once the shell waits for a command.
+   */
+  commandHeld?: true
+  /**
+   * A command was started in a Windows shell and has not yet been confirmed finished. Optional on
+   * the wire so older hosts remain compatible.
+   */
+  commandPending?: true
+  /**
+   * The terminal's last command was confirmed finished and the shell returned to its prompt.
+   * Optional on the wire so older hosts remain compatible.
+   */
+  commandCompleted?: true
   /** Last localhost address with a port seen in output, scanned by the terminal host. */
   localUrl?: string | null
+  /** Started by `terminals.signIn`: `projectPath` is the home folder, and it is in no panel. */
+  signIn?: true
 }
 
 /**
@@ -90,12 +107,20 @@ export interface TerminalContract {
     }
     result: TerminalInfo
   }
+  /**
+   * Runs a sign-in command the agent host built, and nothing else, in the home folder of the
+   * host's user, for a window with no project open. It belongs to no project and no session.
+   */
+  'terminals.signIn': {
+    params: { command: string; cols: number; rows: number }
+    result: TerminalInfo
+  }
   /** Hands the project's New session terminals to the session it created. */
   'terminals.assign': { params: { projectPath: string; sessionId: string }; result: void }
   'terminals.list': { params: { projectPath?: string }; result: TerminalInfo[] }
   'terminals.attach': {
     params: { id: string }
-    result: { replay: string; cols?: number; rows?: number }
+    result: { replay: string; cols?: number; rows?: number; replayed?: boolean }
   }
   /** 取消当前端口对单个终端输出流的订阅，并同步释放对应流控水位。 */
   'terminals.detach': { params: { id: string }; result: void }
@@ -146,6 +171,7 @@ export function terminalName(name: string): { name: string | null } | { problem:
 
 export const TERMINAL_METHODS = [
   'terminals.create',
+  'terminals.signIn',
   'terminals.list',
   'terminals.assign',
   'terminals.attach',

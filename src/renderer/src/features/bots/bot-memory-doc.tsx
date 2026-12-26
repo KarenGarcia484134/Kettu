@@ -27,7 +27,7 @@ import {
 } from '@shared/bot-memory-draft'
 import { guardBotMemoryMutation, switchBotLayerToBuiltinOnHost } from '@shared/bot-memory-access'
 import { defaultBotMemoryDocMode, type BotMemoryDocViewMode } from '@shared/bot-open-targets'
-import { botChatOfSession, botChats, botRequestChatSession, type BotView } from '@shared/bots'
+import { botRequestSourceChat, type BotView } from '@shared/bots'
 import {
   MEMORY_BODY_CHARS,
   MEMORY_DESCRIPTION_CHARS,
@@ -40,6 +40,7 @@ import {
   BUILTIN_MEMORY_CAPABILITIES,
   isValidExternalMemoryUrl,
 } from '@shared/plugin-memory'
+import { copyText } from '@renderer/lib/copy-text'
 import { layerOpen } from '@renderer/lib/overlay-layers'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
@@ -61,7 +62,6 @@ import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { UnsavedDot } from '@renderer/components/unsaved-prompt'
 import { Markdown } from '@renderer/features/session/markdown'
-import { CONFIRM } from '@renderer/features/settings/controls'
 import { openHostSettingsRow } from '@renderer/features/settings/host-sections'
 import {
   backendDisplayName,
@@ -73,7 +73,7 @@ import {
 } from '@renderer/features/settings/memory-providers'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { fullTime, mediumAgo } from '@renderer/lib/format'
-import { hostAt } from '@renderer/lib/host'
+import { hostAt, rawSessionId, sessionKeyForHost } from '@renderer/lib/host'
 import { memoryErrorText } from '@renderer/lib/memory-errors'
 import { isMod, modLabel } from '@renderer/lib/platform'
 import { isShortcutRecordingActive } from '@renderer/lib/shortcuts'
@@ -83,6 +83,7 @@ import { agentName } from '@renderer/stores/agents'
 import { hydrateSessionSummary } from '@renderer/stores/archived-sessions'
 import { useBackLayer } from '@renderer/stores/back-layers'
 import { closeBotMemoryDoc, type BotMemoryDocTarget } from '@renderer/stores/bot-panel'
+import { useBotChatOfSession } from '@renderer/stores/bot-pages'
 import { requestsOfBot, useBotsStore } from '@renderer/stores/bots'
 import { enqueueMemoryProvidersChange, useMemoryChanges } from '@renderer/stores/memory'
 import { useSessionsStore } from '@renderer/stores/sessions'
@@ -159,6 +160,7 @@ export function BotMemoryDocPage({
   const defaultMode = defaultBotMemoryDocMode(target.mode)
   const [createdEntry, setCreatedEntry] = useState<MemoryEntry | null>(null)
   const targetKey = `${bot.id}:${target.mode === 'edit' ? `edit:${target.entryId}` : 'create'}`
+  const prevTargetKeyRef = useRef(targetKey)
   const [modeTargetKey, setModeTargetKey] = useState(targetKey)
   const [mode, setMode] = useState<BotMemoryDocViewMode>(() => defaultMode)
   if (modeTargetKey !== targetKey) {
@@ -166,6 +168,12 @@ export function BotMemoryDocPage({
     setMode(defaultMode)
     setCreatedEntry(null)
   }
+  useEffect(() => {
+    if (prevTargetKeyRef.current === targetKey) return
+    prevTargetKeyRef.current = targetKey
+    hydratedRef.current = target.mode === 'create' ? '__create__' : null
+    userEditedRef.current = false
+  }, [target.mode, targetKey])
   const [busy, setBusy] = useState(false)
   const [resetting, setResetting] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -185,56 +193,6 @@ export function BotMemoryDocPage({
   }, [canAccessHost, home, memoryChanges])
 
   const entryKey = targetEntryId ? `${bot.id}:${targetEntryId}` : null
-  useEffect(() => {
-    if (!targetEntryId || !entryKey || (isExternal && !isReady)) return
-    if (!canAccessHost) return
-    const liveAccess = readBotMemoryAccess(bot.id, { offlineHint: Boolean(offlineHost) })
-    if (!liveAccess.canAccessHost) return
-    let stale = false
-    hostAt(liveAccess.homeHostId, 'memory.get', { scope, id: targetEntryId })
-      .then((found) => {
-        if (stale) return
-        setEntryState({ key: entryKey, entry: found })
-        // Hydrate draft once per entry and never overwrite in-progress user input.
-        if (
-          found &&
-          shouldHydrateBotMemory({
-            entryKey,
-            hydratedKey: hydratedRef.current,
-            userEdited: userEditedRef.current,
-            found: true,
-          })
-        ) {
-          hydratedRef.current = entryKey
-          draftRef.current = {
-            title: found.title,
-            description: found.description,
-            body: found.body,
-          }
-          setTitle(found.title)
-          setDescription(found.description)
-          setBody(found.body)
-        }
-      })
-      .catch(() => {
-        if (!stale) setEntryState({ key: entryKey, entry: null })
-      })
-    return () => {
-      stale = true
-    }
-  }, [
-    bot.id,
-    canAccessHost,
-    scope,
-    home,
-    memoryChanges,
-    offlineHost,
-    targetEntryId,
-    entryKey,
-    isExternal,
-    isReady,
-  ])
-
   const fetchedEntry = entryKey !== null && entryState?.key === entryKey
   const loadedEntry = fetchedEntry || (!canAccessHost && cachedEntry !== null)
   const entry = fetchedEntry ? entryState.entry : !canAccessHost ? cachedEntry : null
@@ -249,20 +207,6 @@ export function BotMemoryDocPage({
     !canAccessHost && !degraded && ((target.mode === 'edit' && !entry) || target.mode === 'create')
   const loadingEntry =
     !offlineUnavailable && isBotMemoryLoading({ mode: target.mode, loadedEntry, degraded })
-
-  const goBack = useCallback(
-    (force = false) => {
-      const leave = () => {
-        closeBotMemoryDoc()
-        if (target.from === 'settings') {
-          openBotManage(bot.id, 'brain')
-        }
-      }
-      if (force) runWithoutUnsavedGuard(leave)
-      else guardMainNavigation(leave)
-    },
-    [bot.id, target.from],
-  )
 
   const activeEntryId = targetEntryId ?? createdEntry?.id ?? null
   const baselineEntry = target.mode === 'edit' ? entry : createdEntry
@@ -300,6 +244,87 @@ export function BotMemoryDocPage({
       degraded,
     }
   }, [effectiveMode, effectiveLoadedEntry, baselineEntry, isReadOnly, degraded])
+
+  useEffect(() => {
+    if (!targetEntryId || !entryKey || (isExternal && !isReady)) return
+    if (!canAccessHost) return
+    const liveAccess = readBotMemoryAccess(bot.id, { offlineHint: Boolean(offlineHost) })
+    if (!liveAccess.canAccessHost) return
+    let stale = false
+    hostAt(liveAccess.homeHostId, 'memory.get', { scope, id: targetEntryId })
+      .then((found) => {
+        if (stale || submittingRef.current) return
+        const prevEntry = baselineRef.current.entry
+        setEntryState({ key: entryKey, entry: found })
+        // Hydrate on initial load, and sync background updates whenever the draft is still clean
+        // against the previous baseline so preview never appears dirty or writes back stale text.
+        if (
+          found &&
+          shouldHydrateBotMemory({
+            entryKey,
+            hydratedKey: hydratedRef.current,
+            userEdited: userEditedRef.current,
+            found: true,
+            previousBaseline: prevEntry,
+            draft: draftRef.current,
+            submitting: submittingRef.current,
+          })
+        ) {
+          hydratedRef.current = entryKey
+          userEditedRef.current = false
+          draftRef.current = {
+            title: found.title,
+            description: found.description,
+            body: found.body,
+          }
+          baselineRef.current = {
+            ...baselineRef.current,
+            loadedEntry: true,
+            entry: found,
+          }
+          setTitle(found.title)
+          setDescription(found.description)
+          setBody(found.body)
+        } else {
+          baselineRef.current = {
+            ...baselineRef.current,
+            loadedEntry: true,
+            entry: found,
+          }
+        }
+      })
+      .catch(() => {
+        if (!stale && !submittingRef.current) setEntryState({ key: entryKey, entry: null })
+      })
+    return () => {
+      stale = true
+    }
+  }, [
+    bot.id,
+    canAccessHost,
+    scope,
+    home,
+    memoryChanges,
+    offlineHost,
+    targetEntryId,
+    entryKey,
+    isExternal,
+    isReady,
+  ])
+
+  const goBack = useCallback(
+    (force = false) => {
+      const leave = () => {
+        closeBotMemoryDoc()
+        if (target.from === 'settings') {
+          openBotManage(bot.id, 'brain')
+        }
+      }
+      if (force) runWithoutUnsavedGuard(leave)
+      else guardMainNavigation(leave)
+    },
+    [bot.id, target.from],
+  )
 
   const isLiveDirty = useCallback(
     () => isBotMemoryDraftDirty({ ...baselineRef.current, draft: draftRef.current }),
@@ -392,6 +417,7 @@ export function BotMemoryDocPage({
         // Compare the live draft to the saved snapshot so edits typed during save are never lost.
         const stillDirty = !isBotMemoryDraftEqual(draftRef.current, savedSnapshot)
         if (!stillDirty) {
+          userEditedRef.current = false
           baselineRef.current = {
             mode: 'edit',
             loadedEntry: true,
@@ -439,21 +465,21 @@ export function BotMemoryDocPage({
   )
 
   const copyDoc = async () => {
-    try {
-      await navigator.clipboard.writeText(
-        formatMemoryMarkdown({
-          title: (isReadOnly ? (entry?.title ?? title) : title).trim() || entry?.title || '',
-          description: (isReadOnly ? (entry?.description ?? description) : description).trim(),
-          body: (isReadOnly ? (entry?.body ?? body) : body).trim(),
-        }),
-      )
-      setCopied(true)
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-      copyTimer.current = window.setTimeout(() => setCopied(false), 1600)
-      toast(t('memory.copied'))
-    } catch {
+    const copied = await copyText(
+      formatMemoryMarkdown({
+        title: (isReadOnly ? (entry?.title ?? title) : title).trim() || entry?.title || '',
+        description: (isReadOnly ? (entry?.description ?? description) : description).trim(),
+        body: (isReadOnly ? (entry?.body ?? body) : body).trim(),
+      }),
+    )
+    if (!copied) {
       toast(t('memory.copyFailed'), undefined, { tone: 'warning' })
+      return
     }
+    setCopied(true)
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+    copyTimer.current = window.setTimeout(() => setCopied(false), 1600)
+    toast(t('memory.copied'))
   }
 
   const confirmDelete = async () => {
@@ -511,36 +537,53 @@ export function BotMemoryDocPage({
     }
   }
 
-  const sourceSessionId = entry?.source.sessionId ?? null
+  const rawSourceSessionId = entry?.source.sessionId ?? null
+  const matchedSourceRequest = rawSourceSessionId
+    ? botRequests.find(
+        (item) =>
+          item.sessionId !== null &&
+          (item.sessionId === rawSourceSessionId ||
+            rawSessionId(item.sessionId) === rawSessionId(rawSourceSessionId)),
+      )
+    : undefined
+  const sourceSessionId =
+    matchedSourceRequest?.sessionId ?? sessionKeyForHost(rawSourceSessionId, home)
+  const sourceHost = matchedSourceRequest ? matchedSourceRequest.targetHostId : home
   const sourceSummary = useSessionsStore((s) =>
     sourceSessionId ? s.byId[sourceSessionId] : undefined,
   )
   useEffect(() => {
     if (!canAccessHost || !sourceSessionId || sourceSummary) return
-    void hydrateSessionSummary(sourceSessionId, home)
-  }, [canAccessHost, sourceSessionId, sourceSummary, home])
+    void hydrateSessionSummary(sourceSessionId, sourceHost)
+  }, [canAccessHost, sourceSessionId, sourceSummary, sourceHost])
+  const sourceChat = useBotChatOfSession(bot, sourceSessionId)
   const sourceLabel = useMemo(() => {
     if (!sourceSessionId) return null
-    const chats = botChats(bot)
-    const chat = chats.find((item) => item.sessionId === sourceSessionId)
-    if (chat) return chat.title || t('chats.untitled')
-    const req = botRequests.find((item) => item.sessionId === sourceSessionId)
-    if (req) {
-      if (req.source.kind === 'channel' && req.source.channelTitle) return req.source.channelTitle
-      const from = botRequestChatSession(bot, req)
-      const owner = chats.find((item) => item.sessionId === from)
-      if (owner) return owner.title || t('chats.untitled')
+    if (sourceChat) {
+      return (
+        sourceChat.title || (sourceChat.kind === 'main' ? t('chats.main') : t('chats.untitled'))
+      )
+    }
+    if (matchedSourceRequest) {
+      if (
+        matchedSourceRequest.source.kind === 'channel' &&
+        matchedSourceRequest.source.channelTitle
+      ) {
+        return matchedSourceRequest.source.channelTitle
+      }
+      const owner = botRequestSourceChat(bot, matchedSourceRequest)
+      if (owner)
+        return owner.title || (owner.kind === 'main' ? t('chats.main') : t('chats.untitled'))
     }
     return sourceSummary?.title ?? null
-  }, [bot, botRequests, sourceSessionId, sourceSummary, t])
+  }, [bot, matchedSourceRequest, sourceChat, sourceSessionId, sourceSummary, t])
 
   const openSource = () => {
     if (!sourceSessionId) return
-    const chat = botChatOfSession(bot, sourceSessionId)
-    if (chat && !chat.archived) {
+    if (sourceChat && !sourceChat.archived) {
       guardMainNavigation(() => {
         closeBotMemoryDoc()
-        openBotChat(bot.id, chat.sessionId)
+        openBotChat(bot.id, sourceChat.sessionId)
       })
       return
     }
@@ -720,7 +763,7 @@ export function BotMemoryDocPage({
                   onClick={() => void submit({ exitOnSuccess: true })}
                 >
                   <span>{target.mode === 'edit' ? t('memory.save') : t('memory.remember')}</span>
-                  <Kbd className="h-4.5 min-w-4.5 rounded-sm bg-[color-mix(in_srgb,var(--primary-foreground)_14%,transparent)] px-1 text-key text-[color-mix(in_srgb,var(--primary-foreground)_70%,transparent)] shadow-none">
+                  <Kbd className="h-4.5 min-w-4.5 rounded-sm bg-[color-mix(in_srgb,currentcolor_14%,transparent)] px-1 text-key text-[color-mix(in_srgb,currentcolor_70%,transparent)] shadow-none">
                     {modLabel}↵
                   </Kbd>
                 </Button>
@@ -813,11 +856,11 @@ export function BotMemoryDocPage({
               </span>
             </div>
             <Skeleton
-              className="my-1 h-[32px] w-3/5 max-w-full rounded-md"
+              className="my-1 h-[calc(32px*var(--ui-scale))] w-3/5 max-w-full rounded-md"
               data-memory-skeleton="title"
             />
             <Skeleton
-              className="mt-1.5 h-[22px] w-4/5 max-w-full rounded-md"
+              className="mt-1.5 h-[calc(22px*var(--ui-scale))] w-4/5 max-w-full rounded-md"
               data-memory-skeleton="summary"
             />
             <div className="kbmd-meta" aria-hidden>
@@ -1019,8 +1062,8 @@ export function BotMemoryDocPage({
       </div>
 
       {canDelete && (
-        <AlertDialog open={removing} onOpenChange={setRemoving}>
-          <AlertDialogContent className={CONFIRM}>
+        <AlertDialog protected surface="confirm" open={removing} onOpenChange={setRemoving}>
+          <AlertDialogContent>
             <AlertDialogHeader>
               <AlertDialogTitle>
                 {entry ? t('memory.deleteConfirmTitle', { title: entry.title }) : ''}

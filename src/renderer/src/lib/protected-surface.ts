@@ -1,5 +1,6 @@
 import tokensCss from '@renderer/styles/tokens.css?raw'
 import themeCss from '@renderer/styles/theme.css?raw'
+import { APP_SCHEME } from '@shared/app-scheme'
 import {
   BASE_UI_ARIA_HIDDEN_SELECTOR,
   buildBuiltinRootFallbackCss,
@@ -105,7 +106,9 @@ function descriptorOf(element: Element): StylesheetDescriptor {
   }
 }
 
+/** The rules of a linked sheet, or null for one to clone: the built app's, read again as a file. */
 function readLinkCssText(link: HTMLLinkElement): string | null {
+  if (link.href.startsWith(`${APP_SCHEME}:`)) return null
   try {
     const sheet = link.sheet
     if (!sheet) return null
@@ -194,7 +197,7 @@ function applyStylesToMirror(entry: MirrorEntry): void {
     return
   }
 
-  // Fallback `<link>` clones are only created when CSSOM rules on `file://` links are unreadable.
+  // `<link>` clones are only made of the sheets `readLinkCssText` answers null for.
   const wantFallback = cachedFallbackLinkHrefs.length > 0
   if (
     entry.linkClones.length !== cachedFallbackLinkHrefs.length ||
@@ -245,6 +248,19 @@ export function syncProtectedRootAttributes(target: HTMLElement): void {
       if (target.hasAttribute(attr)) target.removeAttribute(attr)
     } else if (target.getAttribute(attr) !== value) {
       target.setAttribute(attr, value)
+    }
+  }
+  for (const prop of [
+    '--ui-px',
+    '--prose-size',
+    '--code-size-offset',
+    '--code-line-height-offset',
+  ]) {
+    const value = html.style.getPropertyValue(prop)
+    if (value) {
+      if (target.style.getPropertyValue(prop) !== value) target.style.setProperty(prop, value)
+    } else if (target.style.getPropertyValue(prop)) {
+      target.style.removeProperty(prop)
     }
   }
 }
@@ -432,7 +448,29 @@ export function queryProtectedEntryControl(
   return null
 }
 
-// Tracks non-trust overlay shadow roots (such as Toaster) so browser overlay cover checks pierce them.
+/** The thread entry an element belongs to, also from inside its protected surface. */
+export function entryIdAt(target: Element): string | null {
+  const root = target.getRootNode()
+  const inPage =
+    root instanceof ShadowRoot
+      ? [...registeredSurfaces].find((surface) => surface.shadowRoot === root)?.placeholder
+      : target
+  return (
+    (target.closest('[data-entry-id]') ?? inPage?.closest('[data-entry-id]'))?.getAttribute(
+      'data-entry-id',
+    ) ?? null
+  )
+}
+
+/** Sets a state attribute on the protected surfaces that stand in `container`. */
+export function markProtectedSurfaces(container: HTMLElement, attr: string, on: boolean): void {
+  for (const { placeholder, rootElement } of registeredSurfaces) {
+    if (placeholder && container.contains(placeholder)) rootElement?.toggleAttribute(attr, on)
+  }
+}
+
+// Tracks isolated overlays that are no trust surface, such as toasts over a protected dialog, so
+// browser overlay cover checks pierce them too.
 export function registerOverlayShadowRoot(shadowRoot: ShadowRoot): () => void {
   overlayShadowRoots.add(shadowRoot)
   notifyOverlayListeners()
@@ -450,9 +488,7 @@ export function queryProtectedOverlayLayers(selector: string): Element[] {
     }
   }
   for (const shadowRoot of overlayShadowRoots) {
-    for (const el of shadowRoot.querySelectorAll(selector)) {
-      result.push(el)
-    }
+    result.push(...shadowRoot.querySelectorAll(selector))
   }
   return result
 }
@@ -467,12 +503,7 @@ export function getProtectedOverlayRoots(): ParentNode[] {
       roots.push(root)
     }
   }
-  for (const shadowRoot of overlayShadowRoots) {
-    if (!seen.has(shadowRoot)) {
-      seen.add(shadowRoot)
-      roots.push(shadowRoot)
-    }
-  }
+  roots.push(...overlayShadowRoots)
   return roots
 }
 

@@ -1,15 +1,11 @@
-// Host entry points for opening Remote Desktop from the sidebar host menu and Settings › Remote Control.
+// The entry point for opening Remote Desktop from the sidebar's host menu; Settings has its own row.
 // Automatically hides on unsupported hosts (e.g. headless Linux daemons) and shows a clear inline hint
 // when the host has not yet enabled or authorized Remote Desktop locally.
 
 import { ComputerIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { RemoteDesktopHostStatus } from '@shared/remote-desktop'
 import { canShow } from '@renderer/app/history'
-import { Icon } from '@renderer/components/affect/app-shell'
 import { DropdownMenuItem } from '@renderer/components/ui/dropdown-menu'
-import { SetButton } from '@renderer/features/settings/controls'
-import { RowFrame, RowText } from '@renderer/features/settings/rows'
 import { MenuGlyph } from '@renderer/features/shell/glyph'
 import {
   isRemoteDesktopSessionAlive,
@@ -18,25 +14,7 @@ import {
 } from '@renderer/stores/remote-desktop-sessions'
 import { closeRemoteDesktop, openRemoteDesktop, useViewStore } from '@renderer/stores/view'
 import { useRemoteDesktopHostStatus } from './remote-desktop-client'
-
-type UnavailableReasonKey =
-  | 'entry.offlineHint'
-  | 'entry.checking'
-  | 'entry.installLocalHint'
-  | 'entry.enableLocalHint'
-  | 'entry.permissionLocalHint'
-
-function unavailableReasonKey(
-  status: RemoteDesktopHostStatus | null,
-  online: boolean,
-): UnavailableReasonKey | null {
-  if (!online) return 'entry.offlineHint'
-  if (!status) return 'entry.checking'
-  if (!status.installed) return 'entry.installLocalHint'
-  if (!status.enabled) return 'entry.enableLocalHint'
-  if (!status.permissionsReady) return 'entry.permissionLocalHint'
-  return null
-}
+import { unavailableReasonKey } from './unavailable-reason'
 
 /**
  * Sidebar host dropdown item (`Open Remote Desktop` / `Close remote desktop`), hidden when
@@ -51,8 +29,8 @@ export function RemoteDesktopMenuItem({
   hostName: string
   online: boolean
 }) {
-  const { t } = useTranslation('remoteDesktop')
-  const { status, loading } = useRemoteDesktopHostStatus(hostId, online)
+  const { t } = useTranslation(['remoteDesktop', 'sidebar'])
+  const { status, loading, unknown } = useRemoteDesktopHostStatus(hostId, online)
   const isOpen = useViewStore((s) => s.main.kind === 'remote-desktop' && s.main.hostId === hostId)
   const session = useRemoteDesktopSessionsStore(
     (s) => s.byKey[remoteDesktopSessionKey(hostId)] ?? null,
@@ -72,7 +50,7 @@ export function RemoteDesktopMenuItem({
       ? null
       : loading && !status
         ? 'entry.checking'
-        : unavailableReasonKey(status, online)
+        : unavailableReasonKey(status, unknown, online)
   const reasonText = reasonKey ? t(reasonKey) : undefined
   const ready =
     sessionAlive ||
@@ -91,7 +69,9 @@ export function RemoteDesktopMenuItem({
   return (
     <div role="none" title={!enabled ? reasonText : undefined}>
       <DropdownMenuItem
+        data-reason={reasonText ? '' : undefined}
         disabled={!enabled}
+        className={reasonText ? 'h-auto items-start py-1.5' : undefined}
         onClick={() => {
           if (isOpen) {
             closeRemoteDesktop(hostId, canShow)
@@ -104,52 +84,10 @@ export function RemoteDesktopMenuItem({
         <span className="flex min-w-0 flex-1 flex-col">
           <span className="truncate">{actionLabel}</span>
           {reasonText && (
-            <span title={reasonText} className="truncate text-[11px] text-muted-foreground">
-              {reasonText}
-            </span>
+            <span className="mt-0.5 text-caption leading-snug text-tertiary">{reasonText}</span>
           )}
         </span>
       </DropdownMenuItem>
     </div>
-  )
-}
-
-/** Settings › Remote Control host action row (`Open Remote Desktop`), hidden when unsupported. */
-export function RemoteDesktopHostRow({
-  hostId,
-  hostName,
-  online,
-}: {
-  hostId: string | null
-  hostName: string
-  online: boolean
-}) {
-  const { t } = useTranslation('remoteDesktop')
-  const { status, loading } = useRemoteDesktopHostStatus(hostId, online)
-
-  if (status && !status.supported) return null
-
-  const reasonKey = loading && !status ? 'entry.checking' : unavailableReasonKey(status, online)
-  const ready = Boolean(
-    online && status?.supported && status.installed && status.enabled && status.permissionsReady,
-  )
-
-  const description = reasonKey
-    ? t(reasonKey)
-    : status && status.viewerCount > 0
-      ? t('entry.activeDesc', { count: status.viewerCount })
-      : t('entry.readyDesc', { host: hostName })
-
-  return (
-    <RowFrame text={<RowText name={t('entry.rowTitle')} description={description} />}>
-      <SetButton
-        variant="secondary"
-        disabled={!ready}
-        icon={<Icon icon={ComputerIcon} size={14} />}
-        onClick={() => openRemoteDesktop(hostId, hostName)}
-      >
-        {t('entry.open')}
-      </SetButton>
-    </RowFrame>
   )
 }

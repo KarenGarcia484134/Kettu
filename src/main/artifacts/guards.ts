@@ -19,6 +19,7 @@ import {
 } from '@shared/shortcuts'
 import { ARTIFACT_SCHEME, artifactHost } from './origins'
 import { frameGenUi, genUiHost } from '../genui/frames'
+import { onPageGone } from '../page-cleanup'
 import { refuseRequests } from '../request-filter'
 import { mayRequest } from './policy'
 
@@ -85,6 +86,7 @@ export function forwardedKey(
   input: Input,
   platform: NodeJS.Platform,
   overrides?: CustomShortcutOverrides,
+  captureArea?: string,
 ): ForwardedKey | null {
   if (input.type !== 'keyDown' || input.isComposing) return null
   const key: ForwardedKey = {
@@ -96,8 +98,12 @@ export function forwardedKey(
     altKey: input.alt,
     ...(input.isAutoRepeat ? { repeat: true } : {}),
   }
+  if (platform === 'darwin' && captureArea && matchesShortcutEvent(key, captureArea, platform)) {
+    return key
+  }
   // 动态匹配当前生效的可自定义快捷键：只要已自定义覆写或由页面接管（非 macOS 原生菜单已注册项），均转发到渲染进程。
   for (const def of CUSTOMIZABLE_SHORTCUTS) {
+    if (def.focusScope) continue
     if (
       def.id === 'toggleSwarm' ||
       def.id === 'jumpToMessage' ||
@@ -140,6 +146,10 @@ export interface ArtifactFrameDeps {
   platform: NodeJS.Platform
   /** 读取当前自定义快捷键覆写表，用于动态转发改键后的应用快捷键。 */
   shortcuts?(): CustomShortcutOverrides
+  /** The shortcut that captures an area of the screen; empty when it has none. */
+  captureArea?(): string
+  /** Whether app shortcuts typed in a frame that is no artifact's are passed on too. */
+  passesKeys?(frame: WebFrameMain | null): boolean
   blocked(event: ArtifactBlockedEvent): void
   stopped(event: ArtifactStoppedEvent): void
   failed(event: ArtifactFrameFailedEvent): void
@@ -178,8 +188,9 @@ export function guardArtifactFrames(contents: WebContents, deps: ArtifactFrameDe
   })
 
   contents.on('before-input-event', (event, input) => {
-    if (frameArtifact(contents.focusedFrame) === null) return
-    const key = forwardedKey(input, deps.platform, deps.shortcuts?.())
+    const { focusedFrame } = contents
+    if (frameArtifact(focusedFrame) === null && !deps.passesKeys?.(focusedFrame)) return
+    const key = forwardedKey(input, deps.platform, deps.shortcuts?.(), deps.captureArea?.())
     if (!key) return
     event.preventDefault()
     deps.shortcut(key)
@@ -216,7 +227,7 @@ export function guardArtifactFrames(contents: WebContents, deps: ArtifactFrameDe
     shown.set(frame.frameTreeNodeId, `${ARTIFACT_SCHEME}://${host}`)
     poll ??= setInterval(check, STOPPED_POLL_MS)
   })
-  contents.once('destroyed', () => {
+  onPageGone(contents, () => {
     if (poll) clearInterval(poll)
   })
 }

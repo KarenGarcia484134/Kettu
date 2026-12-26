@@ -1,9 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import {
-  ArrowUpRight01Icon,
-  Cancel01Icon,
-  WifiDisconnected01Icon,
-} from '@hugeicons/core-free-icons'
+import { ArrowUpRight01Icon, WifiDisconnected01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import type { Locale } from '@shared/locale'
@@ -17,15 +13,24 @@ import {
 import {
   compareReleaseVersions,
   releaseUrl,
+  resolveReleaseNotesErrorBodyKind,
   type ReleaseHighlightLang,
   type ReleaseHighlightTheme,
   type ReleaseNotes,
   type ReleaseNotesRange,
 } from '@shared/updates'
-import { Button as AffectButton } from '@renderer/components/affect/button'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
-import { BrandIcon } from '@renderer/components/brand'
-import { Dialog, DialogClose, DialogContent, DialogTitle } from '@renderer/components/ui/dialog'
+import { Button, buttonVariants } from '@renderer/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@renderer/components/ui/dialog'
+import { Spinner } from '@renderer/components/ui/spinner'
+import { cn } from '@renderer/lib/utils'
 import { useDark } from '@renderer/hooks/use-dark'
 import { errorMessage } from '@renderer/lib/host'
 import {
@@ -36,13 +41,14 @@ import {
   getCachedReleaseNotes,
   getCachedReleaseNotesRange,
   releaseNotesCacheKey,
-  restartToUpdate,
+  restartFromReleaseNotes,
   setCachedReleaseNotesRange,
   useUpdatesStore,
   type ReleaseNotesContext,
   type ReleaseNotesTarget,
 } from '@renderer/stores/updates'
 import { ReleaseNotesContent, ReleaseNotesSkeleton } from './release-notes-content'
+import { ReleaseNotesRangeNote } from './release-notes-range-note'
 import {
   buildEyebrow,
   useCompactDialogHeight,
@@ -68,6 +74,7 @@ export interface ReleaseNotesDialogViewProps {
   open: boolean
   version: string
   fromVersion?: string | null
+  currentVersion?: string | null
   context: ReleaseNotesContext
   canRestart: boolean
   overDialog?: boolean
@@ -79,12 +86,15 @@ export interface ReleaseNotesDialogViewProps {
   onOpenChange: (open: boolean) => void
   onRetry: () => void
   onRestartToUpdate: () => void
+  /** The press on Restart is being carried out. */
+  restarting?: boolean
 }
 
 export function ReleaseNotesDialogView({
   open,
   version,
   fromVersion,
+  currentVersion = null,
   context,
   canRestart,
   overDialog = false,
@@ -96,6 +106,7 @@ export function ReleaseNotesDialogView({
   onOpenChange,
   onRetry,
   onRestartToUpdate,
+  restarting = false,
 }: ReleaseNotesDialogViewProps) {
   const { t, i18n } = useTranslation('updates')
   const locale: Locale = activeReleaseLocale(i18n.language)
@@ -134,9 +145,18 @@ export function ReleaseNotesDialogView({
     t,
     context,
     canRestart,
+    version: normalizedVersion,
     normalizedFrom,
+    currentVersion,
     releaseCount: entries.length,
     dateLabel: activeDateLabel,
+  })
+  const errorBodyKind = resolveReleaseNotesErrorBodyKind({
+    context,
+    canRestart,
+    version: normalizedVersion,
+    fromVersion: normalizedFrom,
+    currentVersion,
   })
 
   const shownImageUrl = compactHeight ? null : highlightImageUrl
@@ -158,72 +178,52 @@ export function ReleaseNotesDialogView({
   }
 
   const closeDialog = () => onOpenChange(false)
+  const isPendingRestart = loadState.status !== 'error' && context === 'pending' && canRestart
+  const isUpdated = loadState.status !== 'error' && context === 'updated'
+  const showX = !isPendingRestart && !isUpdated
 
-  let footerActions: ReactNode
-  if (loadState.status === 'error') {
-    footerActions = (
-      <AffectButton variant="secondary" size="md" onClick={closeDialog}>
-        {t('close')}
-      </AffectButton>
-    )
-  } else if (context === 'pending' && canRestart) {
+  let footerActions: ReactNode = null
+  if (isPendingRestart) {
     footerActions = (
       <>
-        <AffectButton variant="secondary" size="md" onClick={closeDialog}>
+        <Button variant="outline" size="md" onClick={closeDialog}>
           {t('releaseNotes.later')}
-        </AffectButton>
-        <AffectButton variant="primary" size="md" onClick={onRestartToUpdate}>
+        </Button>
+        <Button size="md" disabled={restarting} onClick={onRestartToUpdate}>
+          {restarting && <Spinner />}
           {t('releaseNotes.restartToUpdate')}
-        </AffectButton>
+        </Button>
       </>
     )
-  } else if (context === 'updated') {
+  } else if (isUpdated) {
     footerActions = (
-      <AffectButton variant="primary" size="md" onClick={closeDialog}>
+      <Button size="md" onClick={closeDialog}>
         {t('releaseNotes.gotIt')}
-      </AffectButton>
-    )
-  } else {
-    footerActions = (
-      <AffectButton variant="secondary" size="md" onClick={closeDialog}>
-        {t('close')}
-      </AffectButton>
+      </Button>
     )
   }
 
+  const protection = isPendingRestart
+    ? ({ protected: true, surface: 'update' } as const)
+    : ({ protected: false } as const)
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange} surface="update">
+    <Dialog {...protection} open={open} onOpenChange={onOpenChange}>
       <DialogContent
         ref={popupRef}
         initialFocus={popupRef}
-        showCloseButton={false}
+        size="wide"
+        showCloseButton={showX}
         forceOverlay={overDialog}
         data-slot="release-notes-dialog"
         className="rn-dlg"
       >
-        <header data-slot="release-notes-header" className="rn-head">
-          <BrandIcon size={40} className="rn-icon" />
-          <div className="rn-titles">
-            <p data-slot="release-notes-eyebrow" className="rn-eyebrow">
-              {eyebrow}
-            </p>
-            <DialogTitle className="rn-title">
-              {t('releaseNotes.title', { version: activeVersion })}
-            </DialogTitle>
-          </div>
-          <DialogClose
-            render={
-              <button
-                type="button"
-                aria-label={t('close')}
-                className="rn-close"
-                data-slot="release-notes-close"
-              />
-            }
-          >
-            <HugeiconsIcon icon={Cancel01Icon} size={16} strokeWidth={1.8} />
-          </DialogClose>
-        </header>
+        <DialogHeader data-slot="release-notes-header">
+          <DialogTitle>{t('releaseNotes.title', { version: activeVersion })}</DialogTitle>
+          {eyebrow && (
+            <DialogDescription data-slot="release-notes-eyebrow">{eyebrow}</DialogDescription>
+          )}
+        </DialogHeader>
 
         {isMultiRelease && (
           <div data-slot="release-notes-version-tabs" className="rn-seg">
@@ -239,6 +239,10 @@ export function ReleaseNotesDialogView({
               }))}
             />
           </div>
+        )}
+
+        {loadState.status === 'loaded' && (
+          <ReleaseNotesRangeNote range={loadState.range} onRetry={onRetry} />
         )}
 
         <div
@@ -271,26 +275,26 @@ export function ReleaseNotesDialogView({
                 <span className="k-alert__body">
                   <b>{t('releaseNotes.errorLoadTitle', { version: normalizedVersion })}</b>
                   <small>
-                    {context === 'pending' && canRestart
+                    {errorBodyKind === 'pending'
                       ? t('releaseNotes.errorLoadBodyPending')
-                      : t('releaseNotes.errorLoadBody')}
+                      : errorBodyKind === 'available'
+                        ? t('releaseNotes.errorLoadBodyAvailable')
+                        : t('releaseNotes.errorLoadBody')}
                   </small>
                 </span>
                 <span className="rn-err__act">
-                  <AffectButton variant="secondary" size="sm" onClick={onRetry}>
+                  <Button variant="outline" size="md" onClick={onRetry}>
                     {t('releaseNotes.retry')}
-                  </AffectButton>
-                  <AffectButton
+                  </Button>
+                  <Button
                     variant="ghost"
-                    size="sm"
-                    iconRight={
-                      <HugeiconsIcon icon={ArrowUpRight01Icon} size={13} strokeWidth={1.8} />
-                    }
+                    size="md"
                     title={externalHint}
                     onClick={() => window.open(primaryHtmlUrl, '_blank', 'noreferrer')}
                   >
                     {t('releaseNotes.viewInBrowser')}
-                  </AffectButton>
+                    <HugeiconsIcon icon={ArrowUpRight01Icon} size={13} strokeWidth={1.8} />
+                  </Button>
                 </span>
               </div>
             )}
@@ -310,20 +314,22 @@ export function ReleaseNotesDialogView({
           </div>
         </div>
 
-        <footer data-slot="release-notes-footer" className="rn-foot">
+        <DialogFooter data-slot="release-notes-footer">
           <a
             href={primaryHtmlUrl}
             target="_blank"
             rel="noreferrer"
             title={externalHint}
             data-slot="release-notes-github-link"
-            className="rn-link"
+            className={cn(
+              buttonVariants({ variant: 'outline', size: 'md' }),
+              footerActions && 'sm:mr-auto',
+            )}
           >
-            <span>{t('releaseNotes.fullNotesOnGitHub')}</span>
-            <HugeiconsIcon icon={ArrowUpRight01Icon} size={13} strokeWidth={1.8} />
+            {t('releaseNotes.fullNotesOnGitHub')}
           </a>
-          <span className="rn-foot__act">{footerActions}</span>
-        </footer>
+          {footerActions}
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   )
@@ -358,6 +364,7 @@ function ReleaseNotesDialogSession({ target }: { target: ReleaseNotesTarget }) {
   const readyVersion = useUpdatesStore((s) =>
     s.status?.state.kind === 'ready' ? s.status.state.version : null,
   )
+  const currentVersion = useUpdatesStore((s) => s.status?.current ?? null)
   const normalized = releaseNotesCacheKey(target.version)
   const normalizedFrom = useMemo(() => {
     if (!target.fromVersion) return null
@@ -366,6 +373,7 @@ function ReleaseNotesDialogSession({ target }: { target: ReleaseNotesTarget }) {
   }, [target.fromVersion, normalized])
 
   const [attempt, setAttempt] = useState(0)
+  const [restarting, setRestarting] = useState(false)
   const [selectedVersion, setSelectedVersion] = useState(normalized)
   const compactHeight = useCompactDialogHeight(true)
 
@@ -451,8 +459,9 @@ function ReleaseNotesDialogSession({ target }: { target: ReleaseNotesTarget }) {
   }
 
   const handleRestartToUpdate = () => {
-    closeReleaseNotes()
-    restartToUpdate()
+    if (restarting) return
+    setRestarting(true)
+    void restartFromReleaseNotes().finally(() => setRestarting(false))
   }
 
   const canRestart = readyVersion !== null && releaseNotesCacheKey(readyVersion) === normalized
@@ -462,6 +471,7 @@ function ReleaseNotesDialogSession({ target }: { target: ReleaseNotesTarget }) {
       open
       version={normalized}
       fromVersion={normalizedFrom}
+      currentVersion={currentVersion}
       context={target.context}
       canRestart={canRestart}
       overDialog={target.overDialog}
@@ -475,6 +485,7 @@ function ReleaseNotesDialogSession({ target }: { target: ReleaseNotesTarget }) {
       }}
       onRetry={handleRetry}
       onRestartToUpdate={handleRestartToUpdate}
+      restarting={restarting}
     />
   )
 }

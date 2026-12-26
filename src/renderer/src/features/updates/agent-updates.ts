@@ -1,6 +1,6 @@
 import type { AgentStatus, AgentTask } from '@shared/agent-host'
 import type { AgentId, HarnessId } from '@shared/thread'
-import { updateOffer, type AgentUpdateOffer } from '@shared/agent-update-offer'
+import { updateAgents, updateOffer, type AgentUpdateOffer } from '@shared/agent-update-offer'
 
 export { updateOffer, type AgentUpdateOffer }
 
@@ -29,9 +29,11 @@ export interface HarnessFailure {
   /** The command that ran and its last lines; null when the request failed before running. */
   command: string | null
   output: string[]
+  /** Nothing came through the network, so the proxy may help. */
+  network?: boolean
 }
 
-/** The harnesses' updates, once each through its default agent. */
+/** The harnesses' updates, once each through the agent `updateAgents` names. */
 export interface HarnessUpdates {
   running: HarnessRun | null
   failed: HarnessFailure | null
@@ -41,13 +43,17 @@ export interface HarnessUpdates {
   offers: { offer: AgentUpdateOffer; skipped: boolean }[]
 }
 
-/** The harnesses' updates: one running first, then one that failed, then those on offer. */
+/**
+ * The harnesses' updates: one running first, then one that failed, then those on offer.
+ * `requested` names the agents whose update is installing, queued or waiting.
+ */
 export function harnessUpdates(
   statuses: AgentStatus[],
   taskErrors: AgentTaskErrors = {},
+  requested: readonly AgentId[] = [],
 ): HarnessUpdates {
-  const defaults = statuses.filter((status) => status.isDefault)
-  const busy = defaults.find((s) => s.task?.kind === 'update' && s.task.state === 'running')
+  const listed = updateAgents(statuses, (status) => requested.includes(status.id))
+  const busy = listed.find((s) => s.task?.kind === 'update' && s.task.state === 'running')
   const running =
     busy?.task != null
       ? {
@@ -59,7 +65,7 @@ export function harnessUpdates(
         }
       : null
   const failures: HarnessFailure[] = []
-  for (const status of defaults) {
+  for (const status of listed) {
     const failure = failureOf(status, taskErrors[status.id])
     if (!failure) continue
     failures.push({
@@ -70,7 +76,7 @@ export function harnessUpdates(
     })
   }
   const failed = failures[0] ?? null
-  const offers = defaults.flatMap((status) => {
+  const offers = listed.flatMap((status) => {
     if (status.id === running?.agentId || status.id === failed?.agentId) return []
     const offer = updateOffer(status)
     return offer ? [{ offer, skipped: status.updateSkipped }] : []
@@ -86,7 +92,7 @@ export function offerRoute(offer: AgentUpdateOffer): AgentUpdateRoute {
 function failureOf(
   status: AgentStatus,
   error: AgentTaskErrors[AgentId],
-): Pick<HarnessFailure, 'error' | 'retry' | 'command' | 'output'> | null {
+): Pick<HarnessFailure, 'error' | 'retry' | 'command' | 'output' | 'network'> | null {
   const { task } = status
   if (task?.kind === 'update' && task.state === 'failed') {
     // An update with a route is the program's own.
@@ -95,6 +101,7 @@ function failureOf(
       retry: task.method ? 'cli' : 'package',
       command: task.command,
       output: task.progress,
+      ...(task.network ? { network: true } : {}),
     }
   }
   if (!task && error?.kind === 'update') {

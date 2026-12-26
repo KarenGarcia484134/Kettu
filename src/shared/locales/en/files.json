@@ -23,7 +23,9 @@
   },
   "rail": {
     "show": "Show file list",
-    "hide": "Hide file list"
+    "hide": "Hide file list",
+    "resize": "Resize file list",
+    "resizeHint": "Drag to resize. Double-click to reset width."
   },
   "search": {
     "modeLabel": "Search mode",
@@ -67,6 +69,7 @@
     "searching": "Searching…",
     "noLine": "No line contains “{{query}}”.",
     "partialSearchError": "Some folders could not be searched.",
+    "searchIncomplete": "Some files were not searched; results may be incomplete.",
     "truncated_one": "Showing the first line.",
     "truncated_other": "Showing the first {{count}} lines."
   },
@@ -86,7 +89,7 @@
     "edit": "Edit",
     "copyPath": "Copy path",
     "showChanges": "Show changes",
-    "reference": "Reference in conversation",
+    "reference": "Mention in conversation",
     "quoteLine": "Quote line {{line}} in conversation",
     "quoteLines": "Quote lines {{start}}–{{end}} in conversation",
     "quoteSelection": "Quote the selection in conversation",
@@ -130,6 +133,7 @@
     "sheetsHiddenTitle": "Nothing to show",
     "sheetsHiddenDescription": "Every sheet in this workbook is hidden.",
     "sheets": "Sheets of {{name}}",
+    "sheetChartUnread": "Kettu can't show this chart.",
     "sheetZoom": "Table zoom",
     "sheetZoomOut": "Zoom out",
     "sheetZoomIn": "Zoom in",
@@ -140,10 +144,21 @@
     "revert": "Revert changes",
     "save": "Save",
     "changedOnDisk": "This file changed on disk.",
+    "changedOnDiskBinary": "This file changed to binary on disk.",
+    "changedOnDiskTooLarge": "This file changed on disk and exceeds the preview size limit.",
+    "changedOnDiskUnverifiable": "This file changed on disk and its version can't be verified for overwrite. Reload it or save a copy of your edits.",
+    "changedOnDiskBinaryUnverifiable": "This file became binary on disk and its version can't be verified for overwrite. Reload it or save a copy of your edits.",
+    "changedOnDiskTooLargeUnverifiable": "This file exceeds the size limit on disk and its version can't be verified for overwrite. Reload it or save a copy of your edits.",
+    "changedOnDiskDirectory": "This file was replaced by a folder on disk. Save a copy of your edits or discard them.",
     "reload": "Reload",
+    "discardEdits": "Discard",
     "keepMine": "Keep mine",
+    "saveCopy": "Save a copy",
+    "saveCopyTooMany": "Too many copies already exist in this folder.",
+    "saveCopyTooLong": "Filename is too long to save a copy; shorten it first.",
     "saveFailed": "Couldn't save: {{message}}",
     "readOnly": "Read-only: this file isn't valid UTF-8, so saving it could change its bytes.",
+    "readOnlyEncoding": "Read-only: this file is shown as {{encoding}}, and saving would convert it to UTF-8.",
     "agentFile": "Read-only: {{agent}} keeps this file for the session. It isn't part of the project."
   },
   "tabs": {
@@ -182,7 +197,8 @@
     }
   },
   "link": {
-    "open": "Open {{target}}"
+    "open": "Open {{target}}",
+    "outside": "Outside the project"
   },
   "hoverPreview": {
     "openInFiles": "Open in Files",
@@ -247,27 +263,91 @@
     "controlCharacter": "Control character",
     "completions": "Completions"
   },
+  "encoding": {
+    "title": "Encoding",
+    "automatic": "Automatic",
+    "passedOver": "This text doesn't read well as {{encoding}}, the encoding chosen for it, so its encoding was detected automatically.",
+    "useAnyway": "Use {{encoding}}"
+  },
   "diff": {
     "failed": "Couldn't show this change",
-    "binaryDescription": "A binary file's change is not shown.",
-    "tooLargeTitle": "Too large to compare",
-    "tooLargeDescription": "One side of this change is over 1 MB.",
+    "tooLargeTitle": "File too large to show its changes",
+    "tooLargeDiffTitle": "Too many changes to show",
+    "tooLargeLongLinesTitle": "Lines too long to show",
+    "partialPatchNotice": "File exceeds 1 MB — showing changed hunks only.",
     "sameTitle": "No changes to show",
-    "sameDescription": "Both sides of this file are the same now.",
+    "sameEncoding": "Same text, encoding changed from {{before}} to {{after}}",
     "mentionLine": "Mention line {{line}}",
     "mentionLines": "Mention lines {{start}}–{{end}}",
     "selectHint": "Click line numbers to mention them",
-    "atCommit": "As this commit changed it",
     "noComposer": "Open a session to mention lines in",
     "hunks_one": "{{count}} hunk",
     "hunks_other": "{{count}} hunks",
     "previous": "Previous change",
     "next": "Next change",
     "position": "{{current}} / {{total}}",
+    "workingTree": "Working tree",
     "openFile": "Open file",
     "style": "Diff view",
     "unified": "Unified",
-    "split": "Side by side"
+    "split": "Side by side",
+    "binaryTitle": "Binary file, changes not shown",
+    "sameText": "Same text, its permissions or line endings may have changed",
+    "noText": "No text to compare",
+    "renamedSame": "Renamed from {{name}}, same content",
+    "onlyWhitespace": "Only whitespace differs",
+    "showWhitespace": "Show whitespace changes",
+    "emptyAdded": "New empty file",
+    "emptyDeleted": "Deleted empty file",
+    "unmodified_one": "{{count}} unchanged line",
+    "unmodified_other": "{{count, number}} unchanged lines",
+    "moreUnmodified": "More unchanged lines may follow",
+    "expandAll": "Unfold all",
+    "expandLine": "Show full line",
+    "noNewline": "No newline at end of file",
+    "imageLayout": "Compare pictures",
+    "imageBeside": "Side by side",
+    "imageOver": "Overlay",
+    "imageBefore": "Before",
+    "imageAfter": "After",
+    "imageDivider": "Divider between before and after",
+    "parentCommit": "Parent",
+    "splitRegion": "Side-by-side diff",
+    "changesList": "Changes in this file",
+    "kindChanged": "Changed",
+    "kindAdded": "Added",
+    "kindDeleted": "Deleted",
+    "lineSpan_one": "line {{lines}}",
+    "lineSpan_other": "lines {{lines}}",
+    "changeSummaryChanged": "{{kind}}, old {{oldLines}}, new {{newLines}}",
+    "changeSummaryAdded": "{{kind}}, new {{lines}}",
+    "changeSummaryDeleted": "{{kind}}, old {{lines}}",
+    "activeChangeAnnouncement": "Change {{current}} of {{total}}: {{summary}}",
+    "askAction": "Ask the agent to change this",
+    "askSelection": "Ask agent",
+    "askPlaceholder": "Ask the agent to change this, or ask a question",
+    "askInputLabel": "Ask the agent about this change",
+    "askSend": "Send",
+    "askLine": "Line {{line}}",
+    "askLines": "Lines {{start}}–{{end}}",
+    "askQueuedHint": "Session is running; message will be queued",
+    "askSent": "Sent to the session",
+    "mentionedInComposer": "Added to the composer",
+    "askDisabled": {
+      "noSession": "Open an active session to ask the agent.",
+      "subagent": "Sub-agent sessions can't receive direct messages.",
+      "starting": "Wait for the session to finish starting.",
+      "heldOutside": "This session is open in an external terminal.",
+      "unavailable": "This session can't receive messages right now."
+    },
+    "revertChange": "Revert this change",
+    "includeInCommit": "Include in commit",
+    "reverted": "Change reverted",
+    "undoRevert": "Undo",
+    "revertUnsaved": "Unsaved edits in the editor — save before reverting",
+    "revertStale": "File changed since you viewed it. Nothing was reverted and the diff was reloaded.",
+    "undoRevertStale": "File changed since the revert. Couldn't undo and the diff was reloaded.",
+    "dismissNotice": "Dismiss"
   },
   "floatingChat": {
     "label": "Fullscreen preview chat",
@@ -305,6 +385,23 @@
     "discardFile": "Discard the changes to {{name}}",
     "discardPick": "Pick a file to discard its changes"
   },
+  "folderLink": {
+    "title": "“{{name}}” leads outside the project",
+    "description": "It is a link to this folder:",
+    "descriptionHost": "It is a link to this folder on {{host}}:",
+    "changed": "The link changed and now leads to another folder. Check it before you add it:",
+    "addHint": "Kettu reads nothing in it until you add it. Agents working in the project can then use it too.",
+    "addHintShared": "The project “{{name}}” has this folder too, and keeps it. Agents working in either project can then use it.",
+    "added": "This folder is already in the project.",
+    "otherProject": "This folder already belongs to the project “{{name}}”.",
+    "restricted": "Disk roots, home folders, system folders and folders that hold credentials can't be added from a link.",
+    "noProject": "This session's folder is not part of a project, so the folder can't be added here.",
+    "unavailable": "This folder can't be added to the project.",
+    "missing": "{{path}} leads to something that no longer exists.",
+    "loop": "{{path}} is a link that leads back to itself.",
+    "add": "Add this folder to the project",
+    "show": "Show in Files"
+  },
   "tree": {
     "newFile": "New file",
     "newFolder": "New folder",
@@ -313,7 +410,7 @@
     "newFolderLabel": "Name of the new folder",
     "renameLabel": "New name for {{name}}",
     "openTerminal": "Open in terminal",
-    "mention": "Mention in the conversation",
+    "mention": "Mention in conversation",
     "noComposer": "Open the session to mention files in its message",
     "cut": "Cut",
     "copy": "Copy",
@@ -327,17 +424,23 @@
     "items_one": "{{count}} item",
     "items_other": "{{count}} items",
     "nameInvalid": "This name can't be used.",
+    "nameTooLong": "This name is too long.",
     "nameTaken": "“{{name}}” already exists here. Choose another name.",
     "taken": "Something with that name is already there.",
+    "moveIntoItself": "{{path}} cannot move into itself",
+    "copyIntoItself": "{{path}} cannot be copied into itself",
     "failed": "Couldn't change the files: {{message}}",
     "readFailed": "Couldn't read {{name}}: {{message}}",
     "readTruncated_one": "Showing the first item in {{name}}.",
     "readTruncated_other": "Showing the first {{count, number}} items in {{name}}.",
+    "truncatedTitle": "List truncated at {{limit, number}} files",
+    "truncatedHint": "Filtering and @ mentions cover only loaded files. Expand truncated folders to load them on demand, or exclude build outputs, dependencies, or datasets in .gitignore.",
+    "truncatedRoots": "Truncated in: {{roots}}",
     "externalSymlinkBadge": "External",
-    "externalSymlinkTooltip": "Symlinked folder outside this workspace. Not expanded for security — open it as a separate project or add it as an extra folder in project settings.",
+    "externalSymlinkTooltip": "Linked folder outside this workspace. Open it to see where it leads and add that folder to the project.",
     "externalSymlinkCount_one": "1 external symlink folder not expanded",
     "externalSymlinkCount_other": "{{count, number}} external symlink folders not expanded",
-    "externalSymlinkHint": "Symlinked folders pointing outside this workspace are not expanded for security. Open them as a separate project or add them as extra folders in project settings.",
+    "externalSymlinkHint": "Linked folders outside this workspace are not expanded for security. Open one to see where it leads and add that folder to the project, or open it as a separate project.",
     "externalSymlinkMore_one": "+1 more",
     "externalSymlinkMore_other": "+{{count, number}} more",
     "trash": {
@@ -345,15 +448,18 @@
       "windows": "Recycle Bin",
       "linux": "Trash"
     },
-    "deleteOne": "Delete “{{name}}”?",
-    "deleteMany": "Delete {{count}} items?",
-    "deleteForGoodOne": "Delete “{{name}}” for good?",
-    "deleteForGoodMany": "Delete {{count}} items for good?",
-    "toTrash": "You can put it back from the {{trash}}.",
-    "noTrash": "It couldn't go to the trash on this computer, so this can't be undone.",
-    "unsavedGo": "Unsaved changes to {{names}} are lost.",
+    "deleteOne": "Move “{{name}}” to {{trash}}?",
+    "deleteMany": "Move {{count}} items to {{trash}}?",
+    "deleteForGoodOne": "Delete “{{name}}” permanently?",
+    "deleteForGoodMany": "Delete {{count}} items permanently?",
+    "toTrash": "You can put it back from {{trash}} later.",
+    "noTrash": "This computer can’t move items to Trash; deleted items can’t be recovered.",
+    "unsavedGo": "Unsaved changes in “{{names}}” will be lost.",
     "moveToTrash": "Move to {{trash}}",
-    "deleteForGood": "Delete for good"
+    "deleteForGood": "Delete for good",
+    "unsavedGoMany": "Unsaved changes in {{names}} will be lost.",
+    "movedToTrashOne": "Moved “{{name}}” to {{trash}}",
+    "movedToTrashMany": "Moved {{count}} items to {{trash}}"
   },
   "upload": {
     "choose": "Upload files…",
@@ -380,12 +486,14 @@
     "unreadable": "Couldn't read the file",
     "hostTooOld": "Kettu on that computer is too old to take uploads. Update it there.",
     "replaceTitle": "Replace “{{name}}”?",
-    "replaceFile": "“{{name}}” is already in {{place}}. Replacing it overwrites the one there.",
-    "replaceFolder": "A folder “{{name}}” is already in {{place}}. Replacing merges the two: files with the same names are overwritten, and the rest are kept.",
+    "replaceFile": "A file with the same name already exists in {{place}}. Replacing overwrites it.",
+    "replaceFolder": "A folder with the same name already exists in {{place}}. Merging only overwrites files with matching names.",
     "forTheRest": "Do the same for the rest",
     "replace": "Replace",
     "skip": "Skip",
-    "stop": "Stop uploading"
+    "stop": "Stop uploading",
+    "mergeTitle": "Merge into “{{name}}”?",
+    "merge": "Merge"
   },
   "reader": {
     "callout": {
@@ -481,7 +589,11 @@
       "xlsxDroppedPictures_other": "{{count}} pictures are left out",
       "xlsxRest": "Pivot tables, conditional formatting and macros are left out",
       "csvKeeps": "{{rows}} and {{columns}}, as one sheet",
-      "reading": "Reading the file…"
+      "reading": "Reading the file…",
+      "leftOut": "{{item}}: left out",
+      "xlsxHidden_one": "{{count}} hidden sheet becomes visible",
+      "xlsxHidden_other": "{{count}} hidden sheets become visible",
+      "xlsxLooks": "Theme colors and print settings are left out"
     },
     "whenSaving": "When you save it",
     "ask": "Ask before writing",
@@ -496,7 +608,8 @@
       "document": "a document",
       "slides": "slides",
       "sheet": "a sheet"
-    }
+    },
+    "incomplete": "Not all of this file can be read in, so it can’t be saved back. Changes can be exported as a new file; {{file}} stays as it is."
   },
   "transfer": {
     "download": "Download",
@@ -514,6 +627,14 @@
     "cancel": "Cancel",
     "dismiss": "Dismiss",
     "reveal": "Show in folder"
+  },
+  "inboxAsk": {
+    "title": "<b>{{device}}</b> wants to send you a file",
+    "file": "File",
+    "waiting_one": "{{count}} more file is waiting for your answer.",
+    "waiting_other": "{{count}} more files are waiting for your answer.",
+    "receive": "Receive",
+    "decline": "Decline"
   },
   "hostBrowser": {
     "title": "Files on {{host}}",
@@ -534,6 +655,9 @@
     "selectHint": "Select a file to inspect or edit it, or click a folder to open it.",
     "saved": "File saved",
     "copiedPath": "Path copied",
-    "confirmDelete": "Delete “{{name}}”?"
+    "movedToTrash": "Moved “{{name}}” to the Trash on {{host}}",
+    "deletePermanentTitle": "Delete “{{name}}”?",
+    "deletePermanentDescription": "Permanently deleted from {{host}} without going to Trash.",
+    "deletePermanentAction": "Delete permanently"
   }
 }

@@ -24,14 +24,13 @@ import { PaneIcon, PanelButton } from '@renderer/features/shell/panel-button'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { agentName } from '@renderer/stores/agents'
 import {
-  asksBeforeClose,
   autoSaveFile,
-  closeFileTab,
   closeFileTabsBatch,
+  requestCloseFileTab,
   useFilesStore,
   type BatchCloseBlockedTab,
 } from '@renderer/stores/files'
-import { useFileReviews } from '@renderer/stores/file-reviews'
+import { fileReviewTabId, useFileReviews } from '@renderer/stores/file-reviews'
 import {
   docKey,
   keepDoc,
@@ -102,7 +101,10 @@ export function FileTabBar({
 
   const reviewCounts = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const item of reviews) counts.set(item.path, (counts.get(item.path) ?? 0) + 1)
+    for (const item of reviews) {
+      const key = fileReviewTabId(item)
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
     return counts
   }, [reviews])
 
@@ -128,21 +130,7 @@ export function FileTabBar({
   )
 
   const requestClose = useCallback(
-    (tab: FileDocTab) => {
-      const open = useFilesStore.getState().open[projectPath]?.find((f) => f.path === tab.id)
-      if ((open?.dirty || open?.saving) && !open.changedOnDisk && !open.agent) {
-        void autoSaveFile(projectPath, tab.id).then((saved) => {
-          if (saved) closeFileTab(panel, projectPath, tab.id)
-          else if (!asksBeforeClose(panel, projectPath, tab.id)) {
-            closeFileTab(panel, projectPath, tab.id)
-          }
-        })
-        return
-      }
-      if (!asksBeforeClose(panel, projectPath, tab.id)) {
-        closeFileTab(panel, projectPath, tab.id)
-      }
-    },
+    (tab: FileDocTab) => requestCloseFileTab(panel, projectPath, tab.id),
     [panel, projectPath],
   )
 

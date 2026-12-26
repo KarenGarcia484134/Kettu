@@ -14,11 +14,59 @@ export type ShareAccess = 'private' | 'code' | 'public'
 
 export const SHARE_ACCESS: readonly ShareAccess[] = ['private', 'code', 'public']
 
+/** The wider of two levels: the one more people can open a page at. */
+export function widestAccess(a: ShareAccess, b: ShareAccess): ShareAccess {
+  return SHARE_ACCESS.indexOf(a) >= SHARE_ACCESS.indexOf(b) ? a : b
+}
+
+/** The level to show for a page: the widest it may have while a change to it is unanswered. */
+export function shownAccess(page: Pick<PublishedArtifact, 'access' | 'unconfirmed'>): ShareAccess {
+  return page.unconfirmed ?? page.access
+}
+
 /** What a new page published to Kettu is, unless the user picks another level. */
 export const DEFAULT_SHARE_ACCESS: ShareAccess = 'private'
 
-/** A page's access code as the service draws it: four characters without 0, o, 1, l or i. */
-export const ACCESS_CODE = /^[2-9a-hjkmnp-z]{4}$/
+/** Minimum and maximum length of a Kettu page access code. */
+export const ACCESS_CODE_MIN = 4
+export const ACCESS_CODE_MAX = 16
+
+/**
+ * A valid Kettu page access code: 4 to 16 lowercase ASCII letters or digits.
+ * System-generated random codes draw 4 characters without 0, o, 1, l or i.
+ */
+export const ACCESS_CODE = /^[a-z0-9]{4,16}$/
+
+const RANDOM_CODE_ALPHABET = '23456789abcdefghjkmnpqrstuvwxyz'
+
+/** Normalizes a typed access code by trimming outer whitespace and lowercasing. */
+export function normalizeAccessCode(raw: string): string {
+  return raw.trim().toLowerCase()
+}
+
+/** Validates and normalizes an access code; returns null when not 4–16 ASCII alphanumerics. */
+export function parseAccessCode(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null
+  const normalized = normalizeAccessCode(raw)
+  return ACCESS_CODE.test(normalized) ? normalized : null
+}
+
+/** Generates a 4-character random access code without ambiguous characters (0/o/1/l/i). */
+export function generateRandomAccessCode(): string {
+  const alphabet = RANDOM_CODE_ALPHABET
+  const ceiling = 256 - (256 % alphabet.length)
+  let out = ''
+  const buf = new Uint8Array(ACCESS_CODE_MIN * 2)
+  while (out.length < ACCESS_CODE_MIN) {
+    crypto.getRandomValues(buf)
+    for (const byte of buf) {
+      if (byte < ceiling && out.length < ACCESS_CODE_MIN) {
+        out += alphabet[byte % alphabet.length]
+      }
+    }
+  }
+  return out
+}
 
 /** Cloudflare's account IDs: 32 hex characters. */
 export const CLOUDFLARE_ACCOUNT_ID = /^[0-9a-f]{32}$/
@@ -68,6 +116,48 @@ export interface PublishedArtifact {
   code: string | null
   /** The service takes no access code for the page for now, after too many wrong ones. */
   codeLocked: boolean
+  /**
+   * A change to who can open the page, its code or its being online got no answer, so `access` and
+   * `code` may be out of date: the widest level the page may have. Absent once the service has said
+   * again, and from hosts older than 0.1.102.
+   */
+  unconfirmed?: ShareAccess
+  /**
+   * One or more embedded diagrams shown on this published page have changed since it was last
+   * published, even if the document or slide deck's own version stayed the same.
+   */
+  diagramsChanged?: boolean
+}
+
+/**
+ * An artifact's first publish to Kettu that got no answer: its page may be online, so the artifact
+ * is neither published nor not.
+ */
+export interface UnansweredArtifact {
+  /** The artifact's id. */
+  id: string
+  /** The level asked for: who can open the page if it is online. */
+  access: ShareAccess
+  /** Sent with another account than the one signed in, which alone can check. */
+  otherAccount: boolean
+  /**
+   * The account's pages were read and which one it is, if any, cannot be told: the ones it may be
+   * are among `unlinked`, and the artifact can be published again.
+   */
+  unmatched?: true
+}
+
+/**
+ * A page of the Kettu account that no artifact of the host is known to have, such as one published
+ * from another computer or left by an earlier version.
+ */
+export interface UnlinkedPage {
+  /** The page's own id at the service. */
+  ref: string
+  url: string
+  access: ShareAccess
+  /** Null from a service that does not say. */
+  createdAt: number | null
 }
 
 /** A Kettu account's cloud storage, in bytes, as the service last said. */
@@ -82,6 +172,8 @@ export interface KettuSharing {
   account: { email: string } | null
   /** Null until the service answered for the account signed in. */
   storage: SharingStorage | null
+  /** The service could not be asked about the pages last time, so they are as it said before that. */
+  unreached?: true
 }
 
 /** An account a token can publish to, for the user to choose from. */
@@ -114,23 +206,29 @@ export interface SharingStatus {
   cloudflare: CloudflareAccount | null
   published: PublishedArtifact[]
   auto: AutoPublish
+  /** Absent when there are none, and from hosts older than 0.1.102. */
+  unanswered?: UnansweredArtifact[]
+  /** The signed-in Kettu account's, as last listed; absent as `unanswered` is. */
+  unlinked?: UnlinkedPage[]
 }
 
 /**
  * Why a sharing call failed. `invalid_token`: Cloudflare refused the token, or it reaches no account
- * it can publish to. `no_subdomain`: the account has no `workers.dev` subdomain. `worker_limit`: the
- * account has as many Workers as its plan allows. `network`: the target could not be reached.
- * `no_account`: no Cloudflare account is connected. `signed_out`: the host is not signed in to a
- * Kettu account, or the service no longer takes its sign-in. `other_account`: the page was
- * published with another account. `storage_full`: the Kettu account's cloud storage has no room
- * for the page. `page_too_large`: the page is larger than Kettu publishes. `taken_down`: Kettu took
- * the page down. `rate_limited`: too many publishes in a short time. `encryption`: the system
- * cannot encrypt the token. `not_found`: the host does not have the artifact or version, or the
- * target no longer has the page. `unavailable`: the host did not answer. `failed`: anything else,
- * with the target's own words.
+ * it can publish to. `invalid_code`: the custom access code is not 4 to 16 ASCII letters or
+ * numbers, or cannot be set for the requested access level. `no_subdomain`: the account has no
+ * `workers.dev` subdomain. `worker_limit`: the account has as many Workers as its plan allows.
+ * `network`: the target could not be reached. `no_account`: no Cloudflare account is connected.
+ * `signed_out`: the host is not signed in to a Kettu account, or the service no longer takes its
+ * sign-in. `other_account`: the page was published with another account. `storage_full`: the Kettu
+ * account's cloud storage has no room for the page. `page_too_large`: the page is larger than Kettu
+ * publishes. `taken_down`: Kettu took the page down. `rate_limited`: too many publishes in a short
+ * time. `encryption`: the system cannot encrypt the token. `not_found`: the host does not have the
+ * artifact or version, or the target no longer has the page. `unavailable`: the host did not
+ * answer. `failed`: anything else, with the target's own words.
  */
 export type SharingFailure =
   | 'invalid_token'
+  | 'invalid_code'
   | 'no_subdomain'
   | 'worker_limit'
   | 'network'
@@ -147,10 +245,37 @@ export type SharingFailure =
   | 'failed'
 
 export type SharingResult =
-  { status: SharingStatus } | { failed: SharingFailure; message: string | null }
+  | { status: SharingStatus }
+  | {
+      failed: SharingFailure
+      message: string | null
+      /**
+       * Changing or stopping a page failed and it is certainly as it was before. Without it nobody
+       * can say, as when the host itself did not answer or is older than 0.1.102.
+       */
+      unchanged?: true
+    }
 
 /** A one-time address that opens the publisher's own page, or why there is none. */
 export type SharingOpenResult = { url: string } | { failed: SharingFailure; message: string | null }
 
 /** What a connect answers: the account kept, a failure, or the accounts the token reaches. */
 export type SharingConnectResult = SharingResult | { accounts: CloudflareAccountChoice[] }
+
+/** The calls about one page that is online; `ipc.ts` holds the others. */
+export interface SharingPageInvokes {
+  'sharing:open-link': { args: [id: string]; result: SharingOpenResult }
+  'sharing:visitors': { args: [id: string]; result: number | null }
+  'sharing:unpublish': { args: [id: string]; result: SharingResult }
+  // A page of the account that no artifact is known to have, by its own id at the service.
+  'sharing:open-page': { args: [ref: string]; result: SharingOpenResult }
+  'sharing:stop-page': { args: [ref: string]; result: SharingResult }
+}
+
+/** The account's pages that no artifact is known to have, each by its own id at the service. */
+export interface UnlinkedPagesApi {
+  /** An address that opens the page for its publisher. */
+  openPage(ref: string): Promise<SharingOpenResult>
+  /** Takes the page down. */
+  stopPage(ref: string): Promise<SharingResult>
+}

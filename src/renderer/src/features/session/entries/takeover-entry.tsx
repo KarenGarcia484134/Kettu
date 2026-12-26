@@ -37,7 +37,7 @@ export const TakeoverEntry = memo(function TakeoverEntry({ sessionId, entryId }:
   )
   const [open, setOpen] = useState(false)
   if (!entry) return null
-  const text = entry.roleTitle
+  const took = entry.roleTitle
     ? entry.turns > 0
       ? t('takeover.roleCarried', { agent: name, role: entry.roleTitle, count: entry.turns })
       : t('takeover.roleTitle', { agent: name, role: entry.roleTitle })
@@ -52,6 +52,10 @@ export const TakeoverEntry = memo(function TakeoverEntry({ sessionId, entryId }:
       : entry.turns > 0
         ? t('takeover.carried', { agent: name, count: entry.turns })
         : t('takeover.title', { agent: name })
+  const text =
+    entry.provider === undefined
+      ? took
+      : `${took} \u00b7 ${entry.provider ?? t('takeover.ownSignIn')}`
   const icon = (
     <HugeiconsIcon
       icon={ArrowDataTransferHorizontalIcon}
@@ -77,12 +81,12 @@ export const TakeoverEntry = memo(function TakeoverEntry({ sessionId, entryId }:
       >
         <MarkerIcon className="size-3.5">{icon}</MarkerIcon>
         <MarkerContent className="inline-flex items-center gap-1 group-hover/takeover:text-foreground">
-          {text}
+          <span className="min-w-0">{text}</span>
           <HugeiconsIcon
             icon={ArrowRight01Icon}
             strokeWidth={1.9}
             aria-hidden
-            className="size-3 transition-transform duration-(--duration-fast) group-data-panel-open/takeover:rotate-90"
+            className="size-3 shrink-0 transition-transform duration-(--duration-fast) group-data-panel-open/takeover:rotate-90"
           />
         </MarkerContent>
       </Marker>

@@ -6,7 +6,6 @@ import {
   FolderOpenIcon,
   QrCodeIcon,
   Shield01Icon,
-  Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
@@ -17,7 +16,6 @@ import {
   hostOriginalName,
   MAX_HOST_ADDRESSES,
   type HostPairingState,
-  type HostRelayRoute,
   type HostStatus,
   type SshAddress,
   type SshRoute,
@@ -39,6 +37,8 @@ import {
 import { Dialog, DialogClose } from '@renderer/components/ui/dialog'
 import { monthDay } from '@renderer/lib/format'
 import { isWeb } from '@renderer/lib/platform'
+import { useWebHostStore } from '@renderer/stores/web-host'
+import { refreshWebCache } from '@renderer/web/cache-refresh'
 import {
   cachedHostScopeOf,
   HostScopeContext,
@@ -48,26 +48,20 @@ import {
 import { isAway, useHostsStore } from '@renderer/stores/hosts'
 import { openSettingsItem } from '@renderer/stores/view'
 import { HostFileBrowserDialog } from '@renderer/features/files/host-file-browser'
-import { RemoteDesktopHostRow } from '@renderer/features/remote-desktop/remote-desktop-entry'
+import { RemoteDesktopHostRow } from '@renderer/features/remote-desktop/remote-desktop-row'
 import { PairedHostKettuRow } from '@renderer/features/updates/remote-host-update'
 import { uploadHostFiles } from '@renderer/stores/transfers'
-import {
-  CONFIRM,
-  ControlError,
-  DangerButton,
-  IconAction,
-  Pill,
-  Segmented,
-  SetButton,
-  SetInput,
-} from './controls'
+import { DialogLedger } from '@renderer/components/ui/dialog-parts'
+import { ControlError, DangerButton, IconAction, Pill, SetButton, SetInput } from './controls'
 import { AddHostBody, AddHostDialog, type AddHostStep } from './host-add'
 import {
   ChangeSshAddress,
   KettuRow,
   KettuUpdateFailure,
-  ReconnectNow,
   RemoveSshHost,
+  SshConnectionActions,
+  SshIdleTimeoutRow,
+  SshStartupRow,
 } from './host-ssh-manage'
 import {
   RemoveWslHost,
@@ -80,7 +74,6 @@ import { openHostSettings } from './host-sections'
 import {
   changeHost,
   hostChainItemLabel,
-  hostHasDualRelay,
   hostOriginalNameText,
   hostVersionText,
   mainRelayOrigin,
@@ -89,31 +82,16 @@ import {
   routeName,
   routeText,
 } from './host-text'
-import { relayLatencyTier } from './relay-latency'
 import {
   buildHostRelayChain,
   classifyHostActiveRoute,
-  hostRelayRouteFromSlot,
   hostRemoteDesktopPath,
-  parseHostRelayRouteUi,
-  relayHostLabel,
-  type HostRelayPreferenceMode,
 } from './relay-ui-model'
 import { HostLoadGroup } from './host-load'
 import { HostRoutePill, HostState, InlineHostName } from './hosts-section'
 import { PairDialog } from './remote-pairing'
 import { DeviceTile, HostIcon } from './remote-parts'
-import {
-  BlockLine,
-  GroupLabel,
-  GroupNote,
-  ItemPageHeader,
-  Notice,
-  RowFrame,
-  RowGroup,
-  RowShell,
-  RowText,
-} from './rows'
+import { GroupLabel, GroupNote, ItemPageHeader, Notice, RowFrame, RowGroup, RowText } from './rows'
 import {
   DIALOG_MONO_FIELD,
   SettingsDialogBody,
@@ -139,12 +117,15 @@ export function HostPage({ id }: { id: string }) {
       {host ? (
         <HostPageBody
           host={host}
-          onAddAgain={() => setAgain({ ssh: host.ssh, wsl: host.wsl !== undefined })}
+          onAddAgain={() => {
+            if (isWeb) useWebHostStore.getState().actions?.add?.()
+            else setAgain({ ssh: host.ssh, wsl: host.wsl !== undefined })
+          }}
         />
       ) : (
         <>
           <ItemPageHeader
-            back={t('sections.remote')}
+            back={t('sections.hosts')}
             onBack={back}
             item={id}
             icon={null}
@@ -171,12 +152,13 @@ function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () =
   const name = hostDisplayName(host)
   const original = hostOriginalName(host)
   const online = host.connection.state === 'online'
+  const self = t(isWeb ? 'hosts.web.self' : 'hosts.page.self', { name })
+  const removal = t(isWeb ? 'hosts.web.forget.name' : 'hosts.page.remove.name', { name })
   const version = useHostsStore((s) => s.status?.self.version ?? null)
   const relayNodes = useHostsStore((s) => s.status?.relayNodes ?? null)
   const mainRelayUrl = mainRelayOrigin(relayNodes)
   const sshHost = host.ssh ? (host as HostStatus & { ssh: SshRoute }) : null
   const wslHost = host.wsl ? (host as HostStatus & { wsl: WslRoute }) : null
-  const multiRelay = hostHasDualRelay(host, mainRelayUrl, relayNodes)
   const activeRoute = classifyHostActiveRoute(host, relayNodes, mainRelayUrl)
   const rdPath = hostRemoteDesktopPath(host, relayNodes, mainRelayUrl)
   const [browserOpen, setBrowserOpen] = useState(false)
@@ -184,7 +166,7 @@ function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () =
   return (
     <>
       <ItemPageHeader
-        back={t('sections.remote')}
+        back={t('sections.hosts')}
         onBack={back}
         item={host.id}
         icon={<DeviceTile large icon={<HostIcon platform={host.platform} />} />}
@@ -202,7 +184,7 @@ function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () =
         subtitle={[
           platformName(host.platform),
           hostVersionText(t, host.version),
-          t('hosts.page.added', { date: monthDay(host.addedAt) }),
+          host.addedAt > 0 ? t('hosts.page.added', { date: monthDay(host.addedAt) }) : null,
           hostOriginalNameText(t, original),
         ]
           .filter((part): part is string => !!part)
@@ -221,9 +203,14 @@ function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () =
               // The SSH address has a row of its own, and so does Kettu's version there.
               <>
                 <RowFrame
-                  text={<RowText name={t('hosts.page.route')} description={routeName(t, host)} />}
+                  text={
+                    <RowText
+                      name={t('hosts.page.route')}
+                      description={routeName(t, host, relayNodes)}
+                    />
+                  }
                 >
-                  <ReconnectNow host={sshHost} />
+                  <SshConnectionActions host={sshHost} />
                 </RowFrame>
                 <RowFrame
                   text={
@@ -244,13 +231,18 @@ function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () =
                 >
                   <ChangeSshAddress host={sshHost} />
                 </RowFrame>
+                <SshStartupRow host={sshHost} />
+                <SshIdleTimeoutRow host={sshHost} />
                 {version && <KettuRow host={sshHost} version={version} />}
               </>
             ) : wslHost ? (
               <>
                 <RowFrame
                   text={
-                    <RowText name={t('hosts.page.route')} description={routeText(t, wslHost)} />
+                    <RowText
+                      name={t('hosts.page.route')}
+                      description={routeText(t, wslHost, mainRelayUrl, relayNodes)}
+                    />
                   }
                 >
                   <WslConnectionActions host={wslHost} />
@@ -309,46 +301,51 @@ function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () =
                       {activeRoute.isFailover && (
                         <Pill tone="warning">{t('hosts.page.failoverBadge')}</Pill>
                       )}
-                      <HostRoutePill host={host} showDual={false} />
+                      <HostRoutePill host={host} />
                     </span>
+                  ) : host.connection.state === 'offline' && host.connection.disconnected ? (
+                    <SetButton onClick={() => void window.kettu.hosts.reconnect(host.id)}>
+                      {t('hosts.away.reconnect')}
+                    </SetButton>
                   ) : (
                     <Pill>{t('hosts.page.notConnected')}</Pill>
                   )}
                 </RowFrame>
-                <RowFrame
-                  text={
-                    <RowText
-                      name={t('hosts.page.rdPath.name')}
-                      description={
+                {!isWeb && (
+                  <RowFrame
+                    text={
+                      <RowText
+                        name={t('hosts.page.rdPath.name')}
+                        description={
+                          rdPath.directOrP2pOnly
+                            ? t(
+                                rdPath.skipsCommunity
+                                  ? 'hosts.page.rdPath.directOnlySkipCommunity'
+                                  : 'hosts.page.rdPath.directOnly',
+                              )
+                            : t(
+                                rdPath.skipsCommunity
+                                  ? 'hosts.page.rdPath.withFallbackSkipCommunity'
+                                  : 'hosts.page.rdPath.withFallback',
+                                {
+                                  relays: rdPath.relayFallbacks
+                                    .map((item) => hostChainItemLabel(t, item))
+                                    .join(' → '),
+                                },
+                              )
+                        }
+                      />
+                    }
+                  >
+                    <Pill tone={rdPath.directOrP2pOnly ? 'neutral' : 'success'}>
+                      {t(
                         rdPath.directOrP2pOnly
-                          ? t(
-                              rdPath.skipsCommunity
-                                ? 'hosts.page.rdPath.directOnlySkipCommunity'
-                                : 'hosts.page.rdPath.directOnly',
-                            )
-                          : t(
-                              rdPath.skipsCommunity
-                                ? 'hosts.page.rdPath.withFallbackSkipCommunity'
-                                : 'hosts.page.rdPath.withFallback',
-                              {
-                                relays: rdPath.relayFallbacks
-                                  .map((item) => hostChainItemLabel(t, item))
-                                  .join(' → '),
-                              },
-                            )
-                      }
-                    />
-                  }
-                >
-                  <Pill tone={rdPath.directOrP2pOnly ? 'neutral' : 'success'}>
-                    {t(
-                      rdPath.directOrP2pOnly
-                        ? 'hosts.page.rdPath.badgeDirectP2p'
-                        : 'hosts.page.rdPath.badgeRelayReady',
-                    )}
-                  </Pill>
-                </RowFrame>
-                {multiRelay && <HostRelayPreferenceRow host={host} />}
+                          ? 'hosts.page.rdPath.badgeDirectP2p'
+                          : 'hosts.page.rdPath.badgeRelayReady',
+                      )}
+                    </Pill>
+                  </RowFrame>
+                )}
                 <RowFrame
                   text={
                     <RowText
@@ -357,44 +354,47 @@ function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () =
                     />
                   }
                 >
-                  <UpdateHostRelay host={host} />
+                  {!isWeb && <UpdateHostRelay host={host} />}
                 </RowFrame>
-                <RowFrame
-                  text={
-                    <RowText
-                      name={t('hosts.page.addresses')}
-                      description={
-                        host.addresses.length > 0 ? (
-                          <span data-selectable="" className="k-mono">
-                            {host.addresses.map(addressText).join('　')}
-                          </span>
-                        ) : (
-                          t('hosts.page.noAddresses')
-                        )
-                      }
-                    />
-                  }
-                >
-                  <EditAddresses host={host} />
-                </RowFrame>
+                {/* A browser reaches its hosts through their relay alone. */}
+                {!isWeb && (
+                  <RowFrame
+                    text={
+                      <RowText
+                        name={t('hosts.page.addresses')}
+                        description={
+                          host.addresses.length > 0 ? (
+                            <span data-selectable="" className="k-mono">
+                              {host.addresses.map(addressText).join('　')}
+                            </span>
+                          ) : (
+                            t('hosts.page.noAddresses')
+                          )
+                        }
+                      />
+                    }
+                  >
+                    <EditAddresses host={host} />
+                  </RowFrame>
+                )}
                 {!isWeb && <PairedHostKettuRow host={host} />}
               </>
             )}
           </RowGroup>
           {sshHost && <KettuUpdateFailure host={sshHost} />}
           {wslHost && <WslKettuUpdateFailure host={wslHost} />}
-          <GroupNote>
-            {host.ssh
-              ? t('hosts.page.sshNote', { name, target: host.ssh.target })
-              : host.wsl
-                ? t('hosts.page.wsl.note', { distro: host.wsl.distro })
-                : multiRelay
-                  ? `${t('hosts.page.dualRelayNote')} ${t('hosts.page.addressesNote', { name })}`
+          {!isWeb && (
+            <GroupNote>
+              {host.ssh
+                ? t('hosts.page.sshNote', { name, target: host.ssh.target })
+                : host.wsl
+                  ? t('hosts.page.wsl.note', { distro: host.wsl.distro })
                   : t('hosts.page.addressesNote', { name })}
-          </GroupNote>
+            </GroupNote>
+          )}
         </section>
-        <section aria-label={t('hosts.page.self', { name })} className="k-group">
-          <GroupLabel group={{ id: 'self', label: t('hosts.page.self', { name }) }} />
+        <section aria-label={self} className="k-group">
+          <GroupLabel group={{ id: 'self', label: self }} />
           <RowGroup>
             <RowFrame
               text={
@@ -402,8 +402,10 @@ function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () =
                   name={t('hosts.page.name')}
                   description={
                     host.connection.state === 'online'
-                      ? t('hosts.page.nameDescription', { name })
-                      : t('hosts.page.nameOffline', { name })
+                      ? t(isWeb ? 'hosts.web.nameDescription' : 'hosts.page.nameDescription', {
+                          name,
+                        })
+                      : t(isWeb ? 'hosts.web.nameOffline' : 'hosts.page.nameOffline', { name })
                   }
                 />
               }
@@ -474,13 +476,16 @@ function HostPageBody({ host, onAddAgain }: { host: HostStatus; onAddAgain: () =
             hostName={name}
           />
         </section>
-        <section aria-label={t('hosts.page.remove.name')} className="k-group">
+        <section aria-label={removal} className="k-group">
           <RowGroup>
             <RowFrame
               text={
                 <RowText
-                  name={t('hosts.page.remove.name')}
-                  description={t('hosts.page.remove.description', { name })}
+                  name={removal}
+                  description={t(
+                    isWeb ? 'hosts.web.forget.descriptionSeveral' : 'hosts.page.remove.description',
+                    { name },
+                  )}
                 />
               }
             >
@@ -553,6 +558,21 @@ function StoppedNotice({ host, onAddAgain }: { host: HostStatus; onAddAgain: () 
   if (host.connection.state !== 'stopped') return null
   const { reason } = host.connection
   const name = hostDisplayName(host)
+  if (isWeb && reason === 'update_client') {
+    return (
+      <Notice
+        variant="warning"
+        title={t('hosts.web.outdated.title')}
+        action={
+          <SetButton onClick={() => void refreshWebCache()}>
+            {t('hosts.web.outdated.action')}
+          </SetButton>
+        }
+      >
+        {t('hosts.web.outdated.body', { name })}
+      </Notice>
+    )
+  }
   return (
     <Notice
       variant="warning"
@@ -602,158 +622,6 @@ function DeviceNameField({ host }: { host: HostStatus }) {
         {...inputProps}
       />
     </>
-  )
-}
-
-/**
- * Per-host relay preference override shown whenever a non-SSH host advertises >= 2 relays:
- * Follow host policy / Auto (fastest) / Prefer a specific relay in the host's configured chain.
- */
-function HostRelayPreferenceRow({ host }: { host: HostStatus }) {
-  const { t } = useTranslation('settings')
-  const name = hostDisplayName(host)
-  const relayNodes = useHostsStore((s) => s.status?.relayNodes ?? null)
-  const mainRelayUrl = mainRelayOrigin(relayNodes)
-  const chain = buildHostRelayChain(host, relayNodes, mainRelayUrl)
-  const persisted: HostRelayRoute = host.relayRoute ?? 'follow'
-  const [optimistic, setOptimistic] = useState<HostRelayRoute | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [seenHost, setSeenHost] = useState(persisted)
-  if (seenHost !== persisted) {
-    setSeenHost(persisted)
-    setOptimistic(null)
-  }
-  const value = optimistic ?? persisted
-  const ui = parseHostRelayRouteUi(value, chain)
-
-  const choose = async (next: HostRelayRoute): Promise<void> => {
-    setError(null)
-    setOptimistic(next)
-    const failed = await changeHost(t, host, () => window.kettu.hosts.setRelayRoute(host.id, next))
-    if (failed) {
-      setOptimistic(null)
-      setError(failed)
-    }
-  }
-
-  const chooseMode = (nextMode: HostRelayPreferenceMode): void => {
-    if (nextMode === 'follow') {
-      void choose('follow')
-      return
-    }
-    if (nextMode === 'auto') {
-      void choose('auto')
-      return
-    }
-    const defaultSlot = ui.preferredSlot ?? chain[0]?.slot
-    if (defaultSlot) void choose(hostRelayRouteFromSlot(defaultSlot))
-  }
-
-  const preferredItem = chain.find((item) => item.slot === ui.preferredSlot) ?? null
-  const explain =
-    ui.mode === 'follow'
-      ? t('hosts.page.relayPreference.noteFollow', { name })
-      : ui.mode === 'auto'
-        ? t('hosts.page.relayPreference.noteAuto')
-        : preferredItem
-          ? t('hosts.page.relayPreference.notePrefer', {
-              name,
-              target: hostChainItemLabel(t, preferredItem),
-            })
-          : t('hosts.page.relayPreference.noteAuto')
-
-  return (
-    <RowShell id="relay-route">
-      <div className="k-block">
-        <BlockLine
-          text={
-            <RowText
-              name={t('hosts.page.relayPreference.name')}
-              description={t('hosts.page.relayPreference.descriptionMulti')}
-            />
-          }
-        >
-          <ControlError error={error} />
-          <Segmented<HostRelayPreferenceMode>
-            size="md"
-            label={t('hosts.page.relayPreference.name')}
-            value={ui.mode}
-            options={[
-              { value: 'follow', label: t('hosts.page.relayPreference.follow') },
-              { value: 'auto', label: t('hosts.page.relayPreference.auto') },
-              { value: 'prefer', label: t('hosts.page.relayPreference.prefer') },
-            ]}
-            onChange={chooseMode}
-          />
-        </BlockLine>
-        {ui.mode === 'prefer' && chain.length > 0 && (
-          <ul
-            className="k-inset k-list k-relay-nodes"
-            role="radiogroup"
-            aria-label={t('hosts.page.relayPreference.preferList')}
-          >
-            {chain.map((item) => {
-              const selected = ui.preferredSlot === item.slot
-              const tier = relayLatencyTier(item.rtt)
-              const ms = tier !== null && item.rtt !== null ? Math.round(item.rtt) || 0 : null
-              const label = hostChainItemLabel(t, item)
-              const sub =
-                item.kind === 'own' && item.origin
-                  ? item.pinned
-                    ? `${relayHostLabel(item.origin)} · ${t('remote.relay.own.state.pinned')}`
-                    : relayHostLabel(item.origin)
-                  : item.kind === 'official'
-                    ? t('remote.relay.combo.supportsRd')
-                    : t('hosts.page.rdPath.communitySkippedShort')
-              return (
-                <li key={item.slot} className="k-relay-node-item">
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className="k-list__row k-relay-node"
-                    data-selected={selected || undefined}
-                    onClick={() => void choose(hostRelayRouteFromSlot(item.slot))}
-                  >
-                    <span className="k-relay-node__check k-relay-node__check--radio" aria-hidden>
-                      {selected && <Icon icon={Tick02Icon} size={11} />}
-                    </span>
-                    <span className="k-relay-node__text">
-                      <span className="k-list__name k-relay-node__title">
-                        <span>{label}</span>
-                        {item.kind === 'official' && (
-                          <Pill className="ks-badge-pro">{t('remote.relay.combo.proBadge')}</Pill>
-                        )}
-                        {item.kind === 'community' && (
-                          <Pill>{t('remote.relay.combo.freeBadge')}</Pill>
-                        )}
-                        {item.kind === 'own' && (
-                          <Pill>{t('remote.relay.combo.selfHostedBadge')}</Pill>
-                        )}
-                      </span>
-                      <span className="k-relay-node__sub">{sub}</span>
-                    </span>
-                    {ms !== null && tier !== null ? (
-                      <Pill tone={item.active ? 'success' : undefined}>
-                        <span className="k-num k-relay-node__latency" data-latency-tier={tier}>
-                          {t('remote.relay.rtt', { ms })}
-                        </span>
-                      </Pill>
-                    ) : item.active ? (
-                      <Pill tone="success">{t('hosts.relayNodes.state.inUse')}</Pill>
-                    ) : null}
-                  </button>
-                </li>
-              )
-            })}
-          </ul>
-        )}
-        <div className="k-inset k-inset--callout k-inset--info">
-          <Icon icon={Shield01Icon} size={15} />
-          <span>{explain}</span>
-        </div>
-      </div>
-    </RowShell>
   )
 }
 
@@ -813,7 +681,7 @@ function UpdateHostRelay({ host }: { host: HostStatus }) {
       <SetButton ref={trigger} onClick={() => onOpenChange(true)}>
         {t('hosts.page.updateRelay.button')}
       </SetButton>
-      <Dialog open={open} onOpenChange={onOpenChange}>
+      <Dialog protected surface="sign-in" open={open} onOpenChange={onOpenChange}>
         <SettingsDialogContent finalFocus={trigger}>
           <UpdateHostRelayFlow key={round} host={host} open={open} onDone={() => setOpen(false)} />
         </SettingsDialogContent>
@@ -1110,6 +978,7 @@ function RemoveHost({ host }: { host: HostStatus }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const remove = async (): Promise<void> => {
+    setOpen(false)
     setBusy(true)
     setError(null)
     const failed = await changeHost(t, host, () => window.kettu.hosts.remove(host.id))
@@ -1118,27 +987,39 @@ function RemoveHost({ host }: { host: HostStatus }) {
       setBusy(false)
       return
     }
-    setOpen(false)
     back()
   }
+  const name = hostDisplayName(host)
   return (
     <>
       <ControlError error={open ? null : error} />
-      <DangerButton onClick={() => setOpen(true)}>{t('hosts.page.remove.button')}</DangerButton>
-      <AlertDialog open={open} onOpenChange={setOpen}>
-        <AlertDialogContent className={CONFIRM}>
+      <DangerButton busy={busy} onClick={() => setOpen(true)}>
+        {t('hosts.page.remove.button')}
+      </DangerButton>
+      <AlertDialog protected surface="confirm" open={open} onOpenChange={setOpen}>
+        <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
-              {t('hosts.page.remove.title', { name: hostDisplayName(host) })}
+              {t(isWeb ? 'hosts.web.forget.title' : 'hosts.page.remove.title', { name })}
             </AlertDialogTitle>
             <AlertDialogDescription>
-              {t('hosts.page.remove.body', { name: hostDisplayName(host) })}
+              {t(isWeb ? 'hosts.web.forget.bodySeveral' : 'hosts.page.remove.body', { name })}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          {error && <p className="text-xs text-danger">{error}</p>}
+          <DialogLedger
+            rows={[
+              {
+                label: t('common:dialog.stays'),
+                items: [
+                  t('hosts.page.remove.keepsHost', { name }),
+                  t(isWeb ? 'hosts.web.forget.keepsList' : 'hosts.page.remove.keepsList', { name }),
+                ],
+              },
+            ]}
+          />
           <AlertDialogFooter>
             <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" disabled={busy} onClick={() => void remove()}>
+            <AlertDialogAction variant="destructive" onClick={() => void remove()}>
               {t('hosts.page.remove.confirm')}
             </AlertDialogAction>
           </AlertDialogFooter>

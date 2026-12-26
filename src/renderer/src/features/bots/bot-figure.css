@@ -176,6 +176,9 @@
 .kbf[data-state='paused'] .kbf__closed {
   opacity: 1;
 }
+.kbf[data-state='paused'] .kbf__loop {
+  animation: kbf-sleep-breathe calc(4.8s * var(--motion-scale)) ease-in-out infinite;
+}
 .kbf[data-marks][data-state='paused'] .kbf__pose {
   opacity: 0.55;
 }
@@ -254,15 +257,21 @@
   animation-delay: calc(1.5s * var(--motion-scale));
 }
 
-/* Quiet, as where many avatars sit together: every motion plays once, so a change of state still
+/* Quiet, as a small avatar or one at rest: every motion plays once, so a change of state still
    shows, then holds. */
-.kbf[data-quiet] * {
+.kbf[data-quiet] *,
+.kba-pack-live[data-quiet] .kba-pack-live__img {
   animation-iteration-count: 1 !important;
 }
-/* A resting figure replays its motions in beats (bot-figure.tsx); data-rest drops them for one
-   frame so the next beat starts them again. The corner mark's entrance is left alone. */
+/* It would end faded out and then be back at once. */
+.kbf[data-quiet] .kbf-mark--z span {
+  animation: none;
+}
+/* A figure at rest replays its motions when it is its turn (rest-turns.ts); data-rest drops them
+   for a frame so that they start again. The corner mark's entrance is left alone. */
 .kbf[data-rest] :is(.kbf__glow, .kbf__pose, .kbf__loop, .kbf__p, .kbf__a, .kbf__look, .kbf__eye),
-.kbf[data-rest] :is(.kbf__dot, .kbf-mark--z span, .kbf-mark__ping) {
+.kbf[data-rest] .kbf__dot,
+.kba-pack-live[data-rest] .kba-pack-live__img {
   animation-name: none !important;
 }
 :root:is([data-page-hidden], [data-window-blurred]) .kbf * {
@@ -281,7 +290,7 @@
 
 /* Each animal's own moves. */
 .kbf[data-fig='whale'][data-state='idle'] .kbf-tail > .kbf__a {
-  animation: kbf-sway calc(3.6s * var(--motion-scale)) ease-in-out infinite;
+  animation: kbf-sway-rest calc(3.6s * var(--motion-scale)) ease-in-out infinite;
 }
 .kbf[data-fig='whale'][data-state='working'] .kbf__loop {
   animation: kbf-swim calc(1s * var(--motion-scale)) ease-in-out infinite;
@@ -313,7 +322,7 @@
   animation: kbf-spoutBig calc(0.9s * var(--motion-scale)) ease-out 1 both;
 }
 .kbf[data-fig='fox'][data-state='idle'] .kbf-tail > .kbf__a {
-  animation: kbf-sway calc(3.6s * var(--motion-scale)) ease-in-out infinite;
+  animation: kbf-sway-rest calc(3.6s * var(--motion-scale)) ease-in-out infinite;
 }
 .kbf[data-fig='fox'][data-state='working'] .kbf-tail > .kbf__a {
   animation: kbf-wag calc(0.5s * var(--motion-scale)) ease-in-out infinite;
@@ -346,7 +355,7 @@
   transform: scaleY(0.45);
 }
 .kbf[data-fig='elephant'][data-state='idle'] .kbf-trunk > .kbf__a {
-  animation: kbf-sway calc(3.6s * var(--motion-scale)) ease-in-out infinite;
+  animation: kbf-sway-rest calc(3.6s * var(--motion-scale)) ease-in-out infinite;
 }
 .kbf[data-fig='elephant'][data-state='working'] .kbf-trunk > .kbf__a {
   animation: kbf-trunk calc(0.8s * var(--motion-scale)) ease-in-out infinite;
@@ -459,7 +468,7 @@
   transform: scaleX(0.9);
 }
 .kbf[data-fig='lion'][data-state='idle'] .kbf-tail > .kbf__a {
-  animation: kbf-sway calc(3.6s * var(--motion-scale)) ease-in-out infinite;
+  animation: kbf-sway-rest calc(3.6s * var(--motion-scale)) ease-in-out infinite;
 }
 .kbf[data-fig='lion'][data-state='working'] .kbf-mane > .kbf__a {
   animation: kbf-mane calc(0.8s * var(--motion-scale)) ease-in-out infinite;
@@ -487,7 +496,7 @@
 }
 .kbf[data-fig='turtle'][data-state='idle'] .kbf-flipFL > .kbf__a,
 .kbf[data-fig='turtle'][data-state='idle'] .kbf-flipFR > .kbf__a {
-  animation: kbf-sway calc(3s * var(--motion-scale)) ease-in-out infinite;
+  animation: kbf-sway-rest calc(3s * var(--motion-scale)) ease-in-out infinite;
 }
 .kbf[data-fig='turtle'][data-state='working'] .kbf__loop {
   animation: kbf-swim calc(1s * var(--motion-scale)) ease-in-out infinite;
@@ -512,7 +521,7 @@
   transform: scale(0.55);
 }
 .kbf[data-fig='snail'][data-state='idle'] .kbf-neck > .kbf__a {
-  animation: kbf-sway calc(3.6s * var(--motion-scale)) ease-in-out infinite;
+  animation: kbf-sway-rest calc(3.6s * var(--motion-scale)) ease-in-out infinite;
 }
 .kbf[data-fig='snail'][data-state='working'] .kbf__loop {
   animation: kbf-swim calc(0.8s * var(--motion-scale)) ease-in-out infinite;
@@ -599,7 +608,7 @@
 }
 .kbf[data-fig='penguin'][data-state='idle'] .kbf-flipL > .kbf__a,
 .kbf[data-fig='penguin'][data-state='idle'] .kbf-flipR > .kbf__a {
-  animation: kbf-sway calc(3.6s * var(--motion-scale)) ease-in-out infinite;
+  animation: kbf-sway-rest calc(3.6s * var(--motion-scale)) ease-in-out infinite;
 }
 .kbf[data-fig='bear'][data-state='idle'] .kbf-earR > .kbf__a {
   animation: kbf-twitch calc(5s * var(--motion-scale)) ease-in-out infinite;
@@ -945,6 +954,19 @@
     transform: scaleY(1.07) rotate(-4deg);
   }
 }
+/* From and back to standing still, for a figure at rest. */
+@keyframes kbf-sway-rest {
+  0%,
+  100% {
+    transform: rotate(0);
+  }
+  25% {
+    transform: rotate(-4deg);
+  }
+  75% {
+    transform: rotate(4deg);
+  }
+}
 @keyframes kbf-sway {
   0%,
   100% {
@@ -1067,5 +1089,119 @@
   from {
     opacity: 0;
     transform: scale(0.3);
+  }
+}
+
+@keyframes kbf-sleep-breathe {
+  0%,
+  100% {
+    transform: scaleY(1);
+  }
+  50% {
+    transform: scaleY(0.97) translateY(0.8%);
+  }
+}
+
+/* Tier A resident motion wrapper for Format 1 static avatar packs (>= 32px) */
+.kba-pack-live {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.kba-pack-live__img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform-origin: 50% 82%;
+  transition:
+    transform calc(0.38s * var(--motion-scale)) cubic-bezier(0.34, 1.5, 0.6, 1),
+    opacity calc(0.25s * var(--motion-scale));
+}
+.kba-pack-live[data-live][data-state='idle'] .kba-pack-live__img {
+  animation: kba-idle-breathe calc(3.4s * var(--motion-scale)) ease-in-out infinite;
+}
+.kba-pack-live[data-live][data-state='working'] .kba-pack-live__img {
+  animation: kba-work-pulse calc(1.35s * var(--motion-scale)) ease-in-out infinite;
+}
+.kba-pack-live[data-live][data-state='needs'] .kba-pack-live__img {
+  animation: kba-needs-hop calc(1.55s * var(--motion-scale)) ease-in-out infinite;
+}
+.kba-pack-live[data-live][data-state='paused'] .kba-pack-live__img {
+  transform: translateY(1.8%) scale(1.02, 0.975);
+  animation: kba-pause-breathe calc(4.4s * var(--motion-scale)) ease-in-out infinite;
+}
+.kba-pack-live[data-live][data-state='done'] .kba-pack-live__img {
+  animation: kba-done-hop calc(0.85s * var(--motion-scale)) ease-out 1;
+}
+:root:is([data-page-hidden], [data-window-blurred]) .kba-pack-live__img {
+  animation-play-state: paused !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .kba-pack-live__img {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+:root[data-reduce-motion='always'] .kba-pack-live__img {
+  animation: none !important;
+  transition: none !important;
+}
+
+@keyframes kba-idle-breathe {
+  0%,
+  100% {
+    transform: translateY(0) scale(1, 1);
+  }
+  50% {
+    transform: translateY(-1.2%) scale(0.992, 1.016);
+  }
+}
+@keyframes kba-work-pulse {
+  0%,
+  100% {
+    transform: translateY(0) rotate(-1.6deg) scale(1, 1);
+  }
+  50% {
+    transform: translateY(-2.4%) rotate(1.6deg) scale(0.985, 1.022);
+  }
+}
+@keyframes kba-needs-hop {
+  0%,
+  100% {
+    transform: translateY(0) scale(1.02, 0.98);
+  }
+  38% {
+    transform: translateY(-5.5%) scale(0.975, 1.035);
+  }
+  68% {
+    transform: translateY(0.5%) scale(1.025, 0.975);
+  }
+}
+@keyframes kba-pause-breathe {
+  0%,
+  100% {
+    transform: translateY(1.8%) scale(1.02, 0.975);
+  }
+  50% {
+    transform: translateY(2.6%) scale(1.032, 0.96);
+  }
+}
+@keyframes kba-done-hop {
+  0% {
+    transform: translateY(0) scale(1.04, 0.94);
+  }
+  32% {
+    transform: translateY(-7.5%) rotate(-3deg) scale(0.96, 1.06);
+  }
+  62% {
+    transform: translateY(0) rotate(2deg) scale(1.03, 0.96);
+  }
+  82% {
+    transform: translateY(-3.5%) rotate(-1deg) scale(0.99, 1.02);
+  }
+  100% {
+    transform: translateY(0) scale(1, 1);
   }
 }

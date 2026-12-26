@@ -1,25 +1,18 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import {
-  Add01Icon,
-  ArrowRight01Icon,
-  Edit02Icon,
-  QrCodeIcon,
-  UserSwitchIcon,
-} from '@hugeicons/core-free-icons'
+import { Add01Icon, Edit02Icon, UserSwitchIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
 import { isActionableManualSkipReason } from '@shared/fleet-updates'
 import { hostDisplayName, type HostStatus, type HostsStatus } from '@shared/remote/hosts'
 import { DEFAULT_SETTINGS, type ThisComputerName } from '@shared/settings'
 import { Icon } from '@renderer/components/affect/app-shell'
-import { Dialog, DialogClose } from '@renderer/components/ui/dialog'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { errorMessage } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
+import { cn } from '@renderer/lib/utils'
 import { useFleetCombinedView } from '@renderer/stores/fleet-updates'
 import { useLiveLoad, useLoadWatch } from '@renderer/stores/host-load'
-import { HostScopeContext, LOCAL_SCOPE } from '@renderer/stores/host-scope'
 import { nextLocalHostName, useHostsStore } from '@renderer/stores/hosts'
 import { useRemoteStore } from '@renderer/stores/remote'
 import { useSettingsStore } from '@renderer/stores/settings'
@@ -29,30 +22,17 @@ import { useApply } from './use-apply'
 import { AddHostDialog } from './host-add'
 import {
   connectionText,
-  hostHasDualRelay,
-  hostOriginalNameText,
-  hostRelayRouteLabel,
   hostRouteBadge,
-  hostRowLine,
-  hostVersionText,
-  mainRelayOrigin,
+  hostRouteDetail,
   platformName,
   renameRemoteHost,
 } from './host-text'
 import { LoadColumns } from './host-load'
-import { closeRequest } from './pair-close'
+import { OnBattery } from './host-menu-load'
 import { relayLatencyTier } from './relay-latency'
-import { buildHostRelayChain } from './relay-ui-model'
-import { PairFlow, type ConfirmHandle } from './remote-pairing'
 import { DeviceTile, HostIcon } from './remote-parts'
 import { ControlError, IconAction, Pill, Segmented, SetButton, SettingSwitch } from './controls'
 import { GroupNote, ItemLine, ItemRow, PendingItemRow, Thing } from './rows'
-import {
-  SettingsDialogBody,
-  SettingsDialogContent,
-  SettingsDialogFooter,
-  SettingsDialogHeader,
-} from './settings-dialog'
 
 const isComposing = (event: KeyboardEvent<HTMLInputElement>): boolean =>
   event.nativeEvent.isComposing || event.keyCode === 229
@@ -209,123 +189,6 @@ export function InlineHostName({
   )
 }
 
-/**
- * Secondary header action in Settings › Computers: directly opens the local Remote Access
- * add-device QR modal, or guides enabling Remote Access first in a single seamless flow.
- */
-export function ConnectPhoneButton() {
-  const { t } = useTranslation(['settings', 'common'])
-  const [open, setOpen] = useState(false)
-  const [round, setRound] = useState(0)
-  const [enabling, setEnabling] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const trigger = useRef<HTMLButtonElement>(null)
-  const confirmRef = useRef<ConfirmHandle>(null)
-  const remoteEnabled = useSettingsStore((s) => s.settings.remote.enabled)
-  const remoteStatus = useRemoteStore((s) => s.status)
-
-  const handleOpen = (): void => {
-    setError(null)
-    setEnabling(false)
-    setRound((n) => n + 1)
-    setOpen(true)
-  }
-
-  const enableRemote = async (): Promise<void> => {
-    setEnabling(true)
-    setError(null)
-    try {
-      await window.kettu.settings.update({ remote: { enabled: true } })
-    } catch (err) {
-      setError(errorMessage(err))
-      setEnabling(false)
-    }
-  }
-
-  const ready = remoteEnabled && remoteStatus?.state === 'on'
-  const failed = remoteEnabled && remoteStatus?.state === 'failed'
-  const starting = (remoteEnabled || enabling) && !ready && !failed
-
-  return (
-    <>
-      <SetButton
-        ref={trigger}
-        variant="secondary"
-        icon={<Icon icon={QrCodeIcon} size={14} />}
-        onClick={handleOpen}
-      >
-        {t('hosts.connectPhone.button')}
-      </SetButton>
-      <HostScopeContext.Provider value={LOCAL_SCOPE}>
-        <Dialog
-          open={open}
-          onOpenChange={(next, details) => {
-            if (next) return setOpen(true)
-            const action = closeRequest(confirmRef.current !== null, details.reason)
-            if (action === 'reject') confirmRef.current?.reject()
-            else if (action === 'close') setOpen(false)
-          }}
-        >
-          {ready ? (
-            <PairFlow
-              key={round}
-              open={open}
-              confirmRef={confirmRef}
-              onNewCode={() => setRound((n) => n + 1)}
-              onDone={() => setOpen(false)}
-            />
-          ) : (
-            <SettingsDialogContent finalFocus={trigger} className="sm:max-w-115">
-              <SettingsDialogHeader title={t('hosts.connectPhone.title')}>
-                {t('hosts.connectPhone.description')}
-              </SettingsDialogHeader>
-              <SettingsDialogBody>
-                {starting && (
-                  <div role="status" className="kettu-sd__waiting">
-                    <TurnDots phase="working" className="size-3.5" />
-                    <span className="kettu-sd__waiting-text">
-                      {t('hosts.connectPhone.starting')}
-                    </span>
-                  </div>
-                )}
-                {failed && <p className="kettu-sd__error">{t('hosts.connectPhone.failed')}</p>}
-                {error && <p className="kettu-sd__error">{error}</p>}
-              </SettingsDialogBody>
-              <SettingsDialogFooter>
-                <DialogClose render={<SetButton size="md" variant="ghost" />}>
-                  {t('common:actions.cancel')}
-                </DialogClose>
-                {failed ? (
-                  <SetButton
-                    size="md"
-                    variant="primary"
-                    onClick={() => {
-                      setOpen(false)
-                      openSettings('remote')
-                    }}
-                  >
-                    {t('hosts.connectPhone.openRemote')}
-                  </SetButton>
-                ) : (
-                  <SetButton
-                    size="md"
-                    variant="primary"
-                    disabled={starting}
-                    icon={starting ? <TurnDots phase="working" className="size-3" /> : undefined}
-                    onClick={() => void enableRemote()}
-                  >
-                    {t('hosts.connectPhone.enableAction')}
-                  </SetButton>
-                )}
-              </SettingsDialogFooter>
-            </SettingsDialogContent>
-          )}
-        </Dialog>
-      </HostScopeContext.Provider>
-    </>
-  )
-}
-
 /** Add computer, at the end of the list's heading. */
 export function AddHostButton() {
   const { t } = useTranslation('settings')
@@ -348,40 +211,73 @@ export function AddHostButton() {
   )
 }
 
-/** Compact live route pill for an online host, plus a multi-relay count badge when >= 2 relays exist. */
-export function HostRoutePill({ host, showDual = true }: { host: HostStatus; showDual?: boolean }) {
+/** Compact live route pill for an online host, on its page. */
+export function HostRoutePill({ host }: { host: HostStatus }) {
   const { t } = useTranslation('settings')
   const relayNodes = useHostsStore((s) => s.status?.relayNodes)
-  const mainRelayUrl = mainRelayOrigin(relayNodes)
   const badge = hostRouteBadge(t, host, relayNodes)
-  const chainCount = showDual ? buildHostRelayChain(host, relayNodes, mainRelayUrl).length : 0
-  if (!badge && chainCount < 2) return null
-  const tier = badge ? relayLatencyTier(badge.rtt) : null
-  const ms = tier !== null && badge?.rtt != null ? Math.round(badge.rtt) || 0 : null
+  if (!badge) return null
+  const tier = relayLatencyTier(badge.rtt)
+  const ms = tier !== null && badge.rtt !== null ? Math.round(badge.rtt) || 0 : null
   return (
-    <>
-      {badge && (
-        <Pill tone={badge.tone}>
-          <span className="k-relay-node__status">
-            {badge.label}
-            {ms !== null && tier !== null && (
-              <>
-                {' '}
-                <span className="k-relay-node__sep" aria-hidden="true">
-                  ·
-                </span>{' '}
-                <span className="k-num k-relay-node__latency" data-latency-tier={tier}>
-                  {t('remote.relay.rtt', { ms })}
-                </span>
-              </>
-            )}
-          </span>
-        </Pill>
-      )}
-      {chainCount === 2 && <Pill>{t('hosts.via.dualRelayBadge')}</Pill>}
-      {chainCount > 2 && <Pill>{t('hosts.via.multiRelayBadge', { count: chainCount })}</Pill>}
-    </>
+    <Pill tone={badge.tone}>
+      <span className="k-relay-node__status">
+        {badge.label}
+        {ms !== null && tier !== null && (
+          <>
+            {' '}
+            <span className="k-relay-node__sep" aria-hidden="true">
+              ·
+            </span>{' '}
+            <span className="k-num k-relay-node__latency" data-latency-tier={tier}>
+              {t('remote.relay.rtt', { ms })}
+            </span>
+          </>
+        )}
+      </span>
+    </Pill>
   )
+}
+
+/**
+ * The second line of a host's row: its dot and how it is reached with the address or the round
+ * trip, or why it is not.
+ */
+export function HostLine({
+  host,
+}: {
+  host: Pick<HostStatus, 'connection' | 'lastOnlineAt' | 'relay' | 'relayRoute'>
+}) {
+  const { t } = useTranslation('settings')
+  const relayNodes = useHostsStore((s) => s.status?.relayNodes)
+  const now = useNow()
+  const { state } = host.connection
+  const route = hostRouteBadge(t, host, relayNodes)
+  const detail = hostRouteDetail(host)
+  const tier = route ? relayLatencyTier(route.rtt) : null
+  return (
+    <small className="k-host-line" data-state={state}>
+      <span className="k-host-line__route">{route?.label ?? connectionText(t, host, now)}</span>
+      {route && detail && <span className="k-num">{` \u00b7 ${detail}`}</span>}
+      {route && tier !== null && route.rtt !== null && (
+        <>
+          {' \u00b7 '}
+          <span
+            className="k-num k-relay-node__latency"
+            data-latency-tier={tier === 'low' ? undefined : tier}
+          >
+            {t('remote.relay.rtt', { ms: Math.round(route.rtt) || 0 })}
+          </span>
+        </>
+      )}
+    </small>
+  )
+}
+
+/** A host's battery after its name, while it runs on one. */
+function HostBattery({ hostId }: { hostId: string | null }) {
+  const live = useLiveLoad(hostId)
+  return live ? <OnBattery load={live.load} /> : null
 }
 
 /** Whether a host is online, or how it is not, as a badge on its row and its page. */
@@ -450,24 +346,43 @@ function HostUpdateLink({ hostId }: { hostId: string | null }) {
         openFleetUpdatesSettings({ hostId })
       }}
     >
-      <span>{t('hosts.goToUpdates')}</span>
-      <Icon icon={ArrowRight01Icon} size={12} />
+      {t('hosts.goToUpdates')}
     </button>
   )
 }
 
 /**
- * A host's state at the end of its row: CPU and memory while it is online and reports them,
- * read every 2 s while the list shows, else whether it is online.
+ * A computer's quiet version, over a light link to Updates when it is behind or needs action. The
+ * column always has the link's width, so the load beside it stands in one place in every row.
+ */
+export function HostVersion({
+  hostId,
+  version,
+}: {
+  hostId: string | null
+  version: string | null | undefined
+}) {
+  const { t } = useTranslation('settings')
+  return (
+    <span className="k-host-version k-num" data-widest={isWeb ? undefined : t('hosts.goToUpdates')}>
+      <span>{version?.trim()}</span>
+      <HostUpdateLink hostId={hostId} />
+    </span>
+  )
+}
+
+/**
+ * The end of a host's row: CPU and memory while it is online and reports them, read every 2 s
+ * while the list shows, and its version.
  */
 function HostEnd({ host }: { host: HostStatus }) {
   const online = host.connection.state === 'online'
   useLoadWatch(host.id, online)
   const live = useLiveLoad(host.id)
   return (
-    <span className="k-end">
-      <HostUpdateLink hostId={host.id} />
-      {online && live ? <LoadColumns load={live.load} /> : <HostState host={host} />}
+    <span className="k-end k-host-end">
+      {online && live && <LoadColumns load={live.load} />}
+      <HostVersion hostId={host.id} version={host.version} />
     </span>
   )
 }
@@ -491,7 +406,6 @@ export function SelfRow({ self }: { self: HostsStatus['self'] }) {
   const remoteSystemName = useRemoteStore((s) => s.status?.systemName ?? '')
   const systemName = self.systemName ?? remoteSystemName
   const shown = customName ?? (self.name || t('hosts.self.label'))
-  const original = systemName && shown !== systemName ? systemName : null
   useLoadWatch(null)
   const live = useLiveLoad(null)
   const saveSelfName = async (draft: string): Promise<string | null> => {
@@ -505,7 +419,7 @@ export function SelfRow({ self }: { self: HostsStatus['self'] }) {
     }
   }
   return (
-    <div className="ui-sg-row">
+    <div className="ui-sg-row k-host-row">
       <Thing
         mark={<DeviceTile icon={<HostIcon platform={self.platform} />} />}
         name={
@@ -515,25 +429,21 @@ export function SelfRow({ self }: { self: HostsStatus['self'] }) {
             label={t('hosts.rename.self')}
             className="k-host-title"
             compact
-            after={<Pill>{t('hosts.self.badge')}</Pill>}
+            after={
+              <>
+                <Pill>{t('hosts.self.badge')}</Pill>
+                <HostBattery hostId={null} />
+              </>
+            }
             onSave={saveSelfName}
           />
         }
       >
-        <ItemLine>
-          {[
-            t('hosts.self.label'),
-            platformName(self.platform),
-            hostVersionText(t, self.version),
-            hostOriginalNameText(t, original),
-          ]
-            .filter((part): part is string => !!part)
-            .join(' \u00b7 ')}
-        </ItemLine>
+        <ItemLine>{platformName(self.platform)}</ItemLine>
       </Thing>
-      <span className="ui-sg-control k-load-self">
-        <HostUpdateLink hostId={null} />
+      <span className="ui-sg-control k-host-end k-load-self">
         {live && <LoadColumns load={live.load} />}
+        <HostVersion hostId={null} version={self.version} />
       </span>
     </div>
   )
@@ -542,21 +452,12 @@ export function SelfRow({ self }: { self: HostsStatus['self'] }) {
 /** A known host in the list, which opens its page and supports inline renaming across all devices. */
 export function HostRow({ host }: { host: HostStatus }) {
   const { t } = useTranslation('settings')
-  const selfVersion = useHostsStore((s) => s.status?.self.version ?? null)
-  const relayNodes = useHostsStore((s) => s.status?.relayNodes ?? null)
-  const mainRelayUrl = mainRelayOrigin(relayNodes)
   const displayName = hostDisplayName(host)
   const online = host.connection.state === 'online'
-  const multi = hostHasDualRelay(host, mainRelayUrl, relayNodes)
-  const routePrefNote =
-    multi && host.relayRoute && host.relayRoute !== 'follow'
-      ? hostRelayRouteLabel(t, host.relayRoute, host, relayNodes)
-      : null
-  const baseLine = hostRowLine(t, host, selfVersion, mainRelayUrl, relayNodes)
-  const line = [baseLine, routePrefNote].filter((part): part is string => !!part).join(' \u00b7 ')
   const saveHostName = (draft: string): Promise<string | null> => renameRemoteHost(t, host, draft)
   return (
     <ItemRow
+      className={cn('k-host-row', host.connection.state === 'offline' && 'k-host-row--away')}
       item={host.id}
       label={displayName}
       onOpen={() => openSettingsItem('hosts', host.id)}
@@ -573,13 +474,13 @@ export function HostRow({ host }: { host: HostStatus }) {
           className="k-host-title"
           compact
           disabled={!online}
-          after={<HostRoutePill host={host} />}
+          after={online && <HostBattery hostId={host.id} />}
           onSave={saveHostName}
         />
       }
       right={<HostEnd host={host} />}
     >
-      <ItemLine>{line}</ItemLine>
+      <HostLine host={host} />
     </ItemRow>
   )
 }

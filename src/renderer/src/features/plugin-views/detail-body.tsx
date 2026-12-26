@@ -16,16 +16,20 @@ export function DetailBody({ view, handle }: { view: PluginDetailContent; handle
             <div className="kpv-detail__text">
               {(view.title || view.badges) && (
                 <h2 className="kpv-detail__title">
-                  {view.title}
+                  {view.title && <span data-selectable="">{view.title}</span>}
                   <Badges badges={view.badges} />
                 </h2>
               )}
-              {view.subtitle && <div className="kpv-detail__sub">{view.subtitle}</div>}
+              {view.subtitle && (
+                <div className="kpv-detail__sub" data-selectable="">
+                  {view.subtitle}
+                </div>
+              )}
             </div>
           </div>
         )}
         {view.fields && view.fields.length > 0 && (
-          <dl className="kpv-facts">
+          <dl className="kpv-facts" data-selectable="">
             {view.fields.map((field, i) => (
               <Fragment key={i}>
                 <dt>{field.label}</dt>
@@ -34,7 +38,7 @@ export function DetailBody({ view, handle }: { view: PluginDetailContent; handle
             ))}
           </dl>
         )}
-        {view.body && <Markdown markdown={view.body} className="kpv-prose" />}
+        {view.body && <Markdown markdown={view.body} className="kpv-prose select-text" />}
       </div>
       <FootActions actions={view.actions} handle={handle} />
     </>

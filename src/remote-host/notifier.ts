@@ -8,16 +8,40 @@
 // Devices joining the host are notices of their own: a device of the account that asks to be
 // added, until it is answered, and a device that joined, to every device that is not in front.
 
-import type { HostActivitySnapshot } from '@shared/host-control'
+import type { AttentionParts } from '@shared/attention-parts'
+import type { HostActivityBackground, HostActivitySnapshot } from '@shared/host-control'
 import {
+  supportsBackgroundActivity,
   supportsRichLiveActivity,
+  supportsRunningRowsActivity,
   type DevicePush,
   type LiveActivityPlan,
+  type LiveActivityRunningRow,
   type LiveQuickOptions,
   type NotificationChoices,
   type PushActions,
   type PushEvent,
+  type PushFollowTarget,
+  type StoredFollowEnd,
 } from '@shared/remote/push'
+import {
+  FOLLOW_DONE_END_MS,
+  FollowTracker,
+  buildRunningRows,
+  followEndKey,
+  followTagSubject,
+  followUpdateKey,
+  type FollowActivityPayload,
+  type FollowPushJob,
+} from './follow-activity'
+
+export {
+  FOLLOW_DONE_END_MS,
+  followEndKey,
+  followTagSubject,
+  followUpdateKey,
+  type FollowActivityPayload,
+}
 
 /** Multi-state semantic payload sent to mobile Live Activities and Lock Screen banners. */
 export type LiveActivityPayload =
@@ -35,6 +59,7 @@ export type LiveActivityPayload =
       diffAdded?: number
       diffRemoved?: number
       quickOptions?: LiveQuickOptions
+      parts?: AttentionParts
     }
   | {
       kind: 'error'
@@ -57,6 +82,10 @@ export type LiveActivityPayload =
       runningCount?: number
       plan?: LiveActivityPlan
       project?: string
+      /** v4+ only when multiple sessions run and nothing is followed on this host. */
+      rows?: LiveActivityRunningRow[]
+      /** Total number of distinct running groups corresponding to `rows` (v4+ only). */
+      rowCount?: number
     }
   | {
       kind: 'turn-ended'
@@ -67,6 +96,8 @@ export type LiveActivityPayload =
       workedMs?: number
       changedFiles?: number
       project?: string
+      waitsOnBackground?: true
+      backgroundTasks?: number
     }
   | {
       kind: 'limit'
@@ -92,8 +123,12 @@ export interface Attention {
   /** Plan limit alert severity and deduplication key. */
   limitLevel?: 'warning' | 'reached' | 'reset'
   limitKey?: string
+  /** A session's reminder came due: told as a request that waits is, until it is handled. */
+  reminder?: boolean
   title: string
   body: string
+  /** What the title and body are made of. */
+  parts?: AttentionParts
   /** The request that waits, which the waiting list names until it is answered or withdrawn. */
   requestId?: string
   /** The one-time answers a notification may offer, when the request fits in one. */
@@ -113,22 +148,24 @@ export interface Attention {
 }
 
 /** A push for the sender to seal, sign and send. */
-export type PushJob = {
-  deviceId: string
-  /** What the notification's tag is made of: a session's id, `routines:<agent>` or `activity`. */
-  subject: string
-} & (
-  | { type: 'alert'; event: PushEvent; title: string; body: string; occurredAt?: number }
-  | { type: 'background'; event: PushEvent }
-  | {
-      type: 'activity'
-      action: 'start' | 'update' | 'end'
-      count: number
-      sessionId: string | null
-      title: string | null
-      payload?: LiveActivityPayload
-    }
-)
+export type PushJob =
+  | ({
+      deviceId: string
+      /** What the notification's tag is made of: a session's id, `routines:<agent>` or `activity`. */
+      subject: string
+    } & (
+      | { type: 'alert'; event: PushEvent; title: string; body: string; occurredAt?: number }
+      | { type: 'background'; event: PushEvent }
+      | {
+          type: 'activity'
+          action: 'start' | 'update' | 'end'
+          count: number
+          sessionId: string | null
+          title: string | null
+          payload?: LiveActivityPayload
+        }
+    ))
+  | FollowPushJob
 
 export interface NotifierDevice {
   id: string
@@ -149,9 +186,15 @@ export interface NotifierOptions {
   foreground?(deviceId: string): boolean
   /** Sessions the device last showed in front (retained while backgrounded) to prefer on its Live Activity. */
   focusedSessions?(deviceId: string): readonly string[]
-  send(job: PushJob): void
+  send(job: PushJob): unknown
   /** Cancels a queued or retrying push for the same device and key. */
   cancel?(deviceId: string, key: string): void
+  /** Persists that a followed card was observed working so restart after stop updates and ends it. */
+  setFollowActive?(deviceId: string, entry: PushFollowTarget): void
+  /** Persists a followed card's post-completion end deadline with the device for restart survival. */
+  setFollowEnd?(deviceId: string, entry: StoredFollowEnd): void
+  /** Clears a persisted post-completion end deadline when work resumes or the card ends. */
+  clearFollowEnd?(deviceId: string, token: string): void
   /** How long a device's notifications of one subject wait to merge into one. */
   mergeMs?: number
   /**
@@ -167,8 +210,18 @@ export interface NotifierOptions {
 /** The subject of the Live Activity's tag. */
 export const ACTIVITY_SUBJECT = 'activity'
 
+/** Sender cancellation key for an automatic Live Activity `end` push (scoped to one token). */
+export const activityEndKey = (token: string): string => `activity-end:${token}`
+
 /** The subject of the notice of a device of the account that asks to be added. */
 export const DEVICE_REQUEST_SUBJECT = 'device-request'
+
+const REMINDER_SUBJECT = 'reminder:'
+
+const reminderSubject = (sessionId: string): string => `${REMINDER_SUBJECT}${sessionId}`
+
+/** Whether a push is about a session's reminder, not a turn of it. */
+export const isReminderSubject = (subject: string): boolean => subject.startsWith(REMINDER_SUBJECT)
 
 /** A notice about devices, which goes out at once to each device that wants it. */
 export interface DeviceNotice {
@@ -184,6 +237,8 @@ export const RUNNING_UPDATE_MIN_INTERVAL_MS = 20_000
 const ERROR_ACTIVITY_MS = 15 * 60_000
 const ENDED_ACTIVITY_MS = 2 * 60_000
 const LIMIT_ACTIVITY_MS = 30 * 60_000
+/** How often an unchanged background wait is sent again, inside the 30 minutes until it is stale. */
+const BACKGROUND_REFRESH_MS = 20 * 60_000
 /** Maximum age for non-blocking terminal notices (`turn-ended`, `error`, `routine-ended`) when catching up on away transition. */
 export const AWAY_CATCHUP_MAX_AGE_MS = 5 * 60_000
 /** Maximum age after which non-blocking turn/routine completion alerts are dropped instead of delivered late. */
@@ -220,7 +275,32 @@ function activityUrgentKey(payload: LiveActivityPayload): string {
     project: payload.project ?? null,
     runningCount: payload.runningCount ?? null,
     plan: payload.plan ?? null,
+    ...(payload.rows ? { rows: payload.rows, rowCount: payload.rowCount ?? null } : {}),
   })
+}
+
+const waitsOnBackground = (payload: LiveActivityPayload): boolean =>
+  payload.kind === 'turn-ended' && payload.waitsOnBackground === true
+
+function endedPayload(item: HostActivityBackground): LiveActivityPayload & { kind: 'turn-ended' } {
+  return {
+    kind: 'turn-ended',
+    sessionId: item.sessionId,
+    title: item.title,
+    agentId: item.agentId,
+    ...(item.body ? { body: item.body } : {}),
+    ...(item.workedMs !== undefined ? { workedMs: item.workedMs } : {}),
+    ...(item.changedFiles !== undefined ? { changedFiles: item.changedFiles } : {}),
+    ...(item.project ? { project: item.project } : {}),
+  }
+}
+
+function backgroundPayload(item: HostActivityBackground): LiveActivityPayload {
+  return {
+    ...endedPayload(item),
+    waitsOnBackground: true,
+    ...(item.backgroundTasks ? { backgroundTasks: item.backgroundTasks } : {}),
+  }
 }
 
 /** What a device's notification of a subject is about now. */
@@ -254,11 +334,13 @@ const reachable = (push: DevicePush): boolean => push.target !== null || push.we
 const subjectOf = (attention: Attention): string => {
   if (attention.kind === 'routine-paused') return `routines:${attention.agentId}`
   if (attention.kind === 'plan-limit') return `limit:${attention.limitKey ?? attention.agentId}`
+  if (attention.reminder) return reminderSubject(attention.sessionId!)
   return attention.sessionId!
 }
 
-function wants(choices: NotificationChoices, kind: AttentionKind): boolean {
-  switch (kind) {
+function wants(choices: NotificationChoices, attention: Attention): boolean {
+  if (attention.reminder) return choices.permission
+  switch (attention.kind) {
     case 'permission':
       return choices.permission
     case 'turn-ended':
@@ -284,6 +366,7 @@ function pushEvent(attention: Attention): PushEvent {
         ...(attention.actions ? { actions: attention.actions } : {}),
         ...(attention.actionKind ? { actionKind: attention.actionKind } : {}),
         ...(attention.quickOptions ? { quickOptions: attention.quickOptions } : {}),
+        ...(attention.parts ? { parts: attention.parts } : {}),
       }
     case 'turn-ended':
       return {
@@ -291,6 +374,7 @@ function pushEvent(attention: Attention): PushEvent {
         sessionId: attention.sessionId!,
         ...(attention.agentId ? { agentId: attention.agentId } : {}),
         ...(attention.changedFiles ? { changedFiles: attention.changedFiles } : {}),
+        ...(attention.parts ? { parts: attention.parts } : {}),
       }
     case 'error':
       return {
@@ -349,6 +433,7 @@ export class Notifier {
   private readonly noticed = new Map<string, Set<string>>()
   /** Latest host session, error, completion, and limit snapshot driving Live Activities. */
   private hostActivity: HostActivitySnapshot | null = null
+  private readonly follows: FollowTracker
   private readonly mergeMs: number
   private readonly runningUpdateMinIntervalMs: number
   private readonly now: () => number
@@ -358,6 +443,27 @@ export class Notifier {
     this.runningUpdateMinIntervalMs =
       options.runningUpdateMinIntervalMs ?? RUNNING_UPDATE_MIN_INTERVAL_MS
     this.now = options.now ?? (() => Date.now())
+    this.follows = new FollowTracker({
+      devices: () => this.options.devices(),
+      ...(this.options.foreground ? { foreground: (id) => this.options.foreground!(id) } : {}),
+      send: (job) => this.options.send(job),
+      ...(this.options.cancel ? { cancel: (id, key) => this.options.cancel!(id, key) } : {}),
+      ...(this.options.setFollowActive
+        ? { setFollowActive: (id, entry) => this.options.setFollowActive!(id, entry) }
+        : {}),
+      ...(this.options.setFollowEnd
+        ? { setFollowEnd: (id, entry) => this.options.setFollowEnd!(id, entry) }
+        : {}),
+      ...(this.options.clearFollowEnd
+        ? { clearFollowEnd: (id, token) => this.options.clearFollowEnd!(id, token) }
+        : {}),
+      waiting: () => this.waiting,
+      waitingAttention: (sessionId) =>
+        this.latestOpenRequest(sessionId)?.attention ?? this.open.get(sessionId)?.attention,
+      mergeMs: this.mergeMs,
+      runningUpdateMinIntervalMs: this.runningUpdateMinIntervalMs,
+      now: () => this.now(),
+    })
   }
 
   /** Something needs the user. */
@@ -365,7 +471,9 @@ export class Notifier {
     const agentScoped = attention.kind === 'routine-paused' || attention.kind === 'plan-limit'
     if (agentScoped ? !attention.agentId : !attention.sessionId) return
     // A turn that ended in front of a local window or an actively foregrounded device was seen there.
-    if (attention.kind === 'turn-ended' && this.seenInFront(attention)) return
+    if (attention.kind === 'turn-ended' && !attention.reminder && this.seenInFront(attention)) {
+      return
+    }
     const now = this.now()
     this.pruneStaleOpen(now)
     const subject = subjectOf(attention)
@@ -431,17 +539,19 @@ export class Notifier {
 
   /** A session was seen: its turn's notifications no longer apply. */
   seen(sessionId: string): void {
-    const entry = this.open.get(sessionId)
-    if (entry && entry.attention.kind !== 'permission') this.open.delete(sessionId)
-    for (const [key, queued] of this.queued) {
-      if (subjectOf(queued.attention) === sessionId && queued.attention.kind !== 'permission') {
-        clearTimeout(queued.timer)
-        this.queued.delete(key)
+    for (const subject of [sessionId, reminderSubject(sessionId)]) {
+      const entry = this.open.get(subject)
+      if (entry && entry.attention.kind !== 'permission') this.open.delete(subject)
+      for (const [key, queued] of this.queued) {
+        if (subjectOf(queued.attention) === subject && queued.attention.kind !== 'permission') {
+          clearTimeout(queued.timer)
+          this.queued.delete(key)
+        }
       }
-    }
-    for (const [deviceId, told] of this.told) {
-      const what = told.get(sessionId)
-      if (what && what.kind !== 'permission') this.withdraw(deviceId, sessionId, told)
+      for (const [deviceId, told] of this.told) {
+        const what = told.get(subject)
+        if (what && what.kind !== 'permission') this.withdraw(deviceId, subject, told)
+      }
     }
   }
 
@@ -468,7 +578,7 @@ export class Notifier {
           this.open.delete(subject)
           continue
         }
-      } else if (now - at > AWAY_CATCHUP_MAX_AGE_MS) {
+      } else if (!attention.reminder && now - at > AWAY_CATCHUP_MAX_AGE_MS) {
         // Older unread terminal events happened while the user was at the host; do not replay hours later.
         continue
       }
@@ -487,6 +597,7 @@ export class Notifier {
     if (!device || !reachable(device.push)) return false
     // Withdrawals and Live Activity ends are cleanup actions and are always allowed through.
     if (job.type === 'background') return true
+    if (job.type === 'follow') return this.follows.isJobValid(job)
     if (job.type === 'activity' && job.action === 'end') return true
     const { choices } = device.push
     if (job.type === 'alert') {
@@ -498,7 +609,11 @@ export class Notifier {
         return event.requestId === undefined || ids.has(event.requestId)
       }
       if (event.kind === 'turn-ended' || event.kind === 'routine-ended') {
-        if (job.occurredAt !== undefined && this.now() - job.occurredAt > STALE_TURN_ALERT_MS) {
+        if (
+          !isReminderSubject(job.subject) &&
+          job.occurredAt !== undefined &&
+          this.now() - job.occurredAt > STALE_TURN_ALERT_MS
+        ) {
           return false
         }
         return this.open.has(job.subject)
@@ -523,8 +638,16 @@ export class Notifier {
       if (!supportsV2) return false
       if (job.payload.kind !== 'error' && !allowRich) return false
     }
+    const hasFollows = Boolean(device.push.target?.activity?.follows?.length)
     const focusedSessions = this.options.focusedSessions?.(job.deviceId) ?? []
-    const current = this.pickActivityPayload(choices, allowRich, supportsV2, focusedSessions)
+    const current = this.pickActivityPayload(
+      choices,
+      allowRich,
+      supportsV2,
+      focusedSessions,
+      supportsBackgroundActivity(device.push),
+      supportsRunningRowsActivity(device.push) && !hasFollows,
+    )
     if (!current) return false
     if (job.action === 'start') {
       if (!canStartActivity(current)) return false
@@ -588,9 +711,15 @@ export class Notifier {
     this.activitiesChanged()
   }
 
+  /** Clears tracked follow state after a previously deferred `end` push is queued or discarded. */
+  followEndSettled(deviceId: string, token: string): void {
+    this.follows.endSettled(deviceId, token)
+  }
+
   /** Syncs device Live Activities when the host's running, error, ended, or limit snapshot changes. */
   setActivity(activity: HostActivitySnapshot): void {
     this.hostActivity = activity
+    this.follows.setActivity(activity)
     this.scheduleActivityExpiry()
     this.activitiesChanged()
   }
@@ -604,8 +733,10 @@ export class Notifier {
     if (timer) clearTimeout(timer)
     this.activityTimers.delete(deviceId)
     this.clearActivityThrottle(deviceId)
+    this.follows.forget(deviceId)
+    const prefix = `${deviceId}\n`
     for (const [key, queued] of this.queued) {
-      if (key.startsWith(`${deviceId}\n`)) {
+      if (key.startsWith(prefix)) {
         clearTimeout(queued.timer)
         this.queued.delete(key)
       }
@@ -619,6 +750,7 @@ export class Notifier {
     this.activityTimers.clear()
     for (const timer of this.activityThrottleTimers.values()) clearTimeout(timer)
     this.activityThrottleTimers.clear()
+    this.follows.stop()
     this.clearActivityExpiry()
   }
 
@@ -663,7 +795,8 @@ export class Notifier {
 
   private pruneStaleOpen(now: number): void {
     for (const [subject, entry] of this.open) {
-      if (entry.attention.kind !== 'permission' && now - entry.at > STALE_TURN_ALERT_MS) {
+      if (entry.attention.kind === 'permission' || entry.attention.reminder) continue
+      if (now - entry.at > STALE_TURN_ALERT_MS) {
         this.open.delete(subject)
       }
     }
@@ -677,7 +810,7 @@ export class Notifier {
     occurredAt: number,
   ): void {
     const { choices } = device.push
-    if (!reachable(device.push) || !wants(choices, attention.kind) || this.held(choices)) return
+    if (!reachable(device.push) || !wants(choices, attention) || this.held(choices)) return
     if (this.options.notifiesItself?.(device.id)) return
     const { sessionId } = attention
     if (sessionId !== undefined) {
@@ -746,7 +879,10 @@ export class Notifier {
     told.delete(subject)
     const event: PushEvent = subject.startsWith('routines:')
       ? { kind: 'withdraw' }
-      : { kind: 'withdraw', sessionId: subject }
+      : {
+          kind: 'withdraw',
+          sessionId: isReminderSubject(subject) ? subject.slice(REMINDER_SUBJECT.length) : subject,
+        }
     this.options.send({ deviceId, subject, type: 'background', event })
   }
 
@@ -787,6 +923,7 @@ export class Notifier {
     }
     for (const item of snap.error) consider(item.endedAt + ERROR_ACTIVITY_MS)
     for (const item of snap.ended) consider(item.endedAt + ENDED_ACTIVITY_MS)
+    for (const item of snap.background ?? []) consider(item.endedAt + ENDED_ACTIVITY_MS)
     if (snap.limit && (snap.limit.pausedSessions ?? 0) > 0) {
       const limitEnd = this.limitExpiry(snap.limit, now)
       if (limitEnd !== null) consider(limitEnd)
@@ -816,15 +953,18 @@ export class Notifier {
 
   /** Each device's Live Activity catches up after a moment, so a burst sends one update. */
   private activitiesChanged(): void {
-    for (const device of this.options.devices()) {
-      this.clearActivityThrottle(device.id)
-      if (this.activityTimers.has(device.id)) continue
+    const deviceIds = new Set<string>(this.follows.trackedDeviceIds())
+    for (const device of this.options.devices()) deviceIds.add(device.id)
+    for (const deviceId of deviceIds) {
+      this.clearActivityThrottle(deviceId)
+      if (this.activityTimers.has(deviceId)) continue
       const timer = setTimeout(() => {
-        this.activityTimers.delete(device.id)
-        this.updateActivity(device.id)
+        this.activityTimers.delete(deviceId)
+        this.updateActivity(deviceId)
+        this.follows.updateDevice(deviceId)
       }, this.mergeMs)
       timer.unref?.()
-      this.activityTimers.set(device.id, timer)
+      this.activityTimers.set(deviceId, timer)
     }
   }
 
@@ -833,6 +973,8 @@ export class Notifier {
     allowRich: boolean,
     supportsV2 = allowRich,
     focusedSessions: readonly string[] = [],
+    knowsBackground = false,
+    allowRunningRows = false,
   ): LiveActivityPayload | null {
     const snap = this.hostActivity
     const now = this.now()
@@ -886,6 +1028,7 @@ export class Notifier {
           ...(att?.diffAdded !== undefined ? { diffAdded: att.diffAdded } : {}),
           ...(att?.diffRemoved !== undefined ? { diffRemoved: att.diffRemoved } : {}),
           ...(att?.quickOptions ? { quickOptions: att.quickOptions } : {}),
+          ...(att?.parts ? { parts: att.parts } : {}),
         }
       }
     }
@@ -914,13 +1057,19 @@ export class Notifier {
     if (!allowRich) return null
 
     // P3: running session (prefer the session the device left from, then its running child, then top-level)
-    const activeRunning = snap.running.filter((item) => !isMuted(item.sessionId))
+    const activeRunning = snap.running.filter(
+      (item) => !isMuted(item.sessionId) && !(knowsBackground && item.waitsOnBackground),
+    )
     if (activeRunning.length > 0) {
       const top =
         activeRunning.find((item) => focused.has(item.sessionId)) ??
         activeRunning.find((item) => item.parentId != null && focused.has(item.parentId)) ??
         activeRunning.find((item) => !item.parentId) ??
         activeRunning[0]!
+      const grouped =
+        allowRunningRows && activeRunning.length > 1
+          ? buildRunningRows(activeRunning, snap, focused)
+          : null
       return {
         kind: 'running',
         sessionId: top.sessionId,
@@ -933,27 +1082,25 @@ export class Notifier {
         ...(top.activityKind ? { activityKind: top.activityKind } : {}),
         ...(top.plan ? { plan: top.plan } : {}),
         ...(top.project ? { project: top.project } : {}),
+        ...(grouped ? { rows: grouped.rows, rowCount: grouped.rowCount } : {}),
       }
     }
 
-    // P4: recently finished unread turn within the 2-minute window (outranks plan limits)
+    const background = knowsBackground
+      ? (snap.background ?? []).filter(
+          (item) => !isMuted(item.sessionId) && (item.turnOpen || choices.turnEnded),
+        )
+      : []
+
+    // P4: recently finished unread turn within the 2-minute window (outranks plan limits). A reply
+    // that left background tasks is as new, and says that they still run.
     if (choices.turnEnded) {
-      const recentEnded = snap.ended.filter(
-        (item) => !isMuted(item.sessionId) && now - item.endedAt < ENDED_ACTIVITY_MS,
-      )
+      const waiting = new Set(background.filter((item) => !item.turnOpen))
+      const recentEnded = [...snap.ended, ...waiting]
+        .filter((item) => !isMuted(item.sessionId) && now - item.endedAt < ENDED_ACTIVITY_MS)
+        .sort((a, b) => b.endedAt - a.endedAt)
       const done = recentEnded.find((item) => focused.has(item.sessionId)) ?? recentEnded[0]
-      if (done) {
-        return {
-          kind: 'turn-ended',
-          sessionId: done.sessionId,
-          title: done.title,
-          agentId: done.agentId,
-          ...(done.body ? { body: done.body } : {}),
-          ...(done.workedMs !== undefined ? { workedMs: done.workedMs } : {}),
-          ...(done.changedFiles !== undefined ? { changedFiles: done.changedFiles } : {}),
-          ...(done.project ? { project: done.project } : {}),
-        }
-      }
+      if (done) return waiting.has(done) ? backgroundPayload(done) : endedPayload(done)
     }
 
     // P5: plan limit only when at least one session was paused within the 30-minute window
@@ -975,7 +1122,20 @@ export class Notifier {
       }
     }
 
-    return null
+    // P6: background tasks of an older reply, for as long as they run
+    const left = background.find((item) => focused.has(item.sessionId)) ?? background[0]
+    return left ? backgroundPayload(left) : null
+  }
+
+  /** Runs `updateActivity` again after a wait, unless something changes before. */
+  private updateActivityIn(deviceId: string, waitMs: number): void {
+    this.clearActivityThrottle(deviceId)
+    const timer = setTimeout(() => {
+      this.activityThrottleTimers.delete(deviceId)
+      this.updateActivity(deviceId)
+    }, waitMs)
+    timer.unref?.()
+    this.activityThrottleTimers.set(deviceId, timer)
   }
 
   private updateActivity(deviceId: string): void {
@@ -1002,10 +1162,18 @@ export class Notifier {
     // D1: `onlyAway` blocks remote push-to-start while the user is at the desktop, but does not
     // forcibly end an already-active Live Activity with an update token started from the phone.
     const canKeepWhenHeld = Boolean(tokens?.update)
+    const hasFollows = Boolean(tokens?.follows?.length)
     const focusedSessions = this.options.focusedSessions?.(deviceId) ?? []
     const rawPayload =
       enabled && choices && (!held || canKeepWhenHeld)
-        ? this.pickActivityPayload(choices, allowRich, supportsV2, focusedSessions)
+        ? this.pickActivityPayload(
+            choices,
+            allowRich,
+            supportsV2,
+            focusedSessions,
+            Boolean(device && supportsBackgroundActivity(device.push)),
+            Boolean(device && supportsRunningRowsActivity(device.push) && !hasFollows),
+          )
         : null
     const payload = rawPayload
 
@@ -1050,6 +1218,9 @@ export class Notifier {
     })
 
     if (payload) {
+      if (tokens?.update) {
+        this.options.cancel?.(deviceId, activityEndKey(tokens.update))
+      }
       const fingerprint = JSON.stringify(payload)
       const urgentKey = activityUrgentKey(payload)
       if (!hasLiveActivity) {
@@ -1083,12 +1254,17 @@ export class Notifier {
         })
         return
       }
+      const refreshIn = waitsOnBackground(payload)
+        ? (state?.lastSentAt ?? now) + BACKGROUND_REFRESH_MS - now
+        : null
       if (
         state?.running &&
         !state.pendingEnd &&
         fingerprint === state.fingerprint &&
-        (state.awaitingToken || state.token === tokens.update)
+        (state.awaitingToken || state.token === tokens.update) &&
+        (refreshIn === null || refreshIn > 0)
       ) {
+        if (refreshIn !== null) this.updateActivityIn(deviceId, refreshIn)
         if (state.awaitingToken) {
           this.activities.set(deviceId, {
             running: true,
@@ -1114,12 +1290,7 @@ export class Notifier {
         const elapsed = now - state!.lastSentAt!
         if (elapsed < this.runningUpdateMinIntervalMs) {
           const waitMs = this.runningUpdateMinIntervalMs - elapsed
-          const timer = setTimeout(() => {
-            this.activityThrottleTimers.delete(deviceId)
-            this.updateActivity(deviceId)
-          }, waitMs)
-          timer.unref?.()
-          this.activityThrottleTimers.set(deviceId, timer)
+          this.updateActivityIn(deviceId, waitMs)
           return
         }
       }
@@ -1131,6 +1302,7 @@ export class Notifier {
         lastSentAt: now,
         token: tokens.update,
       })
+      if (waitsOnBackground(payload)) this.updateActivityIn(deviceId, BACKGROUND_REFRESH_MS)
       return
     }
 

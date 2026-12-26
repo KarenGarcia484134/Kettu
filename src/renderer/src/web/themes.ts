@@ -4,13 +4,14 @@
 import { safeName } from '@shared/file-name'
 import type { KettuApi } from '@shared/ipc'
 import type {
+  HostAdminArgs,
   HostAdminMethod,
-  HostAdminParams,
   HostAdminResult,
   HostThemes,
 } from '@shared/remote/host-admin'
 import type { SettingsFile, SettingsPatch } from '@shared/settings'
-import { collectAllowedThemeIds, readThemeMix } from '@shared/theme-mix'
+import { collectAllowedThemeIds, readThemeMix, themeChoice } from '@shared/theme-mix'
+import { isThemePreviewAsset } from '@shared/theme-protocol'
 import {
   allowedKindsForTweakAssetCategory,
   extensionsForTweakAssetCategory,
@@ -18,7 +19,7 @@ import {
 } from '@shared/theme-tweaks'
 import {
   BUILTIN_THEME_ID,
-  parseThemeFile,
+  parseStandaloneThemeFile,
   THEME_ASSET_MAX_BYTES,
   THEME_MAX_BYTES,
   THEME_PACKAGE_MAX_BYTES,
@@ -34,7 +35,7 @@ const UTF8 = new TextDecoder('utf-8', { fatal: true })
 
 export type AdminCall = <M extends HostAdminMethod>(
   method: M,
-  ...params: HostAdminParams<M> extends undefined ? [] : [HostAdminParams<M>]
+  ...params: HostAdminArgs<M>
 ) => Promise<HostAdminResult<M>>
 
 export interface WebThemesDeps {
@@ -162,8 +163,8 @@ export function webThemes(deps: WebThemesDeps): KettuApi['themes'] {
     }
     publish()
   }
-  const read = async (): Promise<ThemesState> => {
-    take(await deps.admin('themes.get'))
+  const read = async (force = false): Promise<ThemesState> => {
+    take(await deps.admin('themes.get', force ? { force: true } : undefined))
     return state()
   }
   deps.onHostChanged(take)
@@ -175,7 +176,11 @@ export function webThemes(deps: WebThemesDeps): KettuApi['themes'] {
     shown = file.appearance.colorTheme
     publish()
   })
-  const choose = (id: string) => deps.settings.update({ appearance: { colorTheme: id } })
+  const choose = async (id: string) => {
+    const { installed } = await read()
+    const { themeComponents } = deps.settings.current().appearance
+    return deps.settings.update({ appearance: themeChoice(id, installed, themeComponents) })
+  }
   /** Shows the theme an install showed, as a window's install chooses it. */
   const installed = async <R extends { status: string; id?: string; show?: boolean }>(
     result: R,
@@ -186,7 +191,8 @@ export function webThemes(deps: WebThemesDeps): KettuApi['themes'] {
 
   return {
     // The list kept from last time answers at once; the host's comes through `onChanged`.
-    get: async () => {
+    get: async (options?: { force?: boolean }) => {
+      if (options?.force) return read(true)
       if (!fresh) read().catch(() => {})
       return state()
     },
@@ -226,7 +232,8 @@ export function webThemes(deps: WebThemesDeps): KettuApi['themes'] {
     },
     // The browser saves it where it saves downloads and says so itself.
     export: async (text) => {
-      const parsed = parseThemeFile(text)
+      if (typeof text !== 'string') throw new Error('A theme file must be text')
+      const parsed = parseStandaloneThemeFile(text)
       if (!parsed.ok) throw new Error(`Not a theme file: ${parsed.error.code}`)
       deps.download(
         new Blob([text], { type: 'application/json' }),
@@ -241,6 +248,8 @@ export function webThemes(deps: WebThemesDeps): KettuApi['themes'] {
       if (!allowedIds().has(id)) return null
       return deps.admin('themes.css', { id })
     },
+    // A host of an older version has none.
+    readComponents: async (id) => deps.admin('themes.components', { id }).catch(() => []),
     readTweakCss: async (id) => deps.admin('themes.readTweakCss', { id }),
     readCodeTheme: async (id, asset) => {
       if (!allowedIds().has(id)) return null
@@ -327,7 +336,10 @@ export function webThemes(deps: WebThemesDeps): KettuApi['themes'] {
       }
     },
     readAsset: async (id, asset) => {
-      if (!allowedIds().has(id)) return null
+      const preview =
+        safeMode?.active !== true &&
+        isThemePreviewAsset(host.installed.find((item) => item.id === id)?.theme, asset)
+      if (!preview && !allowedIds().has(id)) return null
       return deps.admin('themes.asset', { id, asset })
     },
     enterSafeMode: async () => {

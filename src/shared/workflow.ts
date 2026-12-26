@@ -2,14 +2,21 @@
 // requirement through it, each agent step in a session of its own. Shared by the agent host and
 // its clients.
 
+import type { ContinuePausedInfo, SessionPinScope } from './agent-host'
+import type { WorktreeHold, WorktreeInspection, WorktreeSavedCommits } from './git'
 import { HARNESS_IDS, harnessOf, isAgentId } from './agents'
+import { pickLocalized } from './listing-locale'
 import type { CatalogServer, SkillSource } from './marketplace'
 import {
   isWorkflowPermissionMode,
   type TaskPermissionPolicy,
   type WorkflowPermissionMode,
 } from './permission-modes'
+import { hostIsSince } from './project-menu'
 import type { AgentId, HarnessId } from './thread'
+
+/** How a step names an MCP server, a skill or a role. */
+export const TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 
 export const WORKFLOW_FORMAT_V1 = 1
 export const WORKFLOW_FORMAT_V2 = 2
@@ -39,15 +46,41 @@ export const MAX_WORKFLOW_DURATION_MINUTES = 10_080
 export const DEFAULT_EXTEND_ROUNDS = 5
 /** Default incremental minutes granted when resuming from a global duration circuit breaker. */
 export const DEFAULT_EXTEND_DURATION_MINUTES = 30
-/** Step sessions working at once in one task, so one task never holds every free session. */
+/** Step sessions working at once in one task by default, so one task never holds every free session. */
 export const MAX_TASK_STEPS = 3
+/** Upper bound for optional per-task `limits.parallel` in workflow definitions. */
+export const MAX_WORKFLOW_PARALLEL = 12
+/** First Kettu version whose workflow parser accepts `limits.parallel`. */
+export const WORKFLOW_PARALLEL_SINCE = '0.1.109'
 /** Step sessions working at once across every task of the host, as the user may set it. */
 export const WORKING_STEP_LIMITS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const
 export type WorkingStepLimit = (typeof WORKING_STEP_LIMITS)[number]
 export const DEFAULT_WORKING_STEPS: WorkingStepLimit = 6
 
+/** Whether a host reporting `version` accepts `limits.parallel` in workflow YAML. */
+export function hostSupportsWorkflowParallel(version: string | null | undefined): boolean {
+  return hostIsSince(version, WORKFLOW_PARALLEL_SINCE)
+}
+
+/** Effective concurrent step cap for one task: workflow `limits.parallel` (default 3) capped by host limit. */
+export function effectiveTaskParallelLimit(
+  workflow: Pick<Workflow, 'parallel'>,
+  globalLimit: number,
+): number {
+  return Math.min(workflow.parallel ?? MAX_TASK_STEPS, globalLimit)
+}
+
+/** Minimum Kettu version required by `workflow`'s `limits.parallel`, or null when not set. */
+export function workflowParallelMinKettuVersion(
+  workflow: Pick<Workflow, 'parallel'> | null | undefined,
+): string | null {
+  return workflow?.parallel !== undefined ? WORKFLOW_PARALLEL_SINCE : null
+}
+
 /** Every harness Kettu supports can run workflow steps. */
-export const WORKFLOW_STEP_HARNESSES: readonly HarnessId[] = HARNESS_IDS
+export const WORKFLOW_STEP_HARNESSES: readonly HarnessId[] = HARNESS_IDS.filter(
+  (id) => id !== 'external',
+)
 
 /** Whether an agent's harness can execute workflow steps. */
 export function canRunWorkflowSteps(agentId: AgentId): boolean {
@@ -113,6 +146,7 @@ export const WORKFLOW_ID_CHARS = 64
 export const TASK_TEXT_CHARS = 100_000
 export const TASK_TITLE_CHARS = 120
 export const TASK_NOTE_CHARS = 8_000
+export const STEP_SPEED_CHARS = 60
 export const REPORT_NOTE_CHARS = 8_000
 export const PICK_REASON_CHARS = 300
 /** A task's notes, kept whole for the steps that come after them. */
@@ -129,6 +163,20 @@ export type StepMode = (typeof STEP_MODES)[number]
 export const STEP_OUTPUTS = ['note', 'document'] as const
 /** Expected output artifact type for a workflow step (`format: 2`). */
 export type StepOutput = (typeof STEP_OUTPUTS)[number]
+
+/**
+ * Optional step-level permission ceiling declared in workflow YAML (`options.permission`).
+ * Intentionally excludes `'full-access'`: workflow files may narrow a step below the task
+ * permission policy, never widen or escalate privileges.
+ */
+export const STEP_PERMISSION_CAPS = ['read-only', 'ask', 'accept-edits', 'auto'] as const
+export type StepPermissionCap = (typeof STEP_PERMISSION_CAPS)[number]
+export const MAX_STEP_ALLOWED_PATHS = 20
+export const STEP_ALLOWED_PATH_CHARS = 260
+/** Entries one check of a step's files takes: its own and those of steps in the same folder. */
+export const MAX_CHECKED_STEP_PATHS = 200
+/** Files listed of those a step changed outside its `allowed_paths`; the rest are counted. */
+export const MAX_OUTSIDE_LISTED = 50
 
 /** Optional input widget configuration for a `mode: 'input'` step. */
 export interface StepInputConfig {
@@ -211,6 +259,10 @@ export interface WorkflowStep {
   host?: string
   /** Optional project path or name on the target host (used only with `host`). */
   project?: string
+  /** Optional step-level permission ceiling (`options.permission` in v2); narrows only, never widens. */
+  permission?: StepPermissionCap
+  /** Optional relative file/folder allowlist (`options.allowed_paths` in v2) constraining edits. */
+  allowedPaths?: string[]
 }
 
 /** A workflow's text, step names, prefixes and outcome names in another language. */
@@ -232,8 +284,14 @@ export interface Workflow {
   shortName?: string
   description: string
   when?: string
+  /** The Marketplace category it is listed under, such as `dev`. */
+  category?: string
+  /** Words it is found by in the Marketplace. */
+  tags?: string[]
   locales: Record<string, WorkflowLocale>
   sendBackLimit: number
+  /** Optional per-task parallel step limit (`limits.parallel`, 1..12); omitted defaults to `MAX_TASK_STEPS` (3). */
+  parallel?: number
   /** Optional global circuit breaker: max total step rounds across a task; omitted = unlimited. */
   maxRounds?: number
   /** Optional global circuit breaker: max total active duration in minutes; omitted = unlimited. */
@@ -285,6 +343,11 @@ export interface StepPick {
   effort: string | null
   /** Optional per-step fast-mode override; omitted or null leaves the agent's own default. */
   fast?: boolean | null
+  /**
+   * A speed tier `fast` cannot say, such as `ultrafast`. It wins over `fast`, which then holds what
+   * a host before 0.1.102 runs the step at, since that host drops this field.
+   */
+  serviceTier?: string | null
   /** 可选：固定或覆盖该步骤的目标主机名/ID（省略或 null 表示遵循步骤声明或本机）。 */
   host?: string | null
   /** 可选：固定或覆盖该步骤在目标主机上的项目路径或项目名。 */
@@ -317,6 +380,45 @@ export interface WorkflowEntry {
   pins: Record<string, StepPick>
   /** 是否启用（缺省为 true）；关闭后新建会话与 Agent 建议列表自动隐藏该工作流。 */
   enabled?: boolean
+  /**
+   * Whether the file differs from what its source last wrote. Absent from an older host, and when
+   * the host cannot tell.
+   */
+  edited?: boolean
+  /**
+   * A newer version that arrived while this one is approved or may hold the user's edits: kept
+   * beside it until the user approves it or keeps their own, while tasks keep using an approved
+   * file. Absent from an older host.
+   */
+  pending?: PendingWorkflowVersion | null
+  /** The version the user last kept their own file over; `version` is null without a listing. */
+  kept?: { version: string | null }
+}
+
+/** A new version of a workflow, waiting for the user's approval. */
+export interface PendingWorkflowVersion {
+  /** SHA-256 of the waiting file, hex; what approving it names. */
+  hash: string
+  /** The listing's version for one from the Kettu Marketplace; null for other sources. */
+  version: string | null
+  /** When it arrived. */
+  at: number
+  /**
+   * Whether the user edited the file, so approving this replaces their changes. Absent from an
+   * older host, and when the host cannot tell.
+   */
+  edited?: boolean
+  /** The host takes `workflows.keepMine` for it. Absent from an older host. */
+  keepable?: boolean
+}
+
+/** The waiting version as read, for the approval view to draw beside the approved one. */
+export interface PendingWorkflowRead extends PendingWorkflowVersion {
+  text: string
+  /** Null when it no longer reads. */
+  workflow: Workflow | null
+  /** What keeps it from being approved, empty when nothing does. Absent from an older host. */
+  problems?: WorkflowProblem[]
 }
 
 /**
@@ -357,6 +459,15 @@ export interface WireWorkflowEntry extends Omit<
   approvedAt?: number | null
   /** Absent from an older host. */
   changedAt?: number | null
+}
+
+/** What an approval answers. */
+export type ApprovedWorkflowEntry<T = WorkflowEntry> = T & {
+  /**
+   * The copy kept of the user's own file the approval replaced, which `workflows.undoApprove`
+   * puts back. Absent when nothing of theirs was replaced, and from an older host.
+   */
+  replacedCopy?: string
 }
 
 /**
@@ -484,12 +595,13 @@ export type RoundState =
 
 export type StuckReason =
   | 'send_back_limit' // an arrow back was taken as often as it may be
-  | 'no_report' // the session stopped without reporting, once after a reminder
-  | 'no_pick' // the session stopped without picking, once after a reminder
+  | 'no_report' // the session stopped without reporting: after a reminder, cancelled, or on an error
+  | 'no_pick' // the session stopped without picking, in the same ways
   | 'picks_refused' // three picks in a row did not hold
   | 'session_gone' // its session was deleted
   | 'start_failed' // its session could not start
   | 'merge_failed' // merging a branch at the end conflicted or failed
+  | 'paths_outside' // it changed files outside its `allowed_paths`, which the detail lists
 
 /** What a round was sent back with, shown on top of its session and given to its agent. */
 export interface SentBack {
@@ -511,6 +623,8 @@ export const DELIVERABLE_TITLE_CHARS = 120
 export const DELIVERABLE_DETAIL_CHARS = 160
 export const DELIVERABLE_PATH_CHARS = 1_024
 export const DELIVERABLE_URL_CHARS = 2_048
+/** What a step that waits for the user may ask. */
+export const QUESTION_CHARS = 2_000
 
 /**
  * What a step hands over beside its document: a file it made, with its absolute path on the host,
@@ -560,6 +674,8 @@ export interface RoundView {
   asking: boolean
   /** 仅交互式步骤：Agent 已正常结束本轮回复，正在等待用户在会话内继续多轮对话。 */
   awaitingUser?: boolean
+  /** What it asked the user and waits for, with `asking` set; absent otherwise and before 0.1.103. */
+  question?: string
   /** True while this round is gracefully paused because the task's global circuit breaker tripped. */
   pausedByCircuitBreaker?: boolean
   /** Structured user input submitted on an `input` step or retrigger; absent when none. */
@@ -568,6 +684,8 @@ export interface RoundView {
   generatedTitle?: string | null
   /** True once the user manually renamed this step session's suffix. */
   titleLocked?: boolean
+  /** Named skills or MCP servers the paired computer lacked when this remote round started. */
+  missingTools?: string[]
   /** Branches still to merge at a join, and the files that conflict. */
   merge: { branches: string[]; conflicts: string[]; error: string | null } | null
 }
@@ -586,7 +704,16 @@ export interface PoolCandidateDiagnostic {
 
 /** Why a step that should start cannot. */
 export type BlockedReason =
-  | { kind: 'limit'; agentId: AgentId; resetsAt: number | null } // starts at the reset
+  | {
+      kind: 'limit'
+      agentId: AgentId
+      /** Auto-continue timestamp when scheduled, or null when the step will not continue on its own. */
+      resetsAt: number | null
+      /** Structured reason when Kettu paused auto-continue (such as guaranteed cold prompt cache). */
+      continuePaused?: ContinuePausedInfo
+      /** Holding plan-limit reset timestamp when `resetsAt` is null due to `continuePaused`. */
+      limitResetsAt?: number | null
+    } // starts at the reset
   | {
       kind: 'unusable'
       agentId: AgentId
@@ -624,8 +751,41 @@ export interface CircuitBreakerTripped {
   kind: CircuitBreakerKind
   at: number
   rounds: number
+  /** Counted non-stopped rounds when the breaker tripped. */
+  effectiveRounds?: number
+  /** Counted stopped rounds (started before stopping) when the breaker tripped. */
+  stoppedRounds?: number
   elapsedMs: number
   limit: number
+}
+
+export interface CircuitBreakerRoundCounts {
+  /** Rounds counted toward `max_rounds` (active, completed, stuck, or stopped after starting). */
+  counted: number
+  /** Non-stopped rounds included in `counted`. */
+  effective: number
+  /** Stopped rounds that had already started (included in `counted` to bound token spend). */
+  stopped: number
+  /** Stopped rounds that never started and are excluded from `max_rounds`. */
+  excluded: number
+}
+
+/** Counts rounds for the global `max_rounds` circuit breaker, excluding never-started stopped rounds. */
+export function countCircuitBreakerRounds(
+  rounds: readonly Pick<RoundView, 'state' | 'startedAt' | 'outcome'>[],
+): CircuitBreakerRoundCounts {
+  let effective = 0
+  let stopped = 0
+  let excluded = 0
+  for (const round of rounds) {
+    if (round.state === 'stopped') {
+      if (round.startedAt !== null || round.outcome !== null) stopped++
+      else excluded++
+    } else {
+      effective++
+    }
+  }
+  return { counted: effective + stopped, effective, stopped, excluded }
 }
 
 export interface TaskCircuitBreaker {
@@ -651,6 +811,8 @@ export type TaskNeed =
       hostId?: string | null
       hostName?: string | null
       projectPath?: string | null
+      /** What the step waits for an answer to; absent for a request its session shows. */
+      question?: string
     }
   | { kind: 'blocked'; stepId: string; reason: BlockedReason }
   | { kind: 'stuck'; stepId: string; roundId: string; reason: StuckReason; detail: string | null }
@@ -660,11 +822,19 @@ export type TaskNeed =
       stepId: string
       reason: CircuitBreakerKind
       rounds: number
+      effectiveRounds?: number
+      stoppedRounds?: number
       elapsedMs: number
       limit: number
       maxRounds: number | null
       maxDurationMinutes: number | null
     }
+
+/**
+ * What a task's summary says waits on it: a need's kind, or `question` for a step's own question,
+ * which no request in its session counts.
+ */
+export type TaskNeedKind = TaskNeed['kind'] | 'question'
 
 /** An arrow the task took: solid lines on the flowchart; a send back counts its trips. */
 export interface ArrowView {
@@ -704,6 +874,8 @@ export interface TaskStepSummary {
   /** Dynamic title of its latest round (separate from `prefix`). */
   generatedTitle?: string | null
   state: StepState
+  /** What it asked the user and waits for; absent otherwise and before 0.1.103. */
+  question?: string
   rounds: number
   /** The agent of its latest round; null before one, or on a person's step. */
   agentId: AgentId | null
@@ -738,7 +910,7 @@ export interface TaskSummary {
   at: number | null
   needsYou: boolean
   /** The kinds of what waits for the user on it; absent from an older host. */
-  needKinds?: TaskNeed['kind'][]
+  needKinds?: TaskNeedKind[]
   error: boolean
   running: boolean
   /** The task's own branch and worktree; null outside Git. */
@@ -746,8 +918,11 @@ export interface TaskSummary {
   worktreePath: string | null
   agents: AgentId[]
   pinnedAt: number | null
+  pinScope?: SessionPinScope
   archivedAt: number | null
   unread: boolean
+  /** The user marked it unread, until they open it again; absent otherwise and from older hosts. */
+  manualUnread?: true
   createdAt: number
   updatedAt: number
   /** When it ended, done, dropped or cancelled; absent from an older host. */
@@ -757,6 +932,52 @@ export interface TaskSummary {
    * an older host.
    */
   from?: { sessionId: string } | null
+}
+
+/** Why a remote workflow step stop could not complete yet. */
+export type PendingRemoteStopReason = 'offline' | 'failed'
+
+/** A remote step session whose stop failed and waits to be retried. */
+export interface PendingRemoteStop {
+  hostId: string
+  hostName: string | null
+  sessionId: string
+  roundId: string
+  stepId: string
+  since: number
+  /** Why the stop failed; omitted on records stored before this field (treated as `'offline'`). */
+  reason?: PendingRemoteStopReason
+  /** Remote `turnStartedAt` (remote host clock) of the step's active turn when known. */
+  turnStartedAt?: number | null
+  /** Latest remote `userTurnAt` (remote host clock) observed while this step ran. */
+  userTurnAt?: number | null
+}
+
+function isOptionalNullableFinite(value: unknown): boolean {
+  return (
+    value === undefined || value === null || (typeof value === 'number' && Number.isFinite(value))
+  )
+}
+
+export function isPendingRemoteStop(value: unknown): value is PendingRemoteStop {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const o = value as Record<string, unknown>
+  return (
+    typeof o.hostId === 'string' &&
+    o.hostId.length > 0 &&
+    (o.hostName === null || typeof o.hostName === 'string') &&
+    typeof o.sessionId === 'string' &&
+    o.sessionId.length > 0 &&
+    typeof o.roundId === 'string' &&
+    o.roundId.length > 0 &&
+    typeof o.stepId === 'string' &&
+    o.stepId.length > 0 &&
+    typeof o.since === 'number' &&
+    Number.isFinite(o.since) &&
+    (o.reason === undefined || o.reason === 'offline' || o.reason === 'failed') &&
+    isOptionalNullableFinite(o.turnStartedAt) &&
+    isOptionalNullableFinite(o.userTurnAt)
+  )
 }
 
 export interface TaskView extends TaskSummary {
@@ -792,6 +1013,43 @@ export interface TaskView extends TaskSummary {
   circuitBreaker?: TaskCircuitBreaker | null
   /** What it delivered so far; absent from an older host. */
   deliverables?: TaskDeliverable[]
+  /** Worktrees of its parallel branches that were not removed; absent when there are none. */
+  keptWorktrees?: TaskKeptWorktree[]
+  /** Remote step sessions that could not be stopped while offline and wait to retry on reconnect. */
+  pendingRemoteStops?: PendingRemoteStop[]
+}
+
+/** A parallel branch's worktree that an ended task left on disk, since it holds work. */
+export interface TaskKeptWorktree {
+  lane: string
+  path: string
+  branch: string
+  holds: WorktreeHold[]
+}
+
+/** A worktree of an ended task that is still on disk, as looked at before the task is deleted. */
+export interface TaskLeftWorktree {
+  lane: string
+  path: string
+  branch: string
+  /** The task's own, which stays with its branch however the task ended. */
+  own?: true
+  /** What in it is kept nowhere else; `unknown` when its drive is not there. */
+  holds: WorktreeHold[]
+  /** Why it could not be looked at. */
+  unchecked?: string
+  /** How many sessions outside the task work in it. */
+  others?: number
+  /** What removing it would lose, to send back as shown; absent when it cannot be removed. */
+  state?: WorktreeInspection
+}
+
+export interface TaskWorktreeRemoved {
+  task: TaskView
+  /** What keeps the rest of it on disk, when not all of it could go. */
+  kept?: WorktreeHold[]
+  /** Commits no branch has any more, and where they stay for a while. */
+  saved?: WorktreeSavedCommits[]
 }
 
 /**
@@ -824,6 +1082,13 @@ export interface TaskStart {
   pins?: Record<string, StepPick>
   /** Simplified 2-layer per-step overrides (Agent/Model/Effort/Host/Permission); merged with `pins`. */
   stepOverrides?: Record<string, StepPick>
+  /** Roles for this task only, by step id: another role's reference, or null for none. */
+  stepRoles?: Record<string, string | null>
+  /**
+   * The client ran `tasks.checkRoles` and the user saw its answer. Without it, the start checks
+   * the roles itself and refuses when one is missing.
+   */
+  rolesChecked?: boolean
   /** Optional per-task step model policy (`follow` or `auto` with optional `pool`). */
   stepModel?: TaskStepModelPolicy
   /** 为本次工作流跳过本地套餐限额预检（默认关闭，保留套餐耗尽时的保护等待）。 */
@@ -836,6 +1101,58 @@ export interface TaskStart {
   worktree?: TaskWorktreeChoice
   /** Optional BCP 47 UI language tag of the client starting the task, for auto-generated titles. */
   language?: string
+}
+
+/** A step that names a role, with the computer it runs on: null for the task's own. */
+export interface RoleCheckStep {
+  id: string
+  hostId: string | null
+  host: string | null
+}
+
+/** A role its steps' computers do not have. */
+export interface MissingRole {
+  role: string
+  steps: RoleCheckStep[]
+  /** The roles every one of those computers has, to choose another from. */
+  roles: { ref: string; title: string }[]
+  /** An agent there with the same name, which may be what the workflow meant. */
+  sameNameAgent: string | null
+}
+
+/** Why a computer could not say which roles it has. */
+export type RoleCheckGap = 'offline' | 'unsupported' | 'failed'
+
+export interface UncheckedRoles {
+  /** The computer's name; null for the task's own. */
+  host: string | null
+  why: RoleCheckGap
+  steps: RoleCheckStep[]
+}
+
+export interface RoleCheck {
+  missing: MissingRole[]
+  /** Steps whose computer could not be asked, which does not keep the task from starting. */
+  unchecked: UncheckedRoles[]
+}
+
+/** The workflow with a task's own `stepRoles` in place of what its steps name. */
+export function withStepRoles(
+  workflow: Workflow,
+  roles: Readonly<Record<string, string | null>> | undefined,
+): Workflow {
+  if (!roles || Object.keys(roles).length === 0) return workflow
+  return {
+    ...workflow,
+    steps: workflow.steps.map((step) => {
+      if (step.by !== 'agent' || !Object.hasOwn(roles, step.id)) return step
+      const next = { ...step }
+      const role = roles[step.id]
+      if (role) next.role = role
+      else delete next.role
+      return next
+    }),
+  }
 }
 
 // Suggestions: the cards an agent's suggest_workflow and create_workflow show in its session.
@@ -977,6 +1294,8 @@ export interface SessionTaskRef {
   generatedTitle?: string | null
   /** True once the user manually renamed this step session's suffix. */
   titleLocked?: boolean
+  /** The turn that started the workflow was set off by someone else's text, so its steps are too. */
+  outside?: true
 }
 
 // The checks Kettu shows on a report's or a pick's card.
@@ -990,6 +1309,7 @@ export type ReportCheck =
   | 'deliverables'
   | 'committed'
   | 'merged'
+  | 'allowed_paths'
   | 'picks'
 
 export type PickCheck =
@@ -1002,13 +1322,32 @@ export interface CheckLine<C extends string> {
   detail: string | null
 }
 
+/** Waiting branch details when one or more next steps did not start yet. */
+export interface CheckNextWait {
+  steps: string[]
+  /** Why the step(s) did not start yet when blocked or paused (omitted for plain branch joins). */
+  reason?: string
+  /** Whether user intervention is required before the waiting step(s) can start. */
+  needsUser?: boolean
+}
+
 /** What happens after an accepted report or pick, for the card's last line. */
 export type CheckNext =
   | { kind: 'review' } // the person reviews what it handed in
+  | { kind: 'user' } // no report: the step waits for the user's answer to its question
   | { kind: 'pick'; steps: string[] } // it picks who does these
   | { kind: 'start'; steps: string[] }
-  | { kind: 'wait'; steps: string[] } // these wait for other branches
+  | ({ kind: 'wait' } & CheckNextWait) // these wait for other branches, a circuit breaker, or a blocker
   | { kind: 'person'; steps: string[] }
+  | {
+      kind: 'mixed'
+      /** Parallel targets that started (queued for execution), when any. */
+      started?: string[]
+      /** Parallel targets waiting for a join, circuit breaker, or blocker, when any. */
+      waiting?: CheckNextWait
+      /** Parallel targets waiting for user input (`by: you`), when any. */
+      person?: string[]
+    } // parallel split where targets ended in different states
   | { kind: 'end'; end: TaskEnd }
   | { kind: 'retry' } // refused: fix and report or pick again
   | { kind: 'stop' } // refused permanently (step closed or task ended): do not retry report_step
@@ -1048,6 +1387,19 @@ function ownEntry<T>(map: Record<string, T> | undefined, key: string | undefined
   return map !== undefined && key !== undefined && Object.hasOwn(map, key) ? map[key] : undefined
 }
 
+/**
+ * The workflow's locale for `locale` in the listing fallback order: that language, then another
+ * region of it, then English; none when it has no such locale, so each field falls back to the
+ * file's own.
+ */
+function localeEntry(
+  locales: Record<string, WorkflowLocale> | undefined,
+  locale: string | undefined,
+): WorkflowLocale | undefined {
+  if (!locales || !locale) return undefined
+  return pickLocalized(locales, locale)?.value
+}
+
 /** Canonical execution mode of a step, safely derived for both v2 and pre-v2 stored steps. */
 export function stepModeOf(
   step: Pick<WorkflowStep, 'by' | 'youReview' | 'interactive' | 'mode'>,
@@ -1070,7 +1422,7 @@ export function workflowText(
   workflow: Pick<Workflow, 'name' | 'shortName' | 'description' | 'when' | 'locales'>,
   locale: string,
 ): { name: string; shortName: string; description: string; when?: string } {
-  const own = ownEntry(workflow.locales, locale)
+  const own = localeEntry(workflow.locales, locale)
   const when = own?.when ?? workflow.when
   const name = own?.name ?? workflow.name
   const shortName = own?.shortName ?? workflow.shortName ?? name
@@ -1087,7 +1439,7 @@ export function workflowShortName(
   workflow: Pick<Workflow, 'name' | 'shortName' | 'locales'>,
   locale?: string,
 ): string {
-  const own = ownEntry(workflow.locales, locale)
+  const own = localeEntry(workflow.locales, locale)
   return (own?.shortName ?? workflow.shortName ?? own?.name ?? workflow.name).trim()
 }
 
@@ -1096,7 +1448,7 @@ export function stepName(
   stepId: string,
   locale?: string,
 ): string {
-  const own = ownEntry(ownEntry(workflow.locales, locale)?.steps, stepId)
+  const own = ownEntry(localeEntry(workflow.locales, locale)?.steps, stepId)
   return own ?? workflow.steps.find((step) => step.id === stepId)?.name ?? stepId
 }
 
@@ -1111,7 +1463,7 @@ export function stepPrefixOf(
 ): string {
   const idx = workflow.steps.findIndex((step) => step.id === stepId)
   const step = idx >= 0 ? workflow.steps[idx] : undefined
-  const localizedPrefix = ownEntry(ownEntry(workflow.locales, locale)?.prefixes, stepId)?.trim()
+  const localizedPrefix = ownEntry(localeEntry(workflow.locales, locale)?.prefixes, stepId)?.trim()
   if (localizedPrefix) return localizedPrefix
   if (step?.prefix?.trim()) return step.prefix.trim()
   const label = stepName(workflow, stepId, locale)
@@ -1162,7 +1514,7 @@ export function outcomeName(
   outcome: string,
   locale?: string,
 ): string {
-  const step = ownEntry(ownEntry(workflow.locales, locale)?.outcomes, stepId)
+  const step = ownEntry(localeEntry(workflow.locales, locale)?.outcomes, stepId)
   return ownEntry(step, outcome) ?? outcome
 }
 
@@ -1209,6 +1561,7 @@ export function isStepPick(value: unknown): value is StepPick {
     name(pick.model) &&
     name(pick.effort) &&
     (pick.fast === undefined || pick.fast === null || typeof pick.fast === 'boolean') &&
+    optionalText(pick.serviceTier, STEP_SPEED_CHARS) &&
     optionalText(pick.host, STEP_HOST_CHARS) &&
     optionalText(pick.project, STEP_PROJECT_CHARS) &&
     (pick.permissionMode === undefined ||
@@ -1283,6 +1636,106 @@ export function isStepMode(value: unknown): value is StepMode {
 
 export function isStepOutput(value: unknown): value is StepOutput {
   return typeof value === 'string' && (STEP_OUTPUTS as readonly string[]).includes(value)
+}
+
+export function isStepPermissionCap(value: unknown): value is StepPermissionCap {
+  return typeof value === 'string' && (STEP_PERMISSION_CAPS as readonly string[]).includes(value)
+}
+
+/** Maps a step-level permission cap to the corresponding cross-harness workflow permission tier. */
+export function stepPermissionCapMode(cap: StepPermissionCap): WorkflowPermissionMode {
+  return cap === 'read-only' ? 'ask' : cap
+}
+
+/**
+ * Validates and normalizes one relative file/folder entry for a workflow step's `allowed_paths`.
+ * Rejects non-strings, empty or overly long entries, NUL/line breaks, absolute roots, and `..`.
+ */
+export function normalizeStepAllowedPath(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const raw = value.trim()
+  if (
+    !raw ||
+    raw.length > STEP_ALLOWED_PATH_CHARS ||
+    raw.includes('\0') ||
+    /[\r\n\u2028\u2029]/u.test(raw) ||
+    raw.startsWith('/') ||
+    raw.startsWith('\\') ||
+    raw.startsWith('~') ||
+    /^[A-Za-z]:/.test(raw)
+  ) {
+    return null
+  }
+  const normalized = raw.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '')
+  const segments = normalized.split('/').filter((segment) => segment.length > 0 && segment !== '.')
+  if (segments.length === 0 || segments.some((segment) => segment === '..')) {
+    return null
+  }
+  return normalized.endsWith('/') ? `${segments.join('/')}/` : segments.join('/')
+}
+
+/**
+ * Whether a normalized `allowed_paths` entry uses pattern syntax that is not supported, a leading
+ * `!` or a `{a,b}` list, which would otherwise be read as a plain name that matches nothing.
+ */
+export function hasUnsupportedPathPattern(entry: string): boolean {
+  return entry.startsWith('!') || /\{[^{}/]*,[^{}/]*\}/.test(entry)
+}
+
+/** Greedy wildcard match in at most `pattern.length * value.length` steps. */
+function wildcardMatch(
+  pattern: readonly string[],
+  value: readonly string[],
+  star: string,
+  same: (pattern: string, value: string) => boolean,
+): boolean {
+  let p = 0
+  let v = 0
+  let starAt = -1
+  let resume = 0
+  while (v < value.length) {
+    if (p < pattern.length && pattern[p] === star) {
+      starAt = p++
+      resume = v
+    } else if (p < pattern.length && same(pattern[p]!, value[v]!)) {
+      p++
+      v++
+    } else if (starAt >= 0) {
+      p = starAt + 1
+      v = ++resume
+    } else return false
+  }
+  while (pattern[p] === star) p++
+  return p === pattern.length
+}
+
+/**
+ * Whether a file, relative to the project with `/` separators, is covered by an `allowed_paths`
+ * entry. A plain entry covers that file or everything in that folder. In a pattern, `*` and `?`
+ * match within one name and `**` matches any number of folders; every other character is literal.
+ */
+export function matchesStepAllowedPath(entry: string, file: string): boolean {
+  const segments = entry.split('/').filter(Boolean)
+  const last = segments.at(-1)
+  if (last === undefined) return false
+  if (entry.endsWith('/') || !/[*?]/.test(last)) segments.push('**')
+  return wildcardMatch(segments, file.split('/'), '**', (pattern, name) =>
+    wildcardMatch([...pattern], [...name], '*', (a, b) => a === '?' || a === b),
+  )
+}
+
+/**
+ * Normalizes and deduplicates a persisted `allowed_paths` list, dropping invalid entries.
+ * Returns undefined when no valid relative paths remain.
+ */
+export function parseStepAllowedPaths(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: string[] = []
+  for (const item of value.slice(0, MAX_STEP_ALLOWED_PATHS)) {
+    const clean = normalizeStepAllowedPath(item)
+    if (clean && !out.includes(clean)) out.push(clean)
+  }
+  return out.length > 0 ? out : undefined
 }
 
 const STEP_INPUT_ATTACHMENT_ID = /^[A-Za-z0-9_-]{1,128}$/
@@ -1385,12 +1838,16 @@ export function isTaskCircuitBreaker(value: unknown): value is TaskCircuitBreake
     return false
   }
   const tripped = cb.tripped as Record<string, unknown>
+  const optionalNonNegInt = (v: unknown): boolean =>
+    v === undefined || (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0)
   return (
     (tripped.kind === 'max_rounds' || tripped.kind === 'max_duration') &&
     nonNegFinite(tripped.at) &&
     typeof tripped.rounds === 'number' &&
     Number.isSafeInteger(tripped.rounds) &&
     tripped.rounds >= 0 &&
+    optionalNonNegInt(tripped.effectiveRounds) &&
+    optionalNonNegInt(tripped.stoppedRounds) &&
     nonNegFinite(tripped.elapsedMs) &&
     typeof tripped.limit === 'number' &&
     Number.isSafeInteger(tripped.limit) &&

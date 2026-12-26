@@ -1,15 +1,28 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import type { AgentStatus, PlanLimit } from '@shared/agent-host'
 import { supportsModelProviders } from '@shared/agent-providers'
-import { harnessOf, type AgentId } from '@shared/thread'
-import { accountKey, readAtOf, type PlanReading } from '@renderer/lib/plan-readings'
+import {
+  reconcileExternalQuotas,
+  selectComposerQuotaCandidate,
+  type ComposerQuotaCandidate,
+  type NativeDedupCardInput,
+} from '@shared/external-quotas'
+import { planAccountKeys } from '@shared/plan-accounts'
+import { harnessOf, type AgentId, type ConfigOption } from '@shared/thread'
+import { readAtOf, type PlanReading } from '@renderer/lib/plan-readings'
 import {
   isAgentOfficialDisabled,
   useAgentProvidersStore,
   type HostProviderState,
 } from '@renderer/stores/agent-providers'
 import { agentsOn, planReadingsOf, useAgentsStore, type AgentsStore } from '@renderer/stores/agents'
+import {
+  EMPTY_EXTERNAL_QUOTA_SLICE,
+  ensureExternalQuotas,
+  externalQuotaHostKey,
+  useExternalQuotasStore,
+} from '@renderer/stores/external-quotas'
 
 const EMPTY_PLAN_READINGS: ReadonlyMap<string, PlanReading> = new Map()
 
@@ -27,7 +40,14 @@ function selectAgentNewestLimits(
   if (!agentId) return undefined
   const target = agentsOn(state, hostId).byId[agentId]
   if (!target || isAgentOfficialDisabled(providersByHost, hostId, target)) return undefined
-  const key = accountKey(target)
+  const keys = planAccountKeys(
+    [state.byId, ...Object.values(state.hosts).map((host) => host.byId)].flatMap((byId) =>
+      Object.values(byId).filter(
+        (agent): agent is AgentStatus => agent?.harnessId === target.harnessId,
+      ),
+    ),
+  )
+  const key = keys.of(target)
   if (key === null) return target.limits
 
   let bestLimits: PlanLimit[] | undefined
@@ -42,7 +62,7 @@ function selectAgentNewestLimits(
       ) {
         continue
       }
-      if (accountKey(candidate) !== key) continue
+      if (keys.of(candidate) !== key) continue
       const readAt = readAtOf(candidate.limits)
       if (readAt === null) continue
       // Strictly greater keeps the exact first-seen tie-breaking order of newestReadings.
@@ -95,4 +115,129 @@ export function usePlanReadingsWhen(enabled: boolean): ReadonlyMap<string, PlanR
         : EMPTY_PLAN_READINGS,
     [byId, hosts, providersByHost],
   )
+}
+
+export interface ComposerProviderLimitMatch {
+  limits: PlanLimit[]
+  sourceTitle: string
+  sourceKey: string | null
+  tier: string | null
+}
+
+/**
+ * Deterministically resolves external quota limits for a session routed through a Kettu Model
+ * Provider (`providerId`). Returns `null` when no external source binds to `providerId` or when
+ * multiple active/unmarked accounts make the route ambiguous (never guesses).
+ */
+export function useComposerProviderLimits(
+  hostId: string | null,
+  providerId: string | null,
+  model: ConfigOption | undefined,
+): ComposerProviderLimitMatch | null {
+  const key = externalQuotaHostKey(hostId)
+  const snapshot = useExternalQuotasStore((s) =>
+    providerId ? (s.byHost[key] ?? EMPTY_EXTERNAL_QUOTA_SLICE).snapshot : null,
+  )
+  const hostAgents = useAgentsStore((s) => (providerId ? agentsOn(s, hostId).byId : null))
+  const providersByHost = useAgentProvidersStore((s) => (providerId ? s.byHost : null))
+
+  useEffect(() => {
+    if (providerId) ensureExternalQuotas(hostId)
+  }, [hostId, providerId])
+
+  return useMemo(() => {
+    if (!providerId || !snapshot || snapshot.cards.length === 0) return null
+
+    const nativeCards: NativeDedupCardInput[] = []
+    if (hostAgents && providersByHost) {
+      for (const agent of Object.values(hostAgents)) {
+        if (!agent || agent.disabled || isAgentOfficialDisabled(providersByHost, hostId, agent)) {
+          continue
+        }
+        const email = agent.account?.email ?? null
+        if (!email) continue
+        nativeCards.push({
+          key: agent.id,
+          harnessId: agent.harnessId,
+          name: agent.name,
+          email,
+          accountId: agent.account?.id,
+          hostId,
+          limits: agent.limits,
+          balances: agent.balances,
+          readAt: readAtOf(agent.limits),
+        })
+      }
+    }
+
+    const reconciled = reconcileExternalQuotas({
+      nativeCards,
+      externalSources: snapshot.sources.map((source) => ({ hostId, source })),
+      externalCards: snapshot.cards.map((card) => ({ hostId, card })),
+    })
+
+    const candidates: ComposerQuotaCandidate[] = []
+    const metaByKey = new Map<
+      string,
+      { limits: PlanLimit[]; sourceKey: string | null; tier: string | null }
+    >()
+
+    for (const native of nativeCards) {
+      const overlay = reconciled.nativeOverlays.get(native.key)
+      if (!overlay || overlay.inheritedRoutes.length === 0) continue
+      const winnerTitle =
+        overlay.provenance.find((p) => p.winner)?.title ??
+        overlay.provenance[overlay.provenance.length - 1]?.title ??
+        native.name
+      const externalSourceKey =
+        overlay.provenance.find((p) => p.kind !== 'native')?.sourceKey ?? null
+      const nativeAgent = hostAgents?.[native.key as AgentId]
+      candidates.push({
+        key: native.key,
+        sourceTitle: winnerTitle,
+        pooled: false,
+        limits: overlay.limits,
+        routes: overlay.inheritedRoutes,
+      })
+      metaByKey.set(native.key, {
+        limits: overlay.limits,
+        sourceKey: externalSourceKey,
+        tier: nativeAgent?.account?.tier ?? null,
+      })
+    }
+
+    for (const group of reconciled.groups) {
+      if (group.source.state === 'disabled') continue
+      for (const entry of group.cards) {
+        if (entry.inheritedRoutes.length === 0 || entry.card.state === 'error') continue
+        candidates.push({
+          key: entry.card.key,
+          sourceTitle: entry.card.sourceTitle,
+          pooled: entry.card.pooled !== null,
+          limits: entry.card.limits,
+          routes: entry.inheritedRoutes,
+        })
+        metaByKey.set(entry.card.key, {
+          limits: entry.card.limits,
+          sourceKey: entry.card.sourceKey,
+          tier: entry.card.tier,
+        })
+      }
+    }
+
+    const match = selectComposerQuotaCandidate({
+      providerId,
+      model,
+      candidates,
+    })
+    if (!match) return null
+    const matched = metaByKey.get(match.cardKey)
+    if (!matched || matched.limits.length === 0) return null
+    return {
+      limits: matched.limits,
+      sourceTitle: match.sourceTitle,
+      sourceKey: matched.sourceKey,
+      tier: matched.tier,
+    }
+  }, [providerId, snapshot, hostAgents, providersByHost, hostId, model])
 }

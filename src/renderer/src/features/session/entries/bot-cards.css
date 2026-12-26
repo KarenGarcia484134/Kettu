@@ -2,6 +2,9 @@
    outside work, the delivery of a code change and a job handed to another Bot. */
 
 .ks-botcard {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--bg-hover);
   overflow: hidden;
   border-radius: var(--radius-card);
   background: var(--bg-surface);
@@ -30,7 +33,7 @@
   align-items: center;
   gap: calc(10px * var(--spacing-scale));
   width: 100%;
-  min-height: 46px;
+  min-height: calc(46px * var(--ui-scale));
   padding: 7px 12px;
   text-align: left;
 }
@@ -42,10 +45,6 @@
 button.ks-botrow {
   cursor: pointer;
   outline: none;
-  transition: background-color var(--duration-xs) ease;
-}
-button.ks-botrow:hover {
-  background: var(--bg-hover);
 }
 button.ks-botrow:focus-visible {
   box-shadow: inset 0 0 0 2px var(--focus-ring-color);
@@ -61,7 +60,7 @@ button.ks-botrow:focus-visible {
   margin: 0;
   overflow: hidden;
   font-size: var(--text-small);
-  line-height: 17px;
+  line-height: calc(17px * var(--ui-scale));
   color: var(--text-tertiary);
   overflow-wrap: anywhere;
   -webkit-box-orient: vertical;
@@ -72,7 +71,7 @@ button.ks-botrow:focus-visible {
   margin: 0;
   overflow: hidden;
   font-size: var(--text-small);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-secondary);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -87,7 +86,7 @@ button.ks-botrow:focus-visible {
   padding: 6px 10px;
   border-radius: var(--radius);
   font-size: var(--text-small);
-  line-height: 17px;
+  line-height: calc(17px * var(--ui-scale));
   overflow-wrap: anywhere;
 }
 .ks-botcard__alert svg {
@@ -119,7 +118,7 @@ button.ks-botrow:focus-visible {
   overflow: hidden;
   font-size: var(--ui-size);
   font-weight: var(--weight-medium);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-primary);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -130,7 +129,7 @@ button.ks-botrow:focus-visible {
   gap: calc(5px * var(--spacing-scale));
   overflow: hidden;
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
   white-space: nowrap;
 }
@@ -187,8 +186,8 @@ button.ks-botrow:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  max-width: 180px;
-  height: 20px;
+  max-width: calc(180px * var(--ui-scale));
+  height: calc(20px * var(--ui-scale));
   padding: 0 6px;
   overflow: hidden;
   border-radius: var(--radius);
@@ -230,14 +229,14 @@ button.ks-botrow:focus-visible {
 .ks-botnotice__title {
   font-size: var(--ui-size);
   font-weight: var(--weight-medium);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-primary);
 }
 .ks-botnotice__asked {
   display: -webkit-box;
   overflow: hidden;
   font-size: var(--text-small);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-secondary);
   overflow-wrap: anywhere;
   -webkit-box-orient: vertical;
@@ -303,7 +302,7 @@ button.ks-botrow:focus-visible {
 .ks-botdl__title {
   font-size: var(--ui-size);
   font-weight: var(--weight-semibold);
-  line-height: 19px;
+  line-height: calc(19px * var(--ui-scale));
   color: var(--text-primary);
   overflow-wrap: anywhere;
 }
@@ -359,6 +358,7 @@ button.ks-botrow:focus-visible {
   display: flex;
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
+  overflow-wrap: anywhere;
   font-size: var(--text-small);
   color: var(--text-tertiary);
 }
@@ -383,10 +383,12 @@ button.ks-botrow:focus-visible {
 }
 .ks-botdl__step {
   display: inline-flex;
+  max-width: 100%;
   align-items: center;
   gap: calc(5px * var(--spacing-scale));
 }
 .ks-botdl__step svg {
+  flex: none;
   color: var(--success);
 }
 .ks-botdl__step[data-s='running'] {
@@ -446,7 +448,7 @@ button.ks-botrow:focus-visible {
   display: flex;
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
-  min-height: 24px;
+  min-height: calc(24px * var(--ui-scale));
   min-width: 0;
   font-size: var(--text-small);
   color: var(--thread-quiet);
@@ -465,6 +467,49 @@ button.ks-botrow:focus-visible {
 .ks-botevent b {
   font-weight: var(--weight-medium);
   color: var(--thread-prose);
+}
+
+/* Over a message of an external account: where it came from, and when. */
+.ks-botevent--ext {
+  gap: 7px;
+  margin-bottom: 14px;
+}
+.ks-botevent--ext[data-mine] {
+  justify-content: flex-end;
+  margin-bottom: 8px;
+}
+.ks-botevent--ext b {
+  color: var(--text-secondary);
+}
+.ks-botevent--ext time {
+  flex: none;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* What a subtask of an external account did, a line for each step. */
+.ks-substeps {
+  display: grid;
+  gap: 8px;
+}
+.ks-substeps li {
+  display: flex;
+  gap: 12px;
+  min-width: 0;
+  font-size: var(--ui-size);
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+.ks-substeps time {
+  flex: none;
+  font-size: var(--text-small);
+  line-height: calc(var(--ui-size) * 1.6);
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+.ks-substeps span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* A job handed to another Bot: the ticket when it goes out and the card of what came back. */
@@ -493,7 +538,7 @@ button.ks-botrow:focus-visible {
 .ks-botho__title {
   overflow: hidden;
   font-size: var(--ui-size);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-primary);
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -506,7 +551,7 @@ button.ks-botrow:focus-visible {
 .ks-botho__meta {
   overflow: hidden;
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -520,7 +565,7 @@ button.ks-botrow:focus-visible {
   gap: var(--space-2);
   min-width: 0;
   font-size: var(--text-small);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-secondary);
 }
 .ks-botback__name {
@@ -563,8 +608,8 @@ button.ks-botrow:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
-  max-width: 260px;
-  height: 34px;
+  max-width: calc(260px * var(--ui-scale));
+  height: calc(34px * var(--ui-scale));
   padding: 0 12px 0 8px;
   border-radius: calc(var(--radius) * 1.5);
   font-size: var(--text-small);
@@ -589,8 +634,8 @@ button.ks-botrow:focus-visible {
   display: grid;
   flex: none;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: calc(22px * var(--ui-scale));
+  height: calc(22px * var(--ui-scale));
   border-radius: var(--radius);
   background: var(--bg-subtle);
   color: var(--icon-default);

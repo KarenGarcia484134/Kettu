@@ -1,11 +1,19 @@
 // 主机内置流式文件收件箱（core:inbox）的共享协议契约、文件名安全清洗与控制帧校验器。
 // 独立于聊天附件上传限额，支持多 GB 大文件直接流式落盘与断点续传；不依赖任何 Node.js 专属 API。
 
+import { wholeJson } from '../whole-text'
+
 /** `transferId` 合法格式：字母数字开头，仅允许安全标识符字符且禁止 `..`。 */
 export const INBOX_TRANSFER_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/
 
 /** 64 位十六进制 SHA-256 摘要格式。 */
 export const INBOX_SHA256_RE = /^[0-9a-fA-F]{64}$/
+
+/**
+ * How long a sender waits for a transfer, the receiving user's answer included. The receiver lets
+ * an unanswered request go after the same time, since nobody waits for the file any more.
+ */
+export const INBOX_SEND_TIMEOUT_MS = 120_000
 
 /** 单个文件名允许的最大 UTF-8 字节数与字符数上限。 */
 export const INBOX_MAX_FILENAME_BYTES = 255
@@ -40,6 +48,14 @@ export interface InboxOffer {
   sizeBytes: number
   sha256: string
   mimeType?: string
+}
+
+/** An offer that waits for the user of the receiving computer to take or decline it. */
+export interface InboxAsk {
+  askId: string
+  filename: string
+  sizeBytes: number
+  deviceName: string
 }
 
 /** 握手阶段主机可能返回的结构化拒收错误码。 */
@@ -80,6 +96,11 @@ export interface HostInboxStatus {
   isCustomDir: boolean
   freeBytes: number | null
   requireConfirm: boolean
+  /**
+   * Whether this host can ask its user about an offer; false under the daemon, which declines every
+   * offer while `requireConfirm` is on. Absent from older hosts.
+   */
+  canAsk?: boolean
   minFreeBytes: number
   activeTransfers: number
   recent: InboxRecentItem[]
@@ -241,7 +262,7 @@ export function formatCollisionFilename(safeName: string, index: number): string
 export function encodeInboxControlFrame(
   frame: InboxOfferReply | InboxCompleteReply,
 ): Uint8Array<ArrayBuffer> {
-  return textEncoder.encode(`${JSON.stringify(frame)}\n`)
+  return textEncoder.encode(`${wholeJson(JSON.stringify(frame))}\n`)
 }
 
 /** 校验来自主机的握手控制帧 `InboxOfferReply`。 */

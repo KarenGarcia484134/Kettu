@@ -2,14 +2,14 @@
 // Dynamic Island update bar and OS update notifications) so clicking "View" never silently no-ops.
 
 import type { AgentStatus, AgentTask } from './agent-host'
-import { updateOffer } from './agent-update-offer'
+import { updateAgents, updateOffer } from './agent-update-offer'
 import {
   deriveBrowserExtensionUpdateOffer,
   type BrowserExtensionUpdateStatus,
 } from './browser-extension-updates'
-import { FLEET_UPDATE_ROW } from './fleet-harness-updates'
+import { FLEET_UPDATE_ROW, fleetHarnessRowId } from './fleet-harness-updates'
 import type { AgentId, HarnessId } from './thread'
-import type { UpdateStatus } from './updates'
+import { isUpdateSilenced, type UpdateStatus } from './updates'
 
 export type LocalAgentTaskErrors = Partial<
   Record<AgentId, { kind: AgentTask['kind']; message: string }>
@@ -27,7 +27,7 @@ export interface CollectLocalPendingUpdatesInput {
 
 /** Snapshot of actionable local updates used to pick a Settings fallback when no list card is mounted. */
 export interface LocalPendingUpdates {
-  /** Actionable Kettu update (available/ready/downloading/moving) not dismissed for its version. */
+  /** Actionable Kettu update (available/ready/downloading/moving) neither dismissed nor skipped. */
   activeAppUpdate: boolean
   /** Any actionable Kettu update, even if previously dismissed in the sidebar. */
   hasAppUpdate: boolean
@@ -53,7 +53,7 @@ function isActionableAppState(status: UpdateStatus | null): {
   if (state.kind === 'downloading' || state.kind === 'available' || state.kind === 'ready') {
     return {
       actionable: true,
-      active: status.dismissed !== state.version,
+      active: !isUpdateSilenced(status, state.version),
     }
   }
   return { actionable: false, active: false }
@@ -61,7 +61,8 @@ function isActionableAppState(status: UpdateStatus | null): {
 
 /**
  * Extracts pending local Kettu, harness, and browser-extension update signals from renderer store
- * snapshots. Ignores post-update `updatedFrom` notices, non-default agents, and unregistered agents.
+ * snapshots. Ignores post-update `updatedFrom` notices and unregistered agents, and names each
+ * harness once.
  */
 export function collectLocalPendingUpdates(
   input: CollectLocalPendingUpdatesInput,
@@ -73,12 +74,10 @@ export function collectLocalPendingUpdates(
 
   const activeHarnessIds: HarnessId[] = []
   const skippedHarnessIds: HarnessId[] = []
-  const seenActive = new Set<HarnessId>()
-  const seenSkipped = new Set<HarnessId>()
+  const requested = ({ id }: AgentStatus): boolean =>
+    input.installing === id || waitingSet.has(id) || queuedSet.has(id)
 
-  for (const status of input.statuses) {
-    if (!status.isDefault || status.registered === false) continue
-    const harnessId = status.harnessId
+  for (const status of updateAgents(input.statuses, requested)) {
     const isRunning =
       (status.task?.kind === 'update' && status.task.state === 'running') ||
       input.installing === status.id
@@ -89,21 +88,9 @@ export function collectLocalPendingUpdates(
     const hasOffer = updateOffer(status) !== null || Boolean(status.cli?.newerVersion)
 
     if (isRunning || isFailed || isQueuedOrWaiting || (hasOffer && !status.updateSkipped)) {
-      if (!seenActive.has(harnessId)) {
-        seenActive.add(harnessId)
-        activeHarnessIds.push(harnessId)
-      }
-      continue
-    }
-
-    if (
-      hasOffer &&
-      status.updateSkipped &&
-      !seenActive.has(harnessId) &&
-      !seenSkipped.has(harnessId)
-    ) {
-      seenSkipped.add(harnessId)
-      skippedHarnessIds.push(harnessId)
+      activeHarnessIds.push(status.harnessId)
+    } else if (hasOffer) {
+      skippedHarnessIds.push(status.harnessId)
     }
   }
 
@@ -222,9 +209,12 @@ export function resolveOpenUpdatesPlan(input: OpenUpdatesPlanInput): OpenUpdates
   if (input.local.activeHarnessIds.length > 0) {
     return {
       kind: 'open-settings',
-      section: 'harnesses',
-      item: input.local.activeHarnessIds.length === 1 ? input.local.activeHarnessIds[0]! : null,
-      row: null,
+      section: 'updates',
+      item: null,
+      row:
+        input.local.activeHarnessIds.length === 1
+          ? fleetHarnessRowId(null, input.local.activeHarnessIds[0]!)
+          : FLEET_UPDATE_ROW,
       hostId: null,
       closeModals: input.modalOpen,
     }
@@ -244,9 +234,12 @@ export function resolveOpenUpdatesPlan(input: OpenUpdatesPlanInput): OpenUpdates
   if (!input.local.hasAppUpdate && input.local.skippedHarnessIds.length > 0) {
     return {
       kind: 'open-settings',
-      section: 'harnesses',
-      item: input.local.skippedHarnessIds.length === 1 ? input.local.skippedHarnessIds[0]! : null,
-      row: null,
+      section: 'updates',
+      item: null,
+      row:
+        input.local.skippedHarnessIds.length === 1
+          ? fleetHarnessRowId(null, input.local.skippedHarnessIds[0]!)
+          : FLEET_UPDATE_ROW,
       hostId: null,
       closeModals: input.modalOpen,
     }

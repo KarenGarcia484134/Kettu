@@ -1,6 +1,7 @@
 // Puts the app's helpers in a folder, `out/helpers` by default: scrcpy's server for Android,
 // downloaded at a pinned version and checked by its SHA-256, the MCP bridge on every system, and
-// on macOS the two iOS helpers, all built from `native/`. Dynamic Island (`sh.kettu.dynamic-island`)
+// on macOS the two iOS helpers, all built from `native/`; beside the folder go macOS's Dock tile
+// plug-in and process addon. Dynamic Island (`sh.kettu.dynamic-island`)
 // lives and releases independently in `KettuAI/plugins`. The release run calls this before
 // packaging, which ships the folder as the app's `helpers` resource; `pnpm fetch:device-helpers`
 // does the same for development. The protocol bridge is no helper: it is downloaded when a provider
@@ -12,12 +13,13 @@ import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
+import { download } from './download.mjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 const out = path.resolve(process.argv[2] ?? path.join(root, 'out', 'helpers'))
 
-const SCRCPY_VERSION = '5.0.1'
-const SCRCPY_SHA256 = '764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536'
+const SCRCPY_VERSION = '5.1'
+const SCRCPY_SHA256 = '7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739'
 const SCRCPY_URL = `https://github.com/Genymobile/scrcpy/releases/download/v${SCRCPY_VERSION}/scrcpy-server-v${SCRCPY_VERSION}`
 
 function sha256(bytes) {
@@ -31,13 +33,7 @@ async function scrcpyServer() {
     console.log('scrcpy-server: already in place')
     return
   }
-  const response = await fetch(SCRCPY_URL)
-  if (!response.ok) throw new Error(`scrcpy-server: download failed (${response.status})`)
-  const bytes = Buffer.from(await response.arrayBuffer())
-  const actual = sha256(bytes)
-  if (actual !== SCRCPY_SHA256) {
-    throw new Error(`scrcpy-server: SHA-256 ${actual} is not the pinned ${SCRCPY_SHA256}`)
-  }
+  const bytes = await download(SCRCPY_URL, { sha256: SCRCPY_SHA256 })
   await writeFile(`${file}.partial`, bytes)
   await rename(`${file}.partial`, file)
   // helperPath only takes executable files; the server is pushed to the device, never run here.
@@ -69,4 +65,5 @@ if (process.platform === 'darwin') {
   build('ios-usb-capture')
   build('ios-device')
   build('dock-tile-plugin', path.join(path.dirname(out), 'dock-tile'))
+  build('process-control', path.join(path.dirname(out), 'process-control'))
 }

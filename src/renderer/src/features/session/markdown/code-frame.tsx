@@ -1,7 +1,5 @@
 import {
   isValidElement,
-  lazy,
-  Suspense,
   useContext,
   useState,
   type ComponentProps,
@@ -13,17 +11,25 @@ import {
 import { TextWrapIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
-import { CodeBlock, useIsCodeFenceIncomplete, type ExtraProps } from 'streamdown'
+import { useIsCodeFenceIncomplete, type ExtraProps } from 'streamdown'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { nextCodeBlockFoldOverride, resolveCodeBlockFold } from '@shared/code-block-fold'
+import { REPLY_CARD_LANGUAGE, replyCardName } from '@shared/reply-cards'
 import { FileTypeIcon } from '@renderer/features/files/file-type-icon'
+import { FenceSlot } from '@renderer/features/slots/fence-slot'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
 import { useSettingsStore } from '@renderer/stores/settings-store'
+import type { ReplyCardProps } from '../reply-cards/reply-card'
 import { TurnDots } from '../turn-dots'
 import { BlockAction, BlockCopy, BlockFrame, BlockSpacer } from './block-frame'
+import { CodeBody } from './code-body'
 import { fenceFileName, fenceLanguage, fenceStartLine } from './code-meta'
 import { CommandBar } from './command-bar'
 import { isCommandLanguage, useSessionPlatform } from './command'
 import { ReplyContext } from './live'
 import { SvgBlock } from './svg-block'
+import { ThemedCodeHeader } from './themed-code-header'
 
 let loadedMermaidBlock: ComponentType<BlockProps> | null = null
 let mermaidBlockPromise: Promise<{ default: ComponentType<BlockProps> }> | null = null
@@ -36,8 +42,16 @@ function loadMermaidBlock(): Promise<{ default: ComponentType<BlockProps> }> {
   return mermaidBlockPromise
 }
 
-const MermaidBlock = lazy(loadMermaidBlock)
-const MathBlock = lazy(() => import('./math').then((m) => ({ default: m.MathBlock })))
+const MermaidBlock = lazyPart(loadMermaidBlock)
+
+let loadedReplyCard: ComponentType<ReplyCardProps> | null = null
+const ReplyCardView = lazyPart(() =>
+  import('../reply-cards/reply-card').then((module) => {
+    loadedReplyCard = module.default
+    return module
+  }),
+)
+const MathBlock = lazyPart(() => import('./math').then((m) => ({ default: m.MathBlock })))
 
 function codeOf(children: ReactNode): string {
   if (typeof children === 'string') return children
@@ -53,11 +67,11 @@ export function BlockCode({ node, className, children }: ComponentProps<'code'> 
   const language = /language-(\S+)/.exec(className ?? '')?.[1] ?? ''
   const meta = node?.properties?.metastring
   const code = codeOf(children)
-  if (language === 'math') {
+  if (language === 'math' && code.trim() !== '') {
     return (
-      <Suspense fallback={<MathSource tex={code} />}>
+      <PartBoundary fallback={<MathSource tex={code} />}>
         <MathBlock tex={code} isIncomplete={isIncomplete} />
-      </Suspense>
+      </PartBoundary>
     )
   }
   const props = {
@@ -67,6 +81,9 @@ export function BlockCode({ node, className, children }: ComponentProps<'code'> 
     isIncomplete,
   }
   if (language === 'svg') return <SvgBlock {...props} />
+  if (language.toLowerCase() === REPLY_CARD_LANGUAGE) {
+    return <ReplyCardBlock {...props} sessionId={reply} />
+  }
   // Windows takes the most languages, so a block no host runs skips the host lookup.
   if (reply !== null && isCommandLanguage(language, 'win32')) {
     return <ReplyCommand sessionId={reply} {...props} />
@@ -75,12 +92,37 @@ export function BlockCode({ node, className, children }: ComponentProps<'code'> 
     const Loaded = loadedMermaidBlock
     if (Loaded) return <Loaded {...props} />
     return (
-      <Suspense fallback={<DiagramLoadingFallback />}>
+      <PartBoundary fallback={<DiagramLoadingFallback />}>
         <MermaidBlock {...props} />
-      </Suspense>
+      </PartBoundary>
     )
   }
+  if (reply !== null) return <FenceSlot sessionId={reply} {...props} />
   return <CodeFrame {...props} />
+}
+
+/** A card the agent drew in its reply (reply-cards); while its code loads, the room it will take. */
+function ReplyCardBlock({
+  code,
+  meta,
+  isIncomplete,
+  sessionId,
+}: BlockProps & { sessionId: string | null }) {
+  const off = useSettingsStore((s) => s.settings.general.replyCards === 'off')
+  const props: ReplyCardProps = {
+    name: replyCardName(meta),
+    source: code,
+    done: !isIncomplete,
+    sessionId,
+    plain: off,
+  }
+  const Loaded = loadedReplyCard
+  if (Loaded) return <Loaded {...props} />
+  return (
+    <PartBoundary fallback={<div data-block-frame="" className="rc-loading" />}>
+      <ReplyCardView {...props} />
+    </PartBoundary>
+  )
 }
 
 /** Quiet placeholder shown while the lazy Mermaid renderer chunk loads. */
@@ -98,7 +140,7 @@ function DiagramLoadingFallback() {
 function ReplyCommand({ sessionId, ...props }: BlockProps & { sessionId: string }) {
   const platform = useSessionPlatform(sessionId)
   if (platform === null || !isCommandLanguage(props.language, platform)) {
-    return <CodeFrame {...props} />
+    return <FenceSlot sessionId={sessionId} {...props} />
   }
   return <CommandBar sessionId={sessionId} platform={platform} {...props} />
 }
@@ -146,7 +188,26 @@ export function CodeFrame({
     foldedOverride,
     isIncomplete,
   })
-  const compact = !isIncomplete && !name && !file && !foldable && lineCount <= 3
+  const compact =
+    !isIncomplete && !name && !file && !foldable && lineCount <= 3 && code.trim() !== ''
+  const themed = useThemeComponent('thread.code')
+  const header = (
+    <>
+      {name ?? (file && <FileName path={file} />)}
+      {lang && <span className="block-frame-lang">{lang}</span>}
+      <BlockSpacer />
+      <div className="block-frame-tools">
+        <BlockAction
+          label={t('block.wrap')}
+          aria-pressed={wrap}
+          onClick={() => setWrapOverride(!wrap)}
+        >
+          <HugeiconsIcon icon={TextWrapIcon} strokeWidth={1.9} aria-hidden />
+        </BlockAction>
+        <BlockCopy text={code} label={t('block.copy')} />
+      </div>
+    </>
+  )
   return (
     <BlockFrame
       ref={frameRef}
@@ -158,34 +219,30 @@ export function CodeFrame({
           '--code-digits': String((startLine ?? 1) + lineCount - 1).length,
         } as CSSProperties
       }
-      header={
-        compact ? undefined : (
-          <>
-            {name ?? (file && <FileName path={file} />)}
-            {lang && <span className="block-frame-lang">{lang}</span>}
-            <BlockSpacer />
-            <div className="block-frame-tools">
-              <BlockAction
-                label={t('block.wrap')}
-                aria-pressed={wrap}
-                onClick={() => setWrapOverride(!wrap)}
-              >
-                <HugeiconsIcon icon={TextWrapIcon} strokeWidth={1.9} aria-hidden />
-              </BlockAction>
-              <BlockCopy text={code} label={t('block.copy')} />
-            </div>
-          </>
-        )
-      }
+      header={compact || themed ? undefined : header}
     >
+      {themed && !compact && (
+        <ThemedCodeHeader
+          of={themed}
+          code={code}
+          language={lang}
+          file={file}
+          title={name}
+          lines={lineCount}
+          wrap={wrap}
+          onWrap={() => setWrapOverride(!wrap)}
+          fallback={<div className="block-frame-header">{header}</div>}
+        />
+      )}
       {compact && (
         <div className="block-frame-float">
           <BlockCopy text={code} label={t('block.copy')} />
         </div>
       )}
-      <CodeBlock
+      <CodeBody
         code={shown}
         language={lang}
+        wrap={wrap}
         isIncomplete={isIncomplete}
         lineNumbers={!compact}
         startLine={startLine}

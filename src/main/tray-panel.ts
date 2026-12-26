@@ -3,7 +3,7 @@
 // hidden, it takes no broadcasts and no host events, and a minute later its window and renderer go.
 
 import { join } from 'node:path'
-import { BrowserWindow, screen, type Rectangle, type WebContents } from 'electron'
+import { screen, type BrowserWindow, type Rectangle, type WebContents } from 'electron'
 import type { Locale } from '@shared/locale'
 import {
   TRAY_BROADCASTS,
@@ -15,10 +15,12 @@ import {
   type TrayWidgetItem,
 } from '@shared/tray'
 import { limitBroadcasts, sendCommand } from './events'
+import type { IslandTarget } from './island/bridge'
+import { liveContents } from './live-contents'
 import { createLogger } from './log'
 import { loadRenderer, rendererPage } from './renderer'
 import { LimitReads } from './tray-limit-reads'
-import { markPanel, showMainWindow } from './window'
+import { createPanelWindow, showMainWindow } from './window'
 
 const log = createLogger('tray-panel')
 
@@ -61,7 +63,8 @@ export function panelHeight(value: unknown): number | null {
 }
 
 /** Where main sends the user: the panel's targets, and a session, as the island opens one. */
-export type OpenTarget = TrayTarget | { kind: 'session'; sessionId: string; entryId?: string }
+export type OpenTarget =
+  TrayTarget | { kind: 'session'; sessionId: string; hostId?: string; entryId?: string }
 
 const PAGE_COMMANDS = {
   usage: 'open-usage',
@@ -96,19 +99,55 @@ export function openTrayTarget(target: OpenTarget): void {
     case 'page':
       sendCommand({ kind: PAGE_COMMANDS[target.page] })
       return
+    case 'plugin': {
+      const { entry, item } = target
+      sendCommand({ kind: 'open-plugin-line', entry, ...(item === undefined ? {} : { item }) })
+      return
+    }
     case 'session':
       sendCommand({
         kind: 'open-session',
         sessionId: target.sessionId,
+        ...(target.hostId !== undefined ? { hostId: target.hostId } : {}),
         ...(target.entryId !== undefined ? { entryId: target.entryId } : {}),
       })
   }
+}
+
+/** Brings the main window forward for a Dynamic Island click, preserving the target's host scope. */
+export function openIslandTarget(target: IslandTarget | null): void {
+  if (target?.kind === 'task') {
+    sendCommand({ kind: 'open-task', taskId: target.taskId })
+    return
+  }
+  if (target?.kind === 'overview-request') {
+    sendCommand({
+      kind: 'open-overview-request',
+      sessionId: target.sessionId,
+      hostId: target.hostKey === 'local' ? 'self' : target.hostKey,
+      entryId: target.entryId,
+    })
+    return
+  }
+  openTrayTarget(
+    target === null
+      ? { kind: 'app' }
+      : target.kind === 'new-session'
+        ? { kind: 'new-session' }
+        : {
+            kind: 'session',
+            sessionId: target.sessionId,
+            hostId: target.hostKey === 'local' ? 'self' : target.hostKey,
+            ...(target.entryId !== undefined ? { entryId: target.entryId } : {}),
+          },
+  )
 }
 
 export interface TrayPanelDeps {
   systemLocale: Locale
   /** Brings the main window forward at `target`. */
   open(target: TrayTarget): void
+  restart?(): void
   quit(): void
   /** A switch tile's click: turns it on or off, retries after failure, or cycles modes. */
   toggle(which: TraySwitch, action: TraySwitchAction): void
@@ -137,7 +176,7 @@ export class TrayPanel {
 
   /** Whether `sender` is the panel's own page, the only one the tray's calls are taken from. */
   owns(sender: WebContents): boolean {
-    return this.window !== null && !this.window.isDestroyed() && sender === this.window.webContents
+    return liveContents(this.window) === sender
   }
 
   toggle(icon: Rectangle): void {
@@ -160,11 +199,17 @@ export class TrayPanel {
       if (window.isVisible()) window.hide()
       // 隐藏面板后立即释放 macOS 毛玻璃合成层，避免 60s 保活期间 WindowServer 持续高占 CPU/GPU。
       if (process.platform === 'darwin') window.setVibrancy(null)
-      limitBroadcasts(window.webContents, [])
-      window.webContents.send('tray:hidden', null)
+      limitBroadcasts(liveContents(window), [])
+      liveContents(window)?.send('tray:hidden', null)
       this.closing = setTimeout(() => {
         this.closing = null
-        if (!this.shown) this.alive()?.destroy()
+        if (!this.shown) {
+          const stale = this.alive()
+          if (stale) {
+            this.window = null
+            stale.destroy()
+          }
+        }
       }, KEEP_AFTER_HIDE_MS)
     }
     this.deps.onHidden?.()
@@ -185,7 +230,7 @@ export class TrayPanel {
     if (window) {
       this.window = null
       if (process.platform === 'darwin') window.setVibrancy(null)
-      limitBroadcasts(window.webContents, [])
+      limitBroadcasts(liveContents(window), [])
       window.destroy()
     }
     this.blurredAt = 0
@@ -195,6 +240,11 @@ export class TrayPanel {
   open(target: TrayTarget): void {
     this.hide()
     this.deps.open(target)
+  }
+
+  restart(): void {
+    this.hide()
+    this.deps.restart?.()
   }
 
   quit(): void {
@@ -226,7 +276,7 @@ export class TrayPanel {
   /** Pushes other connected hosts' agents to the panel while it shows. */
   sendHostAgents(hosts: TrayHostAgents[]): void {
     const window = this.alive()
-    if (window && this.shown) window.webContents.send('tray:host-agents-changed', hosts)
+    if (window && this.shown) liveContents(window)?.send('tray:host-agents-changed', hosts)
   }
 
   private alive(): BrowserWindow | null {
@@ -238,14 +288,16 @@ export class TrayPanel {
     if (this.closing) clearTimeout(this.closing)
     this.closing = null
     let window = this.alive()
-    // A page that let the last opening run out may be dead, so it makes way for a fresh one.
-    if (window && this.failed) {
+    // A page that is gone, or that let the last opening run out, makes way for a fresh one.
+    if (window && (this.failed || !liveContents(window))) {
+      // Detach before destroying so the synchronous `closed` event ignores the stale window.
+      this.window = null
       window.destroy()
       window = null
     }
     const kept = window !== null
     window ??= this.create()
-    limitBroadcasts(window.webContents, TRAY_BROADCASTS)
+    limitBroadcasts(liveContents(window), TRAY_BROADCASTS)
     // A page that never reports, such as one that failed to start, still opens, to be seen.
     this.pending = setTimeout(() => {
       log.warn('The panel did not report its height')
@@ -253,7 +305,7 @@ export class TrayPanel {
       this.place()
     }, SIZE_WAIT_MS)
     // A new page starts as shown; one kept from before draws what it had and says its height.
-    if (kept) window.webContents.send('tray:shown', null)
+    if (kept) liveContents(window)?.send('tray:shown', null)
   }
 
   private stopWaiting(): void {
@@ -276,7 +328,7 @@ export class TrayPanel {
 
   private create(): BrowserWindow {
     this.failed = false
-    const window = new BrowserWindow({
+    const window = createPanelWindow({
       width: PANEL_WIDTH,
       height: this.height,
       show: false,
@@ -305,7 +357,6 @@ export class TrayPanel {
         additionalArguments: [`--kettu-system-locale=${this.deps.systemLocale}`],
       },
     })
-    markPanel(window)
     window.setAlwaysOnTop(true, 'pop-up-menu')
     window.setVisibleOnAllWorkspaces(true, {
       visibleOnFullScreen: true,
@@ -332,7 +383,9 @@ export class TrayPanel {
     window.webContents.on('will-navigate', (event, url) => {
       if (rendererPage(url) !== 'tray') event.preventDefault()
     })
-    window.webContents.on('render-process-gone', () => window.destroy())
+    window.webContents.on('render-process-gone', () => {
+      if (!window.isDestroyed()) window.destroy()
+    })
     window.webContents.on('did-fail-load', (_event, code, description) =>
       log.error(`The panel did not load: ${code} ${description}`),
     )

@@ -1,34 +1,33 @@
-// Marketplace top-level screen: persistent section rail on the left and independently scrolling
-// page column on the right (Discover, kind pages, Search results, Installed, Updates, Built into
-// Kettu, Your listings, and item pages), sharing one host scope and Add/Publish controllers.
+// Marketplace top-level screen: its places in the title row, and under them one column that scrolls
+// (Discover, the kinds, search results, Installed, Publish and the pages of single things). All of it
+// shares one host scope, which follows only the app's computer picker, and the Add dialog.
 
+import './market-styles'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react'
-import { reviewVersions } from '@shared/market-publish'
-import { countInstalledOnComputer } from '@shared/marketplace-installed'
+  nextSearchKindOnQueryChange,
+  tabToSearchKind,
+  type DiscoverSearchKind,
+} from '@shared/marketplace-discover'
+import { isPublishedReadyForAccount, reviewVersions } from '@shared/market-publish'
 import { css as integrationsCss } from '@renderer/components/affect/integrations'
 import { css as generalCss } from '@renderer/components/affect/settings-general'
 import { css as securityCss } from '@renderer/components/affect/settings-security'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
+import { SHEET_BODY } from '@renderer/features/shell/sheet'
 import { useCloudOffHere } from '@renderer/features/settings/use-cloud-off-here'
-import { isWeb } from '@renderer/lib/platform'
 import { usePersistentStyles, type PersistentStyleSheet } from '@renderer/lib/persistent-styles'
+import { cn } from '@renderer/lib/utils'
 import { useAccountStore } from '@renderer/stores/account'
 import {
   HostScopeContext,
+  LOCAL_SCOPE,
   loadHostThemes,
   scopeOfHost,
   useHostScope,
 } from '@renderer/stores/host-scope'
-import { useThemesStore } from '@renderer/stores/themes'
 import {
   returnedTo,
   setMarketplaceTab,
@@ -36,58 +35,33 @@ import {
   type MarketplaceTab,
   type MarketplaceView,
   type SessionView,
+  useViewStore,
 } from '@renderer/stores/view'
-import { useHostAway, useMarketplaceScope } from '@renderer/stores/window-host'
+import { useHostAway } from '@renderer/stores/window-host'
 import { useWorkflowsStore, workflowsKey } from '@renderer/stores/workflows'
-import { useComputerSummary } from './computer-summary'
+import { InstalledView, YourListingsPage } from './lazy-views'
 import { Directory } from './directory'
 import { useAttentionSummary } from './hooks'
-import { QuickAgentsHost } from './install-dialogs'
+import { useLinkHeld } from './link-held'
+import { SkillSheetHost } from './skill-sheet'
+import { BotAvatarChooserHost } from './bot-avatar-chooser'
 import { useMarketAddController } from './market-add-host'
-import { MarketRail, MarketRailOverlay } from './market-rail'
-import {
-  MarketRailContext,
-  useMarketRailMode,
-  type MarketRailContextValue,
-} from './market-rail-context'
+import { MarketNav, type MarketNavHandle } from './market-nav'
+import { MarketSearchContext } from './market-search-context'
 import {
   MarketplaceScopeContext,
   useMarketplaceScopeInfo,
   useResolvedMarketplaceScope,
 } from './multi-host'
-import { useNativePlugins } from './native-plugin-hooks'
-import { useInstalledPlugins } from './plugin-hooks'
-import { openPublishSheet } from './publish-flow'
+import { usePeople } from './people-data'
+import { usePluginRetryHost } from './plugin-hooks'
 import { PublishSheetHost } from './publish-sheet-host'
 import { usePublishedStore } from './published-hooks'
-import { useInstalledThemesForHost } from './theme-hooks'
-import { useWorkflows } from './workflow-actions'
-import './marketplace.css'
-import './plugins.css'
-import './redesign.css'
-import './marketplace-discover.css'
-import './marketplace-item.css'
-import './marketplace-installed.css'
-import './marketplace-computers.css'
-import './marketplace-rail.css'
 
 const loadListingPage = () => import('./listing')
-const loadYourListings = () => import('./your-listings')
-const loadUpdatesPage = () => import('./updates-page')
-const loadBuiltinPage = () => import('./builtin')
-const loadInstalledView = () => import('./installed')
 
-const ListingPage = lazy(() =>
+const ListingPage = lazyPart(() =>
   loadListingPage().then((module) => ({ default: module.ListingPage })),
-)
-const YourListingsPage = lazy(() =>
-  loadYourListings().then((module) => ({ default: module.YourListingsPage })),
-)
-const UpdatesPage = lazy(() =>
-  loadUpdatesPage().then((module) => ({ default: module.UpdatesPage })),
-)
-const BuiltinServerPage = lazy(() =>
-  loadBuiltinPage().then((module) => ({ default: module.BuiltinServerPage })),
 )
 
 const MARKETPLACE_STYLES: readonly PersistentStyleSheet[] = [
@@ -107,6 +81,10 @@ function rememberScroll(key: string, top: number): void {
   if (pageScroll.size > REMEMBERED) pageScroll.delete(pageScroll.keys().next().value!)
 }
 
+function PluginInstallHost() {
+  return <>{usePluginRetryHost()}</>
+}
+
 export default function MarketplacePage({
   item,
   tab,
@@ -120,8 +98,11 @@ export default function MarketplacePage({
   hostId?: string | null
   from?: SessionView
 }) {
-  const scope = useMarketplaceScope(hostId)
   const scopeInfo = useResolvedMarketplaceScope(hostId)
+  const scope = useMemo(
+    () => (scopeInfo.chosenHostId === null ? LOCAL_SCOPE : scopeOfHost(scopeInfo.chosenHostId)),
+    [scopeInfo.chosenHostId],
+  )
 
   usePersistentStyles(MARKETPLACE_STYLES)
 
@@ -154,43 +135,31 @@ function MarketplaceShell({
   const scope = useHostScope()
   const scopeInfo = useMarketplaceScopeInfo()
   const hostAway = useHostAway(scope.hostId)
-  const singleHostAway = !scopeInfo.isMultiHost && hostAway !== null
-  const { useMarketplaceStore, useSettingsStore } = scope
+  const chosenOffline = hostAway !== null
+  const { useMarketplaceStore } = scope
   const cloudOff = useCloudOffHere()
 
-  const railMode = useMarketRailMode()
-  const [drawerOpen, setDrawerOpen] = useState(false)
-  const [focusSearchOnMount, setFocusSearchOnMount] = useState(false)
-  const effectiveDrawerOpen = railMode === 'hidden' && drawerOpen
+  const lastInstalledTab = useViewStore((s) => s.marketplaceInstalledTab)
+  const navigation = useRef<MarketNavHandle>(null)
+  const search = useMemo(() => ({ focusSearch: () => navigation.current?.focusSearch() }), [])
 
-  const openDrawer = useCallback((options?: { focusSearch?: boolean }) => {
-    setFocusSearchOnMount(Boolean(options?.focusSearch))
-    setDrawerOpen(true)
-  }, [])
-
-  const closeDrawer = useCallback(() => {
-    setDrawerOpen(false)
-    setFocusSearchOnMount(false)
-  }, [])
-
-  const railContextValue = useMemo<MarketRailContextValue>(
-    () => ({ mode: railMode, drawerOpen: effectiveDrawerOpen, openDrawer, closeDrawer }),
-    [railMode, effectiveDrawerOpen, openDrawer, closeDrawer],
-  )
-
-  // Hydrate Marketplace stores for visible online hosts (or the single target host) so rail badges
-  // and the Add menu's agent import count stay accurate from every Marketplace page.
+  // Hydrate Marketplace stores for online computers so the chosen computer, an item page's
+  // "On your computers", Compare, and search presence stay accurate across pages.
   const isListing = item !== null
-  const onlineHostKey = scopeInfo.targetHosts
+  const onlineHostKey = scopeInfo.allHosts
     .filter((h) => h.online)
     .map((h) => h.id ?? '')
     .join('\0')
 
+  // A link opened while the catalog is off is asked about first: nothing is read from the network.
+  const linkHeld = useLinkHeld(item)
+
   useEffect(() => {
-    if (scopeInfo.isMultiHost) {
-      for (const target of scopeInfo.targetHosts) {
+    if (linkHeld) return
+    if (scopeInfo.hasMultipleComputers) {
+      for (const target of scopeInfo.allHosts) {
         if (!target.online) continue
-        const targetScope = scopeOfHost(target.id)
+        const targetScope = target.id === null ? LOCAL_SCOPE : scopeOfHost(target.id)
         const store = targetScope.useMarketplaceStore.getState()
         store.visit()
         store.visitAuxiliary({ installed: true, item: isListing })
@@ -202,7 +171,7 @@ function MarketplaceShell({
       }
       return
     }
-    if (singleHostAway) return
+    if (chosenOffline) return
     const store = useMarketplaceStore.getState()
     store.visit()
     store.visitAuxiliary({ installed: true, item: isListing })
@@ -211,34 +180,42 @@ function MarketplaceShell({
     const wf = useWorkflowsStore.getState().byHost[workflowsKey(scope.hostId)]
     if (!wf) void useWorkflowsStore.getState().load(scope.hostId)
     void loadHostThemes(scope.hostId)
-    // onlineHostKey encodes the online target host ids stably.
+    // onlineHostKey encodes the online host ids stably.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    scopeInfo.isMultiHost,
+    scopeInfo.hasMultipleComputers,
     onlineHostKey,
     useMarketplaceStore,
     scope.hostId,
-    singleHostAway,
+    chosenOffline,
     isListing,
+    linkHeld,
   ])
 
-  // Account & publisher status for the Publishing group in the rail.
+  // The account and what it published, for the mark on Publish.
   const accountStatus = useAccountStore((s) => s.status)
   const publishedStore = usePublishedStore()
   const hostAccount = publishedStore((s) => s.account)
   const published = publishedStore((s) => s.published)
 
   useEffect(() => {
+    if (linkHeld) return
     const state = publishedStore.getState()
     if (state.account === undefined) void state.loadAccount()
-    else if (state.account && !state.published && !state.loading) void state.load()
-  }, [publishedStore, hostAccount])
+    else if (
+      state.account &&
+      !isPublishedReadyForAccount(state.account, state.published) &&
+      !state.loading
+    ) {
+      void state.load()
+    }
+  }, [publishedStore, hostAccount, linkHeld])
 
   const localSignedIn = scope.hostId === null && accountStatus?.state === 'signed-in' && !cloudOff
   const signedIn = localSignedIn || Boolean(hostAccount)
 
   const listingsNeeds = useMemo(() => {
-    if (!published) return 0
+    if (!isPublishedReadyForAccount(hostAccount, published)) return 0
     let count = published.drafts.length
     for (const listing of published.mine?.listings ?? []) {
       for (const version of reviewVersions(listing)) {
@@ -246,93 +223,64 @@ function MarketplaceShell({
       }
     }
     return count
-  }, [published])
+  }, [hostAccount, published])
 
-  // Rail badge counts for Installed and Updates.
-  const singleSummary = useAttentionSummary()
-  const computerSummary = useComputerSummary(scopeInfo.isMultiHost)
+  // Feedback on the account's own things that nobody answered.
+  const unanswered = usePeople(signedIn && !linkHeld ? { do: 'my-issues' } : null).data?.unanswered
 
-  const installedPlugins = useInstalledPlugins()
-  const keptSkills = useSettingsStore((s) => s.settings.marketplace.skills)
-  const keptMcp = useSettingsStore((s) => s.settings.marketplace.mcp)
-  const { entries: allWorkflows } = useWorkflows()
-  const localDesktop = scope.hostId === null && !isWeb
-  const nativeAll = useNativePlugins()
-  const nativeInstalledCount = useMemo(
-    () =>
-      localDesktop ? nativeAll.plugins.filter((p) => p.installState !== 'not-installed').length : 0,
-    [localDesktop, nativeAll.plugins],
-  )
-  const localThemesState = useThemesStore((s) => s.state)
-  const hostThemes = useInstalledThemesForHost(scope.hostId)
-  const installedThemes = scope.hostId === null ? localThemesState.installed : hostThemes
-
-  const singleInstalledCount = useMemo(
-    () =>
-      countInstalledOnComputer({
-        plugins: (installedPlugins ?? []).length,
-        nativePlugins: nativeInstalledCount,
-        skills: keptSkills.length,
-        mcp: keptMcp.length,
-        workflows: allWorkflows.length,
-        userThemes: installedThemes.length,
-        hasBuiltInTheme: scope.hostId === null,
-      }).summaryTotal,
-    [
-      installedPlugins,
-      nativeInstalledCount,
-      keptSkills.length,
-      keptMcp.length,
-      allWorkflows.length,
-      installedThemes.length,
-      scope.hostId,
-    ],
-  )
-
-  const installedNeeds = scopeInfo.isMultiHost
-    ? computerSummary.needsAttention
-    : singleSummary.needsAttention
-  const installedCount = scopeInfo.isMultiHost
-    ? computerSummary.installedCount
-    : singleInstalledCount
-  const updatesReady = scopeInfo.isMultiHost
-    ? computerSummary.readyUpdateCount
-    : singleSummary.readyUpdateCount
+  // Installed is marked by what waits for the user; an update alone waits for nobody.
+  const summary = useAttentionSummary()
 
   const addController = useMarketAddController()
 
   const query = useMarketplaceStore((s) => s.query)
   const searching = query.trim().length > 0
   const reading = useMarketplaceStore((s) => s.catalogLoading || s.skillsLoading)
+  const [searchScopeState, setSearchScopeState] = useState<{
+    hostId: string | null
+    kind: DiscoverSearchKind
+  } | null>(null)
+  const scopedSearchKind =
+    searching && searchScopeState && searchScopeState.hostId === scope.hostId
+      ? searchScopeState.kind
+      : null
+  const activeSearchScope: DiscoverSearchKind = searching
+    ? (scopedSearchKind ?? tabToSearchKind(tab))
+    : tabToSearchKind(tab)
 
   const handleSelectTab = useCallback(
     (nextTab: MarketplaceTab) => {
       if (useMarketplaceStore.getState().query) {
         useMarketplaceStore.setState({ query: '' })
       }
-      setMarketplaceTab(nextTab, nextTab === 'installed' ? 'overview' : undefined)
+      setSearchScopeState(null)
+      setMarketplaceTab(nextTab)
     },
     [useMarketplaceStore],
   )
 
   const handleSearchChange = useCallback(
     (next: string) => {
+      const prev = useMarketplaceStore.getState().query
+      setSearchScopeState((current) => {
+        const currentKind = current && current.hostId === scope.hostId ? current.kind : null
+        const resolved = nextSearchKindOnQueryChange(prev, next, currentKind, tab)
+        return resolved ? { hostId: scope.hostId, kind: resolved } : null
+      })
       useMarketplaceStore.setState({ query: next })
       if (item !== null && next.trim().length > 0) {
         setMarketplaceTab(tab)
       }
     },
-    [item, tab, useMarketplaceStore],
+    [item, scope.hostId, tab, useMarketplaceStore],
   )
 
-  const handlePublishFromRail = useCallback(() => {
-    if (cloudOff) return
-    if (signedIn) {
-      openPublishSheet()
-    } else {
-      handleSelectTab('published')
-    }
-  }, [cloudOff, signedIn, handleSelectTab])
+  const handleSearchKindChange = useCallback(
+    (nextKind: DiscoverSearchKind) => {
+      setSearchScopeState({ hostId: scope.hostId, kind: nextKind })
+    },
+    [scope.hostId],
+  )
 
   useEffect(() => {
     if (cloudOff && tab === 'published' && item === null) {
@@ -341,10 +289,10 @@ function MarketplaceShell({
   }, [cloudOff, tab, item])
 
   const prefetchInstalled = useCallback(() => {
-    void loadInstalledView()
+    void InstalledView.preload().catch(() => {})
   }, [])
   const prefetchListings = useCallback(() => {
-    void loadYourListings()
+    void YourListingsPage.preload().catch(() => {})
   }, [])
 
   const scrollKey = (): string => {
@@ -355,11 +303,19 @@ function MarketplaceShell({
       pluginRuntime,
       pluginSort,
     } = useMarketplaceStore.getState()
-    return `${scope.hostId ?? ''}|dir|${tab}|${subtab ?? ''}|${currentQuery}|${skillPublisher}|${pluginRuntime}|${pluginSort}`
+    // An item opened from the results comes back under its own kind's tab; the results are the same.
+    const place = currentQuery.trim() ? `search:${activeSearchScope}` : `${tab}|${subtab ?? ''}`
+    return `${scope.hostId ?? ''}|dir|${place}|${currentQuery}|${skillPublisher}|${pluginRuntime}|${pluginSort}`
   }
 
   // Restore saved scroll position on history back, or reset to top when opening a new page.
-  const prevRoute = useRef<{ scope: typeof scope; tab: MarketplaceTab; searching: boolean }>({
+  const prevRoute = useRef<{
+    item: string | null
+    scope: typeof scope
+    tab: MarketplaceTab
+    searching: boolean
+  }>({
+    item,
     scope,
     tab,
     searching,
@@ -372,7 +328,7 @@ function MarketplaceShell({
       kind: 'marketplace',
       ...(item ? { item } : {}),
       ...(tab !== 'all' ? { tab } : {}),
-      ...(tab === 'installed' && subtab && subtab !== 'overview' ? { subtab } : {}),
+      ...(tab === 'installed' && subtab ? { subtab } : {}),
       ...(hostId !== undefined ? { hostId } : {}),
     }
     const key = scrollKey()
@@ -438,12 +394,14 @@ function MarketplaceShell({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item, scope])
 
-  // Reset scroll position to top when switching rail sections or toggling search.
+  // Reset scroll position to top when switching places or toggling search.
   useLayoutEffect(() => {
     const prev = prevRoute.current
-    prevRoute.current = { scope, tab, searching }
+    prevRoute.current = { item, scope, tab, searching }
     if (
       item !== null ||
+      // Leaving an item page is the effect above's to place.
+      prev.item !== null ||
       prev.scope !== scope ||
       (prev.tab === tab && prev.searching === searching)
     ) {
@@ -455,113 +413,85 @@ function MarketplaceShell({
     view.scrollTo({ top: 0 })
   }, [item, scope, tab, searching])
 
-  const isListWidth =
-    !item &&
-    !searching &&
-    (tab === 'updates' || tab === 'published' || (tab === 'installed' && !scopeInfo.isMultiHost))
-
-  const railProps = {
-    activeTab: tab,
-    searching,
-    searchQuery: query,
-    onSearchChange: handleSearchChange,
-    onSelectTab: handleSelectTab,
-    onPublish: handlePublishFromRail,
-    showPublishing: !cloudOff,
-    disabled: singleHostAway,
-    importCount: addController.importCount,
-    installedNeeds,
-    installedCount,
-    updatesReady,
-    listingsNeeds: signedIn ? listingsNeeds : 0,
-    onAddGithub: addController.openAddGithub,
-    onAddLocal: addController.openAddLocal,
-    onAddMcp: () => addController.openAddMcp(''),
-    onImportAgents: () => addController.openImportAgents(scope.hostId),
-    onPrefetchInstalled: prefetchInstalled,
-    onPrefetchListings: prefetchListings,
-  }
+  const place = searching && activeSearchScope === 'all' && item === null ? 'all' : tab
+  const pageKey = item ?? (searching ? 'search' : `${tab}`)
 
   return (
-    <MarketRailContext.Provider value={railContextValue}>
-      <div className="k-mkt-shell" data-rail-mode={railMode}>
-        <div aria-hidden className="k-mkt-drag app-region-drag" />
-        <MarketRail {...railProps} />
-        <MarketRailOverlay open={effectiveDrawerOpen} onClose={closeDrawer}>
-          <MarketRail
-            {...railProps}
-            overlay
-            onCloseOverlay={closeDrawer}
-            focusSearchOnMount={focusSearchOnMount}
-          />
-        </MarketRailOverlay>
-        <div
-          ref={scroller}
-          aria-busy={reading || undefined}
-          className="k-mkt-scroll"
-          onScroll={(event) => {
-            const key = scrollKey()
-            const top = event.currentTarget.scrollTop
-            const pending = pendingRestore.current
-            if (pending && pending.key === key && top < pending.top - 2) return
-            rememberScroll(key, top)
-          }}
-        >
-          <div className="k-mkt-page" data-width={isListWidth ? 'list' : 'wide'}>
-            {item ? (
-              <Suspense fallback={null}>
-                <ListingPage
-                  key={`${scopeInfo.isMultiHost ? 'multi' : (scope.hostId ?? 'local')}|${item}`}
-                  item={item}
+    <MarketSearchContext.Provider value={search}>
+      <div data-kettu-region="marketplace" className="mkt">
+        <MarketNav
+          ref={navigation}
+          active={place}
+          query={query}
+          onQueryChange={handleSearchChange}
+          onSelect={handleSelectTab}
+          showPublishing={!cloudOff}
+          disabled={chosenOffline}
+          installedNeeds={summary.attentionCount}
+          publishNeeds={signedIn ? listingsNeeds + (unanswered ?? 0) : 0}
+          onAdd={() => addController.openAdd()}
+          onPrefetchInstalled={prefetchInstalled}
+          onPrefetchPublish={prefetchListings}
+        />
+        <div className={cn('mkt-body', SHEET_BODY)}>
+          <div
+            ref={scroller}
+            aria-busy={reading || undefined}
+            className="k-mkt-scroll"
+            onScroll={(event) => {
+              const key = scrollKey()
+              const top = event.currentTarget.scrollTop
+              const pending = pendingRestore.current
+              if (pending && pending.key === key && top < pending.top - 2) return
+              rememberScroll(key, top)
+            }}
+          >
+            <div key={pageKey} className="mkt-col mkt-page">
+              {item ? (
+                <PartBoundary>
+                  <ListingPage
+                    key={`${scope.hostId ?? 'local'}|${item}`}
+                    item={item}
+                    tab={tab}
+                    subtab={subtab}
+                    hostId={hostId}
+                    from={from}
+                  />
+                </PartBoundary>
+              ) : searching ? (
+                <Directory
+                  key="search"
                   tab={tab}
-                  subtab={subtab}
-                  hostId={hostId}
-                  from={from}
+                  subtab={subtab ?? lastInstalledTab}
+                  forceSearch
+                  searchKind={activeSearchScope}
+                  onSearchKindChange={handleSearchKindChange}
+                  onOpenAddGithub={addController.openAddGithub}
                 />
-              </Suspense>
-            ) : searching ? (
-              <Directory
-                key={scopeInfo.isMultiHost ? 'multi' : (scope.hostId ?? 'local')}
-                tab={tab}
-                subtab={subtab ?? 'overview'}
-                forceSearch
-                onOpenAddGithub={addController.openAddGithub}
-                onOpenAddMcp={() => addController.openAddMcp('')}
-                onOpenImport={addController.openImportAgents}
-              />
-            ) : tab === 'updates' ? (
-              <Suspense fallback={null}>
-                <UpdatesPage key={scopeInfo.isMultiHost ? 'multi' : (scope.hostId ?? 'local')} />
-              </Suspense>
-            ) : tab === 'builtin' ? (
-              <Suspense fallback={null}>
-                <BuiltinServerPage
+              ) : tab === 'published' && !cloudOff ? (
+                <PartBoundary>
+                  <YourListingsPage key={scope.hostId ?? 'local'} />
+                </PartBoundary>
+              ) : (
+                <Directory
                   key={scope.hostId ?? 'local'}
-                  tab="builtin"
-                  standalone
-                  back={() => handleSelectTab('all')}
+                  tab={tab}
+                  subtab={subtab ?? lastInstalledTab}
+                  searchKind={activeSearchScope}
+                  onSearchKindChange={handleSearchKindChange}
+                  onOpenAddGithub={addController.openAddGithub}
+                  onOpenImport={addController.openImportAgents}
                 />
-              </Suspense>
-            ) : tab === 'published' && !cloudOff ? (
-              <Suspense fallback={null}>
-                <YourListingsPage key={scope.hostId ?? 'local'} />
-              </Suspense>
-            ) : (
-              <Directory
-                key={scopeInfo.isMultiHost ? 'multi' : (scope.hostId ?? 'local')}
-                tab={tab}
-                subtab={subtab ?? 'overview'}
-                onOpenAddGithub={addController.openAddGithub}
-                onOpenAddMcp={() => addController.openAddMcp('')}
-                onOpenImport={addController.openImportAgents}
-              />
-            )}
+              )}
+            </div>
+            <PublishSheetHost />
+            <PluginInstallHost />
+            <SkillSheetHost />
+            <BotAvatarChooserHost />
+            {addController.dialogs}
           </div>
-          <QuickAgentsHost />
-          <PublishSheetHost />
-          {addController.dialogs}
         </div>
       </div>
-    </MarketRailContext.Provider>
+    </MarketSearchContext.Provider>
   )
 }

@@ -4,6 +4,7 @@ import { normalizeDeviceName } from '@shared/remote/device'
 import type { DiscoveryEnd, DiscoveryRequestEvent } from '@shared/remote/discovery'
 import { callControl, ControlError, type ControlClient } from './control'
 import { deviceLine, type PairTerminal } from './pair'
+import { canConfirm } from './questions'
 import { requestReport } from './report'
 
 const CLOSED_REASONS: Record<Exclude<DiscoveryEnd, 'added'>, string> = {
@@ -18,15 +19,17 @@ function formatVerificationCode(code: string): string {
 }
 
 /**
- * Watches live same-account pairing requests until `signal` aborts.
- * Resolves to 0 if at least one device was added, or 130 when stopped before adding any device.
+ * Watches live same-account pairing requests until `signal` aborts. Without a person at a terminal
+ * it only shows them. Resolves to 0 if at least one device was added, or 130 when stopped before
+ * adding any device.
  */
 export function watchRequests(
   client: ControlClient,
-  terminal: Pick<PairTerminal, 'write' | 'ask'>,
+  terminal: Pick<PairTerminal, 'write' | 'ask' | 'stdinIsTTY' | 'stdoutIsTTY'>,
   signal: AbortSignal,
 ): Promise<number> {
   return new Promise((resolve, reject) => {
+    const answerable = canConfirm(terminal)
     let settled = false
     let prompting = false
     let activeId: number | null = null
@@ -54,7 +57,6 @@ export function watchRequests(
       requestId: number,
       request: Extract<DiscoveryRequestEvent['request'], { state: 'confirm' }>,
     ): Promise<void> => {
-      prompting = true
       activeId = requestId
       const { device, code, deviceConfirmed } = request
       terminal.write(
@@ -66,6 +68,13 @@ export function watchRequests(
           (device.known ? 'This device was added before.\n' : '') +
           '\n',
       )
+      if (!answerable) {
+        terminal.write(
+          'To answer it, run `kettu requests --watch` yourself in a terminal on this computer.\n',
+        )
+        return
+      }
+      prompting = true
       try {
         const answer = await terminal.ask('Add this device? [y/N] ')
         if (settled) return
@@ -151,7 +160,7 @@ export function watchRequests(
         terminal.write(`Already approved ${name}; waiting for it to confirm the code…\n`)
         return
       }
-      if (seen.has(event.requestId) || prompting) return
+      if (seen.has(event.requestId) || prompting || event.request.approved) return
       seen.add(event.requestId)
       void promptRequest(event.requestId, event.request).catch(fail)
     }

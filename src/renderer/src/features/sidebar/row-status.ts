@@ -1,12 +1,19 @@
 import type { TFunction } from 'i18next'
-import type { StillRunning } from '@shared/agent-host'
+import {
+  isActivelyRunning,
+  isWaitingBackground,
+  showsFailure,
+  type SessionSummary,
+  type StillRunning,
+} from '@shared/agent-host'
+import type { BotOpenWork } from '@shared/bot-open-work'
 import type { KnownExpiry } from '@shared/prompt-cache'
 import type { SessionNode } from '@renderer/stores/sessions'
 
-/** What runs on after a turn: background commands, monitors, schedules, sub-agents, or unnamed tasks. */
+/** What runs on after a turn: background commands, monitors, workflows, schedules, sub-agents, or unnamed tasks. */
 export type Background = Pick<
   StillRunning,
-  'commands' | 'subagents' | 'monitors' | 'scheduled' | 'unnamed'
+  'commands' | 'subagents' | 'monitors' | 'workflows' | 'scheduled' | 'nextScheduledAt' | 'unnamed'
 >
 
 /** Whether `background` has named commands, monitors, schedules, or sub-agents to enumerate. */
@@ -15,6 +22,7 @@ export function hasNamedBackground(background: Background): boolean {
     background.commands +
       background.subagents +
       (background.monitors ?? 0) +
+      (background.workflows ?? 0) +
       (background.scheduled ?? 0) >
     0
   )
@@ -22,7 +30,7 @@ export function hasNamedBackground(background: Background): boolean {
 
 /** What a row's status slot can show. */
 export interface RowStatus {
-  /** Permission requests waiting for an answer. */
+  /** Permission requests waiting for an answer, and a folder's question as one. */
   waiting: number
   failed: boolean
   running: boolean
@@ -34,8 +42,7 @@ export interface RowStatus {
   unread: boolean
 }
 
-const failed = (node: SessionNode): boolean =>
-  node.summary.attention === 'error' || node.summary.status === 'failed'
+const failed = (node: SessionNode): boolean => showsFailure(node.summary)
 
 const interrupted = (node: SessionNode): boolean => Boolean(node.summary.interrupted)
 
@@ -46,21 +53,33 @@ export function joinBackground(
   let commands = 0
   let subagents = 0
   let monitors = 0
+  let workflows = 0
   let scheduled = 0
+  let nextScheduledAt: number | undefined
   let unnamed = false
   for (const item of items) {
     commands += item?.commands ?? 0
     subagents += item?.subagents ?? 0
     monitors += item?.monitors ?? 0
+    workflows += item?.workflows ?? 0
     scheduled += item?.scheduled ?? 0
+    if (
+      typeof item?.nextScheduledAt === 'number' &&
+      Number.isFinite(item.nextScheduledAt) &&
+      (nextScheduledAt === undefined || item.nextScheduledAt < nextScheduledAt)
+    ) {
+      nextScheduledAt = item.nextScheduledAt
+    }
     if (item?.unnamed) unnamed = true
   }
-  if (commands + subagents + monitors + scheduled > 0) {
+  if (commands + subagents + monitors + workflows + scheduled > 0) {
     return {
       commands,
       subagents,
       ...(monitors > 0 ? { monitors } : {}),
+      ...(workflows > 0 ? { workflows } : {}),
       ...(scheduled > 0 ? { scheduled } : {}),
+      ...(scheduled > 0 && nextScheduledAt !== undefined ? { nextScheduledAt } : {}),
     }
   }
   return unnamed ? { commands: 0, subagents: 0, unnamed: true } : null
@@ -75,7 +94,7 @@ const sumBackground = (nodes: readonly SessionNode[]): Background | null =>
  */
 export function rowStatus(node: SessionNode, rolledUp: boolean): RowStatus {
   const own: RowStatus = {
-    waiting: node.own.permissionCount,
+    waiting: node.own.permissionCount || (node.summary.folderAsk ? 1 : 0),
     failed: failed(node),
     running: node.own.running,
     interrupted: interrupted(node),
@@ -85,13 +104,69 @@ export function rowStatus(node: SessionNode, rolledUp: boolean): RowStatus {
   }
   if (!rolledUp || node.children.length === 0) return own
   return {
-    waiting: node.permissionCount,
+    waiting:
+      node.permissionCount ||
+      own.waiting ||
+      (node.children.some((c) => c.summary.folderAsk) ? 1 : 0),
     failed: own.failed || node.children.some(failed),
     running: node.running,
     interrupted: own.interrupted || node.children.some(interrupted),
     background: sumBackground([node, ...node.children]),
     starting: own.starting,
     unread: own.unread || node.children.some((child) => child.summary.attention === 'unread'),
+  }
+}
+
+/** What a Bot's session runs on with between turns, the work and reports owed to it included. */
+export function pendingBackground(summary: SessionSummary | undefined): Background | null {
+  if (!summary) return null
+  const owed =
+    summary.workPending === true ||
+    (summary.stillRunning === undefined && isWaitingBackground(summary))
+  return joinBackground([
+    summary.stillRunning,
+    owed ? { commands: 0, subagents: 0, unnamed: true } : null,
+  ])
+}
+
+/** The status of a Bot's chat, by the same marks as a session's; none while its computer is away. */
+export function botChatStatus(
+  summary: SessionSummary | undefined,
+  chat: {
+    waiting: boolean
+    /** Requests of its sub-agents, which wait on this row too. */
+    agentsWaiting: number
+    working: boolean
+    unread: boolean
+    away: boolean
+  },
+): RowStatus {
+  const live = chat.away ? undefined : summary
+  const own = chat.waiting ? Math.max(1, live?.permissionCount ?? 0) : 0
+  return {
+    waiting: chat.away ? 0 : own + chat.agentsWaiting,
+    failed: live !== undefined && showsFailure(live),
+    running: !chat.away && (chat.working || (live !== undefined && isActivelyRunning(live))),
+    interrupted: Boolean(live?.interrupted),
+    background: pendingBackground(live),
+    starting: live?.status === 'starting',
+    unread: chat.unread,
+  }
+}
+
+/** The status of a Bot's work session in the Bot's own list. */
+export function botWorkStatus({ summary, state }: BotOpenWork): RowStatus {
+  return {
+    waiting: state === 'waiting' ? Math.max(1, summary.directPermissionCount ?? 0) : 0,
+    failed: showsFailure(summary),
+    running: state === 'running' && !summary.interrupted,
+    interrupted: Boolean(summary.interrupted),
+    background:
+      state === 'background'
+        ? (pendingBackground(summary) ?? { commands: 0, subagents: 0, unnamed: true })
+        : null,
+    starting: false,
+    unread: false,
   }
 }
 
@@ -112,9 +187,9 @@ export function hasSessionIndicator(status: RowStatus, expiring: KnownExpiry | n
 /** What runs on, in words: "2 sub-agents, 1 command". */
 export function backgroundText(
   t: TFunction<'sidebar'>,
-  { commands, subagents, monitors = 0, scheduled = 0 }: Background,
+  { commands, subagents, monitors = 0, workflows = 0, scheduled = 0 }: Background,
 ) {
-  if (monitors === 0 && scheduled === 0) {
+  if (monitors === 0 && workflows === 0 && scheduled === 0) {
     const agents = t('stillRunning.subagents', { count: subagents })
     const shell = t('stillRunning.commands', { count: commands })
     if (commands === 0) return agents
@@ -124,6 +199,7 @@ export function backgroundText(
   const parts: string[] = []
   if (subagents > 0) parts.push(t('stillRunning.subagents', { count: subagents }))
   if (commands > 0) parts.push(t('stillRunning.commands', { count: commands }))
+  if (workflows > 0) parts.push(t('stillRunning.workflows', { count: workflows }))
   if (monitors > 0) parts.push(t('stillRunning.monitors', { count: monitors }))
   if (scheduled > 0) parts.push(t('stillRunning.scheduled', { count: scheduled }))
   return parts.join(t('stillRunning.listSeparator'))

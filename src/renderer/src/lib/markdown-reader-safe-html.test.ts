@@ -1,10 +1,16 @@
-import { describe, expect, it } from 'vitest'
-import type { MediaGrant } from '@shared/media'
-import { previewImagePath } from '@renderer/features/files/file-refs'
+import type { JSONContent } from '@tiptap/core'
+import { describe, expect, it, vi } from 'vitest'
+import { INLINE_IMAGE_MAX_BYTES } from '@shared/inline-image'
+import { TABLE_MATH_PIPE_MASK } from '@shared/markdown-table-math'
+import { mediaKindOfName, type MediaGrant } from '@shared/media'
+import { previewImagePath, previewImageReadTargets } from '@renderer/features/files/file-refs'
 import {
   collectReaderImages,
   hasHtmlImages,
+  hydrateRawMarkdownImages,
+  prepareRawMarkdownNodes,
   syncGrantedHtmlImages,
+  withGrantedReaderImages,
 } from '@renderer/features/files/markdown-reader-html-images'
 import {
   buildSafeHtmlBlock,
@@ -12,6 +18,7 @@ import {
   resolveMarkdownAnchor,
   safeAnchorHref,
 } from '@renderer/features/files/markdown-reader-safe-html'
+import { isLocalImage } from '@renderer/features/session/markdown/local-images'
 import { DocumentCodec } from '@renderer/viewers/document/markdown-doc'
 
 const codec = new DocumentCodec()
@@ -260,6 +267,9 @@ function collectAllElements(root: MockElement): MockElement[] {
   return out
 }
 
+// What the file helpers import reads the platform as it loads, and this file runs without a page.
+vi.hoisted(() => vi.stubGlobal('window', { kettu: { platform: 'darwin' } }))
+
 describe('Markdown 只读预览器安全白名单 HTMLBlock 净化与渲染 (#4731)', () => {
   it('完整渲染 README 居中头部（div/h1/p/strong/br/a/外链徽章/本地图片），不吞掉标题文字与链接', () => {
     const doc = createMockDocument()
@@ -449,6 +459,34 @@ describe('Markdown 只读预览器安全白名单 HTMLBlock 净化与渲染 (#47
     expect(td.dataset.valign).toBe('middle')
     expect(root!.querySelectorAll('em')[0]!.textContent).toBe('高亮')
     expect(root!.querySelectorAll('code')[0]!.textContent).toBe('v1.0')
+
+    // HTML tables receive the same .tableWrapper scroll container as Markdown tables.
+    const wrappers = root!
+      .querySelectorAll('div')
+      .filter((el) => el.getAttribute('class') === 'tableWrapper')
+    expect(wrappers).toHaveLength(1)
+    expect(wrappers[0]!.childNodes).toHaveLength(1)
+    expect((wrappers[0]!.childNodes[0] as MockElement).tagName).toBe('TABLE')
+  })
+
+  it('wraps top-level HTML tables in .tableWrapper without double-wrapping nested tables or keeping untrusted class attributes', () => {
+    const doc = createMockDocument()
+    const html = [
+      '<table class="untrusted">',
+      '  <tr><td><img src="cat.png" alt="cat" /></td><td><table><tr><td>inner</td></tr></table></td></tr>',
+      '</table>',
+    ].join('\n')
+
+    const root = buildSafeHtmlBlock(html, new Map(), { doc }) as unknown as MockElement | null
+    expect(root).not.toBeNull()
+    const wrappers = root!
+      .querySelectorAll('div')
+      .filter((el) => el.getAttribute('class') === 'tableWrapper')
+    expect(wrappers).toHaveLength(1)
+    const tables = root!.querySelectorAll('table')
+    expect(tables).toHaveLength(2)
+    expect(tables[0]!.getAttribute('class')).toBeNull()
+    expect(tables[1]!.getAttribute('class')).toBeNull()
   })
 
   it('严格拦截 XSS 攻击载荷（script/iframe/object/embed/style/form/svg/on*/危险协议/伪造 data-*）', () => {
@@ -654,5 +692,579 @@ describe('Markdown 只读预览器安全白名单 HTMLBlock 净化与渲染 (#47
     const editDoc = codec.schema.nodeFromJSON(readEdit.content)
     const base = codec.base(readEdit, editDoc)
     expect(codec.write(editDoc, base).text).toBe(readme)
+  })
+})
+
+function collectImageNodeSrcs(node: JSONContent, out: (string | null)[] = []): (string | null)[] {
+  if (node.type === 'image') {
+    out.push(typeof node.attrs?.src === 'string' ? node.attrs.src : null)
+  }
+  for (const child of node.content ?? []) collectImageNodeSrcs(child, out)
+  return out
+}
+
+describe('Markdown preview local image query and fragment handling (#7325)', () => {
+  const posixPreview = { projectPath: '/repo', path: 'docs/readme.md' }
+  const windowsPreview = { projectPath: 'C:\\repo', path: 'docs/readme.md' }
+
+  it('strips URL query and fragment before resolving local image paths while keeping percent-encoded # and ?', () => {
+    expect(previewImagePath('./cat.png', posixPreview)).toBe('docs/cat.png')
+    expect(previewImagePath('cat.png', posixPreview)).toBe('docs/cat.png')
+    expect(previewImagePath('../assets/cat.png', posixPreview)).toBe('assets/cat.png')
+
+    expect(previewImagePath('./cat.png?v=2', posixPreview)).toBe('docs/cat.png')
+    expect(previewImagePath('./cat.png?v=2&w=400', posixPreview)).toBe('docs/cat.png')
+    expect(previewImagePath('./cat.png?redirect=../secret.png', posixPreview)).toBe('docs/cat.png')
+    expect(previewImagePath('./cat.png?', posixPreview)).toBe('docs/cat.png')
+
+    expect(previewImagePath('./cat.png#cover', posixPreview)).toBe('docs/cat.png')
+    expect(previewImagePath('./cat.png#gh-dark-mode-only', posixPreview)).toBe('docs/cat.png')
+    expect(previewImagePath('./cat.png#', posixPreview)).toBe('docs/cat.png')
+
+    expect(previewImagePath('./cat.png?v=2#cover', posixPreview)).toBe('docs/cat.png')
+    expect(previewImagePath('./cat.png#cover?v=2', posixPreview)).toBe('docs/cat.png')
+    expect(previewImagePath('./cat.png?#cover', posixPreview)).toBe('docs/cat.png')
+
+    // Percent-encoded `#` (%23) and `?` (%3F) inside filenames survive decoding.
+    expect(previewImagePath('./cat%231.png', posixPreview)).toBe('docs/cat#1.png')
+    expect(previewImagePath('./cat%3F1.png', posixPreview)).toBe('docs/cat?1.png')
+    expect(previewImagePath('./cat%3f1.png', posixPreview)).toBe('docs/cat?1.png')
+    expect(previewImagePath('./cat%231%3F2.png?v=2#cover', posixPreview)).toBe('docs/cat#1?2.png')
+    expect(previewImagePath('./dir%23a/cat%3Fb.png?v=2#cover', posixPreview)).toBe(
+      'docs/dir#a/cat?b.png',
+    )
+
+    // Absolute paths and file: URIs also separate query/fragment and decode %23/%3F.
+    expect(previewImagePath('/repo/docs/cat.png?v=2#cover', posixPreview)).toBe('docs/cat.png')
+    expect(previewImagePath('file:///repo/docs/cat.png?v=2#cover', posixPreview)).toBe(
+      'docs/cat.png',
+    )
+    expect(previewImagePath('file:///repo/docs/cat%231%3F2.png?v=2#cover', posixPreview)).toBe(
+      'docs/cat#1?2.png',
+    )
+    expect(previewImagePath('C:\\repo\\docs\\cat.png?v=2#cover', windowsPreview)).toBe(
+      'docs/cat.png',
+    )
+    expect(previewImagePath('file:///C:/repo/docs/cat.png?v=2#cover', windowsPreview)).toBe(
+      'docs/cat.png',
+    )
+
+    // Decoded filenames with literal `#` / `?` still match mediaKindOfName while raw URL suffixes do not.
+    expect(mediaKindOfName('docs/cat#1.png')).toBe('image')
+    expect(mediaKindOfName('docs/cat?1.png')).toBe('image')
+    expect(mediaKindOfName('docs/cat.png?v=2')).toBeNull()
+    expect(mediaKindOfName('docs/cat.png#cover')).toBeNull()
+  })
+
+  it('rejects external URLs, data URIs, escapes, and empty or directory targets', () => {
+    for (const rejected of [
+      '',
+      '   ',
+      '?v=2',
+      '#cover',
+      '?v=2#cover',
+      './?v=2',
+      '.#cover',
+      './cat.png/?v=2',
+      './cat.png/.#cover',
+      '../../etc/passwd.png?v=2#cover',
+      '/repo/../secret.png?v=2',
+      '~/cat.png?v=2',
+      'file://evil.example/repo/docs/cat.png?v=2',
+      '//cdn.example.com/cat.png?v=2',
+      '/\\cdn.example.com/cat.png',
+      'https://example.com/cat.png',
+      'https://example.com/cat.png?v=2#cover',
+      'http://example.com/cat.png?v=2',
+      'data:image/png;base64,iVBORw0KGgo=',
+      'blob:https://example.com/123',
+      'javascript:alert(1)',
+    ]) {
+      expect(previewImagePath(rejected, posixPreview), rejected).toBeNull()
+    }
+
+    expect(isLocalImage('?v=2')).toBe(false)
+    expect(isLocalImage('#cover')).toBe(false)
+    expect(isLocalImage('https://example.com/cat.png?v=2#cover')).toBe(false)
+    expect(isLocalImage('data:image/png;base64,iVBORw0KGgo=')).toBe(false)
+    expect(isLocalImage('./cat.png?v=2#cover')).toBe(true)
+  })
+
+  it('resolves and grants Markdown images with bare, query, fragment, and percent-encoded URLs', () => {
+    const grant = makeGrant('kettu-media://grant/cat')
+
+    for (const src of ['./cat.png', './cat.png?v=2', './cat.png#cover', './cat.png?v=2#cover']) {
+      const read = codec.readForView(`![cat](${src})`, hasHtmlImages)
+      const collected = collectReaderImages(read.content)
+      expect(collected).toEqual([src])
+
+      const targets = previewImageReadTargets(collected, posixPreview)
+      expect([...targets.entries()]).toEqual([['docs/cat.png', [src]]])
+
+      const granted = new Map<string, MediaGrant>()
+      for (const [, writtenList] of targets) {
+        for (const written of writtenList) granted.set(written, grant)
+      }
+      expect(collectImageNodeSrcs(withGrantedReaderImages(read.content, granted))).toEqual([
+        grant.url,
+      ])
+    }
+
+    // Multiple query/fragment variants of the same file deduplicate into one project read and grant all nodes.
+    const combinedMd = [
+      '![bare](./cat.png)',
+      '',
+      '![query](./cat.png?v=2)',
+      '',
+      '![hash](./cat.png#cover)',
+      '',
+      '![both](./cat.png?v=2#cover)',
+      '',
+      '![encoded-hash](./cat%231.png?v=2)',
+      '',
+      '![encoded-query](./cat%3F1.png#cover)',
+    ].join('\n')
+    const combinedRead = codec.readForView(combinedMd, hasHtmlImages)
+    const combinedTargets = previewImageReadTargets(
+      collectReaderImages(combinedRead.content),
+      posixPreview,
+    )
+    expect([...combinedTargets.entries()]).toEqual([
+      ['docs/cat.png', ['./cat.png', './cat.png?v=2', './cat.png#cover', './cat.png?v=2#cover']],
+      ['docs/cat#1.png', ['./cat%231.png?v=2']],
+      ['docs/cat?1.png', ['./cat%3F1.png#cover']],
+    ])
+
+    const grantsByPath = new Map<string, MediaGrant>([
+      ['docs/cat.png', makeGrant('kettu-media://grant/cat')],
+      ['docs/cat#1.png', makeGrant('kettu-media://grant/cat-hash')],
+      ['docs/cat?1.png', makeGrant('kettu-media://grant/cat-query')],
+    ])
+    const combinedGranted = new Map<string, MediaGrant>()
+    for (const [path, writtenList] of combinedTargets) {
+      const resolvedGrant = grantsByPath.get(path)!
+      for (const written of writtenList) combinedGranted.set(written, resolvedGrant)
+    }
+    expect(
+      collectImageNodeSrcs(withGrantedReaderImages(combinedRead.content, combinedGranted)),
+    ).toEqual([
+      'kettu-media://grant/cat',
+      'kettu-media://grant/cat',
+      'kettu-media://grant/cat',
+      'kettu-media://grant/cat',
+      'kettu-media://grant/cat-hash',
+      'kettu-media://grant/cat-query',
+    ])
+  })
+
+  it('skips non-image files and external or data URLs without requesting project reads', () => {
+    const md = [
+      '![doc](./notes.md?v=2)',
+      '',
+      '![fake-query](./notes.txt?fake=.png)',
+      '',
+      '![fake-hash](./notes.txt#fake.png)',
+      '',
+      '![video](./clip.mp4?t=10)',
+      '',
+      '![https](https://example.com/cat.png?v=2#cover)',
+      '',
+      '![http](http://example.com/cat.png?v=2)',
+      '',
+      '![data](data:image/png;base64,iVBORw0KGgo=)',
+    ].join('\n')
+
+    const read = codec.readForView(md, hasHtmlImages)
+    const collected = collectReaderImages(read.content)
+    const targets = previewImageReadTargets(collected, posixPreview)
+    expect(targets.size).toBe(0)
+    // Only the picture the file itself carries is drawn.
+    expect(collectImageNodeSrcs(withGrantedReaderImages(read.content, new Map()))).toEqual([
+      ...collected.slice(1).map(() => null),
+      'data:image/png;base64,iVBORw0KGgo=',
+    ])
+  })
+
+  it('resolves HTML <img> and <picture><source> query/fragment URLs while leaving external URLs intact', () => {
+    const html = [
+      '<div align="center">',
+      '  <picture>',
+      '    <source media="(prefers-color-scheme: dark)" srcset="./cat-dark.png?v=2 1x, ./cat-dark@2x.png#retina 2x" />',
+      '    <img src="./cat.png?v=2#cover" alt="cat" />',
+      '  </picture>',
+      '  <img src="./cat%231.png?v=3" alt="encoded" />',
+      '  <img src="https://example.com/badge.svg?label=ok#top" alt="remote" />',
+      '  <img src="data:image/png;base64,iVBORw0KGgo=" alt="data" />',
+      '  <img src="?v=2" alt="query-only" />',
+      '</div>',
+    ].join('\n')
+
+    const read = codec.readForView(html, hasHtmlImages)
+    const collected = collectReaderImages(read.content)
+    expect(collected).toEqual([
+      './cat-dark.png?v=2',
+      './cat-dark@2x.png#retina',
+      './cat.png?v=2#cover',
+      './cat%231.png?v=3',
+    ])
+
+    const targets = previewImageReadTargets(collected, posixPreview)
+    expect([...targets.entries()]).toEqual([
+      ['docs/cat-dark.png', ['./cat-dark.png?v=2']],
+      ['docs/cat-dark@2x.png', ['./cat-dark@2x.png#retina']],
+      ['docs/cat.png', ['./cat.png?v=2#cover']],
+      ['docs/cat#1.png', ['./cat%231.png?v=3']],
+    ])
+
+    const doc = createMockDocument()
+    const root = buildSafeHtmlBlock(html, new Map(), {
+      theme: 'dark',
+      doc,
+    }) as unknown as MockElement | null
+    expect(root).not.toBeNull()
+
+    const grants = new Map<string, MediaGrant>([
+      ['./cat-dark.png?v=2', makeGrant('kettu-media://grant/dark-1x')],
+      ['./cat-dark@2x.png#retina', makeGrant('kettu-media://grant/dark-2x')],
+      ['./cat.png?v=2#cover', makeGrant('kettu-media://grant/fallback')],
+      ['./cat%231.png?v=3', makeGrant('kettu-media://grant/encoded')],
+    ])
+    syncGrantedHtmlImages(root as unknown as ParentNode, grants, 'dark')
+
+    const sources = root!.querySelectorAll('source')
+    expect(sources).toHaveLength(1)
+    expect(sources[0]!.getAttribute('srcset')).toBe(
+      'kettu-media://grant/dark-1x 1x, kettu-media://grant/dark-2x 2x',
+    )
+
+    const imgs = root!.querySelectorAll('img')
+    expect(imgs.map((img) => img.getAttribute('src') ?? img.src)).toEqual([
+      'kettu-media://grant/dark-1x',
+      'kettu-media://grant/encoded',
+      'data:image/png;base64,iVBORw0KGgo=',
+    ])
+
+    const remoteBadges = root!.querySelectorAll('span[data-remote-image]')
+    expect(remoteBadges).toHaveLength(1)
+    expect(remoteBadges[0]!.title).toBe('https://example.com/badge.svg?label=ok#top')
+  })
+})
+
+describe('pictures written into a previewed Markdown file (#9987)', () => {
+  const data = (type: string, body = 'iVBORw0KGgo='): string => `data:image/${type};base64,${body}`
+  const large = data('png', 'A'.repeat(INLINE_IMAGE_MAX_BYTES * 1.4))
+  const preview = (html: string): MockElement | null =>
+    buildSafeHtmlBlock(html, new Map(), {
+      doc: createMockDocument(),
+      tooLarge: 'too large',
+    }) as unknown as MockElement | null
+  const sources = (html: string): string[] =>
+    (preview(html)?.querySelectorAll('img') ?? []).map((img) => img.getAttribute('src') ?? img.src)
+
+  it.each(['png', 'jpeg', 'jpg', 'gif', 'webp'])('draws %s', (type) => {
+    expect(sources(`<p><img src="${data(type)}" alt="a"></p>`)).toEqual([data(type)])
+    const read = codec.readForView(`![a](${data(type)})`, hasHtmlImages)
+    expect(collectImageNodeSrcs(withGrantedReaderImages(read.content, new Map()))).toEqual([
+      data(type),
+    ])
+  })
+
+  it.each([
+    data('svg+xml'),
+    data('avif'),
+    data('png,x'),
+    'data:image/svg+xml,<svg/>',
+    'data:image/png,raw',
+    'data:text/html;base64,PGI+',
+    'data:image/png;base64,<b>',
+  ])('leaves out %s', (src) => {
+    expect(sources(`<p>x<img src='${src}' alt="a"></p>`)).toEqual([])
+    const node = { type: 'doc', content: [{ type: 'image', attrs: { src } }] }
+    expect(collectImageNodeSrcs(withGrantedReaderImages(node, new Map()))).toEqual([null])
+  })
+
+  it('leaves out inline data everywhere else', () => {
+    const png = data('png')
+    for (const html of [
+      `<p>x<a href="${png}">link</a></p>`,
+      `<p>x<picture><source srcset="${png}"></picture></p>`,
+      `<p>x<video src="${png}" poster="${png}"></video></p>`,
+      `<p>x<input type="image" src="${png}"><embed src="${png}"></p>`,
+      `<p>x<object data="${png}"></object><iframe src="${png}"></iframe></p>`,
+      `<p>x<svg><image href="${png}"/></svg></p>`,
+      `<blockquote cite="${png}" style="background:url(${png})">x</blockquote>`,
+      `<table background="${png}"><tr><td background="${png}">x</td></tr></table>`,
+    ]) {
+      const all = collectAllElements(preview(html)!)
+      const written = all.flatMap((el) => [
+        ...el.attrs.values(),
+        ...Object.values(el.dataset),
+        ...Object.values(el.style),
+        el.src,
+      ])
+      expect(
+        written.filter((value) => String(value ?? '').includes('data:image')),
+        html,
+      ).toEqual([])
+    }
+  })
+
+  it('says so of one past the size limit, and shows the words of a broken one', () => {
+    expect(sources(`<p><img src="${large}" alt="Chart"></p>`)).toEqual([])
+    expect(preview(`<p><img src="${large}" alt="Chart"></p>`)!.textContent).toBe(
+      'Chart · too large',
+    )
+    const node = {
+      type: 'doc',
+      content: [
+        { type: 'image', attrs: { src: large, alt: 'Chart' } },
+        { type: 'image', attrs: { src: data('png'), alt: 'Broken' } },
+      ],
+    }
+    const shown = withGrantedReaderImages(node, new Map(), {
+      tooLarge: 'too large',
+      failed: new Set([data('png')]),
+    })
+    expect(shown.content?.map((block) => block.content?.[0]?.text)).toEqual([
+      'Chart · too large',
+      'Broken',
+    ])
+  })
+})
+
+function collectInlineMathLatex(node: JSONContent, out: string[] = []): string[] {
+  if (node.type === 'inlineMath' && typeof node.attrs?.latex === 'string') {
+    out.push(node.attrs.latex)
+  }
+  for (const child of node.content ?? []) collectInlineMathLatex(child, out)
+  return out
+}
+
+function containsMaskInDocJson(node: JSONContent): boolean {
+  if (typeof node.text === 'string' && node.text.includes(TABLE_MATH_PIPE_MASK)) return true
+  if (typeof node.attrs?.latex === 'string' && node.attrs.latex.includes(TABLE_MATH_PIPE_MASK)) {
+    return true
+  }
+  return (node.content ?? []).some(containsMaskInDocJson)
+}
+
+describe('DocumentCodec GFM tables with inline math pipes and HTML captions (#6470)', () => {
+  it('parses the #6470 comparison table with $|\\det A|=1$ and $|\\lambda|=1$ cleanly and round-trips losslessly', () => {
+    const md = [
+      '| \u5bf9\u6bd4 | \u6b63\u4ea4\u53d8\u6362 | \u9149\u53d8\u6362 |',
+      '|---|---|---|',
+      '| \u6240\u5728\u7a7a\u95f4 | \u6b27\u6c0f\u7a7a\u95f4\uff08\u5b9e\u6570\uff09 | \u9149\u7a7a\u95f4\uff08\u590d\u6570\uff09 |',
+      '| \u5b9a\u4e49 | $(T\\alpha,T\\beta)=(\\alpha,\\beta)$ | $(T\\alpha,T\\beta)=(\\alpha,\\beta)$ |',
+      '| \u77e9\u9635\u6761\u4ef6\uff08\u6807\u51c6\u6b63\u4ea4\u57fa\u4e0b\uff09 | $A^TA=I$ | $A^HA=I$ |',
+      '| \u9006\u77e9\u9635 | $A^{-1}=A^T$ | $A^{-1}=A^H$ |',
+      '| \u884c\u5217\u5f0f | $\\det A=\\pm1$ | $|\\det A|=1$ |',
+      '| \u7279\u5f81\u503c | $|\\lambda|=1$ | $|\\lambda|=1$ |',
+    ].join('\n')
+
+    const view = codec.readForView(md)
+    expect(containsMaskInDocJson(view.content)).toBe(false)
+    expect(view.content.content).toHaveLength(1)
+    const table = view.content.content![0]!
+    expect(table.type).toBe('table')
+    expect(table.content).toHaveLength(7)
+    for (const row of table.content ?? []) {
+      expect(row.content).toHaveLength(3)
+    }
+    expect(collectInlineMathLatex(table.content![5]!.content![1]!)).toEqual(['\\det A=\\pm1'])
+    expect(collectInlineMathLatex(table.content![5]!.content![2]!)).toEqual(['|\\det A|=1'])
+    expect(collectInlineMathLatex(table.content![6]!.content![1]!)).toEqual(['|\\lambda|=1'])
+    expect(collectInlineMathLatex(table.content![6]!.content![2]!)).toEqual(['|\\lambda|=1'])
+
+    const editRead = codec.read(md)
+    expect(editRead.content.content?.[0]?.type).toBe('table')
+    const doc = codec.schema.nodeFromJSON(editRead.content)
+    const base = codec.base(editRead, doc)
+    expect(codec.write(doc, base).text).toBe(md)
+  })
+
+  it('splits a closed HTML caption immediately preceding a GFM table with math and preserves byte-for-byte write', () => {
+    const md = [
+      '<p align="center">\u8868 2-1 \u5168\u8ba1\u7b97\u57df\u7f51\u683c\u5206\u533a\u603b\u8868</p>',
+      '| $|x|$ | \u9762\u79ef / $\\mathrm{m^2}$ | \u8fb9\u754c\u6761\u4ef6 |',
+      '| :---: | :---: | :--- |',
+      '| $|\\lambda|=1$ | 26.9676 | \u6052\u6e29 $760\\ \\mathrm{K}$ |',
+    ].join('\n')
+
+    const view = codec.readForView(md)
+    expect(containsMaskInDocJson(view.content)).toBe(false)
+    expect(view.content.content?.map((n) => n.type)).toEqual(['rawBlock', 'table'])
+    const table = view.content.content![1]!
+    expect(table.content).toHaveLength(2)
+    expect(collectInlineMathLatex(table)).toEqual([
+      '|x|',
+      '\\mathrm{m^2}',
+      '|\\lambda|=1',
+      '760\\ \\mathrm{K}',
+    ])
+
+    const editRead = codec.read(md)
+    const doc = codec.schema.nodeFromJSON(editRead.content)
+    const base = codec.base(editRead, doc)
+    expect(codec.write(doc, base).text).toBe(md)
+  })
+
+  it('keeps empty formulas and dollar runs as literal text without swallowing prose and exposes formula renderText', () => {
+    const md =
+      '空公式测试：行内双美元 $$ $$、空反斜杠括号 \\( \\)、空反斜杠方括号 \\[ \\]、四个美元 $$$$、正常公式 $$x+y$$ 与 $a+b$。'
+    const view = codec.readForView(md)
+    expect(collectInlineMathLatex(view.content)).toEqual(['x+y', 'a+b'])
+
+    const doc = codec.schema.nodeFromJSON(view.content)
+    const plain = doc.textBetween(0, doc.content.size, '\n')
+    expect(plain).toContain('$$ $$')
+    expect(plain).toContain('\\( \\)')
+    expect(plain).toContain('\\[ \\]')
+    expect(plain).toContain('$$$$')
+    expect(plain).toContain('$x+y$')
+    expect(plain).toContain('$a+b$')
+
+    const editRead = codec.read(md)
+    const editDoc = codec.schema.nodeFromJSON(editRead.content)
+    const base = codec.base(editRead, editDoc)
+    expect(codec.write(editDoc, base).text).toBe(md)
+  })
+
+  it('does not parse adjacent shell variables or currency as inline math', () => {
+    const md =
+      '一共花了 $5 和 $10。Shell 变量：$HOME、$PATH、$USER、${KUBECONFIG}，路径 $HOME/$USER 与 $PATH:$GOPATH。'
+    const view = codec.readForView(md)
+    expect(collectInlineMathLatex(view.content)).toEqual([])
+  })
+})
+
+describe('Markdown preview relative images across all block contexts (#11229)', () => {
+  const readerCodec = new DocumentCodec({ inlineImages: true })
+
+  it('collects and grants relative Markdown images across standalone, inline, multi-image, linked, list, blockquote, table, reference, and mixed HTML blocks', () => {
+    const cases: Array<[string, string, string[]]> = [
+      ['standalone', '![img](pic.png)', ['pic.png']],
+      ['standalone-dot', '![img](./pic.png)', ['./pic.png']],
+      ['inline-prefix', 'Image: ![img](pic.png)', ['pic.png']],
+      ['inline-both', 'See ![img](pic.png) here', ['pic.png']],
+      ['two-lines-text', 'Some text\n![img](pic.png)', ['pic.png']],
+      ['two-images-lines', '![a](a.png)\n![b](b.png)', ['a.png', 'b.png']],
+      ['two-images-inline', '![a](a.png) ![b](b.png)', ['a.png', 'b.png']],
+      ['linked', '[![img](pic.png)](https://example.com)', ['pic.png']],
+      ['list-only', '- ![img](pic.png)', ['pic.png']],
+      ['list-text', '- Item ![img](pic.png)', ['pic.png']],
+      ['quote-only', '> ![img](pic.png)', ['pic.png']],
+      ['quote-nested', '> > ![img](pic.png)', ['pic.png']],
+      ['quote-text', '> Quote ![img](pic.png)', ['pic.png']],
+      ['callout-only', '> [!NOTE]\n> ![img](pic.png)', ['pic.png']],
+      ['task-only', '- [x] ![img](pic.png)', ['pic.png']],
+      ['heading-inline', '## ![icon](pic.png) Title', ['pic.png']],
+      ['table-only', '| col |\n| --- |\n| ![img](pic.png) |', ['pic.png']],
+      ['table-text', '| col |\n| --- |\n| Text ![img](pic.png) |', ['pic.png']],
+      ['ref-standalone', '![img][pic]\n\n[pic]: pic.png', ['pic.png']],
+      ['ref-inline', 'Inline ![img][pic]\n\n[pic]: pic.png', ['pic.png']],
+      ['mixed-html-md', '<img src="html.png" alt="h" /> ![md](pic.png)', ['html.png', 'pic.png']],
+    ]
+
+    for (const [name, md, expected] of cases) {
+      const read = readerCodec.readForView(md, hasHtmlImages)
+      const collected = collectReaderImages(read.content, [], {
+        parseRawNodes: (source) => readerCodec.nodesOf(source, read.definitions),
+      })
+      expect(collected, name).toEqual(expected)
+
+      const granted = new Map<string, MediaGrant>(
+        expected.map((src, i) => [src, makeGrant(`kettu-media://grant/${i}/${src}`)]),
+      )
+      const rewritten = withGrantedReaderImages(read.content, granted)
+      expect(() => readerCodec.schema.nodeFromJSON(rewritten), name).not.toThrow()
+
+      if (name !== 'mixed-html-md') {
+        expect(collectImageNodeSrcs(rewritten), name).toEqual(
+          expected.map((src) => granted.get(src)!.url),
+        )
+      }
+    }
+  })
+
+  it('resolves relative paths from the Markdown folder on local and remote hosts and blocks parent traversal', () => {
+    const remotePreview = {
+      projectPath: 'kettu-host:0123456789abcdef0123456789abcdef:/srv/app',
+      path: 'docs/guide/README.md',
+    }
+    expect(previewImagePath('pic.png', remotePreview)).toBe('docs/guide/pic.png')
+    expect(previewImagePath('./sub/pic.png', remotePreview)).toBe('docs/guide/sub/pic.png')
+    expect(previewImagePath('../shared/pic.png', remotePreview)).toBe('docs/shared/pic.png')
+    expect(previewImagePath('../../pic.png', remotePreview)).toBe('pic.png')
+    expect(previewImagePath('../../../etc/passwd.png', remotePreview)).toBeNull()
+    expect(previewImagePath('/srv/app/assets/logo.png', remotePreview)).toBe('assets/logo.png')
+    expect(previewImagePath('/etc/passwd.png', remotePreview)).toBeNull()
+
+    const targets = previewImageReadTargets(
+      ['pic.png', './pic.png', '../shared/pic.png', '../../../secret.png'],
+      remotePreview,
+    )
+    expect([...targets.entries()]).toEqual([
+      ['docs/guide/pic.png', ['pic.png', './pic.png']],
+      ['docs/shared/pic.png', ['../shared/pic.png']],
+    ])
+  })
+
+  it('strips raw src before rawBlock serialization and hydrates local images through data-local-src', () => {
+    const source =
+      '<img src="html.png" alt="h" /> ![md](pic.png) ![ext](https://evil.example/x.png)'
+    const parsedNodes = readerCodec.nodesOf(source)
+    const prepared = prepareRawMarkdownNodes(parsedNodes)
+
+    // No ungranted src may survive into DOMSerializer input.
+    expect(collectImageNodeSrcs({ type: 'doc', content: prepared.nodes })).toEqual([null, null])
+    expect(prepared.images.map((img) => img.src)).toEqual(['pic.png', 'https://evil.example/x.png'])
+
+    const doc = createMockDocument()
+    const root = doc.createElement('div')
+    const localImg = doc.createElement('img')
+    const remoteImg = doc.createElement('img')
+    root.append(localImg, remoteImg)
+
+    hydrateRawMarkdownImages(
+      root as unknown as HTMLElement,
+      prepared.images,
+      new Map(),
+      'too large',
+      doc,
+    )
+
+    // Before grant resolves, neither image has a raw src attribute that would fetch kettu-app://.
+    expect(localImg.getAttribute('src')).toBeNull()
+    expect(localImg.dataset.localSrc).toBe('pic.png')
+    expect(remoteImg.getAttribute('src')).toBeNull()
+    expect(remoteImg.dataset.localSrc).toBeUndefined()
+
+    // Once kettu-media grant resolves, syncGrantedHtmlImages hydrates the local image.
+    const grant = makeGrant('kettu-media://grant/pic')
+    syncGrantedHtmlImages(root as unknown as ParentNode, new Map([['pic.png', grant]]), 'light')
+    expect(localImg.src).toBe('kettu-media://grant/pic')
+    expect(remoteImg.getAttribute('src')).toBeNull()
+  })
+
+  it('replaces failed or oversized inline data images with inline text nodes inside paragraphs', () => {
+    const broken = 'data:image/png;base64,iVBORw0KGgo='
+    const large = `data:image/png;base64,${'A'.repeat(INLINE_IMAGE_MAX_BYTES * 1.4)}`
+    const md = `Before ![Broken](${broken}) and ![Big](${large}) after`
+    const read = readerCodec.readForView(md, hasHtmlImages)
+    const shown = withGrantedReaderImages(read.content, new Map(), {
+      tooLarge: 'too large',
+      failed: new Set([broken]),
+    })
+    const doc = readerCodec.schema.nodeFromJSON(shown)
+    expect(doc.textContent).toBe('Before Broken and Big · too large after')
+  })
+
+  it('keeps standalone diagram embeds as diagramEmbed blocks when inlineImages is enabled', () => {
+    const read = readerCodec.readForView(
+      '![Flow](kettu://artifact/art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3)',
+      hasHtmlImages,
+    )
+    expect(read.content.content?.map((n) => n.type)).toEqual(['diagramEmbed'])
+    expect(() => readerCodec.schema.nodeFromJSON(read.content)).not.toThrow()
   })
 })

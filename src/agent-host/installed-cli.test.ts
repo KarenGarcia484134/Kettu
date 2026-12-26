@@ -5,11 +5,26 @@ import type { Locale } from '@shared/locale'
 import type { ProgramOptions, ProgramRun } from './adapter-install'
 import { ANTIGRAVITY } from './agents/antigravity'
 import { CLAUDE_CODE } from './agents/claude-code'
+import { CLINE } from './agents/cline'
 import { CODEX } from './agents/codex'
 import { DEEPSEEK } from './agents/deepseek'
+import { OMP } from './agents/omp'
+import { OPENCODE } from './agents/opencode'
+import { PI } from './agents/pi'
 import { ZCODE } from './agents/zcode'
 import { detectAgent, type DetectContext } from './catalog'
+import {
+  commandOf,
+  locateChosen,
+  packagedPaths,
+  packagedProgram,
+  parseInstalledPackages,
+  type FileState,
+  type InstalledPackage,
+} from './chosen-program'
+import { HostedRun } from './hosted-run'
 import { BUNDLED, acceptsVersion } from './harness-versions'
+import { ZCodeConnection } from './zcode/connection'
 import { currentLocale, setLocale } from './i18n'
 import {
   AGY_CLI,
@@ -317,6 +332,42 @@ describe('detectAgent Windows shim diagnostics and bilingual guidance', () => {
       expect(detected.cli?.problem).toEqual({ kind: 'unsupported', reason: 'windows-shim' })
       expect(detected.detail).toContain('`winget install Anthropic.ClaudeCode`')
       expect(detected.detail).toContain('`irm https://claude.ai/install.ps1 | iex`')
+    }
+  })
+
+  it('names the npm update only for the claude.cmd npm wrote in its global folder (#10734)', async () => {
+    const command =
+      "`npm install -g --prefix C:\\Users\\alice\\AppData\\Roaming\\npm '@anthropic-ai/claude-code@latest'`"
+    const detail = async (entries: Record<string, string>, override: string | null = null) => {
+      const found = await detectAgent(
+        CLAUDE_CODE,
+        winDetectContext(entries, { binaryOverride: override }),
+      )
+      return found.state === 'available' ? null : found.detail
+    }
+    const npm = { [NPM_CLAUDE_CMD]: NPM_CLAUDE_SHIM, [NPM_CLAUDE_JS]: '// cli.js' }
+    for (const locale of ['en', 'zh-CN'] as const) {
+      expect(await withLocale(locale, () => detail(npm))).toContain(command)
+      expect(await withLocale(locale, () => detail(npm, NPM_CLAUDE_CMD))).toContain(command)
+    }
+
+    // A script of the user's own that starts npm's copy, and a copy in a project.
+    const own = 'C:\\tools\\claude.cmd'
+    const project = 'C:\\work\\app\\node_modules\\.bin\\claude.cmd'
+    const script = 'C:\\work\\app\\node_modules\\@anthropic-ai\\claude-code\\cli.js'
+    for (const [shim, entries] of [
+      [own, { [own]: `@node "${NPM_CLAUDE_JS}" %*`, [NPM_CLAUDE_JS]: '// cli.js' }],
+      [
+        project,
+        {
+          [project]: '"node.exe"  "%~dp0\\..\\@anthropic-ai\\claude-code\\cli.js" %*',
+          [script]: '// cli.js',
+        },
+      ],
+    ] as const) {
+      const said = await withLocale('en', () => detail(entries, shim))
+      expect(said).toContain('Windows script shim')
+      expect(said).not.toContain('npm install')
     }
   })
 
@@ -1324,4 +1375,554 @@ describe('DeepSeek Harness v0.2/v0.3 compatibility and Windows Desktop dsh.cmd',
     })
     expect(freshOnOlderNode.state).toBe('node-outdated')
   })
+
+  it('does not permanently cache persistent spawn EBUSY failures in CliVersions (#7028)', async () => {
+    const codexExe = 'C:\\Users\\alice\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe'
+    let callCount = 0
+    const versions = new CliVersions({
+      platform: 'win32',
+      stat: async () => ({ size: 1024, mtimeMs: 99 }),
+      isDesktopApp: async () => false,
+      run: async () => {
+        callCount++
+        if (callCount <= 2) {
+          return makeProgramRun({ code: null, error: 'spawn EBUSY', errorCode: 'EBUSY' })
+        }
+        return makeProgramRun({ stdout: 'codex-cli 0.166.0\n' })
+      },
+    })
+
+    const first = await versions.probe(codexExe, {})
+    expect('error' in first).toBe(true)
+    if ('error' in first) expect(first.error).toContain('spawn EBUSY')
+    expect(callCount).toBe(2)
+
+    // Subsequent probe must retry instead of serving a stale cached EBUSY failure.
+    const second = await versions.probe(codexExe, {})
+    expect(second).toEqual({ version: '0.166.0' })
+    expect(callCount).toBe(3)
+  })
+})
+
+describe('Windows .cjs / .js / .mjs binaryOverride resolution, probing, and launching (#7495)', () => {
+  const winNode = 'C:\\Program Files\\nodejs\\node.exe'
+
+  it('launches ZCode Desktop zcode.cjs via ZCode.exe and standalone zcode.cjs/.mjs via node.exe on Windows', async () => {
+    const desktopRoot = 'D:\\Apps\\ZCode'
+    const desktopCjs = `${desktopRoot}\\resources\\glm\\zcode.cjs`
+    const desktopExe = `${desktopRoot}\\ZCode.exe`
+    const desktopAsar = `${desktopRoot}\\resources\\app.asar`
+    const desktopBuiltin = `${desktopRoot}\\resources\\config\\provider\\zcode-builtin.json`
+    const desktopKeyring = `${desktopAsar}\\node_modules\\@napi-rs\\keyring\\index.js`
+
+    const probed: Array<{
+      program: string
+      env: Record<string, string | undefined>
+      words?: readonly string[]
+    }> = []
+    const probe = async (
+      program: string,
+      env: Record<string, string | undefined>,
+      words?: readonly string[],
+    ) => {
+      probed.push({ program, env, words })
+      return { version: '0.18.2' }
+    }
+
+    // 1. Custom-directory ZCode Desktop zcode.cjs runs via its companion ZCode.exe even without system Node.js.
+    const detectedDesktop = await detectAgent(
+      ZCODE,
+      winDetectContext(
+        {
+          [desktopCjs]: '// zcode desktop cli',
+          [desktopExe]: 'MZ',
+          [desktopAsar]: 'ASAR',
+          [desktopBuiltin]: '{}',
+        },
+        {
+          env: { PATH: '', USERPROFILE: 'C:\\Users\\alice' },
+          node: { nodePath: null, nodeVersion: null, npmPath: null },
+          binaryOverride: desktopCjs,
+          probeCli: probe,
+        },
+      ),
+    )
+    expect(detectedDesktop.state).toBe('available')
+    if (detectedDesktop.state === 'available') {
+      expect(detectedDesktop.spec).toMatchObject({
+        command: desktopExe,
+        args: [zcodeKeyringImportArg(desktopKeyring), desktopCjs],
+        shell: false,
+        env: {
+          ELECTRON_RUN_AS_NODE: '1',
+          NODE_NO_WARNINGS: '1',
+          ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: desktopBuiltin,
+        },
+      })
+      expect(detectedDesktop.cli).toMatchObject({ path: desktopCjs, version: '0.18.2' })
+    }
+    expect(probed.at(-1)).toMatchObject({
+      program: desktopExe,
+      words: [zcodeKeyringImportArg(desktopKeyring), desktopCjs],
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+    })
+
+    // 2. Standalone zcode.cjs / zcode.mjs runs via node.exe (adjacent node.exe preferred, else PATH node.exe).
+    const standaloneCjs = 'D:\\Tools\\zcode\\zcode.cjs'
+    const adjacentNode = 'D:\\Tools\\zcode\\node.exe'
+    const detectedAdjacent = await detectAgent(
+      ZCODE,
+      winDetectContext(
+        { [standaloneCjs]: '// standalone cjs', [adjacentNode]: 'MZ' },
+        {
+          env: { PATH: '', USERPROFILE: 'C:\\Users\\alice' },
+          node: { nodePath: winNode, nodeVersion: '24.0.0', npmPath: null },
+          binaryOverride: standaloneCjs,
+          probeCli: probe,
+        },
+      ),
+    )
+    expect(detectedAdjacent.state).toBe('available')
+    if (detectedAdjacent.state === 'available') {
+      expect(detectedAdjacent.spec).toMatchObject({
+        command: adjacentNode,
+        args: [standaloneCjs],
+        shell: false,
+      })
+    }
+
+    const standaloneMjs = 'D:\\Tools\\zcode-mjs\\zcode.mjs'
+    const detectedSystemNode = await detectAgent(
+      ZCODE,
+      winDetectContext(
+        { [standaloneMjs]: '// standalone mjs' },
+        {
+          env: { PATH: '', USERPROFILE: 'C:\\Users\\alice' },
+          node: { nodePath: winNode, nodeVersion: '24.0.0', npmPath: null },
+          binaryOverride: standaloneMjs,
+          probeCli: probe,
+        },
+      ),
+    )
+    expect(detectedSystemNode.state).toBe('available')
+    if (detectedSystemNode.state === 'available') {
+      expect(detectedSystemNode.spec).toMatchObject({
+        command: winNode,
+        args: [standaloneMjs],
+        shell: false,
+      })
+    }
+    expect(probed.at(-1)).toMatchObject({ program: winNode, words: [standaloneMjs] })
+
+    // 3. Standalone zcode.cjs with no node.exe reports node-missing rather than spawning raw .cjs.
+    const probeBeforeMissing = probed.length
+    const missingNode = await detectAgent(
+      ZCODE,
+      winDetectContext(
+        { [standaloneCjs]: '// standalone cjs' },
+        {
+          env: { PATH: '', USERPROFILE: 'C:\\Users\\alice' },
+          node: { nodePath: null, nodeVersion: null, npmPath: null },
+          binaryOverride: standaloneCjs,
+          probeCli: probe,
+        },
+      ),
+    )
+    expect(missingNode.state).toBe('node-missing')
+    expect(probed).toHaveLength(probeBeforeMissing)
+
+    // 4. ZCODE_EXECUTABLE=.cjs without node.exe on Windows marks unsupported without probing raw .cjs.
+    const { files, isExecutable } = winFs({ [standaloneCjs]: '// standalone cjs' })
+    const fromEnvNoNode = await findInstalledCli(ZCODE_CLI, {
+      platform: 'win32',
+      env: { PATH: '', USERPROFILE: 'C:\\Users\\alice', ZCODE_EXECUTABLE: standaloneCjs },
+      node: { nodePath: null },
+      isExecutable,
+      isDesktopApp: async () => false,
+      files,
+      probe,
+    })
+    expect(fromEnvNoNode?.installed.problem).toEqual({ kind: 'unsupported' })
+    expect(probed).toHaveLength(probeBeforeMissing)
+  })
+
+  it('launches sibling Node-based CLIs (Pi, OpenCode, Cline, DeepSeek, OMP) via node.exe for .cjs/.js/.mjs overrides on Windows while still rejecting native-only CLIs', async () => {
+    const probed: Array<{ program: string; words?: readonly string[] }> = []
+    const probe = async (
+      program: string,
+      _env: Record<string, string | undefined>,
+      words?: readonly string[],
+    ) => {
+      probed.push({ program, words })
+      return { version: '2.5.0' }
+    }
+
+    const cases = [
+      {
+        def: PI,
+        script: 'D:\\Tools\\pi\\cli.cjs',
+        expectedArgs: ['D:\\Tools\\pi\\cli.cjs', '--mode', 'rpc'],
+      },
+      {
+        def: OPENCODE,
+        script: 'D:\\Tools\\opencode\\bin.mjs',
+        expectedArgs: ['D:\\Tools\\opencode\\bin.mjs', 'acp'],
+      },
+      {
+        def: CLINE,
+        script: 'D:\\Tools\\cline\\cli.cjs',
+        expectedArgs: ['D:\\Tools\\cline\\cli.cjs', '--acp'],
+      },
+      {
+        def: DEEPSEEK,
+        script: 'D:\\Tools\\dsh\\cli.js',
+        expectedArgs: ['D:\\Tools\\dsh\\cli.js'],
+      },
+      {
+        def: OMP,
+        script: 'D:\\Tools\\omp\\index.cjs',
+        expectedArgs: ['D:\\Tools\\omp\\index.cjs', 'acp'],
+      },
+    ] as const
+
+    for (const { def, script, expectedArgs } of cases) {
+      const detected = await detectAgent(
+        def,
+        winDetectContext(
+          { [script]: '// entry script' },
+          {
+            env: { PATH: '', USERPROFILE: 'C:\\Users\\alice' },
+            node: { nodePath: winNode, nodeVersion: '24.22.3', npmPath: null },
+            binaryOverride: script,
+            versions: { wanted: '1.0.0', floor: true },
+            probeCli: probe,
+          },
+        ),
+      )
+      expect(detected.state).toBe('available')
+      if (detected.state === 'available') {
+        expect(detected.spec).toMatchObject({
+          command: winNode,
+          args: [...expectedArgs],
+          shell: false,
+        })
+        expect(detected.cli).toMatchObject({ path: script, version: '2.5.0' })
+      }
+      expect(probed.at(-1)).toEqual({ program: winNode, words: [script] })
+
+      // Without Node.js on Windows, all of them fail cleanly with node-missing instead of spawning .cjs directly.
+      const withoutNode = await detectAgent(
+        def,
+        winDetectContext(
+          { [script]: '// entry script' },
+          {
+            env: { PATH: '', USERPROFILE: 'C:\\Users\\alice' },
+            node: { nodePath: null, nodeVersion: null, npmPath: null },
+            binaryOverride: script,
+            versions: { wanted: '1.0.0', floor: true },
+            probeCli: probe,
+          },
+        ),
+      )
+      expect(withoutNode.state).toBe('node-missing')
+    }
+
+    // Native-only Windows CLIs (Codex / Claude Code) still refuse arbitrary .cjs overrides.
+    const arbitraryCjs = 'D:\\Tools\\custom\\fake.cjs'
+    const codexRejected = await detectAgent(
+      CODEX,
+      winDetectContext(
+        { [arbitraryCjs]: '// not codex.exe' },
+        {
+          env: { PATH: '', USERPROFILE: 'C:\\Users\\alice' },
+          node: { nodePath: winNode, nodeVersion: '24.0.0', npmPath: null },
+          binaryOverride: arbitraryCjs,
+          probeCli: probe,
+        },
+      ),
+    )
+    expect(codexRejected.state).toBe('not-installed')
+  })
+
+  it('probes and spawns a real 0644 shebang-less zcode.cjs entry point end-to-end via Node', async () => {
+    const dir = await tempFolder('kettu-zcode-cjs-e2e-')
+    const home = path.join(dir, 'home')
+    const script = path.join(dir, 'zcode.cjs')
+    // Non-executable 0644 CJS script with no shebang: direct spawn would fail with EACCES/ENOEXEC.
+    await writeFile(
+      script,
+      [
+        'if (process.argv.includes("--version")) {',
+        '  process.stdout.write("zcode 0.18.4\\n");',
+        '  process.exit(0);',
+        '}',
+        'const idx = process.argv.indexOf("--prompt");',
+        'const prompt = idx >= 0 ? process.argv[idx + 1] : "";',
+        'process.stdout.write(JSON.stringify({ type: "result", sessionId: "cjs-ses-1", response: "echo:" + prompt }) + "\\n");',
+      ].join('\n'),
+      { mode: 0o644 },
+    )
+    if (process.platform !== 'win32') await chmod(script, 0o644)
+
+    const versions = new CliVersions({ platform: process.platform })
+    const detected = await detectAgent(ZCODE, {
+      platform: process.platform,
+      env: { ...process.env, PATH: '' },
+      nodeRuntime: { command: process.execPath, env: {} },
+      binaryOverride: script,
+      node: { nodePath: process.execPath, nodeVersion: process.versions.node, npmPath: null },
+      adaptersDir: dir,
+      versions: null,
+      isExecutable: async () => false,
+      isDesktopApp: async () => false,
+      probeCli: (program, env, words, options) => versions.probe(program, env, words, options),
+    })
+
+    expect(detected.state).toBe('available')
+    if (detected.state !== 'available' || !detected.spec) return
+    expect(detected.spec.command).toBe(process.execPath)
+    expect(detected.spec.args).toEqual([script])
+    expect(detected.spec.shell).toBe(false)
+    expect(detected.cli).toMatchObject({ path: script, version: '0.18.4' })
+
+    const run = new HostedRun(process.platform, {
+      stderr: () => {},
+      event: () => {},
+      spawned: () => {},
+      exited: () => {},
+      stop: async (child) => {
+        await child.stop()
+      },
+    })
+    const connection = new ZCodeConnection({
+      def: ZCODE,
+      hooks: {
+        traffic: () => {},
+        account: () => {},
+        authState: () => {},
+        ignored: () => {},
+        log: () => {},
+      },
+      spec: detected.spec,
+      env: { ...process.env, HOME: home, USERPROFILE: home },
+      home,
+      platform: process.platform,
+      spawn: run.spawn,
+      cliVersion: detected.cli?.version ?? null,
+    })
+    run.attach(connection)
+    try {
+      await connection.initialize()
+      const opened = await connection.newSession(dir)
+      const collected = await connection.collect(opened.sessionId, 'hello cjs')
+      expect(collected).toEqual(['echo:hello cjs'])
+    } finally {
+      await run.stop()
+    }
+  })
+})
+
+describe('Windows pnpm 12 .cmd shim target extraction (#7053)', () => {
+  const hash = '3111fef87e941e471bcc6687110383058e154fef0e476eb15783389638fccfe9'
+  const pnpmBin = 'C:\\Users\\alice\\AppData\\Local\\pnpm\\bin'
+  const opencodeCmd = `${pnpmBin}\\opencode.cmd`
+  const codexCmd = `${pnpmBin}\\codex.cmd`
+
+  it('extracts relative and cross-drive absolute targets from pnpm 12 batchless and Kept .cmd shims', () => {
+    const batchlessRelative = [
+      '@SETLOCAL',
+      '@SET "_PNPM_RESTORE_TITLE="',
+      '@SETLOCAL EnableDelayedExpansion',
+      '@SET "_PNPM_CMDLINE=!CMDCMDLINE:/c=!"',
+      '@IF "!_PNPM_CMDLINE!"=="!CMDCMDLINE!" (ENDLOCAL & SET "_PNPM_RESTORE_TITLE=1") ELSE ENDLOCAL',
+      `@GOTO #_undefined_# 2>NUL || (IF "%_PNPM_RESTORE_TITLE%"=="1" TITLE %COMSPEC%) & "%~dp0\\..\\global\\v11\\${hash}\\node_modules\\@opencode\\cli\\bin\\opencode.exe"  %*`,
+    ].join('\r\n')
+    expect(shimTarget(batchlessRelative, opencodeCmd)).toBe(
+      `C:\\Users\\alice\\AppData\\Local\\pnpm\\global\\v11\\${hash}\\node_modules\\@opencode\\cli\\bin\\opencode.exe`,
+    )
+
+    const batchlessAbsolute = [
+      '@SETLOCAL',
+      '@SET "_PNPM_RESTORE_TITLE="',
+      '@SETLOCAL EnableDelayedExpansion',
+      '@SET "_PNPM_CMDLINE=!CMDCMDLINE:/c=!"',
+      '@IF "!_PNPM_CMDLINE!"=="!CMDCMDLINE!" (ENDLOCAL & SET "_PNPM_RESTORE_TITLE=1") ELSE ENDLOCAL',
+      `@GOTO #_undefined_# 2>NUL || (IF "%_PNPM_RESTORE_TITLE%"=="1" TITLE %COMSPEC%) & "D:\\pnpm\\global\\v11\\${hash}\\node_modules\\@opencode\\cli\\bin\\opencode.exe"  %*`,
+    ].join('\r\n')
+    expect(shimTarget(batchlessAbsolute, opencodeCmd)).toBe(
+      `D:\\pnpm\\global\\v11\\${hash}\\node_modules\\@opencode\\cli\\bin\\opencode.exe`,
+    )
+
+    const batchlessWithBangEscape = [
+      '@SETLOCAL',
+      '@IF "!"=="" (SET "_PNPM_ESC=^") ELSE SET "_PNPM_ESC="',
+      '@SETLOCAL DisableDelayedExpansion',
+      '@SET "_PNPM_RESTORE_TITLE="',
+      `@GOTO #_undefined_# 2>NUL || (IF "%_PNPM_RESTORE_TITLE%"=="1" TITLE %COMSPEC%) & "%~dp0\\..\\global\\v11\\${hash}\\node_modules\\@opencode\\cli\\bin\\open%_PNPM_ESC%!code.exe"  %*`,
+    ].join('\r\n')
+    expect(shimTarget(batchlessWithBangEscape, opencodeCmd)).toBe(
+      `C:\\Users\\alice\\AppData\\Local\\pnpm\\global\\v11\\${hash}\\node_modules\\@opencode\\cli\\bin\\open!code.exe`,
+    )
+
+    const keptCrossDriveJs = [
+      '@SETLOCAL',
+      '@IF NOT DEFINED NODE_PATH (',
+      `  @SET "NODE_PATH=D:\\pnpm\\global\\v11\\${hash}\\node_modules\\.pnpm\\node_modules"`,
+      ') ELSE (',
+      `  @SET "NODE_PATH=D:\\pnpm\\global\\v11\\${hash}\\node_modules\\.pnpm\\node_modules;%NODE_PATH%"`,
+      ')',
+      '@IF EXIST "%~dp0\\node.exe" (',
+      `  "%~dp0\\node.exe"  "D:\\pnpm\\global\\v11\\${hash}\\node_modules\\@openai\\codex\\bin\\codex.js" %*`,
+      ') ELSE (',
+      '  @SET PATHEXT=%PATHEXT:;.JS;=;%',
+      `  node  "D:\\pnpm\\global\\v11\\${hash}\\node_modules\\@openai\\codex\\bin\\codex.js" %*`,
+      ')',
+    ].join('\r\n')
+    expect(shimTarget(keptCrossDriveJs, codexCmd)).toBe(
+      `D:\\pnpm\\global\\v11\\${hash}\\node_modules\\@openai\\codex\\bin\\codex.js`,
+    )
+
+    // Custom wrapper scripts with non-pnpm SET assignments must still be rejected.
+    const customEnvWrapper = [
+      '@ECHO off',
+      'SET "NODE_PATH=C:\\custom\\libs"',
+      `"D:\\tools\\opencode.exe" %*`,
+    ].join('\r\n')
+    expect(shimTarget(customEnvWrapper, opencodeCmd)).toBeNull()
+  })
+})
+
+describe('a picked program that is no longer where it was (#9421)', () => {
+  const APPS = 'C:\\Program Files\\WindowsApps'
+  const FAMILY = 'Example.Codex_2p2nqsd0c76g0'
+  const folder = (version: string, publisher = '2p2nqsd0c76g0', architecture = 'x64') =>
+    `${APPS}\\Example.Codex_${version}_${architecture}__${publisher}`
+  const inside = 'app\\resources\\codex.exe'
+  const OLD = `${folder('26.1215.5372.0')}\\${inside}`
+  const NEW = `${folder('26.1215.9514.0')}\\${inside}`
+  const pkg = (version: string, over: Partial<InstalledPackage> = {}): InstalledPackage => ({
+    family: FAMILY,
+    version,
+    architecture: 'X64',
+    folder: folder(version),
+    ...over,
+  })
+  const locate = (
+    chosen: string,
+    states: Record<string, FileState>,
+    packages: () => Promise<InstalledPackage[]>,
+    platform: 'win32' | 'darwin' = 'win32',
+  ) =>
+    locateChosen(chosen, {
+      platform,
+      fileState: async (file) => states[file] ?? 'gone',
+      packages,
+    })
+
+  it('reads the package and the place inside it from a stored path', () => {
+    const program = { name: 'Example.Codex', architecture: 'x64', family: FAMILY, file: inside }
+    expect(packagedProgram(OLD)).toEqual(program)
+    expect(packagedProgram(`\\\\?\\${OLD}`)).toEqual(program)
+    expect(packagedProgram(OLD.replaceAll('\\', '/'))).toEqual(program)
+    expect(packagedProgram(OLD.replace('C:\\Program Files', 'D:'))).toEqual(program)
+    for (const other of [
+      'C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\codex.exe',
+      `C:\\Users\\alice\\AppData\\Local\\Microsoft\\WindowsApps\\${FAMILY}\\codex.exe`,
+      'C:\\tools\\codex.exe',
+      folder('26.1215.5372.0'),
+      `${APPS}\\Example'; calc_1.0.0.0_x64__2p2nqsd0c76g0\\codex.exe`,
+    ]) {
+      expect(packagedProgram(other)).toBeNull()
+    }
+  })
+
+  it('takes the newest installed version of the same publisher only', () => {
+    const program = packagedProgram(OLD)!
+    const foreign = pkg('99.0.0.0', {
+      family: 'Example.Codex_aaaaaaaaaaaaa',
+      folder: folder('99.0.0.0', 'aaaaaaaaaaaaa'),
+    })
+    const arm = pkg('26.1215.9514.0', {
+      architecture: 'Arm64',
+      folder: folder('26.1215.9514.0', '2p2nqsd0c76g0', 'arm64'),
+    })
+    expect(
+      packagedPaths(program, [foreign, pkg('26.1215.980.0'), arm, pkg('26.1215.9514.0')]),
+    ).toEqual([NEW, `${arm.folder}\\${inside}`, `${folder('26.1215.980.0')}\\${inside}`])
+    expect(packagedPaths(program, [foreign, pkg('1.0.0.0', { folder: '' })])).toEqual([])
+  })
+
+  it('reads what Windows prints for none, one and several packages', () => {
+    const one = pkg('1.2.3.4')
+    expect(parseInstalledPackages('\r\n')).toEqual([])
+    expect(parseInstalledPackages(`\uFEFF${JSON.stringify(one)}\r\n`)).toEqual([one])
+    expect(parseInstalledPackages(JSON.stringify([one, { family: null }, one]))).toEqual([one, one])
+    expect(() => parseInstalledPackages('Get-AppxPackage : failed')).toThrow()
+  })
+
+  it('follows an updated package, and does not when it is uninstalled or cannot be asked', async () => {
+    const asked = async () => [pkg('26.1215.9514.0')]
+    const none = async () => []
+    const refused = async () => Promise.reject(new Error('access denied'))
+    expect(await locate(OLD, { [NEW]: 'there' }, asked)).toBe(NEW)
+    // The folder may not be looked into, but Windows names the version installed now.
+    expect(await locate(OLD, { [OLD]: 'unknown', [NEW]: 'unknown' }, asked)).toBe(NEW)
+    expect(await locate(OLD, { [OLD]: 'there' }, refused)).toBe(OLD)
+    expect(await locate(OLD, {}, asked)).toBeNull()
+    expect(await locate(OLD, { [OLD]: 'unknown' }, none)).toBeNull()
+    expect(await locate(OLD, {}, refused)).toBeNull()
+    expect(await locate(OLD, { [OLD]: 'unknown' }, refused)).toBe(OLD)
+  })
+
+  it('asks Windows only about an app package, and only on Windows', async () => {
+    const never = async () => Promise.reject(new Error('must not be asked'))
+    let asked = 0
+    const count = async () => {
+      asked++
+      return []
+    }
+    expect(await locate('C:\\tools\\codex.exe', {}, count)).toBeNull()
+    expect(await locate(OLD, {}, count, 'darwin')).toBeNull()
+    expect(asked).toBe(0)
+    expect(await locate('/opt/codex', { '/opt/codex': 'unknown' }, never, 'darwin')).toBe(
+      '/opt/codex',
+    )
+    expect(commandOf('C:\\tools\\Codex.EXE', 'win32')).toBe('Codex')
+    expect(commandOf('/opt/codex-1.2', 'darwin')).toBe('codex-1.2')
+  })
+
+  it.each([CODEX, CLAUDE_CODE, PI])('runs $id from the updated package', async (def) => {
+    const detection = await detectAgent(
+      def,
+      winDetectContext(
+        { [NEW]: '' },
+        { binaryOverride: OLD, packages: async () => [pkg('26.1215.9514.0')] },
+      ),
+    )
+    expect(detection).toMatchObject({
+      state: 'available',
+      cli: { path: NEW },
+      movedBinary: { from: OLD, to: NEW },
+    })
+  })
+
+  it.each([CODEX, CLAUDE_CODE, PI])(
+    'says that the file picked for $id is gone and only offers the one on PATH',
+    async (def) => {
+      const chosen = 'C:\\tools\\agent.exe'
+      const onPath = 'C:\\Users\\alice\\AppData\\Roaming\\npm\\agent.exe'
+      const run = (entries: Record<string, string>) =>
+        detectAgent(def, winDetectContext(entries, { binaryOverride: chosen }))
+      const offered = await run({ [onPath]: '' })
+      expect(offered).toMatchObject({
+        state: 'not-installed',
+        reason: { kind: 'cannot-run', missing: { path: chosen, found: onPath } },
+      })
+      expect('detail' in offered && offered.detail).toContain(onPath)
+      expect(await run({})).toMatchObject({
+        state: 'not-installed',
+        reason: { kind: 'cannot-run', missing: { path: chosen, found: null } },
+      })
+    },
+  )
 })

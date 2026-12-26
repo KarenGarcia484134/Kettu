@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { agentError } from './agents'
+import { agentError } from './agent-manager/errors'
 import { AgentRequestError } from './connection'
 import { HostError } from './errors'
 import {
@@ -333,6 +333,23 @@ describe('explicit-source retry-after text extraction', () => {
     expect(
       extractExplicitRetryAtFromText('Try again at 2026-02-30T10:00:00Z.', NOW),
     ).toBeUndefined()
+  })
+
+  it('reads durations with commas, spaces and "and" between them', () => {
+    const wait = (3_600 + 120 + 5) * 1_000
+    for (const list of ['1h2m5s', '1h 2m 5s', '1 hour, 2 minutes and 5 seconds', '1h , 2m and 5s'])
+      expect(extractExplicitRetryAtFromText(`Retry in ${list}.`, NOW), list).toBe(NOW + wait)
+  })
+
+  it('reads a very long row of durations in one go', () => {
+    const started = performance.now()
+    for (const between of [' ', '  ', ' , ', ' and ']) {
+      const row = Array.from({ length: 5_000 }, () => '1s').join(between)
+      expect(extractExplicitRetryAtFromText(`Retry in ${row}.`, NOW)).toBe(NOW + 5_000_000)
+      // The last duration runs into a word and is left out.
+      expect(extractExplicitRetryAtFromText(`Retry in ${row}x`, NOW)).toBe(NOW + 4_999_000)
+    }
+    expect(performance.now() - started).toBeLessThan(1_000)
   })
 })
 

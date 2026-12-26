@@ -24,7 +24,12 @@ import {
   type RankedHarness,
 } from '@shared/permission-modes'
 import { availableModes, modeDescription, modeName } from './claude/config'
-import { DEFAULT_MODE as CODEX_DEFAULT, MODES as CODEX_MODES, type ModeId } from './codex/config'
+import {
+  DEFAULT_MODE as CODEX_DEFAULT,
+  MODES as CODEX_MODES,
+  modeOf as codexModeOf,
+  type ModeId,
+} from './codex/config'
 import {
   DEFAULT_PRESET as DSH_DEFAULT,
   MODE_KEYS as DSH_KEYS,
@@ -81,6 +86,19 @@ const AGY_KEYS: Record<AgyMode, 'default' | 'acceptEdits' | 'auto' | 'plan' | 'f
   [ANTIGRAVITY_FULL_ACCESS]: 'fullAccess',
 }
 
+// CodeBuddy Code's ACP permission modes, ordered narrow to wide.
+const CODEBUDDY_MODES = ['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions'] as const
+const CODEBUDDY_MODE_KEYS = {
+  default: 'default',
+  acceptEdits: 'acceptEdits',
+  plan: 'plan',
+  auto: 'auto',
+  dontAsk: 'dontAsk',
+  bypassPermissions: 'bypassPermissions',
+  fullAccess: 'fullAccess',
+} as const
+type CodebuddyMode = keyof typeof CODEBUDDY_MODE_KEYS
+
 // Grok 经 ACP 扩展通知与 session/set_mode 托管的四档权限模式。
 const GROK_MODES = ['default', 'auto', 'plan', 'bypassPermissions'] as const
 type GrokMode = (typeof GROK_MODES)[number]
@@ -90,6 +108,7 @@ const OFFERED: Record<RankedHarness, readonly string[]> = {
   'claude-code': availableModes(true),
   codex: CODEX_MODES.map((mode) => mode.id),
   deepseek: DSH_MODES,
+  codebuddy: CODEBUDDY_MODES,
   antigravity: AGY_MODES,
   grok: GROK_MODES,
   pi: PI_MODES,
@@ -219,6 +238,19 @@ export function startedCeiling(
 }
 
 /**
+ * The ceiling of a session's start: a plugin's is the mode the user allowed it, or else the one
+ * the user's own new session of the agent starts in; any other starter's is `startedCeiling`.
+ */
+export function heldCeiling(
+  hold: { starter: ModeRank | null; scope: StartedScope; byPlugin?: true },
+  harness: RankedHarness,
+  agentMode: string,
+): ModeRank {
+  if (hold.byPlugin) return hold.starter ?? modeRank(harness, agentMode) ?? 1
+  return startedCeiling(hold.starter, harness, agentMode, hold.scope)
+}
+
+/**
  * The modes a started session may be given under `ceiling`, narrow to wide; never a plan mode.
  * Set `allowFullAccess: false` when the host environment cannot offer Full access for `harness`.
  */
@@ -276,6 +308,8 @@ export function defaultMode(harness: RankedHarness): string {
       return CODEX_DEFAULT
     case 'deepseek':
       return DSH_DEFAULT
+    case 'codebuddy':
+      return 'default'
     case 'antigravity':
       return 'default'
     case 'grok':
@@ -303,7 +337,7 @@ export function modeLabel(harness: RankedHarness, mode: string): ModeLabel {
         description: modeDescription(mode, tEnglish) ?? '',
       }
     case 'codex':
-      return CODEX_MODES.some((known) => known.id === mode)
+      return codexModeOf(mode) !== null
         ? {
             name: tEnglish(`codex.mode.${mode as ModeId}.name`),
             description: tEnglish(`codex.mode.${mode as ModeId}.description`),
@@ -315,6 +349,14 @@ export function modeLabel(harness: RankedHarness, mode: string): ModeLabel {
       return {
         name: tEnglish(`dsh.mode.${key}`),
         description: tEnglish(`dsh.mode.${key}Description`),
+      }
+    }
+    case 'codebuddy': {
+      if (!Object.hasOwn(CODEBUDDY_MODE_KEYS, mode)) return { name: mode, description: '' }
+      const key = CODEBUDDY_MODE_KEYS[mode as CodebuddyMode]
+      return {
+        name: tEnglish(`codebuddy.mode.${key}.name`),
+        description: tEnglish(`codebuddy.mode.${key}.description`),
       }
     }
     case 'antigravity': {

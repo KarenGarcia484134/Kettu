@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { computeFlyoutVerticalLayout, MODEL_PICKER_FLYOUT_MARGIN_PX } from './model-picker-flyout'
+import {
+  computeFlyoutVerticalLayout,
+  computeFlyoutWidth,
+  MODEL_PICKER_FLYOUT_MARGIN_PX,
+} from './model-picker-flyout'
 
 describe('computeFlyoutVerticalLayout', () => {
   it('aligns with the More models row using offset geometry without clipping when room is ample', () => {
@@ -185,5 +189,24 @@ describe('computeFlyoutVerticalLayout', () => {
     expect(at150.top).toBe(66)
     // scrollTop 300 -> rowTop -84, clamped by minTop = 0 + 8 - 80 = -72
     expect(at300.top).toBe(-72)
+  })
+})
+
+describe('computeFlyoutWidth (#8686)', () => {
+  const base = { rowWidth: 400, minWidth: 300, span: 900 }
+
+  it('shows the longest row whole where there is room, up to the widest it grows', () => {
+    expect(computeFlyoutWidth({ ...base, room: 500 })).toBe(400)
+    expect(computeFlyoutWidth({ ...base, rowWidth: 700, room: 800 })).toBe(560)
+  })
+
+  it('goes over the menu where there is too little room beside it, but not as wide', () => {
+    expect(computeFlyoutWidth({ ...base, rowWidth: 340, room: 100 })).toBe(340)
+    expect(computeFlyoutWidth({ ...base, room: 100 })).toBe(360)
+  })
+
+  it('never gets narrower than its least width', () => {
+    expect(computeFlyoutWidth({ ...base, rowWidth: 120, room: 500 })).toBe(300)
+    expect(computeFlyoutWidth({ ...base, room: 100, span: 240 })).toBe(300)
   })
 })

@@ -20,6 +20,8 @@ import {
   type IssueState,
   type PullRequest,
   type PullRequestAuthor,
+  type PullRequestReviewer,
+  type PullRequestReviewerVerdict,
   type PullRequestStack,
   type PullRequestStackItem,
   type PullRequestStackState,
@@ -30,23 +32,32 @@ import { LocalizedError } from '../localized-error'
 import type { BranchPullRequest } from './api'
 
 const PULL_REQUEST_FIELDS =
-  'number,title,state,isDraft,isCrossRepository,url,headRefName,baseRefName,headRefOid,reviewDecision,mergeStateStatus,statusCheckRollup,updatedAt,author,createdAt,mergedAt,closedAt,additions,deletions,changedFiles'
+  'number,title,state,isDraft,isCrossRepository,url,headRefName,baseRefName,headRefOid,reviewDecision,reviewRequests,latestReviews,mergeStateStatus,statusCheckRollup,updatedAt,author,createdAt,mergedAt,closedAt,additions,deletions,changedFiles'
 
 /** Arguments of `gh pr view` for the current branch, or for one pull request URL. */
 export function viewArgs(url?: string): string[] {
   return ['pr', 'view', ...(url ? [url] : []), '--json', PULL_REQUEST_FIELDS]
 }
 
-export const LIST_ARGS = [
-  'pr',
-  'list',
-  '--state',
-  'all',
-  '--limit',
-  '50',
-  '--json',
-  'number,title,state,isDraft,url,headRefName,statusCheckRollup',
-]
+/** Arguments of `gh pr view` for `head` in the repository `repo` names, as `--repo` takes it. */
+export function viewHeadArgs(repo: string, head: string): string[] {
+  return ['pr', 'view', `--repo=${repo}`, '--json', PULL_REQUEST_FIELDS, '--', head]
+}
+
+/** Arguments of `gh pr list` for the repository `repo` names, as `--repo` takes it. */
+export function listArgs(repo: string): string[] {
+  return [
+    'pr',
+    'list',
+    `--repo=${repo}`,
+    '--state',
+    'all',
+    '--limit',
+    '50',
+    '--json',
+    'number,title,state,isDraft,url,headRefName,headRepositoryOwner,statusCheckRollup',
+  ]
+}
 
 export const AUTH_STATUS_ARGS = ['auth', 'status', '--hostname', 'github.com']
 export const AUTH_STATUS_JSON_ARGS = [...AUTH_STATUS_ARGS, '--json', 'hosts']
@@ -132,13 +143,22 @@ function timeOf(value: unknown): number | null {
   return Number.isNaN(time) || time <= 0 ? null : time
 }
 
+function checkSummary(item: Json): string | undefined {
+  if (!isStatusContext(item)) return undefined
+  const desc = redactSensitiveLog(text(item.description).replace(ANSI_ESCAPE, '')).trim()
+  if (!desc) return undefined
+  return desc.length > 200 ? `${desc.slice(0, 197)}...` : desc
+}
+
 function checkRun(item: Json): CheckRun {
+  const summary = checkSummary(item)
   return {
     name: checkName(item),
     outcome: checkOutcome(item),
     url: httpsUrl(isStatusContext(item) ? item.targetUrl : item.detailsUrl),
     startedAt: timeOf(item.startedAt ?? item.createdAt),
     completedAt: timeOf(item.completedAt),
+    ...(summary ? { summary } : {}),
   }
 }
 
@@ -204,6 +224,74 @@ function authorOf(value: unknown): PullRequestAuthor | null {
   return { login, name: text(value.name) || null, bot: app !== null || value.is_bot === true }
 }
 
+const VERDICT_ORDER: Record<PullRequestReviewerVerdict, number> = {
+  changes_requested: 0,
+  pending: 1,
+  approved: 2,
+}
+
+function mapReviewers(
+  latestReviews: unknown,
+  reviewRequests: unknown,
+  authorLogin: string | null,
+): PullRequestReviewer[] {
+  const authorKey = authorLogin?.toLowerCase() ?? null
+  const byKey = new Map<string, PullRequestReviewer>()
+  const requested = new Set<string>()
+
+  if (Array.isArray(reviewRequests)) {
+    for (const item of reviewRequests) {
+      if (!isObject(item)) continue
+      const typename = text(item.__typename)
+      const isTeam =
+        typename === 'Team' || (!('login' in item) && ('slug' in item || 'name' in item))
+      if (isTeam) {
+        const slug = text(item.slug) || text(item.name)
+        const name = text(item.name) || slug
+        if (!slug) continue
+        const key = `team:${slug.toLowerCase()}`
+        requested.add(key)
+        byKey.set(key, { login: slug, name: name || null, verdict: 'pending', team: true })
+        continue
+      }
+      const user = authorOf(item)
+      if (!user) continue
+      const key = user.login.toLowerCase()
+      if (key === authorKey) continue
+      requested.add(key)
+      byKey.set(key, { login: user.login, name: user.name, verdict: 'pending' })
+    }
+  }
+
+  if (Array.isArray(latestReviews)) {
+    for (const item of latestReviews) {
+      if (!isObject(item)) continue
+      const user = authorOf(item.author)
+      if (!user) continue
+      const key = user.login.toLowerCase()
+      if (key === authorKey) continue
+      const state = text(item.state).toUpperCase()
+      if (state === 'CHANGES_REQUESTED') {
+        byKey.set(key, { login: user.login, name: user.name, verdict: 'changes_requested' })
+      } else if (state === 'APPROVED') {
+        byKey.set(key, {
+          login: user.login,
+          name: user.name,
+          verdict: requested.has(key) ? 'pending' : 'approved',
+        })
+      } else if (requested.has(key) && !byKey.has(key)) {
+        byKey.set(key, { login: user.login, name: user.name, verdict: 'pending' })
+      }
+    }
+  }
+
+  return [...byKey.values()].sort(
+    (a, b) =>
+      VERDICT_ORDER[a.verdict] - VERDICT_ORDER[b.verdict] ||
+      (a.name ?? a.login).localeCompare(b.name ?? b.login, 'en'),
+  )
+}
+
 /** Maps the JSON of `gh pr view --json ...`; throws when it is not a pull request on github.com. */
 export function mapPullRequest(raw: unknown): PullRequest {
   if (!isObject(raw)) throw new LocalizedError({ key: 'git.unexpected.pullRequestObject' })
@@ -215,6 +303,8 @@ export function mapPullRequest(raw: unknown): PullRequest {
       params: { url: url || '(none)' },
     })
   const updatedAt = Date.parse(text(raw.updatedAt))
+  const author = authorOf(raw.author)
+  const reviewers = mapReviewers(raw.latestReviews, raw.reviewRequests, author?.login ?? null)
   return {
     url,
     owner: parts[1]!,
@@ -230,9 +320,10 @@ export function mapPullRequest(raw: unknown): PullRequest {
     headOid: text(raw.headRefOid) || null,
     checks: summarizeChecks(raw.statusCheckRollup),
     review: reviewOf(raw.reviewDecision),
+    ...(reviewers.length > 0 ? { reviewers } : {}),
     mergeable: mergeableOf(raw.mergeStateStatus),
     updatedAt: Number.isNaN(updatedAt) ? 0 : updatedAt,
-    author: authorOf(raw.author),
+    author,
     createdAt: timeOf(raw.createdAt) ?? 0,
     mergedAt: timeOf(raw.mergedAt),
     closedAt: timeOf(raw.closedAt),
@@ -282,6 +373,20 @@ export function issueArgs(url: string): string[] {
     `repo=${parts[2]}`,
     '-F',
     `number=${parts[3]}`,
+  ]
+}
+
+/** Arguments of `gh api` for where the issue at `url` lives now: REST follows a transfer. */
+export function issueLocationArgs(url: string): string[] {
+  const parts = GITHUB_ISSUE_URL.exec(url)
+  if (!parts) throw new LocalizedError({ key: 'git.notIssueUrl' })
+  return [
+    'api',
+    '--hostname',
+    'github.com',
+    `repos/${parts[1]}/${parts[2]}/issues/${parts[3]}`,
+    '--jq',
+    '.html_url',
   ]
 }
 
@@ -510,27 +615,30 @@ export function mapPullRequestStack(raw: unknown, url: string): PullRequestStack
   }
 }
 
-/**
- * Maps the JSON of `gh pr list` to a branch lookup. When several pull requests share a
- * head branch, an open one wins over a closed one, then the first (newest) one.
- */
-export function mapBranchPullRequests(raw: unknown): Map<string, BranchPullRequest> {
+/** A listed pull request with its head: the branch, and the account whose repository has it. */
+export interface PullRequestHead {
+  branch: string
+  /** Empty when the head repository is gone. */
+  owner: string
+  pullRequest: BranchPullRequest
+}
+
+/** Maps the JSON of `gh pr list`, newest first. */
+export function mapPullRequestHeads(raw: unknown): PullRequestHead[] {
   if (!Array.isArray(raw)) throw new LocalizedError({ key: 'git.unexpected.pullRequestList' })
-  const byBranch = new Map<string, BranchPullRequest>()
+  const heads: PullRequestHead[] = []
   for (const item of raw) {
     if (!isObject(item)) continue
     const branch = text(item.headRefName)
     const url = text(item.url)
     const number = typeof item.number === 'number' ? item.number : NaN
     if (!branch || !url || Number.isNaN(number)) continue
+    const owner = isObject(item.headRepositoryOwner) ? text(item.headRepositoryOwner.login) : ''
     const state = pullRequestState(item)
     const failing = state === 'open' && summarizeChecks(item.statusCheckRollup).state === 'failing'
-    const entry = { number, state, url, failing }
-    const existing = byBranch.get(branch)
-    const live = (state: PullRequestState): boolean => state === 'open' || state === 'draft'
-    if (!existing || (!live(existing.state) && live(entry.state))) byBranch.set(branch, entry)
+    heads.push({ branch, owner, pullRequest: { number, state, url, failing } })
   }
-  return byBranch
+  return heads
 }
 
 /** How long a live session/board waits before polling its branch PR again. */
@@ -752,6 +860,8 @@ export function mapRepositoryReferences(
 }
 
 const ACTIONS_RUN_ID_URL = /^https:\/\/github\.com\/[^/]+\/[^/]+\/actions\/runs\/(\d+)(?:\/|$|\?)/
+const ACTIONS_JOB_ID_URL =
+  /^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:actions\/runs\/\d+\/job|runs)\/(\d+)(?:\/|$|\?)/
 const ANSI_ESCAPE = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[A-Za-z]`, 'g')
 const FAILED_LOG_MAX_LINES = 80
 const FAILED_LOG_MAX_CHARS = 4000
@@ -764,6 +874,13 @@ export function extractRunIdFromUrl(url: string | null | undefined): string | nu
   return match?.[1] ?? null
 }
 
+/** Extracts the numeric GitHub Actions job/check-run ID from a check run URL, if any. */
+export function extractJobIdFromUrl(url: string | null | undefined): string | null {
+  if (!url) return null
+  const match = ACTIONS_JOB_ID_URL.exec(url.trim())
+  return match?.[1] ?? null
+}
+
 /** Arguments of `gh run view <runId> --log-failed` for a repository workflow run. */
 export function logFailedArgs(owner: string, repo: string, runId: string): string[] {
   assertRepo(owner, repo)
@@ -771,6 +888,43 @@ export function logFailedArgs(owner: string, repo: string, runId: string): strin
     throw new LocalizedError({ key: 'git.unexpected.pullRequestUrl' })
   }
   return ['run', 'view', runId, '--repo', `${owner}/${repo}`, '--log-failed']
+}
+
+/** Arguments of `gh run view --job <jobId> --log-failed` for a single failed job. */
+export function jobLogFailedArgs(owner: string, repo: string, jobId: string): string[] {
+  assertRepo(owner, repo)
+  if (!/^\d+$/.test(jobId)) {
+    throw new LocalizedError({ key: 'git.unexpected.pullRequestUrl' })
+  }
+  return ['run', 'view', '--job', jobId, '--repo', `${owner}/${repo}`, '--log-failed']
+}
+
+/** Arguments of `gh api` for a check run's annotations. */
+export function checkRunAnnotationsArgs(owner: string, repo: string, jobId: string): string[] {
+  assertRepo(owner, repo)
+  if (!/^\d+$/.test(jobId)) {
+    throw new LocalizedError({ key: 'git.unexpected.pullRequestUrl' })
+  }
+  return [
+    'api',
+    '--hostname',
+    'github.com',
+    `repos/${owner}/${repo}/check-runs/${jobId}/annotations?per_page=10`,
+  ]
+}
+
+/** Arguments of `gh api` listing changed files of a pull request (fallback when git objects are absent). */
+export function pullRequestFilesArgs(owner: string, repo: string, number: number): string[] {
+  assertRepo(owner, repo)
+  if (!Number.isSafeInteger(number) || number <= 0) {
+    throw new LocalizedError({ key: 'git.unexpected.pullRequestUrl' })
+  }
+  return [
+    'api',
+    '--hostname',
+    'github.com',
+    `repos/${owner}/${repo}/pulls/${number}/files?per_page=100`,
+  ]
 }
 
 /** Classifies a failed CI check from its check name and log excerpt. */
@@ -803,11 +957,13 @@ export function redactSensitiveLog(text: string): string {
       /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
       '[REDACTED_PRIVATE_KEY]',
     )
-    .replace(/(Authorization:\s*(?:Bearer|Basic|token|Digest)\s+)[^\s"']+/gi, '$1[REDACTED]')
+    .replace(/(Authorization:\s*(?:Bearer|Basic|token|Digest|OAuth)\s+)[^\s"']+/gi, '$1[REDACTED]')
+    .replace(/((?:PRIVATE-TOKEN|JOB-TOKEN|X-Auth-Token):\s*)[^\s"']+/gi, '$1[REDACTED]')
     .replace(/((?:https?|git|ssh):\/\/[^/\s:@]+:)[^@\s/]+(@)/gi, '$1[REDACTED]$2')
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
     .replace(/\bgh[pousr]_[A-Za-z0-9_]{12,}\b/g, '[REDACTED_TOKEN]')
     .replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, '[REDACTED_TOKEN]')
+    .replace(/\bgl(?:pat|rt|dt|cbt|ft|soat|as)-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_TOKEN]')
     .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_KEY]')
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED_AWS_KEY]')
     .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')

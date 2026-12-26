@@ -9,18 +9,32 @@ import {
 import { DEFAULT_CLI_SETTINGS, type CliAgentsSettings, type CliSettings } from './cli-agents'
 import { DEFAULT_EXTERNAL_MCP_SETTINGS, type ExternalMcpSettings } from './external-mcp'
 import { AUTOFIX_MAX_FAILURES } from './autofix'
+import {
+  AGY_AUTO_COMPACT_DEFAULT_PERCENT,
+  AGY_AUTO_COMPACT_SPEC,
+  inCompactRange,
+} from './auto-compact'
 import { DEFAULT_BOT_GLOBAL_SETTINGS, type BotGlobalSettings } from './bots'
+import type { IdleArchiveDays } from './idle-archive'
 import type { IdleSessionsSettings } from './idle-release'
 import type { KettuBuiltinGroup } from './kettu-builtin'
 import type { LanguageSetting, Locale } from './locale'
 import type { MarketServer, MarketSkill } from './marketplace'
 import type { ProjectSortMode } from './project-sort'
 import {
+  DEFAULT_IN_APP_TOAST_DURATION,
+  IN_APP_TOAST_DURATIONS,
+  inAppToastDurationMs,
+  isInAppToastDuration,
+  type InAppToastDuration,
+} from './attention-toast'
+import {
   DEFAULT_NOTIFICATION_SOUND_TIMING,
   DEFAULT_NOTIFICATION_SOUNDS,
   type NotificationSoundMap,
   type NotificationSoundTiming,
 } from './notification-sounds'
+import type { DirectListen } from './remote/listen'
 import type { DirectAddress } from './remote/protocol'
 import {
   isOwnRelayId,
@@ -29,12 +43,25 @@ import {
   MAX_SAVED_OWN_RELAYS,
   type RelayRoutingMode,
 } from './remote/relay'
+import type { ReplyCardMode } from './reply-cards/types'
 import type { CustomShortcutOverrides } from './shortcuts'
+import type { HostWorkspace } from './host-workspaces'
 
 export { MAX_ENABLED_OWN_RELAYS, MAX_SAVED_OWN_RELAYS, type RelayRoutingMode }
+export type { HostWorkspace }
+import { SIDEBAR_PAGES, type SidebarPage } from './sidebar-pages'
 import { DEFAULT_STARTED_LIMITS, type StartedSessionLimits } from './started-sessions'
 import { BUILTIN_THEME_ID, THEME_MIX_PARTS, type ThemeMix, type ThemeMixPart } from './themes'
+import {
+  DEFAULT_SIDEBAR_STYLE,
+  isSidebarStyle,
+  readSidebarStyle,
+  SIDEBAR_STYLES,
+  type SidebarStyle,
+} from './sidebar-style'
 import type { AgentId, HarnessId } from './thread'
+import type { PluginNoticeChoices } from './plugin-notice-choices'
+import type { PluginSlotChoices } from './plugin-slot-key'
 import {
   DEFAULT_TOOLBAR_HIDDEN,
   DEFAULT_TOOLBAR_LEFT,
@@ -76,6 +103,7 @@ export {
   DEFAULT_TOOLBAR_LEFT,
   DEFAULT_TOOLBAR_RIGHT,
   isDefaultToolbar,
+  isKettuToolbarItem,
   isToolbarHideableItem,
   isToolbarHiddenList,
   isToolbarItem,
@@ -84,6 +112,7 @@ export {
   normalizeToolbarSettings,
   TOOLBAR_HIDEABLE_ITEMS,
   TOOLBAR_ITEMS,
+  type KettuToolbarItem,
   type ToolbarHideableItem,
   type ToolbarItem,
   type ToolbarLayout,
@@ -101,6 +130,13 @@ export {
   type TrayIconStyle,
 }
 export {
+  DEFAULT_IN_APP_TOAST_DURATION,
+  IN_APP_TOAST_DURATIONS,
+  inAppToastDurationMs,
+  isInAppToastDuration,
+  type InAppToastDuration,
+}
+export {
   DEFAULT_REMOTE_DESKTOP_SETTINGS,
   REMOTE_DESKTOP_QUALITIES,
   type RemoteDesktopQuality,
@@ -109,6 +145,13 @@ export {
 export { UPDATE_CHANNELS, type UpdateChannel }
 export { DEFAULT_WORKFLOW_STEP_AGENT, type WorkflowDefaultStepAgent }
 export { THEME_MIX_PARTS, type ThemeMix, type ThemeMixPart }
+export {
+  DEFAULT_SIDEBAR_STYLE,
+  isSidebarStyle,
+  readSidebarStyle,
+  SIDEBAR_STYLES,
+  type SidebarStyle,
+}
 export {
   DEFAULT_NEW_SESSION_WORKSPACE,
   isNewSessionWorkspace,
@@ -184,6 +227,16 @@ export const LIGHT_MODEL_CHARS = 200
 /** Max characters for optional custom session title naming constraints. */
 export const MAX_SESSION_TITLE_CONSTRAINTS_CHARS = 500
 
+/** Date placeholders the naming constraints' hint shows; any combination of the parts works. */
+export const SESSION_TITLE_DATE_PLACEHOLDERS = [
+  '{{YYYY}}',
+  '{{MM}}',
+  '{{DD}}',
+  '{{YYYY-MM-DD}}',
+  '{{YYYYMMDD}}',
+  '{{MMDD}}',
+] as const
+
 /**
  * Normalizes custom session title naming constraints for storage and prompt building: converts
  * line breaks and tabs to spaces, strips control characters, collapses repeated whitespace, trims,
@@ -218,6 +271,15 @@ export function isSessionTitleConstraints(value: unknown): value is string {
 export const ISLAND_STYLES = ['auto', 'notch', 'pill'] as const
 export type IslandStyle = (typeof ISLAND_STYLES)[number]
 
+export type ReduceMotion = 'system' | 'always'
+
+/** What Reduce motion comes to: power saving stops all motion, whatever the user chose there. */
+export function shownReduceMotion(
+  appearance: Pick<SettingsFile['appearance'], 'reduceMotion' | 'powerSaving'>,
+): ReduceMotion {
+  return appearance.powerSaving ? 'always' : appearance.reduceMotion
+}
+
 /** How the model picker presents adjustable thinking effort levels. */
 export const EFFORT_STYLES = ['morph', 'vernier', 'spectrum', 'harmonic', 'classic'] as const
 export type EffortStyle = (typeof EFFORT_STYLES)[number]
@@ -230,24 +292,44 @@ export function normalizeEffortStyle(value: unknown): EffortStyle | null {
   return isEffortStyle(value) ? value : null
 }
 
+export const DEFAULT_AGENT_UNSET = ['last', 'ask'] as const
+export type DefaultAgentUnset = (typeof DEFAULT_AGENT_UNSET)[number]
+
 export interface SettingsFile {
   version: 1
+  /** Never in the file: it is there but could not be read, and these stand in for its settings. */
+  unread?: true
   agentRegistrationVersion?: 1
   /** Set once direct connections were turned on for a host that already had remote access on. */
   remoteDirectVersion?: 1
   /** Set once legacy default startedSessions limits (working: 3, reports: 10) were migrated to unlimited. */
   startedSessionsLimitsVersion?: 1
+  /** Set once Usage on this computer was turned on for a file from when it defaulted to off. */
+  usageLogsVersion?: 1
+  /** The changes of a project's folder the settings have followed, by id. */
+  projectMoves?: string[]
   initialSetup: InitialSetup
   general: {
     language: LanguageSetting
-    defaultAgent: AgentId | null // null: pick one on the New session screen each time
+    defaultAgent: AgentId | null // the agent chosen for new sessions; null: see defaultAgentUnset
+    /**
+     * What New session starts with while no default agent is chosen: the agent the user last used on
+     * this computer, or none, so they pick one each time. Absent from older hosts, which ask.
+     */
+    defaultAgentUnset?: DefaultAgentUnset
+    /**
+     * The agent of the session the user last started or switched on this computer, which the agent
+     * host reports. It is never synced; absent from older hosts.
+     */
+    lastUsedAgent?: AgentId | null
     sendKey: 'enter' | 'mod-enter' // Shift+Enter adds a new line for 'enter'; Enter does for 'mod-enter'
     runningSend: RunningSend // what sending while a turn runs does; the other shortcut flips it
     restoreLastSession: boolean
     newSessionList: NewSessionList // what New session lists under the input
     confirmQuitWhileRunning: boolean
     openAtLogin: boolean // start at login, so routines keep their schedule
-    background: boolean // keep running with the tray icon after the last window closes
+    background: boolean // keep running after the last window closes
+    minimizeOnClose: boolean // with `background`, minimize that window instead of hiding it; see close-behavior.ts
     trayIcon: boolean // show the icon in the menu bar, notification area or system tray
     sessionTitles: boolean // a small model titles a session its agent leaves untitled
     promptSuggestions: boolean // the agent guesses the next message after a turn, filled with Tab
@@ -260,15 +342,22 @@ export interface SettingsFile {
     autoArchiveFinishedSessions: boolean
     /** 允许自动归档已完成的 Bot 工作会话（默认关闭；关闭后保留在侧栏并由用户手动归档）。 */
     autoArchiveFinishedBotWork: boolean
+    /** Archive sessions without activity for this many days; null leaves them in the list. */
+    archiveInactiveDays: IdleArchiveDays | null
+    /** The shortest such time the user agreed to on this computer, which archives nothing before. */
+    archiveInactiveConfirmedDays: IdleArchiveDays | null
     agentPasswords: boolean // agents type passwords and codes the user gave them or the project holds
     strictPermissions: boolean // require confirmation cards for non-dangerous actions (off by default)
     documentProjectFiles: boolean // a document an agent makes in a project is saved there and kept in sync
+    replyCards: ReplyCardMode // whether agents draw cards in their replies by themselves
     lightModel: LightModel // replaced whole
     localizeUpstreamTitles: boolean // localize upstream English session titles for non-English UI
     sessionTitleConstraints: string // optional custom naming constraints appended to session title prompts
     thinkingTranslationModel: ThinkingTranslationModel // replaced whole
-    /** 无项目（Scratch）会话自定义默认根目录；null 表示使用 Kettu 数据目录下的默认 scratch 目录。 */
+    /** Custom default root directory for no-project (scratch) sessions; null uses Kettu's data folder. */
     scratchRoot: string | null
+    /** Whether new no-project sessions under a custom scratch root create isolated `scratch-*` subfolders (default true). */
+    scratchSessionSubdirs: boolean
   }
   thread: {
     outlineSummaries: boolean // a small model titles the outline's messages
@@ -286,6 +375,7 @@ export interface SettingsFile {
     openLinksIn: OpenLinksIn // where a click on a link in a reply opens it
     // By site: its registrable domain, or the whole host when that is the domain. Replaced whole.
     alwaysOpenIn: Record<string, LinkDestination>
+    autoTranslateThoughts: boolean // translate each finished thought that is not in the app's language
     webLinkPreviews: boolean // automatically fetch Open Graph previews for public web links in replies
   }
   browser: {
@@ -300,6 +390,10 @@ export interface SettingsFile {
     theme: 'system' | 'light' | 'dark' // the color mode, which picks a theme's variant
     colorTheme: string // an installed theme's id, or BUILTIN_THEME_ID
     themeMix: ThemeMix // replaced whole; absent part follows the chosen theme
+    // By part of the interface: the installed theme it is drawn by, or BUILTIN_THEME_ID. Replaced whole.
+    themeComponents: Record<string, string>
+    /** Draws approvals, sign-in and the like in Kettu's own look, out of the reach of themes. */
+    trustInKettuLook: boolean
     appIcon: AppIcon // the app's icon in the Dock, taskbar, windows and in-app brand marks
     /** macOS opt-in: also write custom app icon metadata to the signed .app bundle (off by default). */
     macSyncAppBundleIcon: boolean
@@ -307,23 +401,32 @@ export interface SettingsFile {
     trayIconColor: string // #RRGGBB hex tint used when trayIconStyle is 'color'
     effortStyle: EffortStyle // how the model picker draws adjustable effort levels
     effortGlow: boolean // ambient depth glow at the bottom of the model picker card
-    textSize: 'small' | 'default' | 'large' // the composer: 14, 15 or 16 px; thread prose a pixel less
-    codeSize: CodeSize // step for code blocks, inline code, the editor and diffs (-1, 0 or +1 px)
+    effortTranslated: boolean // effort levels in the interface's language, not as the agent names them
+    uiSize: UiSize // interface text in px (12-16, default 13); every step and row follows it
+    textSize: TextSize // the composer in px (12-22, default 15); thread prose a pixel less
+    codeSize: CodeSize // code blocks, inline code, editor and diffs in px (10-20, default 12)
+    codeLigatures: boolean // draw the code font's ligatures in code, the editor and diffs
     conversationWidth: ConversationWidth // default column width preset for the thread and composer
     codeBlockWrap: boolean // wrap long lines in markdown code blocks by default
     codeBlockExpand: boolean // show long markdown code blocks expanded instead of auto-collapsing
-    reduceMotion: 'system' | 'always'
+    reduceMotion: ReduceMotion
+    backgroundMotion: boolean // keep animations playing in a visible window without the focus
+    // Nothing moves, whatever the two above say, and what an agent writes is drawn in larger steps.
+    powerSaving: boolean
     zoom: ZoomLevel // Chromium's page zoom of the whole window
     alwaysOnTop: boolean // 主窗口是否始终置顶于其他应用窗口之上
+    sidebarStyle: SidebarStyle // classic list or Activity bar icon column + explorer panel
     sidebarHover: boolean // pointing at the toggle of a collapsed sidebar shows it over the page
     sidebarAutoFollow: boolean // reveal and scroll to the active session in the sidebar on navigation
     sidebarActivityTime: boolean // show compact last-activity time on idle session rows
     closeSidePanelWithLastTab: boolean // closing the last tab in the side panel collapses it instead of showing the panel list
-    sidebarPins: SidebarPinsMode // where pinned items appear in the all-computers sidebar
+    sidebarArrangement: SidebarArrangement // how the sidebar lays out several computers: by computer or flat
     projectSort: ProjectSortMode // how each host orders its non-pinned projects in the sidebar
     thisComputerName: ThisComputerName // this computer's label without a custom name: "This computer" or its system name
-    sidebarOrder: SidebarPage[] // every page once, as the sidebar lists them; replaced whole
+    // Every page of Kettu's once and any of plugins', as the sidebar lists them; replaced whole.
+    sidebarOrder: SidebarPage[]
     sidebarHidden: SidebarPage[] // pages the sidebar leaves out; replaced whole
+    pluginSlots: PluginSlotChoices // plugins' entries the user turned on or off, by entry; replaced whole
     toolbarLeft: ToolbarItem[] // optional title bar buttons in the left group, in order; replaced whole
     toolbarRight: ToolbarItem[] // optional title bar buttons in the right group, in order; replaced whole
     toolbarHidden: ToolbarHideableItem[] // toolbar entries the user turned off (history allowed); replaced whole
@@ -335,12 +438,16 @@ export interface SettingsFile {
     turnEnded: boolean
     error: boolean
     routines: boolean // a routine's run ended, or its routines paused at a plan limit
+    subSessions: boolean // a session another session's agent started finished a turn or failed
     botWork: boolean // a Bot's background work session finished a turn or failed
     updates: boolean // Kettu's new version downloaded, or waiting for a step of the user's
     planLimits: boolean // a plan limit window at 90%, used up, or reset after it was used up
+    plugins: boolean // what plugins say with the system.notify permission
+    pluginKinds: PluginNoticeChoices // how the kinds of notices plugins declare show, by entry; replaced whole
     sound: boolean
     soundTiming: NotificationSoundTiming // play only in background or always
     sounds: NotificationSoundMap // per-scenario preset; merged by scenario on update
+    toastDuration: InAppToastDuration // how long in-window attention notices stay before auto-dismissing
     badge: boolean // the Dock icon on macOS, the taskbar button on Windows
     // macOS: the notch island shows what needs the user, in place of the notifications of the
     // kinds it shows, while it runs
@@ -353,6 +460,7 @@ export interface SettingsFile {
   // configDir: 历史遗留的默认 Agent 自定义配置目录。
   // autoUpdate: 设为 false 时不再自动跟随 Registry 更新内置安装。
   // permissionModes: when true, inject Kettu-managed permission modes into interactive Pi sessions (off by default).
+  // autoCompactThreshold: Antigravity only — context share (%) at which Kettu sends `/compact` while idle, or false to disable (defaults to 85 when omitted).
   agents: Partial<
     Record<
       HarnessId,
@@ -365,17 +473,19 @@ export interface SettingsFile {
         uninstalled?: true
         autoUpdate?: false
         permissionModes?: true
+        autoCompactThreshold?: number | false
       }
     >
   >
   addedAgents: AddedAgent[] // in the order they were added
   disabledAgents: AgentId[] // turned off: never started, kept with everything they have
+  agentOrder: AgentId[] // user-defined display order; absent agents follow in default catalog order
   proxy: ProxySettings
   // Per-agent proxy overrides; absent or 'follow' inherits the global proxy setting.
   agentProxies: Partial<Record<AgentId, AgentProxySettings>>
   terminal: {
     shellPath?: string // picked in a native dialog; the platform default when absent
-    fontSize: 12 | 13 | 14
+    fontSize: TerminalFontSize
     fontFamily?: string // an installed face tried before the theme's code font
     ctrlCopyPaste: boolean // Windows and Linux: Ctrl+C copies a selection and Ctrl+V pastes
   }
@@ -430,6 +540,8 @@ export interface SettingsFile {
     channel: UpdateChannel
     /** Automatically update low-risk Marketplace extensions (content plugins, unchanged-permission sandbox plugins, skills, themes) with rollback preserved. */
     autoUpdateSafeExtensions: boolean
+    /** Look for the agents' newer versions and offer them; off leaves only a check by hand. */
+    checkAgents: boolean
   }
   privacy: { hideAccount: boolean } // kept so older files still parse; loading turns it off
   // Detailed records are on until this time (ms since the epoch); null when off.
@@ -441,6 +553,7 @@ export interface SettingsFile {
     sidebar: 'today' | 'cost' | 'limit' | 'off' // what the sidebar's Usage row shows at its end
     limits: 'used' | 'left' // plan limits as the share used or the share left
     tokenUnit: TokenUnit // how compact token and usage counts are abbreviated
+    turnDisplay: TurnUsageDisplay // what the per-turn usage button under a reply shows
     indicators: UsageIndicator[] // live usage indicators shown on the session composer bar; replaced whole
   }
   remote: {
@@ -495,8 +608,17 @@ export interface SettingsFile {
   computerUse: ComputerUseSettings
   // Local host settings for optional remote desktop access (enabling is restricted to the local host).
   remoteDesktop: RemoteDesktopSettings
-  // Local/client customizable shortcut overrides and desktop global toggle-window shortcut (off by default).
-  shortcuts: { overrides: CustomShortcutOverrides; toggleWindow: string }
+  // Local/client customizable shortcut overrides and the desktop's own shortcuts, empty for off.
+  shortcuts: {
+    overrides: CustomShortcutOverrides
+    toggleWindow: string
+    // Captures an area of the screen into the composer; macOS only.
+    captureArea: string
+    // Whether it works while Kettu is in the background too.
+    captureAreaGlobal: boolean
+  }
+  // Client-local saved multi-host workspaces for sidebar switching (not synced across devices).
+  hostWorkspaces: HostWorkspace[]
   // Kettu's own services: the account, relay, push, sharing to Kettu and problem reports. Off is
   // the self-hosted mode, in which no process of this computer reaches them unless
   // `marketplaceCatalog` opts in to anonymous read-only reads of the public Marketplace catalog.
@@ -643,6 +765,27 @@ export function orderedEnabledOwnRelays(
   return ordered
 }
 
+/** A relay switched on for devices to reach the host through: a cloud pool, or one of the owner's. */
+export type RelayTurnedOn = 'official' | 'community' | { name: string | null; url: string }
+
+/**
+ * The relays whose switches are on, in the order they stand. Local mode uses no cloud relay
+ * whatever its switches say. None left means devices only connect directly.
+ */
+export function relaysTurnedOn(
+  remote: Pick<
+    SettingsFile['remote'],
+    'officialRelay' | 'communityRelay' | 'ownRelays' | 'relayOrder' | 'ownRelayEnabled' | 'ownRelay'
+  >,
+  cloud: boolean,
+): RelayTurnedOn[] {
+  return [
+    ...(cloud && remote.officialRelay ? (['official'] as const) : []),
+    ...(cloud && remote.communityRelay ? (['community'] as const) : []),
+    ...orderedEnabledOwnRelays(remote).map(({ name, url }) => ({ name, url })),
+  ]
+}
+
 /** Keeps legacy single-relay fields (`relay`, `ownRelayEnabled`, `ownRelay`) synchronized with multi-relay fields. */
 export function syncLegacyRelayFields(remote: SettingsFile['remote']): void {
   if (!isRelayRoutingMode(remote.relayMode)) remote.relayMode = 'priority'
@@ -669,43 +812,23 @@ export interface DirectSettings {
   // forwarded ports stay valid.
   port: number | null
   addresses: DirectAddress[] // the owner's own, such as a forwarded port, listed before the found
+  // The interfaces and addresses to listen on; null, or absent in an older file, for every one.
+  listen?: DirectListen
 }
 
 /** Where a link opens: the system's default browser, or the session's page in Kettu's browser. */
 export type LinkDestination = 'browser' | 'session'
 export type OpenLinksIn = LinkDestination | 'ask'
 
-/** The pages under New session in the sidebar, in their default order. */
-export const SIDEBAR_PAGES = [
-  'overview',
-  'artifacts',
-  'routines',
-  'marketplace',
-  'usage',
-  'remoteDesktop',
-  'accounts',
-] as const
-export type SidebarPage = (typeof SIDEBAR_PAGES)[number]
-
-export function isSidebarPage(value: unknown): value is SidebarPage {
-  return (SIDEBAR_PAGES as readonly unknown[]).includes(value)
-}
-
-/** The known pages of a stored list, each once; anything else, such as a later version's, dropped. */
-export function readSidebarPages(value: unknown): SidebarPage[] {
-  return Array.isArray(value) ? [...new Set<unknown>(value)].filter(isSidebarPage) : []
-}
-
-/** A stored order, with each page it lacks put back after the page it follows by default. */
-export function readSidebarOrder(value: unknown): SidebarPage[] {
-  const order = readSidebarPages(value)
-  SIDEBAR_PAGES.forEach((page, i) => {
-    if (order.includes(page)) return
-    const before = i === 0 ? -1 : order.indexOf(SIDEBAR_PAGES[i - 1]!)
-    order.splice(before + 1, 0, page)
-  })
-  return order
-}
+export {
+  isOwnSidebarPage,
+  isSidebarPage,
+  readSidebarOrder,
+  readSidebarPages,
+  SIDEBAR_PAGES,
+  type OwnSidebarPage,
+  type SidebarPage,
+} from './sidebar-pages'
 
 /** The most sites the "Always open" choice remembers. */
 export const MAX_LINK_SITES = 500
@@ -791,8 +914,16 @@ export const ORIGAMI_APP_ICONS = [
   'origami-rose',
 ] as const
 
+/** The four selectable desktop app icons of a fox curled into its tail, in picker order. */
+export const CURLED_APP_ICONS = [
+  'curled-warm',
+  'curled-night',
+  'curled-snow',
+  'curled-ink',
+] as const
+
 /** All selectable desktop app icons, in picker order. */
-export const APP_ICONS = [...CLASSIC_APP_ICONS, ...ORIGAMI_APP_ICONS] as const
+export const APP_ICONS = [...CLASSIC_APP_ICONS, ...ORIGAMI_APP_ICONS, ...CURLED_APP_ICONS] as const
 export type AppIcon = (typeof APP_ICONS)[number]
 
 export function isAppIcon(value: unknown): value is AppIcon {
@@ -805,18 +936,129 @@ export function normalizeAppIcon(value: unknown): AppIcon | null {
   return isAppIcon(value) ? value : null
 }
 
-/** The font size presets for code blocks, inline code, the editor and diffs. */
-export const CODE_SIZES = ['small', 'default', 'large'] as const
-export type CodeSize = (typeof CODE_SIZES)[number]
+/** Interface text size bounds, default and presets (in px); replies, code and the terminal keep theirs. */
+export const UI_SIZE_MIN = 12
+export const UI_SIZE_MAX = 16
+export const DEFAULT_UI_SIZE = 13
+export const UI_SIZE_PRESETS = [12, 13, 14, 15, 16] as const
+export type UiSize = number
+
+/** A whole number of pixels from 12 to 16; null otherwise. */
+export function normalizeUiSize(value: unknown): UiSize | null {
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= UI_SIZE_MIN &&
+    value <= UI_SIZE_MAX
+    ? value
+    : null
+}
+
+/** Text size bounds, default and presets (composer in px; thread prose 1 px less). */
+export const TEXT_SIZE_MIN = 12
+export const TEXT_SIZE_MAX = 22
+export const DEFAULT_TEXT_SIZE = 15
+export const TEXT_SIZE_PRESETS = [12, 13, 14, 15, 16, 17, 18, 20, 22] as const
+export type TextSize = number
+
+const LEGACY_TEXT_SIZES: Readonly<Record<string, number>> = {
+  small: 14,
+  default: 15,
+  large: 16,
+}
+
+export function isTextSize(value: unknown): value is TextSize {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= TEXT_SIZE_MIN &&
+    value <= TEXT_SIZE_MAX
+  )
+}
+
+/** Accepts pixel values (12-22) and legacy named presets (`small`/`default`/`large`). */
+export function normalizeTextSize(value: unknown): TextSize | null {
+  if (isTextSize(value)) return value
+  if (typeof value === 'string' && Object.hasOwn(LEGACY_TEXT_SIZES, value)) {
+    return LEGACY_TEXT_SIZES[value]!
+  }
+  return null
+}
+
+/** Code font size bounds, default and presets (in px). */
+export const CODE_SIZE_MIN = 10
+export const CODE_SIZE_MAX = 20
+export const DEFAULT_CODE_SIZE = 12
+export const CODE_SIZE_PRESETS = [10, 11, 12, 13, 14, 15, 16, 18, 20] as const
+export type CodeSize = number
+
+const LEGACY_CODE_SIZES: Readonly<Record<string, number>> = {
+  small: 11,
+  default: 12,
+  large: 13,
+}
+
+const LEGACY_CODE_SIZE_OFFSETS: Readonly<Record<number, number>> = {
+  [-1]: 11,
+  0: 12,
+  1: 13,
+}
 
 export function isCodeSize(value: unknown): value is CodeSize {
-  return (CODE_SIZES as readonly unknown[]).includes(value)
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= CODE_SIZE_MIN &&
+    value <= CODE_SIZE_MAX
+  )
+}
+
+/** Accepts pixel values (10-20) and legacy named presets (`small`/`default`/`large`). */
+export function normalizeCodeSize(value: unknown): CodeSize | null {
+  if (isCodeSize(value)) return value
+  if (typeof value === 'string' && Object.hasOwn(LEGACY_CODE_SIZES, value)) {
+    return LEGACY_CODE_SIZES[value]!
+  }
+  return null
+}
+
+/** Migrates persisted code sizes from pixel values, legacy named presets, or legacy (-1/0/+1) offsets. */
+export function migrateCodeSize(value: unknown): CodeSize | null {
+  const normalized = normalizeCodeSize(value)
+  if (normalized !== null) return normalized
+  if (typeof value === 'number' && Object.hasOwn(LEGACY_CODE_SIZE_OFFSETS, value)) {
+    return LEGACY_CODE_SIZE_OFFSETS[value]!
+  }
+  return null
+}
+
+/** Terminal font size bounds, default and presets (in px). */
+export const TERMINAL_FONT_SIZE_MIN = 9
+export const TERMINAL_FONT_SIZE_MAX = 24
+export const DEFAULT_TERMINAL_FONT_SIZE = 13
+export const TERMINAL_FONT_SIZE_PRESETS = [10, 11, 12, 13, 14, 15, 16, 18, 20, 24] as const
+export type TerminalFontSize = number
+
+export function isTerminalFontSize(value: unknown): value is TerminalFontSize {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= TERMINAL_FONT_SIZE_MIN &&
+    value <= TERMINAL_FONT_SIZE_MAX
+  )
 }
 
 /** The default width presets for the conversation column (thread and composer). */
-/** Where pinned projects and sessions appear when the sidebar shows multiple computers. */
-export const SIDEBAR_PINS_MODES = ['byHost', 'global'] as const
-export type SidebarPinsMode = (typeof SIDEBAR_PINS_MODES)[number]
+/**
+ * How the sidebar lays out several computers: `byHost` puts each computer's Bots, pins and projects
+ * under its heading; `flat` lists every computer's Bots in one section and their pins and projects
+ * in another, with no computer headings. They look the same while one computer is shown.
+ */
+export const SIDEBAR_ARRANGEMENTS = ['byHost', 'flat'] as const
+export type SidebarArrangement = (typeof SIDEBAR_ARRANGEMENTS)[number]
+
+export function readSidebarArrangement(value: unknown): SidebarArrangement {
+  return value === 'flat' ? 'flat' : 'byHost'
+}
 
 /** How this computer is labeled when it has no custom name. */
 export const THIS_COMPUTER_NAMES = ['thisComputer', 'systemName'] as const
@@ -837,8 +1079,16 @@ export function isTokenUnit(value: unknown): value is TokenUnit {
   return (TOKEN_UNITS as readonly unknown[]).includes(value)
 }
 
+/** What the per-turn usage button under an assistant reply displays when a price is known. */
+export const TURN_USAGE_DISPLAYS = ['cost', 'tokens', 'both'] as const
+export type TurnUsageDisplay = (typeof TURN_USAGE_DISPLAYS)[number]
+
+export function isTurnUsageDisplay(value: unknown): value is TurnUsageDisplay {
+  return (TURN_USAGE_DISPLAYS as readonly unknown[]).includes(value)
+}
+
 /** Live usage indicators that can appear on the session composer bar. */
-export const USAGE_INDICATORS = ['context', 'quota', 'reset'] as const
+export const USAGE_INDICATORS = ['context', 'quota', 'reset', 'cacheHit'] as const
 export type UsageIndicator = (typeof USAGE_INDICATORS)[number]
 
 export const DEFAULT_USAGE_INDICATORS: readonly UsageIndicator[] = ['context', 'quota', 'reset']
@@ -857,10 +1107,31 @@ export function readUsageIndicators(value: unknown): UsageIndicator[] {
   return USAGE_INDICATORS.filter((item) => kept.has(item))
 }
 
-/** Chrome's page zoom steps from 80% to 150%. */
-export const ZOOM_LEVELS = [0.8, 0.9, 1, 1.1, 1.25, 1.5] as const
-export type ZoomLevel = (typeof ZOOM_LEVELS)[number]
+/** Interface zoom bounds (50%-200%), default (100%) and stepped presets. */
+export const ZOOM_PERCENT_MIN = 50
+export const ZOOM_PERCENT_MAX = 200
+export const DEFAULT_ZOOM_PERCENT = 100
+export const ZOOM_MIN = ZOOM_PERCENT_MIN / 100
+export const ZOOM_MAX = ZOOM_PERCENT_MAX / 100
+export const ZOOM_PRESET_PERCENTS = [80, 90, 100, 110, 125, 150, 175, 200] as const
+export const ZOOM_LEVELS = [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2] as const
+export type ZoomLevel = number
 export type ZoomStep = -1 | 0 | 1
+
+const ZOOM_EPSILON = 1e-6
+
+/** Normalizes a zoom scale factor representing a whole percent from 50% to 200%; null otherwise. */
+export function normalizeZoom(value: unknown): ZoomLevel | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  const percent = Math.round(value * 100)
+  if (percent < ZOOM_PERCENT_MIN || percent > ZOOM_PERCENT_MAX) return null
+  if (Math.abs(value * 100 - percent) > ZOOM_EPSILON) return null
+  return percent / 100
+}
+
+export function isZoomLevel(value: unknown): value is ZoomLevel {
+  return normalizeZoom(value) !== null
+}
 
 export type ProxySettings =
   | { mode: 'environment' }
@@ -943,19 +1214,70 @@ export const SOCKS_PROXY_PROTOCOLS = [
   'socks5h:',
 ] as const
 
-/** 自定义代理地址校验失败原因：`invalid` 表示 URL 格式无效，`socks-credentials` 表示 SOCKS 地址携带了不受支持的用户名或密码。 */
-export type CustomProxyUrlIssue = 'invalid' | 'socks-credentials'
+/**
+ * Custom proxy URL validation issues:
+ * - `invalid`: not a supported http/https/socks proxy URL with a host
+ * - `socks-credentials`: SOCKS proxy URL includes an inline username or password
+ * - `path-query-fragment`: proxy URL includes a path, query string, or fragment
+ */
+export type CustomProxyUrlIssue = 'invalid' | 'socks-credentials' | 'path-query-fragment'
 
 /**
- * 校验自定义代理 URL：
- * - 拦截带用户名或密码的 `socks://` / `socks4://` / `socks4a://` / `socks5://` / `socks5h://` 地址（Electron/Chromium 不支持 SOCKS 账密认证）；
- * - 其余地址须满足合法的 HTTP/HTTPS/SOCKS URL 格式。
+ * Whether a parsed proxy URL carries a path (beyond an optional single trailing `/`), query
+ * string, fragment, or backslash separator.
+ */
+export function hasProxyUrlPathQueryOrFragment(raw: string, parsed?: URL | null): boolean {
+  const trimmed = raw.trim()
+  const url = parsed ?? URL.parse(trimmed)
+  if (!url) return false
+  if (url.pathname !== '' && url.pathname !== '/') return true
+  if (url.search !== '' || url.hash !== '') return true
+  const schemeEnd = trimmed.indexOf('://')
+  if (schemeEnd < 0) return false
+  const afterAuthority = trimmed.slice(schemeEnd + 3)
+  const suffixStart = afterAuthority.search(/[\\/?#]/)
+  if (suffixStart < 0) return false
+  return afterAuthority.slice(suffixStart) !== '/'
+}
+
+/**
+ * Whether a raw custom proxy URL with a supported scheme specifies an explicit numeric port
+ * outside the valid TCP/UDP range (1 to 65535), such as `:0`, `:00`, or `:65536`.
+ */
+export function hasInvalidCustomProxyPort(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (!trimmed || /\s/.test(trimmed)) return false
+  const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed)
+  if (!schemeMatch) return false
+  const protocol = `${schemeMatch[1]!.toLowerCase()}:`
+  if (!(CUSTOM_PROXY_PROTOCOLS as readonly string[]).includes(protocol)) return false
+  const afterScheme = trimmed.slice(schemeMatch[0].length)
+  const authorityEnd = afterScheme.search(/[\\/?#]/)
+  const authority = authorityEnd < 0 ? afterScheme : afterScheme.slice(0, authorityEnd)
+  const at = authority.lastIndexOf('@')
+  const hostPort = at < 0 ? authority : authority.slice(at + 1)
+  const portMatch = hostPort.startsWith('[')
+    ? /^\[[^\]]+\]:(\d+)$/.exec(hostPort)
+    : /^[^:]+:(\d+)$/.exec(hostPort)
+  if (!portMatch) return false
+  const port = Number(portMatch[1])
+  return !Number.isSafeInteger(port) || port < 1 || port > 65535
+}
+
+/**
+ * Validates a custom proxy URL:
+ * - rejects inline credentials on SOCKS URLs (unsupported by Chromium/Electron)
+ * - requires an explicit supported scheme (`http:`, `https:`, `socks:`, `socks4:`, `socks5:`) with a host
+ * - rejects port 0 (WHATWG URL accepts `:0`, which is not a usable proxy port)
+ * - rejects paths, queries, and fragments (a single trailing `/` is allowed and stripped on save)
  */
 export function checkCustomProxyUrl(raw: string): CustomProxyUrlIssue | null {
   const trimmed = raw.trim()
   if (!trimmed || /\s/.test(trimmed)) return 'invalid'
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return 'invalid'
   const parsed = URL.parse(trimmed)
   if (!parsed || !parsed.hostname) return 'invalid'
+  if (parsed.port === '0') return 'invalid'
   if (
     (SOCKS_PROXY_PROTOCOLS as readonly string[]).includes(parsed.protocol) &&
     (parsed.username !== '' || parsed.password !== '')
@@ -965,7 +1287,31 @@ export function checkCustomProxyUrl(raw: string): CustomProxyUrlIssue | null {
   if (!(CUSTOM_PROXY_PROTOCOLS as readonly string[]).includes(parsed.protocol)) {
     return 'invalid'
   }
+  if (hasProxyUrlPathQueryOrFragment(trimmed, parsed)) {
+    return 'path-query-fragment'
+  }
   return null
+}
+
+/**
+ * Normalizes a custom proxy URL for storage by trimming whitespace and removing a single trailing
+ * slash when the URL is otherwise valid.
+ */
+export function normalizeCustomProxyUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (checkCustomProxyUrl(trimmed) !== null) return trimmed
+  return trimmed.endsWith('/') ? trimmed.slice(0, -1) : trimmed
+}
+
+/**
+ * Whether a saved custom proxy URL is unusable (malformed or includes a path, query, or fragment)
+ * and must be ignored at runtime rather than exported or applied.
+ */
+export function isUnusableSavedCustomProxyUrl(raw: string): boolean {
+  const issue = checkCustomProxyUrl(raw)
+  return (
+    issue === 'invalid' || issue === 'path-query-fragment' || hasProxyUrlPathQueryOrFragment(raw)
+  )
 }
 
 /** 判断代理配置是否为带用户名或密码的自定义 SOCKS 代理。 */
@@ -1065,10 +1411,13 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   agentRegistrationVersion: 1,
   remoteDirectVersion: 1,
   startedSessionsLimitsVersion: 1,
+  usageLogsVersion: 1,
   initialSetup: { done: false },
   general: {
     language: 'system',
     defaultAgent: null,
+    defaultAgentUnset: 'last',
+    lastUsedAgent: null,
     sendKey: 'enter',
     runningSend: 'queue',
     restoreLastSession: true,
@@ -1076,6 +1425,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     confirmQuitWhileRunning: true,
     openAtLogin: false,
     background: false,
+    minimizeOnClose: false,
     trayIcon: true,
     sessionTitles: true,
     promptSuggestions: true,
@@ -1084,14 +1434,18 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     autoSwitchAccountOnLimit: false,
     autoArchiveFinishedSessions: true,
     autoArchiveFinishedBotWork: false,
+    archiveInactiveDays: null,
+    archiveInactiveConfirmedDays: null,
     agentPasswords: false,
     strictPermissions: false,
     documentProjectFiles: false,
+    replyCards: 'auto',
     lightModel: { mode: 'small' },
     localizeUpstreamTitles: true,
     sessionTitleConstraints: '',
     thinkingTranslationModel: { mode: 'follow' },
     scratchRoot: null,
+    scratchSessionSubdirs: true,
   },
   thread: {
     outlineSummaries: true,
@@ -1108,6 +1462,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     confirmLinks: true,
     openLinksIn: 'browser',
     alwaysOpenIn: {},
+    autoTranslateThoughts: false,
     webLinkPreviews: true,
   },
   browser: {
@@ -1121,30 +1476,39 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     theme: 'system',
     colorTheme: BUILTIN_THEME_ID,
     themeMix: {},
+    themeComponents: {},
+    trustInKettuLook: false,
     appIcon: 'kettu',
     macSyncAppBundleIcon: false,
     trayIconStyle: null,
     trayIconColor: DEFAULT_TRAY_ICON_COLOR,
     effortStyle: 'morph',
     effortGlow: false,
-    textSize: 'default',
-    codeSize: 'default',
+    effortTranslated: false,
+    uiSize: DEFAULT_UI_SIZE,
+    textSize: DEFAULT_TEXT_SIZE,
+    codeSize: DEFAULT_CODE_SIZE,
+    codeLigatures: false,
     conversationWidth: 'standard',
     codeBlockWrap: false,
     codeBlockExpand: false,
     reduceMotion: 'system',
+    backgroundMotion: false,
+    powerSaving: false,
     // 默认 100% 原始缩放，重置（Cmd+0 / 设置页重置）也回到 100%；已保存的自定义缩放（含旧版 110%）保持不变。
     zoom: 1,
     alwaysOnTop: false,
+    sidebarStyle: DEFAULT_SIDEBAR_STYLE,
     sidebarHover: true,
     sidebarAutoFollow: true,
     sidebarActivityTime: true,
     closeSidePanelWithLastTab: false,
-    sidebarPins: 'byHost',
+    sidebarArrangement: 'byHost',
     projectSort: 'manual',
     thisComputerName: 'thisComputer',
     sidebarOrder: [...SIDEBAR_PAGES],
     sidebarHidden: [],
+    pluginSlots: {},
     toolbarLeft: [...DEFAULT_TOOLBAR_LEFT],
     toolbarRight: [...DEFAULT_TOOLBAR_RIGHT],
     toolbarHidden: [...DEFAULT_TOOLBAR_HIDDEN],
@@ -1156,12 +1520,16 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     turnEnded: true,
     error: true,
     routines: true,
+    subSessions: false,
     botWork: false,
     updates: true,
     planLimits: true,
+    plugins: true,
+    pluginKinds: {},
     sound: false,
     soundTiming: DEFAULT_NOTIFICATION_SOUND_TIMING,
     sounds: { ...DEFAULT_NOTIFICATION_SOUNDS },
+    toastDuration: DEFAULT_IN_APP_TOAST_DURATION,
     badge: true,
     island: true,
     islandStyle: 'auto',
@@ -1169,9 +1537,10 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   agents: {},
   addedAgents: [],
   disabledAgents: [],
+  agentOrder: [],
   proxy: { mode: 'environment' },
   agentProxies: {},
-  terminal: { fontSize: 13, ctrlCopyPaste: false },
+  terminal: { fontSize: DEFAULT_TERMINAL_FONT_SIZE, ctrlCopyPaste: false },
   git: {
     backgroundFetch: false,
     worktreeRoot: null,
@@ -1182,7 +1551,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   cli: { agents: { ...DEFAULT_CLI_SETTINGS.agents } },
   marketplace: { mcp: [], skills: [] },
   startModes: {},
-  idleSessions: { release: 'auto', outOfView: 5, inView: 30, limit: null },
+  idleSessions: { release: 'auto', outOfView: 5, inView: 30, limit: null, compact: false },
   workflow: {
     enabled: true,
     maxWorkingSteps: DEFAULT_WORKING_STEPS,
@@ -1197,20 +1566,22 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     source: 'auto',
     channel: 'stable',
     autoUpdateSafeExtensions: true,
+    checkAgents: true,
   },
   privacy: { hideAccount: false },
   diagnostics: { verboseUntil: null },
   usage: {
-    fromComputer: false,
+    fromComputer: true,
     sidebar: 'today',
     limits: 'used',
     tokenUnit: 'locale',
+    turnDisplay: 'cost',
     indicators: [...DEFAULT_USAGE_INDICATORS],
   },
   remote: {
     enabled: false,
     name: null,
-    direct: { enabled: true, web: false, port: null, addresses: [] },
+    direct: { enabled: true, web: false, port: null, addresses: [], listen: null },
     terminal: true,
     relay: true,
     relayMode: 'priority',
@@ -1235,20 +1606,28 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     enabled: false,
     allowRemoteAgentAutomation: false,
     allowedApps: [],
+    blockedApps: [],
     pauseOnUse: true,
     stopShortcut: '',
   },
   remoteDesktop: { ...DEFAULT_REMOTE_DESKTOP_SETTINGS },
-  shortcuts: { overrides: {}, toggleWindow: '' },
+  shortcuts: { overrides: {}, toggleWindow: '', captureArea: '', captureAreaGlobal: false },
+  hostWorkspaces: [],
   cloud: { enabled: true, marketplaceCatalog: false },
   onboarding: { done: false, step: 'welcome' },
 }
 
-/** The zoom one step in (1) or out (-1), held at the ends; 0 returns to the default. */
+/** The zoom one preset step in (1) or out (-1), held at the ends; 0 returns to 100%. */
 export function stepZoom(zoom: ZoomLevel, step: ZoomStep): ZoomLevel {
   if (step === 0) return DEFAULT_SETTINGS.appearance.zoom
-  const at = ZOOM_LEVELS.indexOf(zoom) + step
-  return ZOOM_LEVELS[Math.min(Math.max(at, 0), ZOOM_LEVELS.length - 1)]!
+  if (step > 0) {
+    const next = ZOOM_LEVELS.find((level) => level > zoom + ZOOM_EPSILON)
+    return next ?? Math.max(zoom, ZOOM_LEVELS[ZOOM_LEVELS.length - 1]!)
+  }
+  for (let i = ZOOM_LEVELS.length - 1; i >= 0; i--) {
+    if (ZOOM_LEVELS[i]! < zoom - ZOOM_EPSILON) return ZOOM_LEVELS[i]!
+  }
+  return Math.min(zoom, ZOOM_LEVELS[0]!)
 }
 
 /**
@@ -1299,6 +1678,7 @@ export interface SettingsPatch {
         uninstalled?: boolean
         autoUpdate?: boolean
         permissionModes?: boolean
+        autoCompactThreshold?: number | false | null
       }
     >
   >
@@ -1332,6 +1712,7 @@ export interface SettingsPatch {
     disabledBuiltinSkills?: string[]
   }
   disabledAgents?: AgentId[] // replaced whole
+  agentOrder?: AgentId[] // replaced whole
   startModes?: Partial<Record<AgentId, string | null>> // merged by agent; null clears one
   idleSessions?: Partial<SettingsFile['idleSessions']>
   workflow?: Partial<SettingsFile['workflow']>
@@ -1340,9 +1721,10 @@ export interface SettingsPatch {
   updates?: Partial<SettingsFile['updates']>
   privacy?: Partial<SettingsFile['privacy']>
   diagnostics?: Partial<SettingsFile['diagnostics']>
-  computerUse?: Partial<SettingsFile['computerUse']> // allowedApps is replaced whole
+  computerUse?: Partial<SettingsFile['computerUse']> // allowedApps and blockedApps are replaced whole
   remoteDesktop?: Partial<SettingsFile['remoteDesktop']>
   shortcuts?: Partial<SettingsFile['shortcuts']> // overrides is replaced whole
+  hostWorkspaces?: HostWorkspace[] // replaced whole; kept local to this client
   cloud?: Partial<SettingsFile['cloud']>
   onboarding?: Partial<OnboardingState>
   usage?: Partial<SettingsFile['usage']>
@@ -1350,7 +1732,13 @@ export interface SettingsPatch {
     enabled?: boolean
     name?: string | null
     // `port` from 1024: below it a port may need privileges; the list is replaced whole.
-    direct?: { enabled?: boolean; web?: boolean; port?: number; addresses?: DirectAddress[] }
+    direct?: {
+      enabled?: boolean
+      web?: boolean
+      port?: number
+      addresses?: DirectAddress[]
+      listen?: DirectListen
+    }
     terminal?: boolean
     // Boolean switches cloud relay pools; legacy choice strings remain accepted.
     relay?: RelayChoice | boolean
@@ -1390,6 +1778,8 @@ export interface HostWebhookRouteInfo {
 
 /** The part of the settings the agent host receives. */
 export interface HostSettings {
+  /** The settings could not be read and these stand in, so nothing is cleaned up by them. */
+  unread?: true
   locale: Locale // the language of the text the host writes for the user
   hostName?: string | null // custom name for this computer (`remote.name`); null falls back to OS hostname
   /** Resolved Bot webhook ingress summary (official connectors vs self-hosted relay). */
@@ -1398,6 +1788,7 @@ export interface HostSettings {
   agents: SettingsFile['agents']
   addedAgents: AddedAgent[]
   disabledAgents: AgentId[]
+  agentOrder?: AgentId[]
   proxy: ProxySettings
   /** Active primary self-hosted relay URL when enabled, kept for compatibility. */
   ownRelayUrl?: string | null
@@ -1431,8 +1822,16 @@ export interface HostSettings {
   autoArchiveFinishedSessions?: boolean
   /** 允许自动归档已完成的 Bot 工作会话；缺省或 false 表示关闭。 */
   autoArchiveFinishedBotWork?: boolean
+  /** Archive sessions without activity for this many days; omitted or null means never. */
+  archiveInactiveDays?: IdleArchiveDays | null
+  /** The shortest such time the user agreed to on this computer. */
+  archiveInactiveConfirmedDays?: IdleArchiveDays | null
   /** Notify when a Bot's background work session (`bot_work`) finishes a turn or fails; off by default. */
   botWorkNotifications?: boolean
+  /** Notify when a session another session's agent started finishes a turn or fails; off by default. */
+  subSessionNotifications?: boolean
+  /** Whether agents draw cards in their replies; omitted means `auto`. */
+  replyCards?: ReplyCardMode
   agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
   /** Require confirmation cards for non-dangerous guardrails; defaults to false when omitted. */
   strictPermissions?: boolean
@@ -1441,8 +1840,10 @@ export interface HostSettings {
   localizeUpstreamTitles?: boolean // localize upstream English session titles for non-English UI
   sessionTitleConstraints?: string // optional custom naming constraints appended to session title prompts
   thinkingTranslationModel?: ThinkingTranslationModel // optional dedicated model override for thinking translations
-  /** 无项目（Scratch）会话自定义默认根目录；缺省或 null 表示使用默认 scratch 目录。 */
+  /** Custom default root directory for no-project (scratch) sessions; omitted/null uses the default scratch root. */
   scratchRoot?: string | null
+  /** Whether new no-project sessions under a custom scratch root create isolated `scratch-*` subfolders; omitted/true means enabled. */
+  scratchSessionSubdirs?: boolean
   /** Configured side-panel terminal shell path (`terminal.shellPath`), or null for default. */
   terminalShellPath?: string | null
   defaultAgent: AgentId | null // the agent new sessions start with, which answers artifacts' questions
@@ -1457,6 +1858,8 @@ export interface HostSettings {
   marketplaceCatalog?: boolean
   /** Automatically apply low-risk Marketplace extension updates; defaults to true when omitted. */
   autoUpdateSafeExtensions?: boolean
+  /** Look for the agents' newer versions by itself; defaults to true when omitted. */
+  checkAgentUpdates?: boolean
 }
 
 /**
@@ -1470,11 +1873,57 @@ export function marketplaceCatalogEnabled(
   return cloud.enabled !== false || cloud.marketplaceCatalog === true
 }
 
+/**
+ * Whether the desktop user has chosen Local or Account mode during first-run onboarding (or
+ * already completed onboarding). While false, the desktop app must not contact Kettu's servers
+ * or check for updates.
+ */
+export function isOnboardingModeSelected(
+  onboarding: Partial<OnboardingState> | undefined,
+): boolean {
+  if (!onboarding) return true
+  return onboarding.done === true || onboarding.step === 'sign-in' || onboarding.step === 'agents'
+}
+
+/**
+ * Effective Kettu cloud state for the desktop app: only active once a mode has been selected in
+ * onboarding (or onboarding is done) and `cloud.enabled` is true.
+ */
+export function effectiveDesktopCloudEnabled(
+  settings: Pick<SettingsFile, 'cloud' | 'onboarding'>,
+): boolean {
+  return isOnboardingModeSelected(settings.onboarding) && settings.cloud.enabled
+}
+
+/**
+ * Effective public Marketplace catalog state for the desktop app: stays off until onboarding
+ * selects a mode, then follows `marketplaceCatalogEnabled`.
+ */
+export function effectiveDesktopMarketplaceCatalogEnabled(
+  settings: Pick<SettingsFile, 'cloud' | 'onboarding'>,
+): boolean {
+  return isOnboardingModeSelected(settings.onboarding) && marketplaceCatalogEnabled(settings.cloud)
+}
+
 /** Whether Kettu injects its managed permission modes into interactive Pi sessions (off by default). */
 export function piPermissionModesEnabled(
   settings: Partial<Pick<SettingsFile, 'agents'>> | Partial<Pick<HostSettings, 'agents'>>,
 ): boolean {
   return settings.agents?.pi?.permissionModes === true
+}
+
+/**
+ * Context-window share (%) at which Kettu proactively sends `/compact` on idle Antigravity turns.
+ * Returns `null` when explicitly disabled (`false`), or the default `85` when omitted.
+ */
+export function antigravityAutoCompactThreshold(
+  settings:
+    Partial<Pick<SettingsFile, 'agents'>> | Partial<Pick<HostSettings, 'agents'>> | undefined,
+): number | null {
+  const raw = settings?.agents?.antigravity?.autoCompactThreshold
+  if (raw === false) return null
+  if (typeof raw === 'number' && inCompactRange(AGY_AUTO_COMPACT_SPEC, raw)) return raw
+  return AGY_AUTO_COMPACT_DEFAULT_PERCENT
 }
 
 /** The part of the settings the terminal host receives. */

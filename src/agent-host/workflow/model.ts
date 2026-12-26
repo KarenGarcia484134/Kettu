@@ -1,6 +1,7 @@
 // A task as the agent host keeps it in the thread database, and the database calls on it. Only the
 // host writes these records; the check on reading guards what the engine relies on.
 
+import { isContinuePausedInfo, type SessionPinScope } from '@shared/agent-host'
 import { isAgentId } from '@shared/agents'
 import { isTaskPermissionPolicy, type TaskPermissionPolicy } from '@shared/permission-modes'
 import {
@@ -10,12 +11,15 @@ import {
   DELIVERABLE_URL_CHARS,
   LEGACY_OFFICIAL,
   MAX_STEP_DELIVERABLES,
+  MAX_WORKFLOW_PARALLEL,
   WORKFLOW_SOURCES,
   isAutoModelPool,
   isPace,
+  isPendingRemoteStop,
   isPickedBy,
   isStepMode,
   isStepOutput,
+  isStepPermissionCap,
   isStepPick,
   isStepUserInput,
   isTaskCircuitBreaker,
@@ -25,6 +29,7 @@ import {
   type BlockedReason,
   type LegacyOfficial,
   type Pace,
+  type PendingRemoteStop,
   type PickedBy,
   type PoolCandidateDiagnostic,
   type PoolCandidateIssue,
@@ -42,8 +47,10 @@ import {
   type TaskStatus,
   type TaskStepModelPolicy,
 } from '@shared/workflow'
+import type { WorktreeHold } from '@shared/git'
 import type { AgentId } from '@shared/thread'
 import type { WorktreeRecord } from '../storage'
+import { isRemoteLaunch, type RemoteLaunch } from './remote-launch'
 
 export const TASK_ID = /^t-[0-9a-f]{12}$/
 
@@ -56,7 +63,28 @@ export interface LaneRecord {
   /** The commit a parallel branch's worktree is cut from when its first step starts. */
   base: string | null
   state: 'open' | 'merged' | 'abandoned' | 'removed'
+  /** Why its worktree is still there although the branch is done with. */
+  kept?: WorktreeHold[]
   createdAt: number
+}
+
+/** The files of one repository before a step with `allowed_paths` began. */
+export interface PathBase {
+  cwd: string
+  /** Where `cwd` is in the step's folder, empty for the folder itself. */
+  prefix: string
+  /** The Git tree that holds them. */
+  tree: string
+}
+
+export function isPathBases(value: unknown): value is PathBase[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (base) =>
+        isRecord(base) && isString(base.cwd) && isString(base.prefix) && isString(base.tree),
+    )
+  )
 }
 
 /** A pick held for a step that has not started: made by an agent ahead of it. */
@@ -97,10 +125,23 @@ export interface RoundRecord {
   asking: boolean
   /** 仅 interactive 步骤：Agent 已正常结束本轮回复，正在等待用户在会话内继续多轮对话。 */
   awaitingUser?: boolean
+  /** What its agent asked the user; the round waits for the answer, also over a restart. */
+  question?: string
+  /**
+   * When the turn that asked it ended, by the clock of the paired computer it ran on; absent for a
+   * step here and from a round stored before 0.1.104.
+   */
+  askedAt?: number
   /** True while this round is gracefully paused because the task's global circuit breaker tripped. */
   pausedByCircuitBreaker?: boolean
   /** Lanes still to merge into its folder at a join, the files in conflict, or why it failed. */
   merge: { lanes: string[]; conflicts: string[]; error: string | null } | null
+  /** What the files it changed are found against; only on a step with `allowed_paths`, in Git. */
+  pathBase?: PathBase[]
+  /** The paired computer recorded the files again for this round, which reuses its session. */
+  pathsRecorded?: boolean
+  /** Its start on the paired computer, until that is answered. */
+  launch?: RemoteLaunch
   /** It was reminded once to report or pick after a turn ended without it. */
   reminded: boolean
   /** A turn started in its session since it began or was reminded. */
@@ -120,6 +161,10 @@ export interface RoundRecord {
   generatedTitle?: string | null
   /** True once the user manually renamed this step session's suffix. */
   titleLocked?: boolean
+  /** Named skills or MCP servers the paired computer lacked when this remote round started. */
+  missingTools?: string[]
+  /** Remote-clock turn snapshot observed while this round ran, for safe deferred stops. */
+  remoteTurn?: { startedAt?: number | null; userTurnAt?: number | null }
   /**
    * A used-up plan limit stopped its session's last turn, and when the session carries on; absent
    * from a round stored before.
@@ -138,6 +183,8 @@ export interface WaitingRecord {
   /** Optional structured user input carried from a retrigger into the next round. */
   userInput?: StepUserInput | null
   blocked: BlockedReason | null
+  /** The start of its last round on a paired computer, which got no answer and may have arrived. */
+  launch?: RemoteLaunch
   /** The round whose agent picks who does it, while it has not. */
   picker: string | null
 }
@@ -182,6 +229,8 @@ export interface TaskRecord {
   ignorePlanLimits?: boolean
   /** Optional global circuit breaker config and pause state; absent on older records. */
   circuitBreaker?: TaskCircuitBreaker | null
+  /** Remote step sessions whose stop failed while offline and wait to retry on reconnect. */
+  pendingRemoteStops?: PendingRemoteStop[]
   pins: Record<string, StepPick>
   status: TaskStatus
   end: TaskEnd | null
@@ -202,13 +251,25 @@ export interface TaskRecord {
     lane: string
     conflicts: string[]
     error: string | null
+    /** The round's agent was told to resolve it; the user is asked only once that agent stops. */
+    byAgent?: boolean
   } | null
   /** It needed the person when last looked at, so a notification went out. */
   needing: boolean
   from: { sessionId: string } | null
+  /**
+   * Whether the turn that started it was set off by someone else's text, which every step keeps;
+   * absent from records stored before 0.1.97.
+   */
+  outside?: boolean
+  /** Whether the session that started it had come through a channel, which every step keeps. */
+  channel?: true
   pinnedAt: number | null
+  pinScope?: SessionPinScope
   archivedAt: number | null
   unread: boolean
+  /** The user marked it unread, which only opening it, or writing in it, takes back. */
+  manualUnread?: true
   createdAt: number
   updatedAt: number
   endedAt: number | null
@@ -302,7 +363,12 @@ function isBlocked(value: unknown): value is BlockedReason {
   if (!isRecord(value)) return false
   switch (value.kind) {
     case 'limit':
-      return isAgentId(value.agentId) && isNullableTime(value.resetsAt)
+      return (
+        isAgentId(value.agentId) &&
+        isNullableTime(value.resetsAt) &&
+        (value.continuePaused === undefined || isContinuePausedInfo(value.continuePaused)) &&
+        (value.limitResetsAt === undefined || isNullableTime(value.limitResetsAt))
+      )
     case 'unusable':
       return isAgentId(value.agentId) && isString(value.why)
     case 'tools':
@@ -405,6 +471,8 @@ function isRound(value: unknown): value is RoundRecord {
       (isRecord(stuck) && isString(stuck.reason) && isNullableString(stuck.detail))) &&
     typeof value.asking === 'boolean' &&
     (value.awaitingUser === undefined || typeof value.awaitingUser === 'boolean') &&
+    (value.question === undefined || isString(value.question)) &&
+    (value.askedAt === undefined || isTime(value.askedAt)) &&
     (value.pausedByCircuitBreaker === undefined ||
       typeof value.pausedByCircuitBreaker === 'boolean') &&
     (merge === null ||
@@ -412,6 +480,9 @@ function isRound(value: unknown): value is RoundRecord {
         isStringList(merge.lanes) &&
         isStringList(merge.conflicts) &&
         isNullableString(merge.error))) &&
+    (value.pathBase === undefined || isPathBases(value.pathBase)) &&
+    (value.pathsRecorded === undefined || typeof value.pathsRecorded === 'boolean') &&
+    (value.launch === undefined || isRemoteLaunch(value.launch)) &&
     typeof value.reminded === 'boolean' &&
     typeof value.turned === 'boolean' &&
     (picks === null ||
@@ -426,6 +497,12 @@ function isRound(value: unknown): value is RoundRecord {
       isStepUserInput(value.userInput)) &&
     (value.generatedTitle === undefined || isNullableString(value.generatedTitle)) &&
     (value.titleLocked === undefined || typeof value.titleLocked === 'boolean') &&
+    (value.missingTools === undefined || isStringList(value.missingTools)) &&
+    (value.remoteTurn === undefined ||
+      (isRecord(value.remoteTurn) &&
+        (value.remoteTurn.startedAt === undefined || isNullableTime(value.remoteTurn.startedAt)) &&
+        (value.remoteTurn.userTurnAt === undefined ||
+          isNullableTime(value.remoteTurn.userTurnAt)))) &&
     (value.limited === undefined ||
       value.limited === null ||
       (isBlocked(value.limited) && value.limited.kind === 'limit'))
@@ -444,6 +521,7 @@ function isWaiting(value: unknown): value is WaitingRecord {
       value.userInput === null ||
       isStepUserInput(value.userInput)) &&
     (value.blocked === null || isBlocked(value.blocked)) &&
+    (value.launch === undefined || isRemoteLaunch(value.launch)) &&
     isNullableString(value.picker)
   )
 }
@@ -465,6 +543,11 @@ function isLockedWorkflow(value: unknown): value is Workflow {
     isString(value.name) &&
     (value.shortName === undefined || isString(value.shortName)) &&
     Number.isSafeInteger(value.sendBackLimit) &&
+    (value.parallel === undefined ||
+      (typeof value.parallel === 'number' &&
+        Number.isSafeInteger(value.parallel) &&
+        value.parallel >= 1 &&
+        value.parallel <= MAX_WORKFLOW_PARALLEL)) &&
     (value.maxRounds === undefined ||
       (typeof value.maxRounds === 'number' &&
         Number.isSafeInteger(value.maxRounds) &&
@@ -495,6 +578,8 @@ function isLockedWorkflow(value: unknown): value is Workflow {
         (step.role === undefined || isString(step.role)) &&
         (step.host === undefined || isString(step.host)) &&
         (step.project === undefined || isString(step.project)) &&
+        (step.permission === undefined || isStepPermissionCap(step.permission)) &&
+        (step.allowedPaths === undefined || isStringList(step.allowedPaths)) &&
         Array.isArray(step.outcomes) &&
         step.outcomes.every(
           (outcome) =>
@@ -548,6 +633,9 @@ export function taskRecordOf(value: unknown): TaskRecord | null {
     (value.circuitBreaker === undefined ||
       value.circuitBreaker === null ||
       isTaskCircuitBreaker(value.circuitBreaker)) &&
+    (value.pendingRemoteStops === undefined ||
+      (Array.isArray(value.pendingRemoteStops) &&
+        value.pendingRemoteStops.every(isPendingRemoteStop))) &&
     isRecord(value.pins) &&
     Object.values(value.pins).every(isStepPick) &&
     STATUSES.has(value.status) &&
@@ -574,13 +662,53 @@ export function taskRecordOf(value: unknown): TaskRecord | null {
         isNullableString(ending.error))) &&
     typeof value.needing === 'boolean' &&
     (value.from === null || (isRecord(value.from) && isString(value.from.sessionId))) &&
+    (value.outside === undefined || typeof value.outside === 'boolean') &&
+    (value.channel === undefined || value.channel === true) &&
     isNullableTime(value.pinnedAt) &&
     isNullableTime(value.archivedAt) &&
     typeof value.unread === 'boolean' &&
+    (value.manualUnread === undefined || value.manualUnread === true) &&
     isTime(value.createdAt) &&
     isTime(value.updatedAt) &&
     isNullableTime(value.endedAt)
-  return ok ? (structuredClone(value) as unknown as TaskRecord) : null
+  if (!ok) return null
+  const task = structuredClone(value) as unknown as TaskRecord
+  if (task.pinnedAt === null || (task.pinScope !== 'project' && task.pinScope !== 'sidebar')) {
+    delete task.pinScope
+  }
+  return task
+}
+
+/** Applies pin and archive transitions to a task record, clearing any pin when archived. */
+export function applyTaskPinAndArchive(
+  task: TaskRecord,
+  change: { pinned?: boolean; pinScope?: SessionPinScope; archived?: boolean },
+  now: number,
+): void {
+  if (change.pinned === false) {
+    task.pinnedAt = null
+    delete task.pinScope
+  } else if (change.pinned === true) {
+    const nextScope: SessionPinScope = change.pinScope ?? 'global'
+    const currentScope: SessionPinScope | null =
+      task.pinnedAt === null
+        ? null
+        : task.pinScope === 'project' || task.pinScope === 'sidebar'
+          ? task.pinScope
+          : 'global'
+    if (currentScope !== nextScope) {
+      task.pinnedAt = now
+      if (nextScope === 'project' || nextScope === 'sidebar') task.pinScope = nextScope
+      else delete task.pinScope
+    }
+  }
+  if (change.archived !== undefined) {
+    task.archivedAt = change.archived ? now : null
+    if (change.archived) {
+      task.pinnedAt = null
+      delete task.pinScope
+    }
+  }
 }
 
 /** What the thread worker does with tasks, which share its database. */

@@ -1,7 +1,8 @@
 // Electron 主进程通用跨机调度桥：将 AgentHost 发起的跨主机发现、新建、追发/插话、
 // 分页历史、停止、归档与重命名调用经 HostSessions 路由到已配对远端主机，并对旧版目标机自动降级。
 
-import type { AgentStatus, Project, SessionSummary } from '@shared/agent-host'
+import { randomUUID } from 'node:crypto'
+import type { AgentStatus, KettuRole, Project, SessionSummary } from '@shared/agent-host'
 import { countHostWorkingSessions } from '@shared/bots'
 import {
   resolveRemoteHostTargetProjects,
@@ -13,14 +14,18 @@ import {
   type RemoteAgentCatalog,
   type RemoteHistoryTurn,
   type RemoteSessionInspect,
+  type RemoteSessionSummary,
   type RemoteToolDelivery,
   type RemoteToolMarkReadResult,
   type RemoteToolStopResult,
+  type RemoteToolSwitchAgentResult,
   type RemoteToolUnarchiveResult,
 } from '@shared/host-dispatch'
 import { formatPortErrorMessage, isPortError } from '@shared/port-rpc'
-import { hostDisplayName, type HostStatus } from '@shared/remote/hosts'
+import { hostDisplayName, isHostOnDemandStandby, type HostStatus } from '@shared/remote/hosts'
 import type { SessionSnapshot } from '@shared/thread'
+import { remoteHostSupportsArchivedSessionsLazy } from './bot-remote-dispatch'
+import { botMessageNeedsUpdate, messageNeedsUpdate } from './outdated-host'
 
 /** 将 AgentStatus 映射为统一跨机目标视图里的可用状态。 */
 function bridgeAgentStatus(status: AgentStatus): HostTargetAgent['status'] | null {
@@ -37,6 +42,15 @@ function isUnsupportedMethodError(error: unknown): boolean {
   }
   const message = formatPortErrorMessage(error)
   return /unknown method|method not found|not implemented|no handler/i.test(message)
+}
+
+/** Whether the peer has the method and only misses the session it was asked about. */
+function isSessionMissing(error: unknown): boolean {
+  return (
+    isPortError(error) &&
+    error.code === 'not_found' &&
+    !/unknown method|method not found|not implemented|no handler/i.test(error.message)
+  )
 }
 
 /** Whether a remote call error indicates the peer host is offline or disconnected. */
@@ -115,6 +129,32 @@ function settleWithinTimeout<T extends readonly unknown[]>(
   })
 }
 
+function pairedHosts(hosts: readonly HostStatus[]): HostStatus[] {
+  return hosts.filter(
+    (host) =>
+      !host.removed &&
+      !(
+        host.connection.state === 'stopped' &&
+        (host.connection.reason === 'removed' || host.connection.reason === 'other_account')
+      ),
+  )
+}
+
+/** A paired host as a target with nothing known of what runs there. */
+function bareTarget(host: HostStatus, online: boolean): HostBridgeTarget {
+  return {
+    hostId: host.id,
+    name: hostDisplayName(host),
+    platform: host.platform,
+    online,
+    ...(!online && isHostOnDemandStandby(host) ? { onDemand: true as const } : {}),
+    self: false,
+    projects: [],
+    agents: [],
+    load: null,
+  }
+}
+
 /** 构造所有已配对远程主机的统一目标快照（已配对主机默认透明列出项目与 Agent）。 */
 export async function listBridgeTargets(params: {
   hosts: readonly HostStatus[]
@@ -129,35 +169,22 @@ export async function listBridgeTargets(params: {
     callHost,
     perHostTimeoutMs = REMOTE_HOST_DISCOVERY_TIMEOUT_MS,
   } = params
-  const known = hosts.filter(
-    (host) =>
-      !host.removed &&
-      !(
-        host.connection.state === 'stopped' &&
-        (host.connection.reason === 'removed' || host.connection.reason === 'other_account')
-      ),
-  )
   return Promise.all(
-    known.map(async (host): Promise<HostBridgeTarget> => {
+    pairedHosts(hosts).map(async (host): Promise<HostBridgeTarget> => {
       const online = openHostIds.has(host.id)
-      if (!online) {
-        return {
-          hostId: host.id,
-          name: hostDisplayName(host),
-          platform: host.platform,
-          online: false,
-          self: false,
-          projects: [],
-          agents: [],
-          load: null,
-        }
-      }
+      if (!online) return bareTarget(host, false)
       const startedAt = Date.now()
       const [projRes, agentRes, sessRes] = await settleWithinTimeout(
         [
           () => callHost(host.id, 'projects.list', undefined) as Promise<Project[]>,
           () => callHost(host.id, 'agents.list', undefined) as Promise<AgentStatus[]>,
-          () => callHost(host.id, 'sessions.list', {}) as Promise<SessionSummary[]>,
+          () =>
+            callHost(
+              host.id,
+              'sessions.list',
+              // Only the running ones are counted, and the archived ones are most of a long list.
+              remoteHostSupportsArchivedSessionsLazy(host) ? { excludeArchived: true } : {},
+            ) as Promise<SessionSummary[]>,
         ] as const,
         perHostTimeoutMs,
       )
@@ -165,18 +192,7 @@ export async function listBridgeTargets(params: {
         projRes.status === 'fulfilled' ||
         agentRes.status === 'fulfilled' ||
         sessRes.status === 'fulfilled'
-      if (!anyProbeSucceeded) {
-        return {
-          hostId: host.id,
-          name: hostDisplayName(host),
-          platform: host.platform,
-          online: false,
-          self: false,
-          projects: [],
-          agents: [],
-          load: null,
-        }
-      }
+      if (!anyProbeSucceeded) return bareTarget(host, false)
       const rawProjects =
         projRes.status === 'fulfilled' && Array.isArray(projRes.value)
           ? projRes.value.filter((project) => !project.missing && !project.archivedAt)
@@ -268,7 +284,6 @@ function inspectFromSnapshot(snap: SessionSnapshot): RemoteSessionInspect {
       pr: null,
       cache: null,
       model: modelOptVal,
-      pinnedAt: null,
       archivedAt: null,
       acpSessionId: snap.session.acpSessionId,
     },
@@ -330,6 +345,8 @@ export async function handleHostBridgeCall(params: {
   ) => Promise<unknown> | unknown
   /** Optional per-host discovery timeout override (ms) forwarded to `listBridgeTargets`. */
   perHostTimeoutMs?: number
+  /** Transparently wakes a standby `on_demand` host and waits until its session port is open. */
+  ensureHostOnline?: (hostId: string) => Promise<boolean>
 }): Promise<HostBridgeAnswer> {
   const {
     call,
@@ -339,10 +356,39 @@ export async function handleHostBridgeCall(params: {
     remoteDesktopAgentCall,
     remoteDesktopAgentControl,
     perHostTimeoutMs,
+    ensureHostOnline,
   } = params
   if (call.kind === 'list_targets') {
+    if (call.hostsOnly) {
+      const named = pairedHosts(hosts).map((host) => bareTarget(host, openHostIds.has(host.id)))
+      return { ok: true, data: named }
+    }
     const targets = await listBridgeTargets({ hosts, openHostIds, callHost, perHostTimeoutMs })
     return { ok: true, data: targets }
+  }
+  if (call.kind === 'wake_host') {
+    const known = pairedHosts(hosts).find((host) => host.id === call.hostId)
+    if (!known) {
+      return { ok: false, code: 'not_found', message: `Unknown host "${call.hostId}".` }
+    }
+    let online = openHostIds.has(known.id)
+    if (
+      !online &&
+      ensureHostOnline &&
+      (isHostOnDemandStandby(known) || known.connection.state === 'connecting')
+    ) {
+      online = await ensureHostOnline(known.id)
+    }
+    if (!online) {
+      return { ok: false, code: 'offline', message: `Host "${hostDisplayName(known)}" is offline.` }
+    }
+    const [refreshed] = await listBridgeTargets({
+      hosts: [known],
+      openHostIds: new Set([known.id]),
+      callHost,
+      perHostTimeoutMs,
+    })
+    return { ok: true, data: refreshed ?? bareTarget(known, true) }
   }
   if (call.kind === 'remote_desktop_agent_call') {
     if (!remoteDesktopAgentCall) {
@@ -380,8 +426,18 @@ export async function handleHostBridgeCall(params: {
   }
   if (!openHostIds.has(call.hostId)) {
     const known = hosts.find((host) => host.id === call.hostId)
-    const label = known ? hostDisplayName(known) : call.hostId
-    return { ok: false, code: 'offline', message: `Host "${label}" is offline.` }
+    let woke = false
+    if (
+      known &&
+      ensureHostOnline &&
+      (isHostOnDemandStandby(known) || known.connection.state === 'connecting')
+    ) {
+      woke = await ensureHostOnline(call.hostId)
+    }
+    if (!woke) {
+      const label = known ? hostDisplayName(known) : call.hostId
+      return { ok: false, code: 'offline', message: `Host "${label}" is offline.` }
+    }
   }
   try {
     switch (call.kind) {
@@ -389,6 +445,7 @@ export async function handleHostBridgeCall(params: {
         try {
           const catalog = (await callHost(call.hostId, 'sessions.toolCatalog', {
             ...(call.agentId ? { agentId: call.agentId } : {}),
+            ...(call.limits ? { limits: true } : {}),
           })) as RemoteAgentCatalog
           return { ok: true, data: catalog }
         } catch (error) {
@@ -415,6 +472,18 @@ export async function handleHostBridgeCall(params: {
           return { ok: true, data: { agents, roles: [] } satisfies RemoteAgentCatalog }
         }
       }
+      case 'list_roles': {
+        try {
+          const { roles } = (await callHost(call.hostId, 'roles.list', undefined)) as {
+            roles: KettuRole[]
+          }
+          return { ok: true, data: roles }
+        } catch (error) {
+          // Null tells an older host, which cannot answer, from one that has no roles.
+          if (!isPortError(error) || error.code !== 'unknown_method') throw error
+          return { ok: true, data: null }
+        }
+      }
       case 'list_sessions': {
         const list = (await callHost(
           call.hostId,
@@ -437,6 +506,25 @@ export async function handleHostBridgeCall(params: {
           return { ok: true, data: inspectFromSnapshot(snap) }
         }
       }
+      case 'record_step_paths':
+      case 'check_step_paths': {
+        try {
+          const data =
+            call.kind === 'record_step_paths'
+              ? await callHost(call.hostId, 'sessions.recordStepPaths', {
+                  sessionId: call.sessionId,
+                })
+              : await callHost(call.hostId, 'sessions.checkStepPaths', {
+                  sessionId: call.sessionId,
+                  allowedPaths: call.allowedPaths,
+                })
+          return { ok: true, data }
+        } catch (error) {
+          // Null tells an older host, which cannot answer, from a session that is gone.
+          if (!isPortError(error) || error.code !== 'unknown_method') throw error
+          return { ok: true, data: null }
+        }
+      }
       case 'read_history': {
         try {
           const res = (await callHost(call.hostId, 'sessions.toolHistory', {
@@ -452,26 +540,48 @@ export async function handleHostBridgeCall(params: {
         }
       }
       case 'create_session': {
+        const params = { ...call.params, requestId: call.requestId ?? randomUUID() }
         try {
-          const created = (await callHost(
-            call.hostId,
-            'sessions.create',
-            call.params,
-          )) as SessionSummary
+          const created = (await callHost(call.hostId, 'sessions.create', params)) as SessionSummary
           return { ok: true, data: created }
         } catch (error) {
-          // 兼容尚未支持 from / remoteStartedBy / permissionMode 字段的旧版目标主机。
+          let cause: unknown = error
+          // Older hosts that reject `remoteStartedBy.tools` still run the step without it,
+          // keeping `allowedPaths`, `permissionMode`, and `remoteStartedBy` intact.
           if (
-            isPortError(error) &&
-            error.code === 'invalid_params' &&
-            (call.params.from !== undefined ||
-              call.params.remoteStartedBy !== undefined ||
-              call.params.permissionMode !== undefined)
+            isPortError(cause) &&
+            cause.code === 'invalid_params' &&
+            params.remoteStartedBy?.tools !== undefined
           ) {
-            const legacyParams = { ...call.params }
+            const starterWithoutTools = { ...params.remoteStartedBy }
+            delete starterWithoutTools.tools
+            const withoutToolsParams = { ...params, remoteStartedBy: starterWithoutTools }
+            try {
+              const created = (await callHost(
+                call.hostId,
+                'sessions.create',
+                withoutToolsParams,
+              )) as SessionSummary
+              return { ok: true, data: created }
+            } catch (retryError) {
+              cause = retryError
+            }
+          }
+          // Retry without newer fields on older hosts that reject them, but never strip
+          // `allowedPaths` or `permissionMode`, nor `from` where it says whose text it is or how
+          // far it may go.
+          if (
+            isPortError(cause) &&
+            cause.code === 'invalid_params' &&
+            call.params.allowedPaths === undefined &&
+            call.params.authorizedRoots === undefined &&
+            !call.params.from?.outside &&
+            !call.params.from?.bot &&
+            (call.params.from !== undefined || call.params.remoteStartedBy !== undefined)
+          ) {
+            const legacyParams = { ...params }
             delete legacyParams.from
             delete legacyParams.remoteStartedBy
-            delete legacyParams.permissionMode
             const created = (await callHost(
               call.hostId,
               'sessions.create',
@@ -479,10 +589,12 @@ export async function handleHostBridgeCall(params: {
             )) as SessionSummary
             return { ok: true, data: created }
           }
-          throw error
+          throw cause
         }
       }
       case 'send_session': {
+        // One for every way it is tried, so the host runs it once.
+        const requestId = call.requestId ?? randomUUID()
         if (call.from?.bot && !call.ownBotWork) {
           // An older host would take the message at the session's own mode, past the Bot's level.
           try {
@@ -491,6 +603,7 @@ export async function handleHostBridgeCall(params: {
               text: call.text,
               from: call.from,
               ...(call.now ? { now: true } : {}),
+              requestId,
             })) as RemoteToolDelivery
             return { ok: true, data: delivery }
           } catch (error) {
@@ -499,15 +612,15 @@ export async function handleHostBridgeCall(params: {
                 sessionId: call.sessionId,
                 text: call.text,
                 from: call.from,
+                requestId,
               })) as RemoteToolDelivery
               return { ok: true, data: delivery }
             }
-            if (!isUnsupportedMethodError(error)) throw error
+            if (isSessionMissing(error) || !isUnsupportedMethodError(error)) throw error
             return {
               ok: false,
               code: 'failed',
-              message:
-                "That computer runs a Kettu too old to hold a Bot's message to its level; update Kettu there first.",
+              message: botMessageNeedsUpdate(hosts, call.hostId),
             }
           }
         }
@@ -517,13 +630,23 @@ export async function handleHostBridgeCall(params: {
             text: call.text,
             ...(call.from ? { from: call.from } : {}),
             ...(call.now ? { now: true } : {}),
+            requestId,
           })) as RemoteToolDelivery
           return { ok: true, data: delivery }
         } catch (error) {
-          if (!isUnsupportedMethodError(error)) throw error
+          if (isSessionMissing(error) || !isUnsupportedMethodError(error)) throw error
+          if (call.from) {
+            // The plain queue would take another session's text as the user's own.
+            return {
+              ok: false,
+              code: 'failed',
+              message: messageNeedsUpdate(hosts, call.hostId),
+            }
+          }
           await callHost(call.hostId, 'sessions.queue', {
             sessionId: call.sessionId,
             content: [{ type: 'text', text: call.text }],
+            requestId,
           })
           return { ok: true, data: { delivered: 'queued' } satisfies RemoteToolDelivery }
         }
@@ -567,8 +690,8 @@ export async function handleHostBridgeCall(params: {
         return { ok: true, data: null }
       }
       case 'unarchive_session': {
-        let target: SessionSummary | undefined
-        let lookupParent: (parentId: string) => Promise<SessionSummary | undefined>
+        let target: RemoteSessionSummary | undefined
+        let lookupParent: (parentId: string) => Promise<RemoteSessionSummary | undefined>
         try {
           const inspected = (await callHost(call.hostId, 'sessions.toolInspect', {
             sessionId: call.sessionId,
@@ -586,11 +709,7 @@ export async function handleHostBridgeCall(params: {
             }
           }
         } catch (error) {
-          const isSessionNotFound =
-            isPortError(error) &&
-            error.code === 'not_found' &&
-            !/unknown method|method not found|not implemented|no handler/i.test(error.message)
-          if (isSessionNotFound || !isUnsupportedMethodError(error)) throw error
+          if (isSessionMissing(error) || !isUnsupportedMethodError(error)) throw error
           const list = (await callHost(call.hostId, 'sessions.list', {})) as SessionSummary[]
           const byId = new Map((Array.isArray(list) ? list : []).map((item) => [item.id, item]))
           target = byId.get(call.sessionId)
@@ -615,7 +734,7 @@ export async function handleHostBridgeCall(params: {
         }
         let effectivelyArchived = target.archivedAt !== null && target.archivedAt !== undefined
         if (!effectivelyArchived) {
-          let cursor: SessionSummary | undefined = target
+          let cursor: RemoteSessionSummary | undefined = target
           const seen = new Set<string>([target.id])
           while (cursor?.parentId && !seen.has(cursor.parentId)) {
             seen.add(cursor.parentId)
@@ -732,6 +851,30 @@ export async function handleHostBridgeCall(params: {
               attention: 'none',
               when: 'now',
             } satisfies RemoteToolMarkReadResult,
+          }
+        }
+      }
+      case 'switch_session_agent': {
+        try {
+          const outcome = (await callHost(call.hostId, 'sessions.toolSwitchAgent', {
+            sessionId: call.sessionId,
+            agentId: call.agentId,
+            ...(call.options !== undefined ? { options: call.options } : {}),
+            ...(call.mode !== undefined ? { mode: call.mode } : {}),
+            ...(call.maxRank !== undefined ? { maxRank: call.maxRank } : {}),
+            ...(call.summarize === true ? { summarize: true } : {}),
+            ...(call.text !== undefined ? { text: call.text } : {}),
+            ...(call.from !== undefined ? { from: call.from } : {}),
+            ...(call.botUserSession === true ? { botUserSession: true } : {}),
+          })) as RemoteToolSwitchAgentResult
+          return { ok: true, data: outcome }
+        } catch (error) {
+          if (isSessionMissing(error) || !isUnsupportedMethodError(error)) throw error
+          return {
+            ok: false,
+            code: 'failed',
+            message:
+              'That computer runs a Kettu too old to switch a session agent in place via session tools; update Kettu there first.',
           }
         }
       }

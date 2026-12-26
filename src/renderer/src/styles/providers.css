@@ -29,10 +29,9 @@
   height: var(--kmp-s, 24px);
   border-radius: calc(var(--kmp-s, 24px) * 0.28);
   background: var(--kmp-bg, var(--shell-ink));
-  color: var(--shell-on-ink);
+  color: var(--bg-surface);
   font-size: calc(var(--kmp-s, 24px) * 0.38);
   font-weight: var(--weight-semibold);
-  letter-spacing: -0.02em;
   line-height: 1;
 }
 
@@ -69,26 +68,20 @@
   display: grid;
   flex: 1;
   min-width: 0;
-  min-height: 32px;
+  min-height: calc(32px * var(--ui-scale));
   align-content: center;
 }
 .k-alert b {
   font-size: var(--ui-size);
-  line-height: 20px;
+  line-height: calc(20px * var(--ui-scale));
   font-weight: var(--weight-medium);
   color: var(--shell-strong);
 }
 .k-alert small {
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--shell-muted);
   overflow-wrap: anywhere;
-}
-
-.kmp-balance {
-  font-size: var(--ui-size);
-  color: var(--shell-ink);
-  margin-right: 4px;
 }
 
 .kmp-warn {
@@ -101,12 +94,12 @@
   flex: none;
   align-items: center;
   gap: calc(3px * var(--spacing-scale));
-  height: 18px;
+  height: calc(18px * var(--ui-scale));
   padding: 0 6px;
   border-radius: calc(var(--radius) * 1.5);
   background: color-mix(in srgb, var(--focus) 12%, transparent);
   font-size: var(--text-caption);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: color-mix(in srgb, var(--focus) 85%, var(--shell-ink));
   white-space: nowrap;
 }
@@ -120,13 +113,13 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  height: 18px;
+  height: calc(18px * var(--ui-scale));
   padding: 0 6px;
   border-radius: calc(var(--radius) * 1.5);
   background: var(--bg-subtle);
   box-shadow: inset 0 0 0 0.5px var(--shell-line-soft);
   font-size: var(--text-caption);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--shell-muted);
   white-space: nowrap;
 }
@@ -135,7 +128,7 @@
 .kmp-arow {
   position: relative;
 }
-.kmp-arow + .kmp-arow::before {
+.kmp-arow ~ .kmp-arow::before {
   content: '';
   position: absolute;
   top: 0;
@@ -148,7 +141,7 @@
   display: flex;
   align-items: center;
   gap: calc(8px * var(--spacing-scale));
-  height: 40px;
+  height: calc(40px * var(--ui-scale));
   padding: 0 12px 0 8px;
   font-size: var(--ui-size);
   cursor: pointer;
@@ -161,31 +154,17 @@
   width: 14px;
   color: var(--shell-faint);
 }
-.kmp-arow__more {
-  width: 24px !important;
-  height: 24px !important;
-  color: var(--shell-muted);
-}
-.kmp-arow__main:hover {
-  background: var(--bg-hover);
-}
 .kmp-arow__main--compact {
   padding: 0 12px;
   cursor: default;
-}
-.kmp-arow__main--compact:hover {
-  background: none;
 }
 .kmp-add-sources-empty {
   margin: 0 !important;
   padding: 10px 12px;
   border-top: 0.5px solid var(--shell-line-soft);
   font-size: var(--text-small);
-  line-height: 17px;
+  line-height: calc(17px * var(--ui-scale));
   color: var(--shell-muted);
-}
-.kmp-arow[data-open] .kmp-arow__main {
-  background: none;
 }
 .kmp-arow__mark {
   display: inline-flex;
@@ -198,12 +177,13 @@
 .kmp-arow[data-off] .kmp-arow__mark,
 .kmp-arow[data-off] .kmp-arow__main > b,
 .kmp-arow[data-off] .kmp-arow__models,
+.kmp-arow[data-off] .kmp-arow__address,
 .kmp-arow[data-off] .kmp-tag {
   opacity: 0.55;
 }
 .kmp-official-adv {
   font-size: var(--text-small);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--shell-muted);
 }
 .kmp-official-adv p {
@@ -223,69 +203,38 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.kmp-arow__address {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: calc(12px * var(--ui-scale));
+  color: var(--shell-muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.kmp-arow__count {
+  font-size: var(--text-small);
+  color: var(--shell-muted);
+  white-space: nowrap;
+}
+/* A source's models under its row */
+.kmp-arow__body {
+  border-top: 0.5px solid var(--shell-line-soft);
+}
+.kmp-arow__body .kmp-m3-bar {
+  border-top: 0;
+}
 .kmp-arow__end {
   display: flex;
   flex: none;
   align-items: center;
   gap: calc(10px * var(--spacing-scale));
 }
-.kmp-arow__fix {
-  margin-left: 2px;
-  font-size: calc(12.5px * var(--type-scale-small));
-}
 
 .kmp-adv {
   padding: 2px 12px 12px 34px;
   background: none;
-}
-.kmp-adv__models {
-  margin-bottom: 12px;
-  border-radius: 10px;
-  background: var(--bg-subtle);
-  overflow: visible;
-}
-.kmp-adv__models-h {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px 6px 10px;
-  border-bottom: 0.5px solid var(--shell-line-soft);
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--shell-ink);
-}
-.kmp-adv__models-h > span:first-child {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 6px;
-}
-.kmp-adv__models-h small {
-  font-size: 11.5px;
-  font-weight: 400;
-  color: var(--shell-faint);
-  font-variant-numeric: tabular-nums;
-}
-.kmp-adv__models-act {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-.kmp-adv__models-act .ui-buttonc {
-  height: 24px;
-  font-size: 12px;
-}
-.kmp-adv__empty {
-  padding: 10px 12px;
-  font-size: 12px;
-  line-height: 17px;
-  color: var(--shell-muted);
-}
-.kmp-adv__picker .kmp-chip {
-  background: var(--shell-card);
-}
-.kmp-adv__picker .kmp-chip[aria-pressed='true'] {
-  background: color-mix(in srgb, var(--focus) 14%, var(--shell-card));
 }
 .kmp-adv__foot {
   display: flex;
@@ -295,27 +244,7 @@
   margin-top: 12px;
   padding-top: 10px;
   border-top: 0.5px solid var(--shell-line-soft);
-  font-size: 12px;
-}
-.kmp-adv__foot-links {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px;
-}
-.kmp-adv__danger {
-  padding: 0;
-  border: 0;
-  background: none;
-  font: inherit;
-  font-size: 12px;
-  color: var(--danger);
-  white-space: nowrap;
-  cursor: pointer;
-}
-.kmp-adv__danger:hover {
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  font-size: calc(12px * var(--ui-scale));
 }
 
 /* Favorite models: clear source sub-headers when official & Model API sources coexist */
@@ -327,12 +256,12 @@
   align-items: center;
   gap: 6px;
   padding: 8px 16px 2px;
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--ui-scale));
   font-weight: 500;
   color: var(--shell-faint);
 }
 .kmp-fav-group__h small {
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-scale));
   font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
@@ -345,11 +274,13 @@
   display: grid;
   gap: calc(6px * var(--spacing-scale));
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--shell-muted);
 }
-.kmp-bridge--progress [data-slot='progress-indicator'] {
-  background: var(--focus);
+.kmp-bridge--progress [data-slot='bar'] {
+  --bar-height: 5px;
+  --bar-track: var(--border-soft);
+  --bar-fill: var(--focus);
 }
 .kmp-adv__grid {
   display: grid;
@@ -365,7 +296,7 @@
 .kmp-adv__grid .kettu-sd__field label {
   display: block;
   margin-bottom: 4px;
-  font-size: calc(11.5px * var(--type-scale-caption));
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
   color: var(--shell-muted);
 }
 .kmp-adv__grid .k-select,
@@ -373,8 +304,8 @@
   width: 100%;
 }
 .kmp-adv__grid .k-select {
-  height: 28px;
-  font-size: calc(12.5px * var(--type-scale-small));
+  height: calc(28px * var(--ui-scale));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   background: var(--shell-card);
 }
 .kmp-adv__term {
@@ -382,13 +313,13 @@
   align-items: center;
   gap: calc(10px * var(--spacing-scale));
   margin-top: 10px;
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   color: var(--shell-ink);
   cursor: pointer;
 }
 .kmp-adv__term code {
   font-family: var(--font-mono);
-  font-size: calc(11.5px * var(--type-scale-caption));
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
 }
 
 .kmp-agent-foot {
@@ -397,34 +328,13 @@
   gap: calc(6px * var(--spacing-scale));
   margin: 8px 2px 0;
   font-size: var(--text-small);
-  line-height: 17px;
+  line-height: calc(17px * var(--ui-scale));
   color: var(--shell-muted);
 }
 .kmp-agent-foot svg {
   flex: none;
   margin-top: 2.5px;
   color: color-mix(in srgb, var(--focus) 85%, var(--shell-ink));
-}
-
-.kmp-agent-empty {
-  padding: 12px 16px 10px;
-}
-.kmp-agent-empty--under {
-  border-top: 0.5px solid var(--shell-line-soft);
-}
-.kmp-agent-empty > p:first-child {
-  margin: 0 0 6px !important;
-  font-size: calc(12.5px * var(--type-scale-small));
-  color: var(--shell-muted);
-}
-.kmp-agent-empty .kmp-cat-grid {
-  margin: 0 -8px;
-}
-.kmp-agent-more {
-  display: flex;
-  align-items: center;
-  margin: 6px 0 0 !important;
-  font-size: calc(12.5px * var(--type-scale-small));
 }
 
 /* Inline status banners & two-column dialog rows */
@@ -435,7 +345,7 @@
   padding: 10px 12px;
   border-radius: var(--radius-card);
   font-size: var(--ui-size);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
 }
 .kmp-result > svg {
   flex: none;
@@ -488,7 +398,7 @@
   display: inline-flex;
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 8px;
   border-radius: calc(var(--radius) * 4 / 3);
   font-size: var(--ui-size);
@@ -509,22 +419,102 @@
   margin: 0 !important;
 }
 
+/* Text action link */
+.kmp-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
+  color: color-mix(in srgb, var(--focus) 85%, var(--shell-ink));
+  white-space: nowrap;
+  cursor: pointer;
+}
+.kmp-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* The model that has the id already, and the way to it */
+.kmp-taken {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-2);
+}
+
+/* A model or a number of them that came since */
+.kmp-new {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: calc(17px * var(--ui-scale));
+  padding: 0 5px;
+  border-radius: calc(var(--radius) * 5 / 6);
+  background: var(--shell-accent-soft);
+  font-size: calc(11px * var(--type-scale-caption) * var(--ui-scale));
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  color: var(--shell-accent);
+  white-space: nowrap;
+}
+
 /* Unified model menu: down states, connect row, trigger provider prefix, More models fly card */
-.ui-mdpc__option[data-disabled='true'],
-.ui-mdpc__option[aria-disabled='true'] {
+.ui-mdpc__option[data-disabled='true']:not([data-fixable]),
+.ui-mdpc__option[aria-disabled='true']:not([data-fixable]) {
   cursor: not-allowed !important;
 }
-.ui-mdpc__option[data-disabled='true'] > *,
-.ui-mdpc__option[aria-disabled='true'] > * {
+.ui-mdpc__option[data-disabled='true']:not([data-tone]) > *,
+.ui-mdpc__option[aria-disabled='true']:not([data-tone]) > * {
   opacity: 0.42;
   filter: grayscale(0.7);
 }
+/* One with a reason stays readable: only its name steps back. */
+.ui-mdpc__option[data-tone] .ui-mdpc__glyph,
+.ui-mdpc__option[data-tone] .ui-mdpc__title {
+  opacity: 0.5;
+}
+.ui-mdpc__option[data-tone='bad'] .ui-mdpc__desc,
+.ui-mdpc__fly-detail[data-tone='bad'] {
+  color: var(--danger);
+}
+.ui-mdpc__option[data-tone='gone'] .ui-mdpc__desc,
+.ui-mdpc__fly-detail[data-tone='gone'] {
+  color: var(--tone-amber);
+}
+.kmp-optfix {
+  flex: none;
+  margin-left: 8px;
+}
+.ui-mdpc__title .kmp-new,
+.ui-mdpc__fly-row .kmp-new {
+  height: calc(16px * var(--ui-scale));
+  font-size: calc(10.5px * var(--type-scale-caption) * var(--ui-scale));
+}
 
-/* Model menu trigger: muted provider name before model name */
+/* Where a model comes from, muted before its name: its source is cut first, then its upstream, and
+   the name last. */
 .kmp-prov {
-  color: var(--text-tertiary);
+  display: flex;
+  flex-shrink: 9999;
+  /* Three or four letters of the upstream stay, enough to tell two models of one name apart. */
+  min-width: 0;
+  min-width: calc-size(max-content, min(size, 3.4em));
   margin-right: 4px;
-  white-space: nowrap;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  white-space: pre;
+}
+.kmp-prov > * {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.kmp-prov__source {
+  flex-shrink: 9999;
+  margin-right: 0.25em;
 }
 
 /* More models fly card grouped headers & disabled rows */
@@ -535,36 +525,46 @@
   text-transform: none !important;
   letter-spacing: 0 !important;
 }
-.kmp-fly-row[data-disabled='true'] {
+.kmp-fly-row[data-disabled='true']:not([data-fixable]) {
   cursor: not-allowed;
 }
-.kmp-fly-row[data-disabled='true'] > * {
+.kmp-fly-row[data-disabled='true'] > :not([data-tone]) {
   opacity: 0.42;
   filter: grayscale(0.7);
 }
 .kmp-fly-foot {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: 6px 10px;
-  border-top: calc(var(--border-width) * 0.5) solid var(--border-subtle);
-  font-size: var(--text-caption);
-  color: var(--text-tertiary);
+  gap: var(--space-1);
 }
 .kmp-fly-foot button {
-  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  height: calc(22px * var(--ui-scale));
+  margin-block: -3px;
+  padding: 0 5px;
   border: 0;
+  border-radius: var(--radius);
   background: none;
-  font: inherit;
   color: inherit;
-  text-align: left;
   cursor: pointer;
 }
 .kmp-fly-foot button:hover {
+  background: var(--bg-hover);
   color: var(--text-primary);
-  text-decoration: underline;
-  text-underline-offset: 2px;
+}
+.kmp-fly-none {
+  display: grid;
+  gap: 2px;
+  padding: 14px 8px 12px;
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
+  line-height: calc(19px * var(--ui-scale));
+  color: var(--text-secondary);
+}
+.kmp-fly-none b {
+  overflow-wrap: anywhere;
+  font-weight: var(--weight-medium);
+  color: var(--text-primary);
 }
 
 /* Next-turn switch & local-proxy down notice above composer */
@@ -590,8 +590,8 @@
 .kettu-settings .kmp-row__r .ui-ss-select {
   width: auto;
   min-width: 0;
-  max-width: 260px;
-  height: 28px;
+  max-width: calc(260px * var(--ui-scale));
+  height: calc(28px * var(--ui-scale));
   justify-content: flex-end;
   gap: calc(6px * var(--spacing-scale));
   margin-right: -6px;

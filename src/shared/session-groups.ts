@@ -3,12 +3,14 @@
 
 import {
   isActivelyRunning,
+  isWaitingBackground,
+  repliedWithBackgroundWork,
   type AgentOptions,
   type AgentStatus,
   type PlanLimit,
   type SessionSummary,
 } from './agent-host'
-import { limitsForModel, modelOptionForValue } from './plan-limits'
+import { limitsHoldingModel, modelOptionForValue, selectActiveModelLimit } from './plan-limits'
 import type { AgentId, ConfigOption } from './thread'
 
 /** Finished sessions the menu bar panel lists, the latest first. */
@@ -20,6 +22,8 @@ export interface SessionGroups {
   needsYou: SessionSummary[]
   running: SessionSummary[]
   finished: SessionSummary[]
+  /** Replied, with background work still going on: neither running nor finished. */
+  background: SessionSummary[]
   /** The latest sessions, while none of the other groups has one. */
   recent: SessionSummary[]
 }
@@ -71,26 +75,99 @@ export function runningSubagents(summaries: Iterable<SessionSummary>, parentId: 
   return running
 }
 
+/** Counts running non-archived sub-agents per `parentId` in a single pass. */
+export function runningSubagentCounts(summaries: Iterable<SessionSummary>): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const s of summaries) {
+    if (s.origin === 'subagent' && s.parentId && !s.archivedAt && subagentRunning(s)) {
+      counts.set(s.parentId, (counts.get(s.parentId) ?? 0) + 1)
+    }
+  }
+  return counts
+}
+
 /**
- * The groups: what waits for the user, what runs, what finished out of view, and while none of
- * these has a session, the latest sessions. `finished` and `recent` cap their groups.
+ * Active sub-agent count for a parent session, combining live child sub-agent summaries and
+ * `stillRunning.subagents` so older hosts (without `stillRunning`) and Swarm/nested delegation
+ * stay consistent while pure background commands, monitors, and timers remain at 0.
+ */
+export function activeSubagentCount(
+  summary: Pick<SessionSummary, 'stillRunning'>,
+  listedSubagents: number,
+): number {
+  const listedCount =
+    Number.isFinite(listedSubagents) && listedSubagents > 0 ? Math.floor(listedSubagents) : 0
+  const reportedRaw = summary.stillRunning?.subagents
+  const reportedCount =
+    typeof reportedRaw === 'number' && Number.isFinite(reportedRaw) && reportedRaw > 0
+      ? Math.floor(reportedRaw)
+      : 0
+  return Math.max(listedCount, reportedCount)
+}
+
+/**
+ * Whether a session counts as running in session groups, Dynamic Island, and island snapshots:
+ * either its own turn is actively running, or it is in `waiting_background` while explicitly
+ * waiting on active sub-agents (keeping pure background daemon commands, monitors, and timers
+ * idle).
+ */
+export function isGroupRunning(
+  summary: Pick<SessionSummary, 'status' | 'phase'>,
+  subagentCount = 0,
+): boolean {
+  if (isActivelyRunning(summary)) return true
+  return isWaitingBackground(summary) && subagentCount > 0
+}
+
+/**
+ * Whether a session has replied and only waits for its background work. A failed turn stays a
+ * failure, whatever it left running.
+ */
+export function waitsForBackground(summary: SessionSummary, subagentCount = 0): boolean {
+  if (summary.status !== 'ready' && !isWaitingBackground(summary)) return false
+  if (summary.attention === 'error' || needsYou(summary)) return false
+  return !isGroupRunning(summary, subagentCount) && repliedWithBackgroundWork(summary)
+}
+
+/**
+ * The groups: what waits for the user, what runs, what only waits for its background work, what
+ * finished out of view, and while none of these has a session, the latest sessions. `finished` and
+ * `recent` cap their groups.
  */
 export function groupSessions(
   summaries: readonly SessionSummary[],
-  rows: { finished?: number; recent?: number } = {},
+  rows: {
+    finished?: number
+    recent?: number
+    /** Optional host-scoped / offline-aware active sub-agent count override. */
+    subagentCount?: (summary: SessionSummary) => number
+    /** Whether what a session last said still holds, as an offline host's does not. */
+    current?: (summary: SessionSummary) => boolean
+  } = {},
 ): SessionGroups {
+  const subagentCounts = rows.subagentCount ? null : runningSubagentCounts(summaries)
+  const countOf = (summary: SessionSummary): number =>
+    rows.subagentCount
+      ? rows.subagentCount(summary)
+      : activeSubagentCount(summary, subagentCounts!.get(summary.id) ?? 0)
+  const isRunning = (summary: SessionSummary): boolean => isGroupRunning(summary, countOf(summary))
   const shown = summaries.filter(listed).sort(newestFirst)
   const waiting = shown.filter(needsYou)
-  const running = shown.filter((s) => !needsYou(s) && isActivelyRunning(s))
+  const running = shown.filter((s) => !needsYou(s) && isRunning(s))
+  const background = shown.filter(
+    (s) => (rows.current?.(s) ?? true) && waitsForBackground(s, countOf(s)),
+  )
+  const inBackground = new Set(background)
   const finished = shown
-    .filter((s) => !needsYou(s) && !isActivelyRunning(s))
+    .filter((s) => !needsYou(s) && !isRunning(s) && !inBackground.has(s))
     .filter((s) => s.attention === 'unread' || s.attention === 'error')
     .slice(0, rows.finished ?? FINISHED_ROWS)
-  const busy = waiting.length + running.length + finished.length > 0
+  const busy = waiting.length + running.length + finished.length + background.length > 0
   return {
     needsYou: waiting,
     running,
     finished,
+    background,
     recent: busy
       ? []
       : shown.filter((s) => s.parentId === null).slice(0, rows.recent ?? RECENT_ROWS),
@@ -102,14 +179,7 @@ export function groupSessions(
  * time has passed is skipped, because its percentage is from before the reset.
  */
 export function tightestLimit(limits: readonly PlanLimit[], now: number): PlanLimit | null {
-  const current = limits.filter((l) => l.resetsAt === null || l.resetsAt > now)
-  const reached =
-    current.find((l) => l.state === 'reached' && !l.extraUsage) ??
-    current.find((l) => l.state === 'reached')
-  if (reached) return reached
-  const known = current.filter((l) => l.usedPercent !== null)
-  const fullest = known.sort((a, b) => (b.usedPercent ?? 0) - (a.usedPercent ?? 0))[0]
-  return fullest ?? current[0] ?? null
+  return selectActiveModelLimit(limits, now)
 }
 
 /**
@@ -188,7 +258,7 @@ export function reachedLimit(
 ): PlanLimit | null {
   if (!agent || agent.officialDisabled === true) return null
   return (
-    limitsForModel(agent.limits, model).find(
+    limitsHoldingModel(agent.limits, model).find(
       (l) => l.state === 'reached' && !l.extraUsage && (l.resetsAt === null || l.resetsAt > now),
     ) ?? null
   )

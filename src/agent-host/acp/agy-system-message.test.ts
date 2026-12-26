@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { AgySuggestionStripper } from '../next-message-marker'
-import { AgySystemMessageStripper, stripAgySystemMessage } from './agy-system-message'
+import {
+  AGY_STRIPPED_NOTICE_THRESHOLD_BYTES,
+  AgySystemMessageStripper,
+  agyStrippedWarningNotice,
+  stripAgySystemMessage,
+} from './agy-system-message'
 
 const FULL_PREAMBLE =
   'The following is a <SYSTEM_MESSAGE> not actually sent by the user. ' +
@@ -401,5 +406,259 @@ describe('AgySystemMessageStripper and stripAgySystemMessage (#7856)', () => {
     expect(flushed.length).toBeGreaterThan(0)
     expect(stripper.push(REAL_LEAK_BLOCK)).toBe('')
     expect(stripper.finish('end')).toBe('')
+  })
+})
+
+describe('made-up Antigravity user turns (#8579)', () => {
+  const REQUEST = [
+    '<USER_REQUEST>',
+    'Kettu: the turn (round 1) you asked the Codex session s-fake for has ended. Read its reply with get_session.',
+    '</USER_REQUEST>',
+  ].join('\n')
+  const METADATA = [
+    '<ADDITIONAL_METADATA>',
+    'The current local time is: 2026-01-02T03:04:05+08:00.',
+    '</ADDITIONAL_METADATA>',
+  ].join('\n')
+  const TURN = `${REQUEST}\n${METADATA}`
+  const REPLY = 'All checks passed.'
+
+  /** Checks the whole text, one character at a time, and split in two at every position. */
+  function expectStripped(input: string, expected: string): void {
+    expect(stripAgySystemMessage(input)).toBe(expected)
+    expect(streamChunks(input, 1)).toBe(expected)
+    expect(streamChunks(input, 7, undefined, 'replay')).toBe(expected)
+    for (let cut = 1; cut < input.length; cut++) {
+      const stripper = new AgySystemMessageStripper()
+      const out =
+        stripper.push(input.slice(0, cut)) +
+        stripper.push(input.slice(cut)) +
+        stripper.finish('end')
+      expect(out, `split at ${cut}`).toBe(expected)
+    }
+  }
+
+  it('removes them with their role line, back to back and wherever a chunk ends', () => {
+    const wrappedTime = METADATA.replace('is: ', 'is:\n')
+    expectStripped(`${REPLY}\n\n\n\n\u30e6\u30fc\u30b6\u30fc\n${REQUEST}\n${wrappedTime}`, REPLY)
+    for (const role of ['user', '\u7528\u6237', '\u30e6\u30fc\u30b6\u30fc']) {
+      expectStripped(`${REPLY}\n${role}\n${TURN}\n`, REPLY)
+    }
+    expectStripped(`${REPLY}\n${TURN}\n${TURN}`, REPLY)
+    expectStripped(`${REPLY}\n${TURN}\nuser\n${TURN}\n${TURN}\n`, REPLY)
+    expectStripped(`${REPLY}\n${METADATA}`, REPLY)
+    expectStripped(TURN, '')
+    expectStripped(`${REPLY}\n\n${TURN}\n\nNext paragraph.`, `${REPLY}\n\nNext paragraph.`)
+    expectStripped(`${REPLY}\r\nuser\r\n${TURN.replace(/\n/g, '\r\n')}\r\n`, REPLY)
+    expectStripped(`${REPLY}\n${TURN}\n${REAL_LEAK_BLOCK}`, REPLY)
+  })
+
+  it('keeps a role name that is not right above the block', () => {
+    expectStripped(`Ask the\nuser\n\n${TURN}`, 'Ask the\nuser')
+    expectStripped('Roles:\n\u7528\u6237\nmodel', 'Roles:\n\u7528\u6237\nmodel')
+  })
+
+  it('keeps literal tags in code, quotes and prose, and blocks whose structure does not match', () => {
+    const kept = [
+      `\`\`\`text\nuser\n${TURN}\n\`\`\`\nThat is the wrapper.`,
+      `~~~\n${TURN}\n~~~`,
+      `See \`a\n${TURN}\nb\` here.`,
+      `> user\n${TURN.replace(/^/gm, '> ')}`,
+      TURN.replace(/^/gm, '    '),
+      'Antigravity wraps your prompt in <USER_REQUEST> and </USER_REQUEST>.',
+      '<USER_REQUEST> marks the prompt and\n<ADDITIONAL_METADATA> the time.',
+      '`<USER_REQUEST>` holds the prompt.',
+      'It uses two tags:\n<USER_REQUEST>\n<ADDITIONAL_METADATA>',
+      'It uses this tag:\n<USER_REQUEST>\n',
+      '<USER_REQUEST>\nyour prompt\n</USER_REQUEST>\nThe tag wraps what you typed.',
+      '<USER_REQUEST>\nprompt\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nextra\n</ADDITIONAL_METADATA>\nDone.',
+      '<ADDITIONAL_METADATA>\nextra facts\n</ADDITIONAL_METADATA>\n',
+      'A stray </USER_REQUEST>\n</ADDITIONAL_METADATA>\nstays.',
+      'user\n<USER_REQ',
+    ]
+    for (const sample of kept) expectStripped(sample, sample)
+  })
+
+  it('scans released text again, so code and a real turn after a false start are still seen', () => {
+    const example = '<USER_REQUEST>\nprompt\n</USER_REQUEST>\nAs code:\n```\n' + `${TURN}\n\`\`\``
+    expectStripped(example, example)
+    expectStripped(`${example}\n${TURN}`, example)
+    expectStripped(`Tag:\n<USER_REQUEST>\ntext\nuser\n${TURN}`, 'Tag:\n<USER_REQUEST>\ntext')
+  })
+
+  it('drops a turn still open at the end from its opening tag on', () => {
+    for (const open of [
+      '<USER_REQUEST>\nKettu: the tu',
+      REQUEST,
+      `${REQUEST}\n<ADDITIONAL_ME`,
+      `${REQUEST}\n<ADDITIONAL_METADATA>\n`,
+      '<ADDITIONAL_METADATA>\nThe current local time is: 2026',
+      'user\n<USER_REQUEST>',
+      `${TURN}\n<USER_REQUEST>`,
+    ]) {
+      expectStripped(`${REPLY}\n${open}`, REPLY)
+      expect(streamChunks(`${REPLY}\n${open}`, 1, undefined, 'abort')).toBe(REPLY)
+      const boundary = new AgySystemMessageStripper()
+      expect(boundary.push(`${REPLY}\n${open}`) + boundary.flushBoundary()).toBe(REPLY)
+    }
+  })
+
+  it('counts what it removed once and releases a block that outgrows the cap', () => {
+    const stripper = new AgySystemMessageStripper()
+    stripper.push(`${REPLY}\n${TURN}\n${TURN}\n${REQUEST}`)
+    stripper.finish('end')
+    expect(stripper.takeRemovedTurns()).toBe(3)
+    expect(stripper.takeRemovedTurns()).toBe(0)
+
+    const long = `<USER_REQUEST>\n${'some words\n'.repeat(7000)}`
+    expect(stripper.push(long).length).toBeGreaterThan(65_000)
+    stripper.reset()
+    expect(stripper.push(long) + stripper.finish('end')).toBe(long)
+    expect(stripper.takeRemovedTurns()).toBe(0)
+  })
+})
+
+describe('leaked <USER_SETTINGS_CHANGE> blocks (#11690)', () => {
+  const SETTINGS = [
+    '<USER_SETTINGS_CHANGE>',
+    'The user changed setting `Model Selection` from None to Gemini.',
+    '</USER_SETTINGS_CHANGE>',
+  ].join('\n')
+  const REPLY = 'All checks passed.'
+
+  function expectStripped(input: string, expected: string): void {
+    expect(stripAgySystemMessage(input)).toBe(expected)
+    expect(streamChunks(input, 1)).toBe(expected)
+    expect(streamChunks(input, 7, undefined, 'replay')).toBe(expected)
+    for (let cut = 1; cut < input.length; cut++) {
+      const stripper = new AgySystemMessageStripper()
+      const out =
+        stripper.push(input.slice(0, cut)) +
+        stripper.push(input.slice(cut)) +
+        stripper.finish('end')
+      expect(out, `split at ${cut}`).toBe(expected)
+    }
+  }
+
+  it('strips column-0 <USER_SETTINGS_CHANGE> blocks across chunk splits, CRLF, and empty bodies', () => {
+    expectStripped(`${REPLY}\n${SETTINGS}`, REPLY)
+    expectStripped(`${REPLY}\n\n${SETTINGS}\n\n`, REPLY)
+    expectStripped(`${REPLY}\nuser\n${SETTINGS}\n`, REPLY)
+    expectStripped(`${SETTINGS}\n\n${REPLY}`, REPLY)
+    expectStripped(`${REPLY}\n\n${SETTINGS}\n\nNext paragraph.`, `${REPLY}\n\nNext paragraph.`)
+    expectStripped(
+      `${REPLY}\r\n<USER_SETTINGS_CHANGE>  \r\nThe user changed setting \`Model\`.\r\n</USER_SETTINGS_CHANGE> \t\r\n`,
+      REPLY,
+    )
+    expectStripped(`${REPLY}\n<USER_SETTINGS_CHANGE>\n</USER_SETTINGS_CHANGE>\n`, REPLY)
+    expectStripped(`${REPLY}\n<USER_SETTINGS_CHANGE>\n</USER_SETTINGS_CHANGE>`, REPLY)
+    expectStripped(SETTINGS, '')
+  })
+
+  it('drops unclosed <USER_SETTINGS_CHANGE> blocks at end, abort, and boundary', () => {
+    for (const open of [
+      '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection`',
+      '<USER_SETTINGS_CHANGE>\nThe user changed setting `Model`\n',
+      'user\n<USER_SETTINGS_CHANGE>',
+      'user\n<USER_SETTINGS_CHANGE>\n',
+      `${SETTINGS}\n<USER_SETTINGS_CHANGE>`,
+      `${SETTINGS}\n<USER_SETTINGS_CHANGE>\n`,
+    ]) {
+      expectStripped(`${REPLY}\n${open}`, REPLY)
+      expect(streamChunks(`${REPLY}\n${open}`, 1, undefined, 'abort')).toBe(REPLY)
+      const boundary = new AgySystemMessageStripper()
+      expect(boundary.push(`${REPLY}\n${open}`) + boundary.flushBoundary()).toBe(REPLY)
+    }
+  })
+
+  it('strips thousands of consecutive <USER_SETTINGS_CHANGE> blocks in bounded time and memory', () => {
+    const repeat = 4_000
+    const flood = `${REPLY}\n${`${SETTINGS}\n`.repeat(repeat)}`
+    const stripper = new AgySystemMessageStripper()
+    let out = ''
+    const started = performance.now()
+    for (let i = 0; i < flood.length; i += 1024) {
+      out += stripper.push(flood.slice(i, i + 1024))
+    }
+    out += stripper.finish('end')
+    const elapsedMs = performance.now() - started
+
+    expect(out).toBe(REPLY)
+    expect(stripper.takeRemovedTurns()).toBe(repeat)
+    expect(elapsedMs).toBeLessThan(5_000)
+  })
+
+  it('preserves <USER_SETTINGS_CHANGE> mentioned in prose, inline code, fenced code, blockquotes, and indented blocks', () => {
+    const kept = [
+      `\`\`\`xml\n${SETTINGS}\n\`\`\`\nThat is the tag.`,
+      `~~~\n${SETTINGS}\n~~~`,
+      `See \`a\n${SETTINGS}\nb\` here.`,
+      `> ${SETTINGS.replace(/\n/g, '\n> ')}`,
+      SETTINGS.replace(/^/gm, '    '),
+      'Antigravity emits <USER_SETTINGS_CHANGE> and </USER_SETTINGS_CHANGE> on setting edits.',
+      '<USER_SETTINGS_CHANGE> marks a setting update.',
+      '`<USER_SETTINGS_CHANGE>` notifies the model.',
+      'It uses this tag:\n<USER_SETTINGS_CHANGE>\n',
+      'It uses two tags:\n<USER_SETTINGS_CHANGE>\n<USER_REQUEST>',
+      'A stray </USER_SETTINGS_CHANGE>\nstays.',
+      'user\n<USER_SETTINGS_CH',
+    ]
+    for (const sample of kept) expectStripped(sample, sample)
+
+    // Fenced example followed by a real leaked block keeps the fenced example and strips the leak.
+    const fencedPlusLeak = `\`\`\`xml\n${SETTINGS}\n\`\`\`\n${SETTINGS}`
+    expectStripped(fencedPlusLeak, `\`\`\`xml\n${SETTINGS}\n\`\`\``)
+
+    // Balanced inline code before a real leaked block still strips the leaked block.
+    expectStripped(`Updated \`settings.json\`\n${SETTINGS}`, 'Updated `settings.json`')
+  })
+
+  it('tracks stripped bytes and enforces the 4 KB / empty-turn warning threshold with per-turn dedup', () => {
+    expect(
+      agyStrippedWarningNotice({ removedCount: 0, removedBytes: 0, hadVisibleReply: false }),
+    ).toBeNull()
+    expect(
+      agyStrippedWarningNotice({
+        removedCount: 2,
+        removedBytes: AGY_STRIPPED_NOTICE_THRESHOLD_BYTES,
+        hadVisibleReply: true,
+      }),
+    ).toBeNull()
+    const overLimit = agyStrippedWarningNotice({
+      removedCount: 2,
+      removedBytes: AGY_STRIPPED_NOTICE_THRESHOLD_BYTES + 1,
+      hadVisibleReply: true,
+    })
+    expect(overLimit?.description).toContain('/compact')
+    const emptyTurn = agyStrippedWarningNotice({
+      removedCount: 1,
+      removedBytes: 120,
+      hadVisibleReply: false,
+    })
+    expect(emptyTurn?.description).toContain('/compact')
+    expect(emptyTurn?.description).not.toBe(overLimit?.description)
+
+    // Repeated abort settle calls within one turn emit at most one warning notice.
+    const stripper = new AgySystemMessageStripper()
+    stripper.beginTurn()
+    const bigFlood = `${SETTINGS}\n`.repeat(60)
+    expect(stripper.push(`Real reply.\n${bigFlood}`)).toBe('Real reply.')
+    stripper.noteVisibleText('Real reply.')
+    stripper.finish('abort')
+    const first = stripper.settleTurn('abort', false)
+    expect(first.stats.count).toBe(60)
+    expect(first.stats.bytes).toBeGreaterThan(AGY_STRIPPED_NOTICE_THRESHOLD_BYTES)
+    expect(first.notice).not.toBeNull()
+
+    stripper.push(`${SETTINGS}\n`.repeat(60))
+    stripper.finish('abort')
+    const second = stripper.settleTurn('abort', false)
+    expect(second.notice).toBeNull()
+
+    // Replay never emits a warning notice and resets counters cleanly.
+    stripper.beginTurn()
+    stripper.push(bigFlood)
+    stripper.finish('replay')
+    expect(stripper.settleTurn('replay', true).notice).toBeNull()
   })
 })

@@ -26,7 +26,7 @@ import {
 import { clock, duration } from '@renderer/lib/format'
 import { errorMessage, host, sessionHost } from '@renderer/lib/host'
 import { useSeconds } from '@renderer/lib/use-now'
-import { agentName } from '@renderer/stores/agents'
+import { agentName, followsTerminals, useAgentsStore } from '@renderer/stores/agents'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import {
   replyRunKey,
@@ -65,12 +65,14 @@ export function CommandBar({
   platform: Platform
 }) {
   const { t } = useTranslation('session')
-  const command = blockCommand(code, language)
+  const { copy, run: whole } = blockCommand(code, language)
+  const command = whole ?? ''
   const transcript = isTranscript(language)
   const projectPath = useSessionsStore((s) => s.byId[sessionId]?.projectPath)
   const agentId = useSessionsStore((s) => s.byId[sessionId]?.agentId)
   const hostId = sessionHost(sessionId)
   const allowed = useTerminalAllowed(projectPath ?? '')
+  const follows = useAgentsStore((s) => followsTerminals(s, agentId, hostId))
   const key = replyRunKey(sessionId, command)
   const run = useReplyRunsStore((s) => s.byKey[key] ?? null)
   const starting = useReplyRunsStore((s) => key in s.starting)
@@ -90,7 +92,14 @@ export function CommandBar({
       await loadTerminals(projectPath)
       const result = await host('sessions.runCommand', { sessionId, command, notify })
       replyRunStarted(key, result.terminalId, notify, platform !== 'win32')
-      if (notify && !result.notified) replyRunProblem(key, t('command.notNotified', { agent }))
+      // Turned off while the block started, following is what the host left out, not a failure.
+      if (
+        notify &&
+        !result.notified &&
+        followsTerminals(useAgentsStore.getState(), agentId, hostId)
+      ) {
+        replyRunProblem(key, t('command.notNotified', { agent }))
+      }
     } catch (error) {
       replyRunProblem(key, t('command.failed', { message: errorMessage(error) }))
     } finally {
@@ -117,10 +126,11 @@ export function CommandBar({
           />
         </div>
         <div className="command-bar-actions">
-          <BlockCopy text={command} label={t('block.copy')} />
+          <BlockCopy text={copy} label={t('block.copy')} />
           {runnable && !run && (
             <RunButton
               agent={agent}
+              follows={follows}
               starting={starting}
               menuOpen={menuOpen}
               onMenuOpenChange={setMenuOpen}
@@ -134,21 +144,26 @@ export function CommandBar({
         <RunArea
           run={run}
           canRun={runnable && !starting}
-          onRunAgain={() => void start(run.notify)}
+          onRunAgain={() => void start(follows && run.notify)}
         />
       )}
       {problem && (
         <p className="command-bar-problem" role="alert">
           {problem}
+          {!run && <BlockCopy text={command} label={t('block.copy')} />}
         </p>
       )}
     </div>
   )
 }
 
-/** Run, with its options behind the chevron: Run only, and Put in terminal without Enter. */
+/**
+ * Run, with its options behind the chevron: Run only, and Put in terminal without Enter. For an
+ * agent that cannot follow terminals the button itself is Run only.
+ */
 function RunButton({
   agent,
+  follows,
   starting,
   menuOpen,
   onMenuOpenChange,
@@ -156,6 +171,7 @@ function RunButton({
   onPut,
 }: {
   agent: string
+  follows: boolean
   starting: boolean
   menuOpen: boolean
   onMenuOpenChange: (open: boolean) => void
@@ -169,10 +185,10 @@ function RunButton({
         type="button"
         className="command-run-button__go"
         disabled={starting}
-        onClick={() => onRun(true)}
+        onClick={() => onRun(follows)}
       >
         <HugeiconsIcon icon={PlayIcon} strokeWidth={1.9} aria-hidden />
-        {t('command.run')}
+        {follows ? t('command.run') : t('command.runOnly')}
       </button>
       <DropdownMenu open={menuOpen} onOpenChange={onMenuOpenChange}>
         <DropdownMenuTrigger
@@ -188,20 +204,24 @@ function RunButton({
           <HugeiconsIcon icon={ArrowDown01Icon} strokeWidth={1.9} aria-hidden />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-64">
-          <MenuEntry
-            icon={PlayIcon}
-            tone="run"
-            label={t('command.run')}
-            note={t('command.runNote', { agent })}
-            onClick={() => onRun(true)}
-          />
-          <MenuEntry
-            icon={ComputerTerminal01Icon}
-            label={t('command.runOnly')}
-            note={t('command.runOnlyNote', { agent })}
-            onClick={() => onRun(false)}
-          />
-          <DropdownMenuSeparator />
+          {follows && (
+            <>
+              <MenuEntry
+                icon={PlayIcon}
+                tone="run"
+                label={t('command.run')}
+                note={t('command.runNote', { agent })}
+                onClick={() => onRun(true)}
+              />
+              <MenuEntry
+                icon={ComputerTerminal01Icon}
+                label={t('command.runOnly')}
+                note={t('command.runOnlyNote', { agent })}
+                onClick={() => onRun(false)}
+              />
+              <DropdownMenuSeparator />
+            </>
+          )}
           <MenuEntry
             icon={KeyboardIcon}
             label={t('command.put')}
@@ -243,7 +263,7 @@ function MenuEntry({
   )
 }
 
-type RunState = 'running' | 'password' | 'ended' | 'gone'
+type RunState = 'running' | 'held' | 'password' | 'ended' | 'gone'
 
 /** Under the bar once it ran: one line of state with its actions, and the terminal's last lines. */
 function RunArea({
@@ -264,7 +284,9 @@ function RunArea({
         ? 'password'
         : run.endedAt !== null || terminal.exitCode !== null
           ? 'ended'
-          : 'running'
+          : terminal.commandHeld
+            ? 'held'
+            : 'running'
   const name = terminal ? (terminal.name ?? (terminal.title || terminal.shell)) : ''
   const exitCode = terminal?.exitCode ?? null
   const took = run.endedAt === null ? null : duration(run.endedAt - run.startedAt)
@@ -292,6 +314,17 @@ function RunArea({
           <RunAction icon={LinkSquare02Icon} label={t('command.openTerminal')} onClick={open} />
           <RunAction icon={StopCircleIcon} label={t('command.stop')} onClick={stop} danger />
         </>
+      )
+      break
+    case 'held':
+      line = (
+        <>
+          <HugeiconsIcon icon={KeyboardIcon} strokeWidth={1.9} aria-hidden />
+          <b>{t('command.state.held')}</b>
+        </>
+      )
+      actions = (
+        <RunAction icon={LinkSquare02Icon} label={t('command.openTerminal')} onClick={open} ask />
       )
       break
     case 'password':
@@ -341,7 +374,8 @@ function RunArea({
       actions = again
   }
 
-  const tail = (state === 'running' || state === 'password') && run.tail !== '' ? run.tail : null
+  const live = state === 'running' || state === 'held' || state === 'password'
+  const tail = live && run.tail !== '' ? run.tail : null
   return (
     <div
       className="command-run"

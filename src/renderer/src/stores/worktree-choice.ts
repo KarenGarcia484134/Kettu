@@ -1,7 +1,10 @@
 import { create } from 'zustand'
 import { branchProblem, fillBranchTemplate } from '@shared/branch-name'
+import type { DraftWorkspaceWhere, ExistingWorktreeSelection } from '@shared/existing-worktree'
 import type { ProjectWorktreeSettings } from '@shared/git'
 import type { WorkspaceWhere } from '@shared/worktree-workspace'
+
+export type { DraftWorkspaceWhere, ExistingWorktreeSelection }
 
 // New session's workspace choice (Local vs New worktree), branch base, and custom branch slug.
 // Per-project remembered choices stay in localStorage under `worktree-choice` for the `remember`
@@ -15,13 +18,17 @@ interface WorktreeChoiceStore {
   /** Each project's remembered choice in localStorage (used when global policy is 'remember'). */
   remembered: Record<string, Where>
   /** Explicit per-draft selection in the composer (highest precedence; cleared on submit). */
-  manual: Record<string, Where>
+  manual: Record<string, DraftWorkspaceWhere>
+  /** Pre-selected existing worktree per project draft (in-memory only; cleared on submit). */
+  existing: Record<string, ExistingWorktreeSelection>
   /** The base picked for each project's next worktree; none means its current branch. */
   base: Record<string, string>
   /** What the user wrote for the next worktree's `{slug}`; null lets Kettu name it. */
   slug: string | null
-  /** Each project's branch template, as last read from its host. */
+  /** Each project's branch template, as last read from or confirmed by its host. */
   template: Record<string, string>
+  /** A branch template whose save its host has not answered yet; shown, but never sent. */
+  templateEdit: Record<string, string>
   /** Why a project's template couldn't be read, until it is. */
   templateError: Record<string, string>
   /** Each project's full worktree settings as last read or saved from its host. */
@@ -49,9 +56,11 @@ function load(): Record<string, Where> {
 export const useWorktreeChoice = create<WorktreeChoiceStore>(() => ({
   remembered: load(),
   manual: {},
+  existing: {},
   base: {},
   slug: null,
   template: {},
+  templateEdit: {},
   templateError: {},
   settings: {},
   repositories: {},
@@ -81,8 +90,60 @@ export function chooseWhere(
   }
 }
 
+/** Pre-selects an existing live worktree for `projectPath`'s New session draft. */
+export function selectExistingWorktree(
+  projectPath: string,
+  selection: ExistingWorktreeSelection,
+): void {
+  useWorktreeChoice.setState((s) => ({
+    existing: {
+      ...s.existing,
+      [projectPath]: { path: selection.path, branch: selection.branch },
+    },
+    manual: { ...s.manual, [projectPath]: 'existing' },
+  }))
+}
+
+/** Switches `projectPath`'s draft back to its pre-selected existing worktree, if still listed. */
+export function chooseExistingWhere(projectPath: string): void {
+  useWorktreeChoice.setState((s) => {
+    if (!s.existing[projectPath]) return s
+    return { manual: { ...s.manual, [projectPath]: 'existing' } }
+  })
+}
+
+/** Restores a pre-selected existing worktree (e.g. after a failed session start). */
+export function setExistingWorktree(
+  projectPath: string,
+  selection: ExistingWorktreeSelection | null,
+): void {
+  useWorktreeChoice.setState((s) => {
+    const next = { ...s.existing }
+    if (selection === null) delete next[projectPath]
+    else next[projectPath] = { path: selection.path, branch: selection.branch }
+    return { existing: next }
+  })
+}
+
+/**
+ * Clears the pre-selected existing worktree for `projectPath` (and clears `manual` if it was
+ * `'existing'`). When `expectedPath` is given, clears only if the stored path matches.
+ */
+export function clearExistingWorktree(projectPath: string, expectedPath?: string | null): void {
+  useWorktreeChoice.setState((s) => {
+    const current = s.existing[projectPath]
+    if (!current && s.manual[projectPath] !== 'existing') return s
+    if (expectedPath !== undefined && current?.path !== expectedPath) return s
+    const nextExisting = { ...s.existing }
+    delete nextExisting[projectPath]
+    const nextManual = { ...s.manual }
+    if (nextManual[projectPath] === 'existing') delete nextManual[projectPath]
+    return { existing: nextExisting, manual: nextManual }
+  })
+}
+
 /** Restores an explicit manual workspace choice (e.g. after a failed session start). */
-export function setManualWhere(projectPath: string, where: Where): void {
+export function setManualWhere(projectPath: string, where: DraftWorkspaceWhere): void {
   useWorktreeChoice.setState((s) => ({ manual: { ...s.manual, [projectPath]: where } }))
 }
 
@@ -90,7 +151,7 @@ export function setManualWhere(projectPath: string, where: Where): void {
  * Clears the temporary per-draft manual workspace choice for `projectPath`. When `expected` is
  * given, clears only if the stored value still matches it so concurrent edits are preserved.
  */
-export function clearManualWhere(projectPath: string, expected?: Where | null): void {
+export function clearManualWhere(projectPath: string, expected?: DraftWorkspaceWhere | null): void {
   useWorktreeChoice.setState((s) => {
     const current = s.manual[projectPath]
     if (current === undefined) return s
@@ -107,13 +168,18 @@ export function clearManualWhereForProject(projectPath: string, folders?: readon
   useWorktreeChoice.setState((s) => {
     let changed = false
     const next = { ...s.manual }
+    const nextExisting = { ...s.existing }
     for (const target of targets) {
       if (target in next) {
         delete next[target]
         changed = true
       }
+      if (target in nextExisting) {
+        delete nextExisting[target]
+        changed = true
+      }
     }
-    return changed ? { manual: next } : s
+    return changed ? { manual: next, existing: nextExisting } : s
   })
 }
 
@@ -136,6 +202,26 @@ export function keepTemplate(projectPath: string, template: string): void {
     delete templateError[projectPath]
     return { template: { ...s.template, [projectPath]: template }, templateError }
   })
+}
+
+/** Shows a template being saved for the folders, or their confirmed ones again with null. */
+export function editTemplate(projectPaths: readonly string[], template: string | null): void {
+  useWorktreeChoice.setState((s) => {
+    const templateEdit = { ...s.templateEdit }
+    for (const path of projectPaths) {
+      if (template === null) delete templateEdit[path]
+      else templateEdit[path] = template
+    }
+    return { templateEdit }
+  })
+}
+
+/** The branch template to show for a project: the one being saved, else the confirmed one. */
+export function shownTemplate(
+  s: Pick<WorktreeChoiceStore, 'template' | 'templateEdit'>,
+  projectPath: string,
+): string | undefined {
+  return s.templateEdit[projectPath] ?? s.template[projectPath]
 }
 
 export function templateFailed(projectPath: string, message: string): void {
@@ -179,19 +265,22 @@ export function slugFrame(template: string): { before: string; after: (slug: str
   return { before: parts[0]!, after: (slug) => parts.slice(1).join(slug) }
 }
 
-/**
- * The branch the user named for a project's next worktree: null when Kettu names it, undefined
- * while the project's template is unread.
- */
-export function namedBranch(
-  s: Pick<WorktreeChoiceStore, 'slug' | 'template'>,
-  projectPath: string,
-): string | null | undefined {
-  if (!s.slug) return null
-  const template = s.template[projectPath]
+function branchOf(slug: string | null, template: string | undefined): string | null | undefined {
+  if (!slug) return null
   if (template === undefined) return undefined
   const frame = slugFrame(template)
-  return frame.before + s.slug + frame.after(s.slug)
+  return frame.before + slug + frame.after(slug)
+}
+
+/**
+ * The branch to show as the user named it for a project's next worktree: null when Kettu names it,
+ * undefined while the project's template is unread.
+ */
+export function namedBranch(
+  s: Pick<WorktreeChoiceStore, 'slug' | 'template' | 'templateEdit'>,
+  projectPath: string,
+): string | null | undefined {
+  return branchOf(s.slug, shownTemplate(s, projectPath))
 }
 
 /** What holds New session back in the branch the user named for a project, if anything. */
@@ -218,7 +307,8 @@ export function worktreeRequest(
   // becomes the project's folder.
   const baseKey = baseRepoPath ?? projectPath
   const from = state.base[baseKey] ?? currentBranch ?? 'HEAD'
-  const branch = namedBranch(state, projectPath)
+  // Only a template the host confirmed names a branch.
+  const branch = branchOf(state.slug, state.template[projectPath])
   return {
     base: from,
     ...(branch ? { branch } : {}),

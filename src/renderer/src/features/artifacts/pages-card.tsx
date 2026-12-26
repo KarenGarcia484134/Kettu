@@ -1,21 +1,25 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
-  Alert02Icon,
-  Comment01Icon,
   File01Icon,
   Layers01Icon,
+  PlusSignIcon,
   Search01Icon,
   SmartPhone01Icon,
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon, type IconSvgElement } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import type { CanvasDoc, CanvasPage } from '@shared/canvas-doc'
-import { SegmentedControl } from '@renderer/components/affect/segmented-control'
+import { whollyChanged } from '@shared/artifact-change-walk'
+import { Dropdown } from '@renderer/components/affect/app-shell'
 import { TreeView, type TreeNode } from '@renderer/components/affect/tree-view'
 import { HoverCard, HoverCardContent } from '@renderer/components/ui/hover-card'
 import { useHostHas } from '@renderer/lib/host-features'
-import { setViewerState, useViewerState, type PagesFilter } from '@renderer/stores/artifact-viewer'
+import { setViewerState, useViewerState } from '@renderer/stores/artifact-viewer'
+import { addFrameMenuItems, type FramePreset } from './canvas-arrange'
 import { FrameThumb } from './canvas-present'
+import { ContentsFilter, ContentsFoot } from './contents-parts'
+import { RowMarks } from './row-marks'
+import { useTreeGlide } from './tree-glide'
 import { ViewerSlot } from './viewer-shell'
 import { useShell } from './viewer-shell-context'
 import { pageRowLabel } from './page-names'
@@ -63,12 +67,14 @@ export function PagesCard({
   selection,
   opened,
   changed,
+  marking,
   comments,
   artifactId,
   version,
   marks,
   faults,
   writing,
+  onAddFrame,
   onPage,
   onFrame,
   onOpen,
@@ -78,6 +84,8 @@ export function PagesCard({
   selection: readonly string[]
   opened: string | null
   changed: ReadonlySet<string>
+  /** Whether they are marked: until the user has seen them, and while the history is open. */
+  marking: boolean
   comments: ReadonlyMap<string, number>
   artifactId: string
   version: number
@@ -87,13 +95,14 @@ export function PagesCard({
   faults?: ReadonlySet<string>
   /** The frames an agent writes now, with its mark. */
   writing?: ReadonlyMap<string, ReactNode>
+  /** Adds a new empty frame to the current page, present in Edit mode. */
+  onAddFrame?: (preset: FramePreset) => void
   onPage: (id: string) => void
   onFrame: (id: string) => void
   onOpen: (id: string) => void
 }) {
   const { t } = useTranslation('artifacts')
   const left = useShell().leftCard
-  const popped = left?.popped ?? false
   const closePop = () => {
     if (left?.popped) left.setShown(false)
   }
@@ -116,6 +125,7 @@ export function PagesCard({
   const narrowed = needle !== '' || filter !== 'all'
 
   const items = useMemo<TreeNode[]>(() => {
+    const whole = whollyChanged(doc.pages, changed)
     const keep = (p: CanvasPage) =>
       (filter === 'all' ||
         (filter === 'changed' && changed.has(p.id)) ||
@@ -134,64 +144,44 @@ export function PagesCard({
           label: row.name,
           icon:
             row.number === null ? undefined : <span className="k-pages__idx">{row.number}</span>,
+          // A page all of whose frames changed says so itself; folded, it speaks for any of them.
           meta: (
-            <span className="k-pages__marks">
-              {pageWriter && (
-                <span className="k-pages__writer" title={t('viewer.writing.row')}>
-                  {pageWriter}
-                </span>
-              )}
-              {frames.some((p) => changed.has(p.id)) && (
-                <span className="k-pages__dot" title={t('pages.changed')} />
-              )}
-              {pageComments > 0 && (
-                <span className="k-pages__cm">
-                  <HugeiconsIcon icon={Comment01Icon} size={12} strokeWidth={1.9} />
-                  {pageComments}
-                </span>
-              )}
-              <span className="k-pages__meta">{frames.length}</span>
-            </span>
+            <RowMarks
+              writer={pageWriter}
+              comments={pageComments}
+              changed={
+                marking &&
+                (whole.has(canvas.id) ||
+                  (!expanded.includes(canvas.id) && frames.some((p) => changed.has(p.id))))
+                  ? t('pages.changed')
+                  : null
+              }
+              count={frames.length}
+            />
           ),
           children: shown.map((p) => {
             const count = comments.get(p.id) ?? 0
-            const fault = faults?.has(p.id) ?? false
-            const writer = writing?.get(p.id)
             return {
               id: p.id,
               label: p.name,
               icon: thumbnails ? (
                 <FrameRowThumb artifactId={artifactId} version={version} frame={p} />
               ) : (
-                <HugeiconsIcon icon={frameIcon(p)} size={14} strokeWidth={1.9} />
+                <HugeiconsIcon icon={frameIcon(p)} size={16} strokeWidth={1.9} />
               ),
-              meta:
-                changed.has(p.id) || count > 0 || fault || writer ? (
-                  <span className="k-pages__marks">
-                    {writer && (
-                      <span className="k-pages__writer" title={t('viewer.writing.row')}>
-                        {writer}
-                      </span>
-                    )}
-                    {fault && (
-                      <span className="k-vs-row-warn" title={t('viewer.frameFailed')}>
-                        <HugeiconsIcon icon={Alert02Icon} size={13} strokeWidth={2} />
-                      </span>
-                    )}
-                    {changed.has(p.id) && (
-                      <span
-                        className="k-pages__dot"
-                        title={t('pages.version', { version: marks?.get(p.id) ?? version })}
-                      />
-                    )}
-                    {count > 0 && (
-                      <span className="k-pages__cm">
-                        <HugeiconsIcon icon={Comment01Icon} size={12} strokeWidth={1.9} />
-                        {count}
-                      </span>
-                    )}
-                  </span>
-                ) : undefined,
+              meta: (
+                <RowMarks
+                  writer={writing?.get(p.id)}
+                  fault={faults?.has(p.id)}
+                  comments={count}
+                  changed={
+                    marking && changed.has(p.id) && !whole.has(canvas.id)
+                      ? t('pages.version', { version: marks?.get(p.id) ?? version })
+                      : null
+                  }
+                  count={null}
+                />
+              ),
             }
           }),
         },
@@ -202,7 +192,9 @@ export function PagesCard({
     filter,
     needle,
     narrowed,
+    expanded,
     changed,
+    marking,
     comments,
     version,
     marks,
@@ -220,7 +212,7 @@ export function PagesCard({
 
   // A frame's picture beside its row while the pointer rests on it.
   const [hover, setHover] = useState<{ id: string; el: HTMLElement } | null>(null)
-  const treeRef = useRef<HTMLDivElement>(null)
+  const [treeRef, attachTree] = useTreeGlide()
   const hoverTimer = useRef(0)
   useEffect(() => () => clearTimeout(hoverTimer.current), [])
   const hovered = hover ? doc.pages.find((p) => p.id === hover.id) : undefined
@@ -244,6 +236,29 @@ export function PagesCard({
   return (
     <>
       <ViewerSlot slot="leftHead">
+        {onAddFrame && (
+          <Dropdown
+            side="bottom"
+            align="end"
+            items={addFrameMenuItems(t, (preset) => {
+              onAddFrame(preset)
+              closePop()
+            })}
+            trigger={({ open, toggle }) => (
+              <button
+                type="button"
+                className="avs-card__close"
+                aria-label={t('canvas.arrange.addFrame')}
+                title={t('canvas.arrange.addFrame')}
+                aria-haspopup="menu"
+                aria-expanded={open}
+                onClick={toggle}
+              >
+                <HugeiconsIcon icon={PlusSignIcon} size={16} strokeWidth={1.9} />
+              </button>
+            )}
+          />
+        )}
         <button
           type="button"
           className="avs-card__close"
@@ -255,7 +270,7 @@ export function PagesCard({
             setQuery('')
           }}
         >
-          <HugeiconsIcon icon={Search01Icon} size={14} strokeWidth={1.9} />
+          <HugeiconsIcon icon={Search01Icon} size={16} strokeWidth={1.9} />
         </button>
       </ViewerSlot>
       <div className="k-pages">
@@ -285,23 +300,14 @@ export function PagesCard({
             }}
           />
         )}
-        <div className="k-pages__filter">
-          <SegmentedControl<PagesFilter>
-            variant="tray"
-            size="sm"
-            fullWidth
-            aria-label={t('pages.filter')}
-            value={filter}
-            onChange={(next) => setViewerState(artifactId, { pagesFilter: next })}
-            options={[
-              { value: 'all', label: t('pages.all') },
-              { value: 'changed', label: t('pages.changed'), count: changedCount || undefined },
-              { value: 'comments', label: t('pages.comments'), count: commentedCount || undefined },
-            ]}
-          />
-        </div>
+        <ContentsFilter
+          artifactId={artifactId}
+          label={t('pages.filter')}
+          changed={changedCount}
+          comments={commentedCount}
+        />
         <div
-          ref={treeRef}
+          ref={attachTree}
           className="k-pages__tree"
           onDoubleClick={(event) => {
             const id = rowOf(event.target)?.dataset.id
@@ -364,17 +370,7 @@ export function PagesCard({
             />
           )}
         </div>
-        {popped && (
-          <div className="k-pages__foot">
-            <kbd>↑</kbd>
-            <kbd>↓</kbd>
-            <span>{t('pages.popMove')}</span>
-            <kbd>↵</kbd>
-            <span>{t('pages.popGo')}</span>
-            <span className="k-pages__foot-sp" />
-            <span>{t('pages.closesOnPick')}</span>
-          </div>
-        )}
+        <ContentsFoot />
       </div>
       {hover && hovered && (
         <HoverCard open>

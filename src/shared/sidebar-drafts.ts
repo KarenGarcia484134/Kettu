@@ -106,10 +106,11 @@ export function isNewSessionDraft(id: string): boolean {
 const NEW_SESSION_PROJECT_PREFIX = `${NEW_SESSION_DRAFT_PREFIX}project:`
 const NEW_SESSION_SCRATCH_PREFIX = `${NEW_SESSION_DRAFT_PREFIX}scratch:`
 const NEW_SESSION_SUB_PREFIX = `${NEW_SESSION_DRAFT_PREFIX}sub:`
+const NEW_SESSION_BOT_PREFIX = `${NEW_SESSION_DRAFT_PREFIX}bot:`
 
 /**
  * Whether `id` is a trackable New session draft key (`new`, `new:project:<path>`,
- * `new:scratch:<host|local>`, or `new:sub:<parentId>`).
+ * `new:scratch:<host|local>[:<folder>]`, `new:sub:<parentId>`, or `new:bot:<botId>`).
  */
 export function isTrackableNewSessionDraftId(id: string): boolean {
   if (id === NEW_SESSION_DRAFT) return true
@@ -122,6 +123,9 @@ export function isTrackableNewSessionDraftId(id: string): boolean {
   if (id.startsWith(NEW_SESSION_SUB_PREFIX)) {
     return id.length > NEW_SESSION_SUB_PREFIX.length
   }
+  if (id.startsWith(NEW_SESSION_BOT_PREFIX)) {
+    return id.length > NEW_SESSION_BOT_PREFIX.length
+  }
   return false
 }
 
@@ -131,12 +135,28 @@ export function isTrackableSessionDraftId(id: string): boolean {
 }
 
 /**
- * Whether `id` is tracked in the live reactive sidebar draft set: real sessions plus scoped or
- * fallback New session drafts (`new`, `new:project:<path>`, `new:scratch:<host|local>`,
- * `new:sub:<parentId>`), excluding `bot:` and empty or malformed keys.
+ * Whether `id` is tracked in the live reactive sidebar draft set: real sessions, scoped or
+ * fallback New session drafts (`new`, `new:project:<path>`, `new:scratch:<host|local>[:<folder>]`,
+ * `new:sub:<parentId>`) and those of a Bot's chats without a session yet (`bot:<botId>[:<chatId>]`),
+ * excluding empty or malformed keys.
  */
 export function isTrackableDraftId(id: string): boolean {
-  return isTrackableSessionDraftId(id) || isTrackableNewSessionDraftId(id)
+  return (
+    isTrackableSessionDraftId(id) ||
+    isTrackableNewSessionDraftId(id) ||
+    parseBotDraftBotId(id) !== null
+  )
+}
+
+/** The key of a Bot chat's draft: its session's, or its empty composer's before it has one. */
+export function botChatDraftId(
+  botId: string,
+  chat: { id: string; kind: string; sessionId: string | null },
+): string {
+  return (
+    chat.sessionId ??
+    resolveBotEmptyComposerTarget({ botId, chatId: chat.id, isMain: chat.kind === 'main' }).draft
+  )
 }
 
 /** Minimal composer draft fields checked to determine whether a session holds an unsent draft. */
@@ -391,8 +411,8 @@ export function createDebouncedDraftStore<TDraft extends DraftContentSummary>(
       const storage = safeStorage()
       if (storage) {
         storage.setItem(key(sessionId), value)
-        // Keep the flushed draft in memory so the next keystroke avoids re-reading and parsing storage.
-        memory.set(sessionId, persisted)
+        // Keep the full in-memory draft across flushes so undoing a deleted inline chip can
+        // re-persist its metadata on the next save while storage only holds active tokens.
         dirty.delete(sessionId)
       }
     } catch (error) {

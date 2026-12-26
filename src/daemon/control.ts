@@ -45,13 +45,15 @@ import {
   type ReportBuildResult,
   type ReportRequest,
 } from '@shared/report'
+import { checkListen, type DirectListen } from '@shared/remote/listen'
 import type { DirectAddress } from '@shared/remote/protocol'
 import type { RelayReport } from '@shared/remote/status'
 import type { OwnRelayCheck } from '@shared/remote/own-relay'
-import { checkCustomProxyUrl, type ProxySettings } from '@shared/settings'
+import { normalizeCustomProxyUrl, type ProxySettings } from '@shared/settings'
 import { connectPort, listenPorts } from '@shared/socket-port'
 import { publicKeyBytes } from '../remote-host/devices'
 import type { HostState } from './forked-host'
+import { validateDaemonCustomProxy } from './proxy'
 
 /** A host that takes ports; the remote host takes devices' connections instead. */
 export type HostName = 'agent' | 'terminal'
@@ -104,6 +106,10 @@ export interface DaemonStatus {
   webRemoteAdmin?: boolean
   /** 已配对出向远端主机统计（总数与在线数）；旧版 daemon 缺省。 */
   remoteHosts?: { total: number; online: number }
+  /** Present when the configured proxy could not be applied and the daemon connects directly. */
+  proxyWarning?: string
+  /** Present when settings.json could not be read or cannot be saved on this daemon. */
+  settingsWarning?: string
 }
 
 /** Direct connections: what the settings ask for and what the remote host makes of them. */
@@ -114,6 +120,10 @@ export interface DirectReport {
   web?: boolean
   /** The owner's own addresses, which devices try first. */
   own: DirectAddress[]
+  /** What the owner picked to listen on, or null for every address; absent from older daemons. */
+  listen?: DirectListen
+  /** True when an invalid `KETTU_DIRECT_LISTEN` keeps direct connections closed for this run. */
+  listenEnvInvalid?: boolean
   /** As the remote host runs them, or null while remote access is not running. */
   status: DirectStatus | null
 }
@@ -126,12 +136,21 @@ export const ADDRESS_PROBLEM =
 /** What the app says when a port is not one the owner may pick. */
 export const PORT_PROBLEM = `Use a port from ${MIN_OWN_PORT} to 65535`
 
+/** What the CLI says when what to listen on is not named as it should be. */
+export const LISTEN_PROBLEM =
+  'Name all, or interfaces and IP addresses to listen on, such as tailscale0, eth0/ipv4 or ' +
+  '100.64.0.1; never 0.0.0.0 or ::'
+
 /** 运行中守护进程上报的受重启影响工作快照（供 `kettu restart` / `kettu update` 检测使用）。 */
 export interface DaemonBusyWorkReport {
   sessions: BusySession[]
   terminals: BusyTerminal[]
   /** Linux systemd `kettu.service`（KillMode=mixed）环境下为 true。 */
   systemdCgroupKill: boolean
+  /** agent-host 活跃会话探测是否完整确认（超时或过渡态时为 false）。 */
+  sessionsCovered?: boolean
+  /** terminal-host 活跃终端探测是否完整确认（超时或过渡态时为 false）。 */
+  terminalsCovered?: boolean
 }
 
 export interface ControlCalls {
@@ -179,6 +198,8 @@ export interface ControlCalls {
   /** Adds an address of the owner's own, which devices online get at once. */
   'direct.add': { params: DirectAddress; result: DirectReport }
   'direct.remove': { params: DirectAddress; result: DirectReport }
+  /** Listens on every address, or only on the interfaces and addresses named. */
+  'direct.listen': { params: { listen: DirectListen }; result: DirectReport }
   /** Enables or disables the cleartext LAN HTTP web client on the direct port. */
   'direct.web': { params: { enabled: boolean }; result: DirectReport }
   /** Whether paired web clients may manage relays, discovery, and device pairing on this host. */
@@ -187,7 +208,7 @@ export interface ControlCalls {
   'web-admin.set': { params: { enabled: boolean }; result: WebAdminReport }
   /** Whether devices may use this computer's terminal. */
   'terminal.get': { params: undefined; result: TerminalReport }
-  /** Allows devices the terminal, or stops allowing it, which closes their terminals at once. */
+  /** Kept from when devices had to be allowed the terminal; anything but allowing it is refused. */
   'terminal.set': { params: { allowed: boolean }; result: TerminalReport }
   /** The relay devices reach this computer through, as Settings shows it. */
   'relay.get': { params: undefined; result: RelayReport }
@@ -296,7 +317,20 @@ export interface ProxyReport {
   ownRelayHosts?: string[]
   /** True when served by a live running daemon; false when read/written offline. */
   live: boolean
+  /** Warning about settings.json state (for example unread or newer version). */
+  warning?: string
+  /** True when the reported proxy is a fallback rather than the persisted configuration. */
+  fallback?: boolean
+  /** True when the configured proxy is not active and the daemon connects directly instead. */
+  inactiveDirect?: boolean
+  /** Credential-redacted reason why the configured proxy is not active. */
+  inactiveReason?: string
 }
+
+/** Why the terminal is not turned off, and what takes a device's access away instead. */
+export const TERMINAL_STAYS_ON =
+  'The terminal cannot be turned off for paired devices, so nothing was changed. To take access\n' +
+  'away from a device, find its id with kettu devices and run kettu devices remove <id>.'
 
 export interface TerminalReport {
   allowed: boolean
@@ -354,6 +388,14 @@ export class NotRunning extends Error {
   constructor() {
     super('The daemon is not running')
     this.name = 'NotRunning'
+  }
+}
+
+/** The daemon took the connection, then dropped it without an answer, as one that is closing does. */
+export class ConnectionLost extends Error {
+  constructor() {
+    super('The daemon closed the connection before it answered')
+    this.name = 'ConnectionLost'
   }
 }
 
@@ -461,6 +503,11 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
   },
   'direct.add': address,
   'direct.remove': address,
+  'direct.listen': (raw) => {
+    const listen = checkListen(record(raw).listen)
+    if (typeof listen === 'string') throw new ControlError('invalid_params', `listen ${listen}`)
+    return { listen }
+  },
   'direct.web': (raw) => {
     const { enabled } = record(raw)
     if (typeof enabled !== 'boolean') {
@@ -557,6 +604,7 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
     if (typeof allowed !== 'boolean') {
       throw new ControlError('invalid_params', 'allowed must be a boolean')
     }
+    if (!allowed) throw new ControlError('invalid_params', TERMINAL_STAYS_ON)
     return { allowed }
   },
   'ssh.setup': (raw) => {
@@ -764,18 +812,9 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
         'proxy.url must be a string of at most 2048 characters',
       )
     }
-    const issue = checkCustomProxyUrl(value.url)
-    if (issue === 'socks-credentials') {
-      throw new ControlError(
-        'invalid_params',
-        'proxy.url cannot include SOCKS credentials; use an HTTP/HTTPS proxy or an unauthenticated local SOCKS bridge',
-      )
-    }
-    if (issue === 'invalid') {
-      throw new ControlError(
-        'invalid_params',
-        'proxy.url must be a proxy URL such as http://proxy.example.com:8080',
-      )
+    const problem = validateDaemonCustomProxy({ mode: 'custom', url: value.url, noProxy: '' })
+    if (problem !== null) {
+      throw new ControlError('invalid_params', problem)
     }
     if (typeof value.noProxy !== 'string' || value.noProxy.length > 4096) {
       throw new ControlError(
@@ -789,7 +828,7 @@ const validators: { [M in ControlMethod]: (raw: unknown) => Params<M> } = {
     return {
       proxy: {
         mode: 'custom',
-        url: value.url.trim(),
+        url: normalizeCustomProxyUrl(value.url),
         noProxy: value.noProxy.trim(),
         ...(value.applyToBrowser ? { applyToBrowser: true } : {}),
       },
@@ -894,7 +933,11 @@ export async function connectControl(socketPath: string): Promise<ControlClient>
     port = await connectPort(socketPath)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
-    if (code === 'ENOENT' || code === 'ECONNREFUSED') throw new NotRunning()
+    // macOS/BSD returns ENOTSOCK when a stray non-socket entry occupies a Unix socket path
+    // (Linux returns ECONNREFUSED); either way, no daemon is listening there.
+    if (code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'ENOTSOCK') {
+      throw new NotRunning()
+    }
     throw error
   }
   const pending = new Map<number, (reply: Reply | null) => void>()
@@ -924,7 +967,7 @@ export async function connectControl(socketPath: string): Promise<ControlClient>
         pending.set(id, (reply) => {
           clearTimeout(timer)
           pending.delete(id)
-          if (!reply) reject(new Error('The daemon closed the connection before it answered'))
+          if (!reply) reject(new ConnectionLost())
           else if (reply.type === 'response') resolve(reply.result as Result<typeof method>)
           else if (reply.type === 'error') {
             reject(new ControlError(reply.error.code, reply.error.message))

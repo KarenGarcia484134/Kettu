@@ -2,8 +2,10 @@ import { memo, useEffect, useMemo, useRef } from 'react'
 import { ArrowRight01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
+import { isExternalAgent } from '@shared/external-bots'
 import type { ToolEntry } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { hostOfSessionKey, resolveRecordTargetHost, sessionKeyForHost } from '@renderer/lib/host'
 import { cn } from '@renderer/lib/utils'
 import { agentName as agentLabel } from '@renderer/stores/agents'
 import { useSessionsStore } from '@renderer/stores/sessions'
@@ -13,7 +15,8 @@ import { ElicitationCard, ElicitationSettled } from './elicitation-card'
 import { revealWaiting } from './helpers'
 import { PermissionEntry } from './permission-card'
 import { PlanCard, PlanSettled } from './plan-card'
-import { AnsweredAsk, QuestionCard } from './question-card'
+import { AnsweredAsk } from './question-card'
+import { AskCard } from './question-round'
 
 /**
  * An escalated request from one of a Bot's work sessions, rendered in the Bot's main chat using
@@ -29,7 +32,11 @@ export const BotWorkRequestEntry = memo(function BotWorkRequestEntry({
   const { t } = useTranslation(['bots', 'session'])
   const entry = useEntry(sessionId, entryId, 'bot_work_request')
   const animation = useEntryAnimation(sessionId, entryId)
-  const workSummary = useSessionsStore((s) => (entry ? s.byId[entry.workSessionId] : undefined))
+  const workHostId = entry
+    ? resolveRecordTargetHost(hostOfSessionKey(sessionId), entry.workHostId)
+    : null
+  const workSessionId = sessionKeyForHost(entry?.workSessionId, workHostId)
+  const workSummary = useSessionsStore((s) => (workSessionId ? s.byId[workSessionId] : undefined))
   const ref = useRef<HTMLDivElement>(null)
   const permission = entry?.permission ?? null
 
@@ -68,10 +75,10 @@ export const BotWorkRequestEntry = memo(function BotWorkRequestEntry({
 
   if (!entry || !synthetic) return null
 
-  const workAgentName = agentLabel(entry.workAgentId, entry.workHostId)
+  const workAgentName = agentLabel(entry.workAgentId, workHostId)
   const workProjectPath = workSummary?.projectPath ?? ''
   const openWork = () => {
-    openSession(entry.workSessionId, workProjectPath)
+    openSession(workSessionId ?? entry.workSessionId, workProjectPath)
   }
 
   let card: React.ReactNode
@@ -85,16 +92,16 @@ export const BotWorkRequestEntry = memo(function BotWorkRequestEntry({
       className: 'min-w-0',
     }
     if (permission.plan) {
-      card = <PlanCard key={permission.requestId} {...common} />
+      card = <PlanCard key={permission.requestId} {...common} allowStop={false} />
     } else if (permission.elicitation) {
       card = <ElicitationCard key={permission.requestId} {...common} />
     } else if (permission.questions) {
       card = (
-        <QuestionCard
+        <AskCard
           key={permission.requestId}
           {...common}
           agentIdOverride={entry.workAgentId}
-          hostIdOverride={entry.workHostId}
+          hostIdOverride={workHostId}
         />
       )
     } else {
@@ -105,7 +112,7 @@ export const BotWorkRequestEntry = memo(function BotWorkRequestEntry({
           projectPath={workProjectPath}
           media={[]}
           agentIdOverride={entry.workAgentId}
-          hostIdOverride={entry.workHostId}
+          hostIdOverride={workHostId}
           hideStepCard
         />
       )
@@ -138,7 +145,7 @@ export const BotWorkRequestEntry = memo(function BotWorkRequestEntry({
         agentName={workAgentName}
         media={[]}
         agentIdOverride={entry.workAgentId}
-        hostIdOverride={entry.workHostId}
+        hostIdOverride={workHostId}
         hideStepCard
       />
     )
@@ -146,8 +153,9 @@ export const BotWorkRequestEntry = memo(function BotWorkRequestEntry({
 
   return (
     <div data-entry-id={entry.id} className={cn('flex min-w-0 flex-col gap-1.5', animation)}>
-      <div className="ks-from__head">
-        <AgentMark agent={entry.workAgentId} size={12} hostId={entry.workHostId} />
+      {/* An external account's request names it on the card; the ticket above leads there. */}
+      <div className="ks-from__head" hidden={isExternalAgent(entry.workAgentId)}>
+        <AgentMark agent={entry.workAgentId} size={12} hostId={workHostId} />
         <span>{t('bots:work.escalatedFrom')}</span>
         <button
           type="button"

@@ -8,10 +8,12 @@ import type {
 } from 'electron'
 import {
   DEFAULT_BROWSER_PROXY,
+  isUnusableSavedCustomProxyUrl,
   resolveEffectiveBrowserProxy,
   type BrowserProxySettings,
   type ProxySettings,
 } from '@shared/settings'
+import { withBypassRules } from './proxy-bypass'
 
 /**
  * Local dev-server and loopback hosts that Kettu's built-in browser always reaches directly so
@@ -238,16 +240,19 @@ export function sessionProxy(
   if (proxy.mode !== 'custom') {
     const resolved = resolveEnvironmentSessionProxy(env, platform)
     if (!resolved) return { mode: 'system' }
-    if (relayHosts.length === 0) return resolved
-    return { ...resolved, proxyBypassRules: mergeBypass(resolved.proxyBypassRules) }
+    return withBypassRules({
+      ...resolved,
+      proxyBypassRules: mergeBypass(resolved.proxyBypassRules),
+    })
   }
   // Chromium 要求 proxyRules 仅包含 scheme://host:port，不能带路径或账密凭据。
+  if (isUnusableSavedCustomProxyUrl(proxy.url)) return { mode: 'system' }
   const url = URL.parse(proxy.url.trim())
   if (!url || !url.hostname) return { mode: 'system' }
-  return {
+  return withBypassRules({
     proxyRules: `${url.protocol}//${url.host}`,
     proxyBypassRules: mergeBypass(proxy.noProxy),
-  }
+  })
 }
 
 /**
@@ -264,13 +269,14 @@ export function browserSessionProxy(
   if (effective.kind === 'direct') return { mode: 'direct' }
   if (effective.kind === 'system') return { mode: 'system' }
   // Chromium 要求 proxyRules 仅包含 scheme://host:port，不能带路径或账密凭据。
+  if (isUnusableSavedCustomProxyUrl(effective.url)) return { mode: 'system' }
   const url = URL.parse(effective.url.trim())
   if (!url || !url.hostname) return { mode: 'system' }
-  return {
+  return withBypassRules({
     mode: 'fixed_servers',
     proxyRules: `${url.protocol}//${url.host}`,
     proxyBypassRules: browserProxyBypassRules(effective.noProxy),
-  }
+  })
 }
 
 /** Minimal Electron session surface needed to apply proxy settings. */
@@ -438,6 +444,7 @@ function parseHttpProxyAuthFromUrl(url: URL): CustomProxyAuth | null {
  */
 export function parseCustomProxyAuth(proxy: ProxySettings): CustomProxyAuth | null {
   if (proxy.mode !== 'custom') return null
+  if (isUnusableSavedCustomProxyUrl(proxy.url)) return null
   const url = URL.parse(proxy.url.trim())
   if (!url) return null
   return parseHttpProxyAuthFromUrl(url)
@@ -453,6 +460,7 @@ export function parseBrowserProxyAuth(
 ): (CustomProxyAuth & { source: 'browser' | 'global' }) | null {
   const effective = resolveEffectiveBrowserProxy(proxy, browserProxy)
   if (effective.kind !== 'custom') return null
+  if (isUnusableSavedCustomProxyUrl(effective.url)) return null
   const url = URL.parse(effective.url.trim())
   if (!url) return null
   const auth = parseHttpProxyAuthFromUrl(url)
@@ -678,7 +686,7 @@ export class CustomProxyAuthHandler {
           : 'Environment proxy'
     const hint =
       sourceKind === 'browser-custom'
-        ? 'check proxy credentials in Settings > Browser > Proxy.'
+        ? 'check proxy credentials in Settings > Advanced > Browser proxy.'
         : sourceKind === 'global-custom'
           ? 'check proxy credentials in Settings > Advanced > Proxy.'
           : 'check proxy credentials in your environment variables.'

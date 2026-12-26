@@ -10,7 +10,7 @@
     "activeDesc_one": "{{count}} viewer connected right now.",
     "activeDesc_other": "{{count}} viewers connected right now.",
     "enableLocalHint": "Enable on this computer first",
-    "installLocalHint": "Install Remote Desktop on this computer first",
+    "updateLocalHint": "Update Kettu on this computer first",
     "permissionLocalHint": "Grant Screen Recording & Accessibility on this computer first",
     "offlineHint": "Connect to this computer first",
     "checking": "Checking availability…"
@@ -29,6 +29,16 @@
     "controlling": "Controlling",
     "captureShortcuts": "Capture shortcuts",
     "captureShortcutsHint": "Forward system shortcuts such as Cmd/Ctrl+W, Tab, and Escape to the remote computer",
+    "more": "More",
+    "fullscreen": "Full screen",
+    "exitFullscreen": "Exit full screen",
+    "ownWindow": {
+      "open": "Open in its own window",
+      "back": "Bring back to the main window",
+      "show": "Show the window",
+      "title": "This screen is in its own window",
+      "summary": "{{host}} stays connected there. Closing that window disconnects."
+    },
     "display": "Display",
     "displayIndex": "Display {{index}}",
     "quality": {
@@ -90,6 +100,30 @@
     "uipiBanner": "An elevated administrator window is in focus on Windows; remote mouse and keyboard input is temporarily blocked by Windows UIPI.",
     "jpegFallbackBanner": "Plain HTTP context detected: WebCodecs hardware decoding is unavailable, so streaming automatically fell back to JPEG frames.",
     "permissionLostBanner": "Screen Recording or Accessibility permission was revoked on the host computer.",
+    "clipboard": {
+      "long": "The text you copied is too long to carry over. The limit is a million characters.",
+      "blocked": "Text was copied on {{host}}. Your browser asks for a click before it can be pasted here.",
+      "copy": "Copy"
+    },
+    "noActiveDisplay": {
+      "title": "No active display",
+      "summary": "The host computer has no active display to show. Connect a display to it, and the picture appears here by itself."
+    },
+    "displayAsleep": {
+      "title": "The other computer’s display is asleep",
+      "wakeHint": "Move the mouse or press any key to wake it."
+    },
+    "locked": {
+      "title": "The other computer is locked",
+      "summary": "Unlock it at the computer itself. The picture comes back here by itself.",
+      "banner": "The other computer is locked. Unlock it at the computer itself."
+    },
+    "screenSaver": {
+      "title": "The other computer’s screen saver is on",
+      "viewOnly": "This connection is read-only, so Kettu leaves it on. Turn off Read-only to close it, or wait: the picture appears by itself when it ends.",
+      "protected": "It asks for a sign-in on that computer, so Kettu can’t close it. The picture appears by itself once someone signs in there.",
+      "active": "Kettu couldn’t close it. The picture appears by itself when it ends."
+    },
     "closed": {
       "host_disconnected": "The remote desktop session was disconnected from the host computer.",
       "kicked_by_owner": "Disconnected by the computer owner.",
@@ -126,13 +160,14 @@
       "displays_other": "{{count}} displays",
       "p2pHint": "Sponsor Relay Pool does not carry video; connecting attempts direct P2P",
       "emptyTitle": "No paired desktop computers yet",
-      "emptyDesc": "Pair another Mac or Windows computer with the Remote Desktop plugin installed to view and control it from here."
+      "emptyDesc": "Pair another Mac or Windows computer to view and control it from here."
     },
     "local": {
       "title": "This computer",
-      "pluginRow": "Remote Desktop plugin and host access",
-      "pluginDesc": "Install, system permissions, default quality, and auto-lock are managed on the plugin page.",
-      "notInstalled": "Not installed",
+      "allow": "Allow remote control of this computer",
+      "allowMac": "macOS permissions, picture quality and locking are in Settings.",
+      "allowOther": "Picture quality and locking are in Settings.",
+      "unavailable": "Not available",
       "permissionsRequired": "Permissions needed",
       "off": "Off",
       "ready": "Ready",
@@ -141,8 +176,7 @@
       "controlledBy": "{{device}} is controlling this computer",
       "activeNotice": "The top-of-screen indicator bar stays visible while any device is connected.",
       "disconnectAll": "Disconnect all",
-      "manage": "Manage ›",
-      "install": "Install ›",
+      "manage": "Settings ›",
       "allowRemoteAgent": "Allow paired computers’ Agents to automate this computer",
       "allowRemoteAgentDesc": "Off by default and changeable only on this computer. Lets local Agents on paired computers call Computer use here with blocked apps and top-bar notice enforced."
     },
@@ -154,7 +188,8 @@
       "p2pNeeded": "Direct P2P required",
       "offline": "Offline",
       "agentActive": "{{agent}} operating",
-      "remoteAgentActive": "{{agent}} from {{host}} operating"
+      "remoteAgentActive": "{{agent}} from {{host}} operating",
+      "ownWindow": "In its own window"
     },
     "actions": {
       "open": "Open",

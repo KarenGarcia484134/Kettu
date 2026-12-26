@@ -2,10 +2,18 @@ import type { AgentOptions, AgentStatus, HarnessReason } from '@shared/agent-hos
 import {
   buildProviderEffortOption,
   decodeProviderModelChoice,
+  isKettuManagedModelChoice,
   providerEffortOptionId,
 } from '@shared/agent-providers'
+import { providerStartLevels } from '@shared/provider-start-levels'
 import { harnessOf, isStartMode } from '@shared/agents'
-import { carriedLevel, modelHasNoLevels } from '@shared/effort'
+import {
+  carriedLevel,
+  modelHasNoLevels,
+  rememberedEffortForModel,
+  supportedRememberedEffort,
+} from '@shared/effort'
+import { shouldFillModelPickerList } from '@shared/model-picker-fill'
 import type { ModelProvider } from '@shared/providers'
 import {
   isSpeedOption,
@@ -15,6 +23,7 @@ import {
 } from '@shared/speed-option'
 import { isConfigValue, type AgentId, type ConfigOption, type HarnessId } from '@shared/thread'
 import { harnessReason, programHere, sharedReason } from '@renderer/features/agents/harness-problem'
+import { providerModelOrigin, type ListedOrigin } from '@renderer/features/agents/model-origins'
 import { cliOutdated, listedInstalled, readiness } from '@renderer/features/agents/readiness'
 import {
   modelLists,
@@ -70,6 +79,12 @@ function listable(status: AgentStatus): boolean {
 export function canStart(status: AgentStatus): boolean {
   const need = agentNeed(status)
   return listable(status) && need !== 'update' && need !== 'blocked'
+}
+
+/** Whether every agent New session could start failed to, so it has none to choose by itself. */
+export function allFailed(statuses: AgentStatus[]): boolean {
+  const startable = statuses.filter(canStart)
+  return startable.length > 0 && startable.every((status) => status.state === 'failed')
 }
 
 /** What stops every agent New session could start: the reason, and the agents and harnesses. */
@@ -162,6 +177,37 @@ export interface StartFlags {
   startMode?: boolean
   inheritedMode?: { optionId: string; value: string } | null
   prepared?: readonly ConfigOption[]
+  /** Lowest-precedence fallback values (e.g. same-harness account switch), below remembered/startMode. */
+  fallback?: OptionValues
+}
+
+/**
+ * Extracts compatible `mode` and `thought_level` values from a session's current config to act as
+ * lowest-precedence fallbacks when previewing a switch to another account of the same harness
+ * whose own remembered values and start mode do not specify them.
+ */
+export function sameHarnessSwitchFallback(
+  fromAgentId: AgentId | null | undefined,
+  toAgentId: AgentId | null | undefined,
+  sourceConfig: readonly ConfigOption[] | null | undefined,
+  options?: { allowMode?: (mode: string) => boolean },
+): OptionValues | undefined {
+  if (!fromAgentId || !toAgentId || fromAgentId === toAgentId) return undefined
+  if (harnessOf(fromAgentId) !== harnessOf(toAgentId)) return undefined
+  if (!sourceConfig || sourceConfig.length === 0) return undefined
+  const fallback: OptionValues = {}
+  for (const option of sourceConfig) {
+    if (option.category === 'thought_level' && typeof option.value === 'string') {
+      fallback[option.id] = option.value
+    } else if (
+      option.category === 'mode' &&
+      typeof option.value === 'string' &&
+      (options?.allowMode ? options.allowMode(option.value) : true)
+    ) {
+      fallback[option.id] = option.value
+    }
+  }
+  return Object.keys(fallback).length > 0 ? fallback : undefined
 }
 
 /** The mode option the agent's start mode is set on, and that mode, when it offers it. */
@@ -184,7 +230,7 @@ function startModeOf(entry: AgentOptions): { optionId: string; value: string } |
 export function startConfig(
   entry: AgentOptions,
   picks: OptionValues = {},
-  { startMode = false, inheritedMode = null }: StartFlags = {},
+  { startMode = false, inheritedMode = null, fallback }: StartFlags = {},
 ): ConfigOption[] {
   const start = startMode ? startModeOf(entry) : null
   const inherited = startMode ? inheritedMode : null
@@ -199,7 +245,13 @@ export function startConfig(
     const remembered = isRememberedCategory(option.category, { startMode })
       ? entry.remembered[option.id]
       : undefined
-    return heldBy(option, remembered) ?? option.value
+    const rememberedHeld = heldBy(option, remembered)
+    if (rememberedHeld !== null) return rememberedHeld
+    const fallbackRaw =
+      fallback !== undefined && isRememberedCategory(option.category, { startMode })
+        ? fallback[option.id]
+        : undefined
+    return heldBy(option, fallbackRaw) ?? option.value
   }
   const speedValueOf = (option: ConfigOption): string | boolean => {
     const pick = speedValueForOption(option, picks)
@@ -211,6 +263,28 @@ export function startConfig(
   }
   const model = entry.config.find((o) => o.category === 'model' && o.type === 'select')
   const modelValue = model ? valueOf(model) : null
+  const modelStr = typeof modelValue === 'string' ? modelValue : null
+  const effortValueOf = (option: ConfigOption): string | boolean => {
+    const pick = heldBy(option, picks[option.id])
+    if (pick !== null) return pick
+    if (isRememberedCategory(option.category, { startMode })) {
+      if (modelStr !== null && entry.rememberedEfforts !== undefined) {
+        const saved = rememberedEffortForModel(entry.rememberedEfforts, modelStr, model)
+        if (saved !== undefined) {
+          return supportedRememberedEffort(option, saved) ?? option.value
+        }
+        const fallbackRaw = fallback?.[option.id]
+        return heldBy(option, fallbackRaw) ?? option.value
+      }
+      const rememberedHeld = heldBy(option, entry.remembered[option.id])
+      if (rememberedHeld !== null) return rememberedHeld
+    }
+    const fallbackRaw =
+      fallback !== undefined && isRememberedCategory(option.category, { startMode })
+        ? fallback[option.id]
+        : undefined
+    return heldBy(option, fallbackRaw) ?? option.value
+  }
   const noLevel = typeof modelValue === 'string' && modelHasNoLevels(entry.noLevels, modelValue)
   const hasLevel = entry.config.some((o) => o.category === 'thought_level')
   const addedLevel =
@@ -224,7 +298,7 @@ export function startConfig(
       // 目标模型已观测为不提供思考等级时直接隐藏，避免错误回退到默认模型的思考等级。
       if (noLevel) return []
       const base = entry.levels[modelValue] ?? option
-      return [{ ...base, value: valueOf(base) }]
+      return [{ ...base, value: effortValueOf(base) }]
     }
     if (isSpeedOption(option) && typeof modelValue === 'string') {
       // 目标模型已观测为不提供速度档位时直接隐藏，避免错误回退到默认模型的速度选项。
@@ -238,7 +312,7 @@ export function startConfig(
     // 默认模型无思考等级但切换到的模型已知支持时，补回对应思考等级选项。
     const modelIndex = resolved.findIndex((o) => o.category === 'model')
     const insertAt = modelIndex >= 0 ? modelIndex + 1 : resolved.length
-    resolved.splice(insertAt, 0, { ...addedLevel, value: valueOf(addedLevel) })
+    resolved.splice(insertAt, 0, { ...addedLevel, value: effortValueOf(addedLevel) })
   }
   if (addedSpeed) {
     // 默认模型无速度档位但切换到的模型已知支持时，补回对应速度选项。
@@ -249,6 +323,26 @@ export function startConfig(
     resolved.splice(insertAt, 0, { ...addedSpeed, value: speedValueOf(addedSpeed) })
   }
   return resolved
+}
+
+/**
+ * The prepared session's options with the agent's own models. One that runs on a model provider can
+ * list nothing but the model Kettu gave its process, as Kimi Code's does, so the cached models stand
+ * in for it and stay in the menu.
+ */
+export function withOwnModels(
+  config: readonly ConfigOption[],
+  entry: AgentOptions | undefined,
+): readonly ConfigOption[] {
+  const own = entry?.config.find((o) => o.category === 'model' && o.type === 'select')
+  if (!own?.choices?.some((choice) => !isKettuManagedModelChoice(choice))) return config
+  return config.map((option) =>
+    option.category === 'model' &&
+    option.choices?.length &&
+    option.choices.every(isKettuManagedModelChoice)
+      ? own
+      : option,
+  )
 }
 
 /**
@@ -263,6 +357,7 @@ export function preparedConfig(
   noLevels?: readonly string[],
   speeds?: Readonly<Record<string, ConfigOption>>,
   noSpeeds?: readonly string[],
+  rememberedEfforts?: Readonly<Record<string, string>>,
 ): ConfigOption[] {
   const model = config.find((o) => o.category === 'model' && o.type === 'select')
   const modelPick = model ? picks[model.id] : undefined
@@ -280,13 +375,22 @@ export function preparedConfig(
   const hasSpeed = config.some(isSpeedOption)
   const addedSpeed =
     !hasSpeed && !noSpeed && typeof pickedModel === 'string' ? speeds?.[pickedModel] : undefined
+  const previewEffortForPickedModel = (base: ConfigOption, targetModel: string): ConfigOption => {
+    const pick = heldBy(base, picks[base.id])
+    if (pick !== null) return { ...base, value: pick }
+    if (rememberedEfforts !== undefined) {
+      const saved = rememberedEffortForModel(rememberedEfforts, targetModel, model)
+      const restored = supportedRememberedEffort(base, saved)
+      return restored !== null ? { ...base, value: restored } : base
+    }
+    return base
+  }
   const resolved = config.flatMap((option) => {
     if (option.category === 'thought_level' && typeof pickedModel === 'string') {
       // 目标模型已知不支持思考等级时，在等待上游返回前立即隐藏旧思考等级。
       if (noLevel) return []
       const base = levels[pickedModel] ?? option
-      const pick = heldBy(base, picks[base.id])
-      return [pick !== null ? { ...base, value: pick } : base]
+      return [previewEffortForPickedModel(base, pickedModel)]
     }
     if (isSpeedOption(option) && typeof pickedModel === 'string') {
       // Hide speed immediately when the target model is known to offer no speed tiers.
@@ -303,9 +407,8 @@ export function preparedConfig(
     const pick = heldBy(option, picks[option.id], true)
     return [pick !== null ? { ...option, value: pick } : option]
   })
-  if (addedLevel) {
-    const pick = heldBy(addedLevel, picks[addedLevel.id])
-    const option = pick !== null ? { ...addedLevel, value: pick } : addedLevel
+  if (addedLevel && typeof pickedModel === 'string') {
+    const option = previewEffortForPickedModel(addedLevel, pickedModel)
     const modelIndex = resolved.findIndex((o) => o.category === 'model')
     const insertAt = modelIndex >= 0 ? modelIndex + 1 : resolved.length
     resolved.splice(insertAt, 0, option)
@@ -408,20 +511,31 @@ export function startValues(
   const inherited = flags.startMode ? (flags.inheritedMode ?? null) : null
   const config = flags.prepared
     ? preparedConfig(
-        flags.prepared,
+        withOwnModels(flags.prepared, entry),
         entry?.levels ?? {},
         picks,
         entry?.noLevels,
         entry?.speeds,
         entry?.noSpeeds,
+        entry?.rememberedEfforts,
       )
     : startConfig(entry!, picks, flags)
   const model = entry?.config.find((o) => o.category === 'model' && o.type === 'select')
   const selectedModel = model ? config.find((o) => o.id === model.id)?.value : undefined
   const ownModel = !model || selectedModel === model.value
+  const hasPerModelEfforts = entry?.rememberedEfforts !== undefined
   const defaultValueOf = (option: ConfigOption): string | boolean | undefined => {
     if (entry && !entry.provisional && isSpeedOption(option) && typeof selectedModel === 'string') {
       const perModel = entry.speeds?.[selectedModel]
+      if (perModel && perModel.id === option.id) return perModel.value
+    }
+    if (
+      entry &&
+      !entry.provisional &&
+      option.category === 'thought_level' &&
+      typeof selectedModel === 'string'
+    ) {
+      const perModel = entry.levels[selectedModel]
       if (perModel && perModel.id === option.id) return perModel.value
     }
     return defaults.get(option.id)
@@ -435,6 +549,19 @@ export function startValues(
       inherited?.optionId === option.id &&
       picks[option.id] === undefined
     ) {
+      continue
+    }
+    if (
+      option.category === 'thought_level' &&
+      hasPerModelEfforts &&
+      typeof selectedModel === 'string'
+    ) {
+      const explicitPick = picks[option.id] !== undefined
+      const saved = rememberedEffortForModel(entry?.rememberedEfforts, selectedModel, model)
+      const expected = supportedRememberedEffort(option, saved) ?? defaultValueOf(option)
+      if (explicitPick || option.value !== expected) {
+        values[option.id] = option.value
+      }
       continue
     }
     const picked =
@@ -462,6 +589,37 @@ export function startValues(
     }
   }
   return values
+}
+
+/**
+ * Builds `sessions.create` options for a custom provider model: removes any `thought_level` values
+ * leaked from the agent's official/prepared config and keeps the provider effort option only when
+ * explicitly picked on New session so the host can restore the target model's own remembered effort.
+ */
+export function providerStartOptions(params: {
+  agentId: AgentId
+  baseOptions: OptionValues | null
+  picks: OptionValues | undefined
+  entry: AgentOptions | undefined
+  preparedConfig?: readonly ConfigOption[]
+}): OptionValues | null {
+  const { agentId, baseOptions, picks, entry, preparedConfig } = params
+  const providerEffortId = providerEffortOptionId(harnessOf(agentId))
+  const providerEffortPick = providerEffortId ? picks?.[providerEffortId] : undefined
+  const next: OptionValues = baseOptions ? { ...baseOptions } : {}
+  const thoughtIds = new Set<string>(providerEffortId ? [providerEffortId] : [])
+  for (const option of [
+    ...(preparedConfig ?? []),
+    ...(entry?.config ?? []),
+    ...Object.values(entry?.levels ?? {}),
+  ]) {
+    if (option.category === 'thought_level') thoughtIds.add(option.id)
+  }
+  for (const id of thoughtIds) delete next[id]
+  if (providerEffortId && typeof providerEffortPick === 'string') {
+    next[providerEffortId] = providerEffortPick
+  }
+  return Object.keys(next).length > 0 ? next : null
 }
 
 // An item of the agent menu's list: an agent's model, or the agent with its default model when
@@ -512,6 +670,8 @@ export function resolveProviderChoiceLabel(
   providerName: string | null
   modelId: string
   modelName: string
+  /** Its source and upstream, as every one-line name puts them before the model. */
+  origin: string
   fullName: string
 } | null {
   if (!value) return null
@@ -520,12 +680,14 @@ export function resolveProviderChoiceLabel(
   const provider = providers.find((p) => p.id === decoded.providerId)
   const entry = provider?.models.find((m) => m.id === decoded.modelId)
   const modelName = resolveProviderModelName(decoded.modelId, entry?.name, officialReads)
+  const origin = providerModelOrigin(providers, decoded)
   return {
     providerId: decoded.providerId,
     providerName: provider?.name ?? null,
     modelId: decoded.modelId,
     modelName,
-    fullName: provider ? `${provider.name} · ${modelName}` : modelName,
+    origin,
+    fullName: [origin, modelName].filter(Boolean).join(' · '),
   }
 }
 
@@ -540,8 +702,17 @@ export function resolveProviderChoiceEffortLabel(
   const decoded = decodeProviderModelChoice(modelValue)
   if (!decoded) return null
   const provider = providers.find((p) => p.id === decoded.providerId)
-  const modelMeta = provider?.models.find((m) => m.id === decoded.modelId) ?? null
-  const opt = buildProviderEffortOption(harnessOf(agentId), modelMeta, effortValue)
+  const modelMeta = provider?.models.find((m) => m.id === decoded.modelId) ?? {
+    id: decoded.modelId,
+  }
+  const harnessId = harnessOf(agentId)
+  const levels = providerStartLevels(
+    harnessId,
+    { providerId: decoded.providerId, model: decoded.modelId },
+    provider,
+    undefined,
+  )
+  const opt = buildProviderEffortOption(harnessId, modelMeta, effortValue, levels)
   return opt?.choices?.find((c) => c.value === effortValue)?.name ?? effortValue
 }
 
@@ -585,6 +756,8 @@ export interface MenuAgent {
   model: ConfigOption | null
   /** The models the user pinned for it and used last. */
   kept?: KeptModels
+  /** Where each of its models comes from. */
+  origins?: ReadonlyMap<string, ListedOrigin>
   /** Whether it can be chosen: see `canStart`. */
   choosable: boolean
 }
@@ -638,7 +811,9 @@ export function menuGroups(
       const items: string[] = []
       if (official) {
         const orderedMore = moreInOrder(official.more)
-        const promoted = Math.min(Math.max(0, extraCount), orderedMore.length)
+        const promoted = shouldFillModelPickerList({ hasFavorites: official.hasFavorites })
+          ? Math.min(Math.max(0, extraCount), orderedMore.length)
+          : 0
         const visibleMain =
           promoted > 0 ? [...official.main, ...orderedMore.slice(0, promoted)] : official.main
         const remainingMore = promoted > 0 ? orderedMore.slice(promoted) : orderedMore

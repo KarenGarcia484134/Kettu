@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 import type { AppIconBundleStatus, AppIconDockStatus } from '@shared/ipc'
 import {
   CLASSIC_APP_ICONS,
+  CURLED_APP_ICONS,
   normalizeAppIcon,
   ORIGAMI_APP_ICONS,
   type AppIcon,
@@ -14,19 +15,22 @@ import { readThemeMix } from '@shared/theme-mix'
 import { BUILTIN_THEME_ID } from '@shared/themes'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { useRefresh } from '@renderer/components/refresh'
-import { appIconUrl } from '@renderer/lib/app-icons'
-import { isMac, isWeb } from '@renderer/lib/platform'
+import { appIconUrl, syncsBundleIcon } from '@renderer/lib/app-icons'
+import { isWeb } from '@renderer/lib/platform'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { ControlError, SetButton, SettingSwitch } from './controls'
+import { systemHas } from './model'
 import { RowGroup, RowLine, RowShell, RowText } from './rows'
 import { useApply } from './use-apply'
 
-const ICON_GROUPS: readonly { key: 'classic' | 'origami'; icons: readonly AppIcon[] }[] = [
-  { key: 'classic', icons: CLASSIC_APP_ICONS },
-  { key: 'origami', icons: ORIGAMI_APP_ICONS },
-]
+const ICON_GROUPS: readonly { key: 'classic' | 'origami' | 'curled'; icons: readonly AppIcon[] }[] =
+  [
+    { key: 'classic', icons: CLASSIC_APP_ICONS },
+    { key: 'origami', icons: ORIGAMI_APP_ICONS },
+    { key: 'curled', icons: CURLED_APP_ICONS },
+  ]
 
-/** Selectable classic and origami app icon tiles for Settings > Appearance; hidden on web. */
+/** Selectable app icon tiles, by set, for Settings > Appearance; hidden on web. */
 export function AppIconTiles() {
   const { t } = useTranslation('settings')
   const { hostId, useSettingsStore } = useHostScope()
@@ -35,7 +39,7 @@ export function AppIconTiles() {
   const [dockStatus, setDockStatus] = useState<AppIconDockStatus>('unknown')
   const [bundleStatus, setBundleStatus] = useState<AppIconBundleStatus>('idle')
   const refresh = useRefresh()
-  const canCheckMacDock = isMac && !isWeb && !hostId
+  const canCheckMacDock = systemHas('appearance.mac-sync-app-bundle-icon') && !isWeb && !hostId
 
   const fetchDockStatus = useCallback(async () => {
     if (!canCheckMacDock) return
@@ -116,22 +120,34 @@ export function AppIconTiles() {
             <span className="k-app-icons-group__label">
               {t(`appearance.appIcon.groups.${key}`)}
             </span>
-            <div className="k-app-icons">
+            <div className="k-app-icons" data-group={key}>
               {icons.map((id) => {
                 const selected = id === chosen
-                const label = t(`appearance.appIcon.options.${id}`)
+                const fullLabel = t(`appearance.appIcon.options.${id}`)
+                const groupPrefix = `${t(`appearance.appIcon.groups.${key}`)} `
+                const tileLabel =
+                  key === 'origami' && fullLabel.startsWith(groupPrefix)
+                    ? fullLabel.slice(groupPrefix.length)
+                    : fullLabel
                 return (
-                  <Toggle key={id} value={id} data-app-icon={id} className="k-app-icon">
+                  <Toggle
+                    key={id}
+                    value={id}
+                    data-app-icon={id}
+                    aria-label={fullLabel}
+                    title={fullLabel}
+                    className="k-app-icon"
+                  >
                     <span className="k-app-icon__preview" aria-hidden>
-                      <img src={appIconUrl(id)} alt="" width={56} height={56} draggable={false} />
+                      <img src={appIconUrl(id)} alt="" width={40} height={40} draggable={false} />
                     </span>
                     <span className="k-app-icon__name">
                       {selected && (
                         <span className="k-app-icon__check" aria-hidden>
-                          <Icon icon={Tick02Icon} size={13} />
+                          <Icon icon={Tick02Icon} size={11} />
                         </span>
                       )}
-                      <b>{label}</b>
+                      <b>{tileLabel}</b>
                     </span>
                   </Toggle>
                 )
@@ -140,7 +156,7 @@ export function AppIconTiles() {
           </div>
         ))}
       </ToggleGroup>
-      {canCheckMacDock && (
+      {canCheckMacDock && syncsBundleIcon(chosen) && (
         <RowGroup label={t('appearance.groups.appIcon')}>
           <RowShell id="mac-sync-app-bundle-icon">
             <RowLine

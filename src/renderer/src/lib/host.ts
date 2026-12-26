@@ -1,3 +1,4 @@
+import { withArtifactTypes } from './artifact-types-asked'
 import type {
   HostEvent,
   HostMethod,
@@ -6,49 +7,107 @@ import type {
   SessionSummary,
 } from '@shared/agent-host'
 import { filterValidAgentStatuses } from '@shared/agents'
-import { ARTIFACT_ID, artifactRef } from '@shared/artifacts'
+import { artifactRef } from '@shared/artifacts'
 import {
   resolveRemoteDispatchTargetHostId,
   type ExecuteCrossHostDelegationInput,
 } from '@shared/cross-host-delegation'
 import type { Platform } from '@shared/platform'
-import { portErrorCode } from '@shared/port-rpc'
-import { DEVICE_ID } from '@shared/remote/device'
+import { isBotRoutineTitle } from '@shared/prompt-headers'
+import { formatPortErrorMessage, portErrorCode, toPortRequestError } from '@shared/port-rpc'
+import { hostOfSessionKey, rawSessionId, sessionKey } from '@shared/session-keys'
 import type {
   TerminalEvent,
   TerminalMethod,
   TerminalParams,
   TerminalResult,
 } from '@shared/terminal-host'
+import { hostDownReason, qualifyFolderAnswer, qualifyFolderChange } from './host-folder-change'
 import { hostOfPath, hostPath, onHost } from './host-paths'
+import {
+  qualifyRemoteArchivedStats,
+  qualifyRemoteArtifactsList,
+  qualifyRemoteBotChats,
+  qualifyRemoteBotProposals,
+  qualifyRemoteBotRequestSessionRefs,
+  qualifyRemoteEventSessionIds,
+  qualifyRemoteRpcSessionIds,
+  qualifyRemoteSessionOrder,
+  qualifyRemoteSessionSummaryIds,
+  qualifyRemoteSessionViewExtras,
+  qualifyRemoteTerminalSessionIds,
+  scopeRemoteSessionId,
+} from './host-session-qualify'
+import {
+  dispatchShowOnHosts,
+  followPairedRemoteHosts,
+  forgetAllHostSessions,
+  forgetSessionHost,
+  hintRemoteSessionHosts,
+  learnLocalResultSessions,
+  learnLocalSessions,
+  learnRemoteSessionHosts as learnSessionHosts,
+  lookupSessionHost as sessionHost,
+  markSessionLocal,
+  normalizeOpenSessionId,
+  probeLocalSessionWith,
+  resolveRecordTargetHost,
+  resolveSessionHost,
+  resolveStrictMethodRoute,
+  sessionBotHomeHosts,
+  sessionHostUnknownError,
+  sessionIdForStrictMethod,
+  sessionKeyForHost,
+  setKnownRemoteHostCheck,
+  stripRemoteSessionParam,
+  type ShowOnHostsDeps,
+} from './host-session-routing'
 import { i18n } from './i18n'
-import { readJson, writeJson } from './storage'
+import { keepArtifactHosts, keptArtifactHosts } from './kept-artifact-hosts'
+import { noteHostRequest } from './own-answers'
 
-// A request goes to the host its session or project is on: this computer's agent host, or another
-// host's through main. What another host answers names its folders as the window does, so the
-// stores never tell one host's sessions from another's but by their project's path.
+export {
+  dispatchShowOnHosts,
+  followPairedRemoteHosts,
+  forgetSessionHost,
+  hostOfSessionKey,
+  learnLocalSessions,
+  learnSessionHosts,
+  markSessionLocal,
+  normalizeOpenSessionId,
+  rawSessionId,
+  resolveRecordTargetHost,
+  resolveSessionHost,
+  sessionHost,
+  sessionHostUnknownError,
+  sessionKey,
+  sessionKeyForHost,
+  type ShowOnHostsDeps,
+}
 
-/** The other host a session is on, learned from each summary that host sends. */
-const sessionHosts = new Map<string, string>()
+/** Read-only probe asking this computer whether it owns an unknown bare session ID. */
+export function probeLocalSessionSummary(sessionId: string): Promise<SessionSummary | null> {
+  return probeLocalSessionWith(sessionId, (id) =>
+    hostAt(null, 'sessions.summary', { sessionId: id }),
+  )
+}
+
+/** Read-only boolean check asking this computer whether it owns an unknown bare session ID. */
+export async function probeLocalSession(sessionId: string): Promise<boolean> {
+  return (await probeLocalSessionSummary(sessionId)) !== null
+}
 
 /**
- * Raw `bot.homeHostId` recorded on each `bot_work` session (in the session host's own
- * perspective: null for a same-host Bot, or a paired host ID for a cross-host Bot), used when
- * qualifying `entry.from.bot.id` on paged history, patches, or historical entries without
- * `from.hostId`.
+ * The paired host behind the device ID that work sent to this computer keeps as `bot.homeHostId`.
+ * The record itself stays a device ID, since the session's host authorizes delivery calls by it.
  */
-const sessionBotHomeHosts = new Map<string, string | null>()
+const deviceHomeHosts = new Map<string, string>()
 
 /** The other host an attachment was added on, for the requests that name it by id. */
 const attachmentHosts = new Map<string, string>()
 
 /** The other host a terminal runs on, learned from what that host says of it. */
 const terminalHosts = new Map<string, string>()
-
-const ARTIFACT_HOSTS_KEY = 'hosts.artifacts'
-
-/** As many artifacts of other hosts as a window is likely to show again after a restart. */
-const MAX_KEPT_ARTIFACTS = 2_000
 
 /**
  * The other host an artifact is kept on, learned from that host's lists, events and sessions, and
@@ -57,32 +116,10 @@ const MAX_KEPT_ARTIFACTS = 2_000
  */
 const artifactHosts = new Map<string, string>(keptArtifactHosts())
 
-function keptArtifactHosts(): [string, string][] {
-  const kept = readJson<unknown>(ARTIFACT_HOSTS_KEY, null)
-  if (typeof kept !== 'object' || kept === null) return []
-  return Object.entries(kept).filter(
-    (entry): entry is [string, string] =>
-      ARTIFACT_ID.test(entry[0]) && typeof entry[1] === 'string' && DEVICE_ID.test(entry[1]),
-  )
-}
-
-let artifactHostsSave: ReturnType<typeof setTimeout> | null = null
-
-function saveArtifactHosts(): void {
-  artifactHostsSave ??= setTimeout(() => {
-    artifactHostsSave = null
-    writeJson(ARTIFACT_HOSTS_KEY, Object.fromEntries([...artifactHosts].slice(-MAX_KEPT_ARTIFACTS)))
-  }, 2000)
-}
+const saveArtifactHosts = (): void => keepArtifactHosts(artifactHosts)
 
 /** The artifacts this computer keeps, which no other host may claim. */
 const ownArtifacts = new Set<string>()
-
-/** The other host a routine is kept on, learned from that host's lists and events. */
-const routineHosts = new Map<string, string>()
-
-/** The routines this computer keeps, which no other host may claim. */
-const ownRoutines = new Set<string>()
 
 /** The other host a task runs on, learned from that host's lists and events. */
 const taskHosts = new Map<string, string>()
@@ -118,6 +155,7 @@ let knownRemoteHost: (hostId: string) => boolean = () => true
 /** Tells host qualification which remote host IDs this computer connects to. */
 export function followRemoteHosts(test: (hostId: string) => boolean): void {
   knownRemoteHost = test
+  setKnownRemoteHostCheck(test)
 }
 
 const BOT_HOST_PREFIX = 'kettu-host:'
@@ -155,14 +193,18 @@ export function botKey(hostId: string | null, botId: string): string {
  * Resolves the renderer-perspective home host of a `BotSessionRef` arriving from `sessionHostId`
  * (null for this computer): absent/null `botHomeHostId` means the session's own host, while a
  * remote session referencing a host not in this computer's paired remote hosts resolves to null
- * (this computer).
+ * (this computer). Work sent to this computer names its sender by device ID, which resolves to the
+ * sender's host ID once learned.
  */
 export function resolveBotHomeHost(
   sessionHostId: string | null,
   botHomeHostId: string | null | undefined,
 ): string | null {
   if (botHomeHostId === undefined || botHomeHostId === null) return sessionHostId
-  if (sessionHostId === null) return botHomeHostId
+  if (sessionHostId === null) {
+    const linked = deviceHomeHosts.get(botHomeHostId)
+    return linked !== undefined && knownRemoteHost(linked) ? linked : botHomeHostId
+  }
   return knownRemoteHost(botHomeHostId) ? botHomeHostId : null
 }
 
@@ -178,16 +220,23 @@ function normalizeWorkspacePath(rawPath: string): string {
   return slashed
 }
 
+/**
+ * Learns which paired host the device that sent a local Bot work session is, from that host's own
+ * record of the Bot and the request. A name or a Bot ID alone, which synced hosts share, is not
+ * enough.
+ */
+function learnDeviceHomeHost(deviceId: string, botId: string, requestId: unknown): void {
+  if (typeof requestId !== 'string') return
+  const hostId = botRequestHosts.get(requestId)
+  if (hostId === undefined || hostId === deviceId || !knownRemoteHost(hostId)) return
+  if (remoteBotHosts.get(rawBotId(botId))?.has(hostId)) deviceHomeHosts.set(deviceId, hostId)
+}
+
 /** The other hosts that last heard which of their sessions the window shows. */
 const showing = new Set<string>()
 
 /** Deeper than any request, result or event nests. */
 const MAX_DEPTH = 64
-
-/** The other host the session is on, or null for this computer's and the unknown. */
-export function sessionHost(sessionId: string): string | null {
-  return sessionHosts.get(sessionId) ?? null
-}
 
 /** The other host an attachment was added on, or null for this computer's and the unknown. */
 export function attachmentHost(id: string): string | null {
@@ -199,30 +248,13 @@ export function learnAttachmentHost(id: string, hostId: string): void {
   attachmentHosts.set(id, hostId)
 }
 
-/** Remembers the other host of sessions the window kept from an earlier run. */
-export function learnSessionHosts(hostId: string, sessionIds: readonly string[]): void {
-  for (const sessionId of sessionIds) sessionHosts.set(sessionId, hostId)
-}
-
-/** Forgets a session the host removed. */
-export function forgetSessionHost(sessionId: string): void {
-  sessionHosts.delete(sessionId)
-  sessionBotHomeHosts.delete(sessionId)
-}
-
 /** Forgets every session of a host this computer no longer connects to. */
 export function forgetHostSessions(hostId: string): void {
-  for (const [sessionId, on] of sessionHosts) {
-    if (on === hostId) {
-      sessionHosts.delete(sessionId)
-      sessionBotHomeHosts.delete(sessionId)
-    }
-  }
+  forgetAllHostSessions(hostId)
   for (const [id, on] of terminalHosts) if (on === hostId) terminalHosts.delete(id)
   for (const [id, on] of artifactHosts) {
     if (on === hostId && artifactHosts.delete(id)) saveArtifactHosts()
   }
-  for (const [id, on] of routineHosts) if (on === hostId) routineHosts.delete(id)
   for (const [id, on] of taskHosts) if (on === hostId) taskHosts.delete(id)
   for (const [id, on] of agentInboxHosts) if (on === hostId) agentInboxHosts.delete(id)
   for (const [workspace, hosts] of botWorkspaces) {
@@ -234,6 +266,7 @@ export function forgetHostSessions(hostId: string): void {
     if (hosts.size === 0) remoteBotHosts.delete(id)
   }
   for (const [id, on] of botRequestHosts) if (on === hostId) botRequestHosts.delete(id)
+  for (const [id, on] of deviceHomeHosts) if (on === hostId) deviceHomeHosts.delete(id)
   showing.delete(hostId)
 }
 
@@ -273,24 +306,22 @@ export function hintArtifactHost(id: string, hostId: string | null): void {
   saveArtifactHosts()
 }
 
-/** The other host a routine is kept on, or null for this computer's and the unknown. */
-export function routineHost(id: string): string | null {
-  return routineHosts.get(id) ?? null
+/**
+ * The window's key for a routine on `hostId`: synced routines keep one id on every computer, so
+ * another host's carries its host as a Bot's does, and this computer's stays bare.
+ */
+export function routineKey(hostId: string | null, id: string): string {
+  return botKey(hostId, id)
 }
 
-/**
- * Remembers where a routine is kept: on this computer when `hostId` is null. False when another
- * host claims one of this computer's, whose claim is ignored so its requests stay here.
- */
-export function learnRoutineHost(id: string, hostId: string | null): boolean {
-  if (hostId === null) {
-    ownRoutines.add(id)
-    routineHosts.delete(id)
-    return true
-  }
-  if (ownRoutines.has(id)) return false
-  routineHosts.set(id, hostId)
-  return true
+/** The routine's id as its own host writes it. */
+export function rawRoutineId(id: string): string {
+  return rawBotId(id)
+}
+
+/** The other host a routine is kept on, or null for this computer's. */
+export function routineHost(id: string): string | null {
+  return hostOfBotKey(id)
 }
 
 /** The other host a task runs on, or null for this computer's and the unknown. */
@@ -511,18 +542,30 @@ export function host<M extends HostMethod>(
   params: HostParams<M>,
 ): Promise<HostResult<M>> {
   if (method === 'sessions.show') {
-    const { sessionIds, focused } = params as HostParams<'sessions.show'>
-    return showOnHosts(sessionIds, focused) as Promise<HostResult<M>>
+    const { sessionIds, focused, opened } = params as HostParams<'sessions.show'>
+    return showOnHosts(sessionIds, focused, opened) as Promise<HostResult<M>>
   }
-  return hostAt(routeOf(method, params), method, params)
+  const target = resolveStrictMethodRoute(method, params, routeOf)
+  if (target !== undefined) return hostAt(target, method, params)
+  const sessionId = sessionIdForStrictMethod(method, params)
+  if (!sessionId) return Promise.reject(sessionHostUnknownError())
+  return probeLocalSession(sessionId).then((isLocal) => {
+    if (!isLocal) throw sessionHostUnknownError()
+    return hostAt(null, method, params)
+  })
+}
+
+function rethrowPortError(error: unknown): never {
+  throw toPortRequestError(error)
 }
 
 /** A request to the host named, null being this computer. */
 export function hostAt<M extends HostMethod>(
   hostId: string | null,
   method: M,
-  params: HostParams<M>,
+  given: HostParams<M>,
 ): Promise<HostResult<M>> {
+  const params = withArtifactTypes(method, given)
   const contextSessionId =
     typeof params === 'object' &&
     params !== null &&
@@ -530,67 +573,40 @@ export function hostAt<M extends HostMethod>(
       ? (params as { sessionId: string }).sessionId
       : undefined
   if (hostId === null) {
-    return window.kettu.agents.request(method, params).then((result) => {
+    const request = window.kettu.agents.request(method, params).then((result) => {
       fromLocalHost(method, result, contextSessionId)
       return result
-    })
+    }, rethrowPortError)
+    return noteHostRequest(method, given, request)
   }
-  return window.kettu.hosts
+  const request = window.kettu.hosts
     .request(hostId, method, toHost(method, params, 0))
-    .then((result) => fromHost(hostId, method, result, contextSessionId) as HostResult<M>)
-}
-
-export interface ShowOnHostsDeps {
-  sendLocal(sessionIds: string[]): Promise<unknown>
-  sendRemote(hostId: string, sessionIds: string[]): Promise<unknown>
-  hostOf?(sessionId: string): string | null
-}
-
-/**
- * Each host hears which of its sessions the window shows, a host that showed some none now.
- * Awaits local and remote deliveries so callers know when a remote host did not acknowledge.
- */
-export async function dispatchShowOnHosts(
-  sessionIds: string[],
-  shownHosts: Set<string>,
-  deps: ShowOnHostsDeps,
-): Promise<void> {
-  const hostOf = deps.hostOf ?? sessionHost
-  const byHost = new Map<string | null, string[]>([[null, []]])
-  for (const hostId of shownHosts) byHost.set(hostId, [])
-  for (const sessionId of sessionIds) {
-    const hostId = hostOf(sessionId)
-    byHost.set(hostId, [...(byHost.get(hostId) ?? []), sessionId])
-  }
-  shownHosts.clear()
-  for (const [id, ids] of byHost) {
-    if (id !== null && ids.length > 0) shownHosts.add(id)
-  }
-  const remoteEntries = [...byHost].filter(([hostId]) => hostId !== null) as [string, string[]][]
-  const settled = await Promise.allSettled([
-    deps.sendLocal(byHost.get(null)!),
-    ...remoteEntries.map(([hostId, ids]) => deps.sendRemote(hostId, ids)),
-  ])
-  // Keep any remote host whose clear (`[]`) failed so the next sync retries clearing it.
-  for (let i = 0; i < remoteEntries.length; i++) {
-    const [hostId, ids] = remoteEntries[i]!
-    if (ids.length === 0 && settled[i + 1]?.status === 'rejected') {
-      shownHosts.add(hostId)
-    }
-  }
-  const firstRejected = settled.find(
-    (item): item is PromiseRejectedResult => item.status === 'rejected',
-  )
-  if (firstRejected) throw firstRejected.reason
+    .then(
+      (result) => fromHost(hostId, method, result, contextSessionId) as HostResult<M>,
+      rethrowPortError,
+    )
+  return noteHostRequest(method, given, request)
 }
 
 /** Each host hears which of its sessions the window shows, a host that showed some none now. */
-async function showOnHosts(sessionIds: string[], focused?: boolean): Promise<void> {
-  const payload = (ids: string[]): HostParams<'sessions.show'> =>
-    focused !== undefined && ids.length > 0 ? { sessionIds: ids, focused } : { sessionIds: ids }
+async function showOnHosts(
+  sessionIds: string[],
+  focused?: boolean,
+  opened?: string[],
+): Promise<void> {
+  const payload = (ids: string[]): HostParams<'sessions.show'> => ({
+    sessionIds: ids,
+    ...(ids.length > 0 ? { reminders: true } : {}),
+    ...(focused !== undefined && ids.length > 0 ? { focused } : {}),
+    ...(opened !== undefined && ids.length > 0
+      ? { opened: opened.filter((id) => ids.includes(id)) }
+      : {}),
+  })
   await dispatchShowOnHosts(sessionIds, showing, {
-    sendLocal: (ids) => window.kettu.agents.request('sessions.show', payload(ids)),
+    sendLocal: (ids) =>
+      window.kettu.agents.request('sessions.show', payload(ids)).catch(rethrowPortError),
     sendRemote: (hostId, ids) => hostAt(hostId, 'sessions.show', payload(ids)),
+    probeLocal: probeLocalSession,
   })
 }
 
@@ -604,9 +620,13 @@ export function toHost(method: string, params: unknown, depth: number): unknown 
     if (
       typeof value === 'string' &&
       (key === 'projectPath' ||
+        key === 'projectOwner' ||
+        (key === 'overrideCwd' &&
+          (method === 'sessions.import' || method === 'sessions.importBatch')) ||
+        (key === 'cwd' && method === 'sessions.previewImportable') ||
         (key === 'project' && method.startsWith('memory.')) ||
         ((key === 'folderPath' || key === 'filePath') && method === 'attachments.add') ||
-        ((key === 'path' || key === 'before') && isProjectCall(method)) ||
+        ((key === 'path' || key === 'before' || key === 'to') && isProjectCall(method)) ||
         (key === 'repositoryPath' &&
           (method === 'worktrees.addRepository' || method === 'projects.addRepository')))
     ) {
@@ -621,8 +641,12 @@ export function toHost(method: string, params: unknown, depth: number): unknown 
         (key === 'defaultBotId' && method === 'bots.channelConfigure'))
     ) {
       copy[key] = rawBotId(value)
+    } else if (typeof value === 'string' && key === 'routineId' && method.startsWith('routines.')) {
+      copy[key] = rawRoutineId(value)
+    } else if (stripRemoteSessionParam(method, key, value) !== undefined) {
+      copy[key] = stripRemoteSessionParam(method, key, value)
     } else if (
-      ((key === 'botIds' && method === 'bots.dismissIdle') ||
+      ((key === 'botIds' && (method === 'bots.dismissIdle' || method === 'bots.createGroup')) ||
         (key === 'exceptions' && method === 'bots.update')) &&
       Array.isArray(value)
     ) {
@@ -633,10 +657,23 @@ export function toHost(method: string, params: unknown, depth: number): unknown 
           (method === 'sessions.create' ||
             method === 'tasks.start' ||
             method === 'workflows.answerSuggestion' ||
-            method === 'projects.setWorktreeSettings'))) &&
+            method === 'projects.setWorktreeSettings' ||
+            method === 'projects.updateWorktreeSettings'))) &&
       Array.isArray(value)
     ) {
       copy[key] = value.map((item) => (typeof item === 'string' ? hostPath(item) : item))
+    } else if (
+      key === 'worktree' &&
+      method === 'sessions.create' &&
+      typeof value === 'object' &&
+      value !== null &&
+      !Array.isArray(value)
+    ) {
+      const wt = value as Record<string, unknown>
+      copy[key] = {
+        ...(toHost(method, wt, depth + 1) as Record<string, unknown>),
+        ...(typeof wt.path === 'string' ? { path: hostPath(wt.path) } : {}),
+      }
     } else {
       copy[key] = toHost(method, value, depth + 1)
     }
@@ -671,8 +708,10 @@ export function fromHost(
     learnBots(hostId, result)
     return result
   }
+  if (method.startsWith('avatarPacks.')) return result
   if (
     method === 'projects.list' ||
+    method === 'projects.refreshMissing' ||
     method === 'projects.add' ||
     method === 'projects.update' ||
     method === 'projects.rescan' ||
@@ -697,9 +736,19 @@ export function fromHost(
       added.repositoryPath = onHost(hostId, added.repositoryPath)
     }
   }
+  qualifyFolderAnswer(hostId, method, result)
   if (method === 'git.repositories') qualifyRepositorySummaries(hostId, result)
+  if (method === 'sessions.importBatch' && result && typeof result === 'object') {
+    const batch = result as { addedProjects?: unknown }
+    if (Array.isArray(batch.addedProjects)) {
+      batch.addedProjects = batch.addedProjects.map((entry) =>
+        typeof entry === 'string' && hostOfPath(entry) === null ? onHost(hostId, entry) : entry,
+      )
+    }
+  }
   if (method === 'sessions.list') {
     qualifySessions(hostId, result)
+    qualifyRemoteRpcSessionIds(hostId, method, result, resolveBotHomeHost)
     return result
   }
   // A remote host's `sessions.dispatchRemote` returns the target host's SessionSummary, which may
@@ -717,17 +766,22 @@ export function fromHost(
     return result
   }
   if (method === 'sessions.entry') {
+    const scopedSid =
+      sessionId !== undefined ? (scopeRemoteSessionId(hostId, sessionId) ?? sessionId) : undefined
     const fallbackHomeHostId =
-      sessionId !== undefined ? sessionBotHomeHosts.get(sessionId) : undefined
+      scopedSid !== undefined ? sessionBotHomeHosts.get(scopedSid) : undefined
     qualifyThreadEntry(hostId, result, fallbackHomeHostId)
     return result
   }
-  if (method === 'sessions.archivedStats') qualifyArchivedStats(hostId, result)
+  if (method === 'sessions.archivedStats') qualifyRemoteArchivedStats(hostId, result, botKey)
   if (method === 'sessions.search') learnSearchHits(hostId, result)
+  qualifyRemoteRpcSessionIds(hostId, method, result, resolveBotHomeHost)
   if (method.startsWith('routines.')) qualifyRoutines(hostId, result)
   if (method === 'worktrees.addRepository') qualifyWorktree(hostId, result)
-  if (method === 'projects.worktreeSettings') qualifyWorktreeSettings(hostId, result)
-  if (method === 'artifacts.list') qualifyArtifacts(hostId, result)
+  if (method === 'projects.worktreeSettings' || method === 'projects.updateWorktreeSettings') {
+    qualifyWorktreeSettings(hostId, result)
+  }
+  if (method === 'artifacts.list') qualifyRemoteArtifactsList(hostId, result, learnArtifactHost)
   if (method === 'artifacts.hidden' && Array.isArray(result)) {
     for (const id of result) {
       if (typeof id === 'string') learnArtifactHost(id, hostId)
@@ -757,8 +811,10 @@ export function fromHost(
 /** A host's event as the window names folders, with the sessions it names learned. */
 export function fromHostEvent(hostId: string, event: HostEvent): HostEvent {
   if (event.type === 'session.patches') {
-    const sid = event.batch.sessionId
-    sessionHosts.set(sid, hostId)
+    const rawSid = rawSessionId(event.batch.sessionId)
+    const sid = scopeRemoteSessionId(hostId, event.batch.sessionId) ?? event.batch.sessionId
+    event.batch.sessionId = sid
+    learnSessionHosts(hostId, [rawSid])
     for (const patch of event.batch.patches) {
       const fallbackHomeHostId = sessionBotHomeHosts.get(sid)
       switch (patch.op) {
@@ -775,8 +831,10 @@ export function fromHostEvent(hostId: string, event: HostEvent): HostEvent {
           break
         case 'session.update':
           if (patch.changes && typeof patch.changes === 'object') {
-            const changes = patch.changes as { bot?: unknown }
+            const changes = patch.changes as { bot?: unknown; title?: unknown }
+            dropBotRoutineTitle(changes)
             if (changes.bot) qualifySessionBot(hostId, changes, null, sid)
+            qualifyRemoteSessionViewExtras(hostId, changes)
           }
           qualify(hostId, patch.changes, 0, sessionBotHomeHosts.get(sid))
           break
@@ -787,7 +845,7 @@ export function fromHostEvent(hostId: string, event: HostEvent): HostEvent {
     }
     return event
   }
-  if (event.type === 'session.summary') {
+  if (event.type === 'session.summary' || event.type === 'session.side') {
     qualifySession(hostId, event.summary)
     return event
   }
@@ -800,7 +858,13 @@ export function fromHostEvent(hostId: string, event: HostEvent): HostEvent {
     if (typeof event.removedId === 'string') agentInboxHosts.delete(event.removedId)
     return event
   }
+  qualifyRemoteEventSessionIds(
+    hostId,
+    event as unknown as Record<string, unknown>,
+    resolveBotHomeHost,
+  )
   if (event.type === 'projects.changed') qualifyProjects(hostId, event.projects)
+  if (event.type === 'projects.folderChangeChanged') qualifyFolderChange(hostId, event.change)
   if (event.type === 'routine.changed') qualifyRoutines(hostId, event.routine)
   if (
     event.type === 'projects.deepScanProgress' &&
@@ -846,11 +910,12 @@ export function qualifyBotRecord(hostId: string | null, value: unknown): void {
   }
 }
 
-/** Qualifies a BotRequest's `botId` and `handoffChain` for `hostId` (in place, idempotent). */
+/** Qualifies a BotRequest's Bot, hand-over chain and source routine for `hostId` (in place). */
 export function qualifyBotRequestRecord(hostId: string | null, value: unknown): void {
-  const item = value as { botId?: unknown; handoffChain?: unknown } | null
+  const item = value as { botId?: unknown; handoffChain?: unknown; source?: unknown } | null
   if (typeof item?.botId !== 'string') return
   item.botId = botKey(hostId, item.botId)
+  qualifyRoutineId(hostId, item.source)
   if (Array.isArray(item.handoffChain)) {
     item.handoffChain = item.handoffChain.map((entry) =>
       typeof entry === 'string' ? botKey(hostId, entry) : entry,
@@ -878,6 +943,20 @@ export function qualifyBotChannelRecord(hostId: string | null, value: unknown): 
   }
 }
 
+/** Qualifies the `routineId` of a run, a run's session reference or a card, in place. */
+function qualifyRoutineId(hostId: string | null, value: unknown): void {
+  const record = value as { routineId?: unknown } | null | undefined
+  if (typeof record?.routineId === 'string' && record.routineId.length > 0) {
+    record.routineId = routineKey(hostId, record.routineId)
+  }
+}
+
+/** Qualifies the routine a session of another host is a run of, in place. */
+export function qualifySessionRoutine(hostId: string, value: unknown): void {
+  qualifyRoutineId(hostId, (value as { routine?: unknown } | null)?.routine)
+}
+
+/** Qualifies the ids and Bots of the routines a result or event holds; runs are left as they are. */
 function qualifyRoutines(hostId: string, value: unknown): void {
   if (typeof value !== 'object' || value === null) return
   const record = value as { routines?: unknown; routine?: unknown }
@@ -887,7 +966,10 @@ function qualifyRoutines(hostId: string, value: unknown): void {
       ? record.routines
       : [record.routine ?? value]
   for (const item of items) {
-    const routine = item as { botId?: unknown } | null
+    const routine = item as { id?: unknown; routineId?: unknown; botId?: unknown } | null
+    if (typeof routine?.id === 'string' && routine.routineId === undefined) {
+      routine.id = routineKey(hostId, routine.id)
+    }
     if (typeof routine?.botId === 'string' && routine.botId.length > 0) {
       routine.botId = botKey(hostId, routine.botId)
     }
@@ -905,7 +987,12 @@ export function qualifySessionBot(
   sessionIdOverride?: string,
 ): void {
   const record = value as { id?: unknown; origin?: unknown; bot?: unknown } | null
-  const bot = record?.bot as { botId?: unknown; role?: unknown; homeHostId?: unknown } | null
+  const bot = record?.bot as {
+    botId?: unknown
+    role?: unknown
+    requestId?: unknown
+    homeHostId?: unknown
+  } | null
   if (typeof bot?.botId !== 'string' || !bot.botId) return
   const homeHostId =
     bot.homeHostId === null || typeof bot.homeHostId === 'string' ? bot.homeHostId : undefined
@@ -913,13 +1000,56 @@ export function qualifySessionBot(
   if (sid && (record?.origin === 'bot_work' || bot.role === 'work')) {
     sessionBotHomeHosts.set(sid, homeHostId ?? null)
   }
-  const ownerHost = resolveBotHomeHost(sessionHostId, homeHostId)
+  if (sessionHostId === null && typeof homeHostId === 'string') {
+    learnDeviceHomeHost(homeHostId, bot.botId, bot.requestId)
+  }
+  const reqHost = typeof bot.requestId === 'string' ? botRequestHosts.get(bot.requestId) : undefined
+  let ownerHost: string | null
+  if (reqHost !== undefined && knownRemoteHost(reqHost)) {
+    ownerHost = reqHost
+  } else if (
+    sessionHostId !== null &&
+    typeof homeHostId === 'string' &&
+    hostOfBotKey(bot.botId) === homeHostId
+  ) {
+    // Preserve an already-scoped cached remote Bot key when hosts have not loaded yet on startup.
+    ownerHost = homeHostId
+  } else {
+    ownerHost = resolveBotHomeHost(sessionHostId, homeHostId)
+  }
   const scopedBotId = botKey(ownerHost, bot.botId)
   bot.botId = scopedBotId
   if (record?.origin === 'bot_main' || bot.role === 'main') {
     if (rawProjectPath) learnBotWorkspaceHost(scopedBotId, rawProjectPath, ownerHost)
     else learnBotHost(scopedBotId, ownerHost)
   }
+}
+
+/**
+ * Work sessions whose Bot key changes now that their sender's host is known, re-keyed;
+ * a session often arrives before the list of the host that sent it.
+ */
+export function relinkBotWork(summaries: Iterable<SessionSummary>): SessionSummary[] {
+  const sent = [...summaries].filter(
+    (summary) => summary.origin === 'bot_work' && typeof summary.bot?.homeHostId === 'string',
+  )
+  for (const summary of sent) {
+    if (sessionHost(summary.id) === null) {
+      learnDeviceHomeHost(summary.bot!.homeHostId!, summary.bot!.botId, summary.bot!.requestId)
+    }
+  }
+  return sent.flatMap((summary) => {
+    const bot = summary.bot!
+    const sHost = sessionHost(summary.id)
+    const reqHost =
+      typeof bot.requestId === 'string' ? botRequestHosts.get(bot.requestId) : undefined
+    const ownerHost =
+      reqHost !== undefined && knownRemoteHost(reqHost)
+        ? reqHost
+        : resolveBotHomeHost(sHost, bot.homeHostId)
+    const botId = botKey(ownerHost, bot.botId)
+    return botId === bot.botId ? [] : [{ ...summary, bot: { ...bot, botId } }]
+  })
 }
 
 function sessionBotHomeHostOf(value: unknown): string | null | undefined {
@@ -942,6 +1072,7 @@ function sessionBotHomeHostOf(value: unknown): string | null | undefined {
  */
 export function fromLocalHost(method: string, result: unknown, sessionId?: string): unknown {
   if (typeof result !== 'object' || result === null) return result
+  learnLocalResultSessions(method, result)
   if (method === 'bots.workspaceList' || method === 'bots.spaceList') {
     const record = result as { botId?: unknown; displayPath?: unknown }
     if (typeof record.botId === 'string' && typeof record.displayPath === 'string') {
@@ -1009,10 +1140,12 @@ export function fromLocalHost(method: string, result: unknown, sessionId?: strin
 
 /** Normalizes cross-host `session.bot.botId` and `from.bot.id` references on local host events. */
 export function fromLocalHostEvent(event: HostEvent): HostEvent {
-  if (event.type === 'session.summary') {
+  if (event.type === 'session.summary' || event.type === 'session.side') {
+    learnLocalSessions([event.summary.id])
     qualifySessionBot(null, event.summary)
   } else if (event.type === 'session.patches') {
     const sid = event.batch.sessionId
+    learnLocalSessions([sid])
     for (const patch of event.batch.patches) {
       const fallbackHomeHostId = sessionBotHomeHosts.get(sid)
       if (patch.op === 'entry.add') {
@@ -1046,11 +1179,17 @@ export function fromLocalHostEvent(event: HostEvent): HostEvent {
   return event
 }
 
+function learnChatHosts(hostId: string, chats: unknown): void {
+  const ids = qualifyRemoteBotChats(hostId, chats)
+  if (ids.length > 0) learnSessionHosts(hostId, ids)
+}
+
 /** The Bots, requests and Bot sessions a host's result or event names, learned as that host's. */
 function learnBots(hostId: string, value: unknown): void {
   if (typeof value !== 'object' || value === null) return
   if (Array.isArray(value)) {
     for (const item of value) qualifyBotChannelRecord(hostId, item)
+    qualifyRemoteBotProposals(hostId, value)
     return
   }
   const record = value as {
@@ -1058,11 +1197,29 @@ function learnBots(hostId: string, value: unknown): void {
     bots?: unknown
     botId?: unknown
     channels?: unknown
+    chats?: unknown
     displayPath?: unknown
+    proposals?: unknown
+    preparedId?: unknown
     request?: unknown
     requests?: unknown
+    runs?: unknown
     sessionId?: unknown
     botSessionId?: unknown
+  }
+  learnChatHosts(hostId, record.chats)
+  qualifyRemoteBotProposals(hostId, record.proposals)
+  if (typeof record.preparedId === 'string' && record.preparedId.length > 0) {
+    learnSessionHosts(hostId, [rawSessionId(record.preparedId)])
+    record.preparedId = scopeRemoteSessionId(hostId, record.preparedId) ?? record.preparedId
+  }
+  if (Array.isArray(record.runs)) {
+    for (const run of record.runs) {
+      const r = run as { routineId?: unknown; session?: unknown } | null
+      if (!r) continue
+      qualifyRoutineId(hostId, r)
+      if (r.session !== undefined) qualifySession(hostId, r.session)
+    }
   }
   const bots = Array.isArray(record.bots) ? record.bots : [record.bot ?? value]
   for (const bot of bots) {
@@ -1077,12 +1234,11 @@ function learnBots(hostId: string, value: unknown): void {
     qualifyBotRecord(hostId, item)
     const scopedId = item.id as string
     learnBotHost(scopedId, hostId)
-    if (typeof item.mainSessionId === 'string') sessionHosts.set(item.mainSessionId, hostId)
-    if (Array.isArray(item.chats)) {
-      for (const chat of item.chats as { sessionId?: unknown }[]) {
-        if (typeof chat?.sessionId === 'string') sessionHosts.set(chat.sessionId, hostId)
-      }
+    if (typeof item.mainSessionId === 'string' && item.mainSessionId.length > 0) {
+      learnSessionHosts(hostId, [rawSessionId(item.mainSessionId)])
+      item.mainSessionId = scopeRemoteSessionId(hostId, item.mainSessionId) ?? item.mainSessionId
     }
+    learnChatHosts(hostId, item.chats)
     if (typeof item.workspacePath === 'string') {
       learnBotWorkspaceHost(scopedId, item.workspacePath, hostId)
     }
@@ -1105,14 +1261,14 @@ function learnBots(hostId: string, value: unknown): void {
       targetHostId?: unknown
       projectPath?: unknown
       escalatedSessionId?: unknown
+      source?: { kind?: unknown; sessionId?: unknown } | null
     } | null
     if (typeof item?.id !== 'string' || typeof item.botId !== 'string') continue
     qualifyBotRequestRecord(hostId, item)
     const scopedBotId = item.botId as string
     if (typeof item.prompt === 'string') learnBotRequestHost(item.id, hostId)
-    if (typeof item.escalatedSessionId === 'string') {
-      sessionHosts.set(item.escalatedSessionId, hostId)
-    }
+    const escalated = qualifyRemoteBotRequestSessionRefs(hostId, item)
+    if (escalated) hintRemoteSessionHosts(hostId, [escalated])
     if (
       item.workspace === true &&
       item.targetHostId === null &&
@@ -1121,19 +1277,13 @@ function learnBots(hostId: string, value: unknown): void {
       learnBotWorkspaceHost(scopedBotId, item.projectPath, hostId)
     }
   }
-  if (typeof record.botSessionId === 'string') sessionHosts.set(record.botSessionId, hostId)
-  if (typeof record.sessionId === 'string' && record.bot) sessionHosts.set(record.sessionId, hostId)
-}
-
-/** A host's artifacts as the window names their projects, each learned as that host's. */
-function qualifyArtifacts(hostId: string, value: unknown): void {
-  for (const artifact of Array.isArray(value) ? value : []) {
-    const record = artifact as { id?: unknown; project?: unknown } | null
-    if (typeof record?.id !== 'string') continue
-    learnArtifactHost(record.id, hostId)
-    if (typeof record.project === 'string' && hostOfPath(record.project) === null) {
-      record.project = onHost(hostId, record.project)
-    }
+  if (typeof record.botSessionId === 'string' && record.botSessionId.length > 0) {
+    hintRemoteSessionHosts(hostId, [rawSessionId(record.botSessionId)])
+    record.botSessionId = scopeRemoteSessionId(hostId, record.botSessionId) ?? record.botSessionId
+  }
+  if (typeof record.sessionId === 'string' && record.sessionId.length > 0 && record.bot) {
+    hintRemoteSessionHosts(hostId, [rawSessionId(record.sessionId)])
+    record.sessionId = scopeRemoteSessionId(hostId, record.sessionId) ?? record.sessionId
   }
 }
 
@@ -1182,6 +1332,7 @@ function qualifyProjects(hostId: string, value: unknown): void {
         }
       }
     }
+    qualifyRemoteSessionOrder(hostId, record)
   }
 }
 
@@ -1195,6 +1346,14 @@ function qualifyRepositorySummaries(hostId: string, value: unknown): void {
   }
 }
 
+/**
+ * A host of an earlier version titles a Bot's Routine run with a block meant for the agent. Without
+ * a title, the run shows its Routine's name.
+ */
+function dropBotRoutineTitle(record: { title?: unknown }): void {
+  if (typeof record.title === 'string' && isBotRoutineTitle(record.title)) record.title = null
+}
+
 function qualifySession(hostId: string, value: unknown): void {
   const record = value as {
     id?: unknown
@@ -1202,12 +1361,14 @@ function qualifySession(hostId: string, value: unknown): void {
     projectPath?: unknown
     projectOwner?: unknown
     folders?: unknown
+    title?: unknown
     origin?: unknown
     bot?: unknown
     worktree?: unknown
     agentWorktree?: unknown
   } | null
   if (!record || typeof record.id !== 'string' || typeof record.agentId !== 'string') return
+  if (record.origin === 'routine') dropBotRoutineTitle(record)
   const rawProjectPath =
     typeof record.projectPath === 'string' ? hostPath(record.projectPath) : null
   if (typeof record.projectPath === 'string' && hostOfPath(record.projectPath) === null) {
@@ -1221,8 +1382,10 @@ function qualifySession(hostId: string, value: unknown): void {
       typeof folder === 'string' && hostOfPath(folder) === null ? onHost(hostId, folder) : folder,
     )
   }
-  sessionHosts.set(record.id, hostId)
+  const rawId = qualifyRemoteSessionSummaryIds(hostId, record)
+  if (rawId) learnSessionHosts(hostId, [rawId])
   qualifySessionBot(hostId, record, rawProjectPath)
+  qualifySessionRoutine(hostId, record)
   if (record.worktree !== undefined) qualifyWorktree(hostId, record.worktree)
   if (record.agentWorktree !== undefined) qualifyWorktree(hostId, record.agentWorktree)
 }
@@ -1263,21 +1426,38 @@ function qualifyFromSession(
   fallbackHomeHostId?: string | null,
 ): void {
   if (typeof value !== 'object' || value === null) return
-  const from = value as { hostId?: unknown; handoff?: unknown; bot?: unknown }
+  const from = value as {
+    sessionId?: unknown
+    plugin?: unknown
+    hostId?: unknown
+    handoff?: unknown
+    bot?: unknown
+  }
   if (sessionHostId !== null && from.handoff !== undefined) {
     qualifyHandoff(sessionHostId, from.handoff)
   }
+  const rawHomeHostId =
+    from.hostId === null
+      ? null
+      : typeof from.hostId === 'string' && from.hostId.length > 0
+        ? from.hostId
+        : fallbackHomeHostId
   const bot = from.bot as { id?: unknown } | null | undefined
+  let resolvedOwner: string | null = sessionHostId
   if (typeof bot?.id === 'string' && bot.id.length > 0) {
-    if (hostOfBotKey(bot.id) !== null) return
-    const rawHomeHostId =
-      from.hostId === null
-        ? null
-        : typeof from.hostId === 'string' && from.hostId.length > 0
-          ? from.hostId
-          : fallbackHomeHostId
-    const ownerHost = resolveBotHomeHost(sessionHostId, rawHomeHostId)
-    bot.id = botKey(ownerHost, bot.id)
+    const existingBotHost = hostOfBotKey(bot.id)
+    if (existingBotHost !== null) {
+      resolvedOwner = existingBotHost
+    } else {
+      resolvedOwner = resolveBotHomeHost(sessionHostId, rawHomeHostId)
+      bot.id = botKey(resolvedOwner, bot.id)
+    }
+  } else if (typeof from.hostId === 'string' && from.hostId.length > 0) {
+    resolvedOwner = resolveBotHomeHost(sessionHostId, from.hostId)
+  }
+  if (!from.plugin && typeof from.sessionId === 'string' && from.sessionId.length > 0) {
+    const scoped = scopeRemoteSessionId(resolvedOwner, from.sessionId)
+    if (scoped !== undefined) from.sessionId = scoped
   }
 }
 
@@ -1294,12 +1474,26 @@ function qualifyThreadEntry(
     case 'plan':
     case 'compaction':
     case 'turn_end':
-    case 'subagent':
-    case 'session_started':
-    case 'session_message':
     case 'remote_delegation':
     case 'notice':
       return
+    case 'subagent':
+    case 'session_started': {
+      const sid = scopeRemoteSessionId(hostId, record.sessionId)
+      if (sid !== undefined) record.sessionId = sid
+      return
+    }
+    case 'session_message': {
+      const senderId = scopeRemoteSessionId(hostId, record.senderId)
+      if (senderId !== undefined) record.senderId = senderId
+      return
+    }
+    case 'computer_app':
+    case 'computer_setup': {
+      const workSid = scopeRemoteSessionId(hostId, record.workSessionId)
+      if (workSid !== undefined) record.workSessionId = workSid
+      return
+    }
     case 'user': {
       if (record.from !== undefined) qualifyFromSession(hostId, record.from, fallbackHomeHostId)
       return
@@ -1320,8 +1514,12 @@ function qualifyThreadEntry(
 function qualifySessionView(hostId: string | null, value: unknown): void {
   if (typeof value !== 'object' || value === null) return
   const fallbackHomeHostId = sessionBotHomeHostOf(value)
-  if (hostId !== null) qualifySession(hostId, value)
-  else qualifySessionBot(null, value)
+  if (hostId !== null) {
+    qualifySession(hostId, value)
+    qualifyRemoteSessionViewExtras(hostId, value)
+  } else {
+    qualifySessionBot(null, value)
+  }
   const view = value as { queue?: unknown }
   if (Array.isArray(view.queue)) {
     for (const item of view.queue) {
@@ -1344,49 +1542,28 @@ function qualifySessionSnapshot(hostId: string | null, value: unknown): void {
 function qualifyOlderPage(hostId: string | null, value: unknown, sessionId?: string): void {
   if (typeof value !== 'object' || value === null) return
   const page = value as { sessionId?: unknown; entries?: unknown }
-  const sid =
+  const rawSid =
     sessionId ??
     (typeof page.sessionId === 'string' && page.sessionId.length > 0 ? page.sessionId : undefined)
+  const sid = rawSid !== undefined ? (scopeRemoteSessionId(hostId, rawSid) ?? rawSid) : undefined
+  if (typeof page.sessionId === 'string' && page.sessionId.length > 0) {
+    page.sessionId = scopeRemoteSessionId(hostId, page.sessionId) ?? page.sessionId
+  }
   const fallbackHomeHostId = sid !== undefined ? sessionBotHomeHosts.get(sid) : undefined
   if (Array.isArray(page.entries)) {
     for (const entry of page.entries) qualifyThreadEntry(hostId, entry, fallbackHomeHostId)
   }
 }
 
-function qualifyPathCountMap(hostId: string, value: unknown): Record<string, number> | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  const out: Record<string, number> = {}
-  for (const [key, count] of Object.entries(value as Record<string, unknown>)) {
-    if (typeof count !== 'number') continue
-    const qualified = hostOfPath(key) === null ? onHost(hostId, key) : key
-    out[qualified] = count
-  }
-  return out
-}
-
-function qualifyArchivedStats(hostId: string, value: unknown): void {
-  if (typeof value !== 'object' || value === null) return
-  const stats = value as { byProject?: unknown; byProjectTopLevel?: unknown; byBot?: unknown }
-  const byProject = qualifyPathCountMap(hostId, stats.byProject)
-  if (byProject) stats.byProject = byProject
-  const byProjectTopLevel = qualifyPathCountMap(hostId, stats.byProjectTopLevel)
-  if (byProjectTopLevel) stats.byProjectTopLevel = byProjectTopLevel
-  if (typeof stats.byBot === 'object' && stats.byBot !== null && !Array.isArray(stats.byBot)) {
-    const byBot: Record<string, unknown> = {}
-    for (const [key, entry] of Object.entries(stats.byBot as Record<string, unknown>)) {
-      byBot[botKey(hostId, key)] = entry
-    }
-    stats.byBot = byBot
-  }
-}
-
 function learnSearchHits(hostId: string, value: unknown): void {
   const hits = (value as { hits?: unknown } | null)?.hits
   if (!Array.isArray(hits)) return
+  const ids: string[] = []
   for (const hit of hits) {
     const id = (hit as { sessionId?: unknown } | null)?.sessionId
-    if (typeof id === 'string' && id.length > 0) sessionHosts.set(id, hostId)
+    if (typeof id === 'string' && id.length > 0) ids.push(id)
   }
+  if (ids.length > 0) hintRemoteSessionHosts(hostId, ids)
 }
 
 function qualifyWorktreeSettings(hostId: string, value: unknown): void {
@@ -1437,76 +1614,8 @@ function qualifyWorktree(hostId: string, value: unknown): void {
   }
 }
 
-function retargetPath(targetHostId: string | null, value: string): string {
-  const raw = hostPath(value)
-  return targetHostId !== null ? onHost(targetHostId, raw) : raw
-}
-
-function retargetNonEmptyPath(targetHostId: string | null, value: string): string {
-  return value === '' ? '' : retargetPath(targetHostId, value)
-}
-
-function retargetWorktree(
-  targetHostId: string | null,
-  worktree: NonNullable<SessionSummary['worktree']>,
-): NonNullable<SessionSummary['worktree']> {
-  return {
-    ...worktree,
-    path: retargetNonEmptyPath(targetHostId, worktree.path),
-    ...(typeof worktree.cwd === 'string'
-      ? { cwd: retargetNonEmptyPath(targetHostId, worktree.cwd) }
-      : {}),
-    ...(Array.isArray(worktree.repositories)
-      ? {
-          repositories: worktree.repositories.map((entry) => ({
-            ...entry,
-            repo: retargetNonEmptyPath(targetHostId, entry.repo),
-            path: retargetNonEmptyPath(targetHostId, entry.path),
-          })),
-        }
-      : {}),
-    ...(Array.isArray(worktree.kept)
-      ? {
-          kept: worktree.kept.map((entry) => ({
-            ...entry,
-            repo: retargetNonEmptyPath(targetHostId, entry.repo),
-            path: retargetNonEmptyPath(targetHostId, entry.path),
-          })),
-        }
-      : {}),
-  }
-}
-
-/**
- * Re-qualifies every host-scoped path field on a `SessionSummary` (`projectPath`, `projectOwner`,
- * `folders`, `worktree`, `agentWorktree`) to match `targetHostId` (unqualified when null).
- * Strips any prior `kettu-host:<other>:` prefix first so summaries forwarded through a different
- * origin host never keep that host's prefix.
- */
-export function retargetSessionSummary(
-  targetHostId: string | null,
-  summary: SessionSummary,
-): SessionSummary {
-  return {
-    ...summary,
-    projectPath: retargetPath(targetHostId, summary.projectPath),
-    ...(typeof summary.projectOwner === 'string'
-      ? { projectOwner: retargetPath(targetHostId, summary.projectOwner) }
-      : {}),
-    ...(Array.isArray(summary.folders)
-      ? { folders: summary.folders.map((folder) => retargetPath(targetHostId, folder)) }
-      : {}),
-    ...(summary.worktree ? { worktree: retargetWorktree(targetHostId, summary.worktree) } : {}),
-    ...(summary.agentWorktree
-      ? {
-          agentWorktree: {
-            ...summary.agentWorktree,
-            path: retargetNonEmptyPath(targetHostId, summary.agentWorktree.path),
-          },
-        }
-      : {}),
-  }
-}
+import { retargetSessionSummary } from './host-retarget'
+export { retargetSessionSummary }
 
 export interface DispatchManualCrossHostDelegationDeps {
   requestAt?: typeof hostAt
@@ -1564,17 +1673,21 @@ export async function dispatchManualCrossHostDelegation(
     ...(input.mode ? { mode: input.mode } : {}),
     ...(input.worktree ? { worktree: true } : {}),
     ...(language ? { language } : {}),
+    ...(input.requestId ? { requestId: input.requestId } : {}),
   })
 
   const effectiveTargetHostId = input.targetHostId
   const qualifiedSummary = retargetSessionSummary(effectiveTargetHostId, result.summary)
 
   if (effectiveTargetHostId !== null) {
+    if (input.originHostId !== null && input.originHostId !== effectiveTargetHostId) {
+      forgetSessionHost(qualifiedSummary.id, input.originHostId)
+    }
     if (deps.learnSessionHost) deps.learnSessionHost(effectiveTargetHostId, qualifiedSummary.id)
     else learnSessionHosts(effectiveTargetHostId, [qualifiedSummary.id])
   } else {
     if (deps.forgetSessionHost) deps.forgetSessionHost(qualifiedSummary.id)
-    else forgetSessionHost(qualifiedSummary.id)
+    markSessionLocal(qualifiedSummary.id, input.originHostId)
   }
   deps.upsertSession?.(qualifiedSummary)
   return { delegationId: result.delegationId, summary: qualifiedSummary }
@@ -1592,7 +1705,11 @@ function qualifyAgentInboxItem(hostId: string, value: unknown): void {
     options?: unknown
   }
   if (typeof record.id === 'string') agentInboxHosts.set(record.id, hostId)
-  if (typeof record.sessionId === 'string') sessionHosts.set(record.sessionId, hostId)
+  if (typeof record.sessionId === 'string' && record.sessionId.length > 0) {
+    hintRemoteSessionHosts(hostId, [rawSessionId(record.sessionId)])
+    const scoped = scopeRemoteSessionId(hostId, record.sessionId)
+    if (scoped !== undefined) record.sessionId = scoped
+  }
   if (typeof record.botId === 'string' && record.botId.length > 0) {
     record.botId = botKey(hostId, record.botId)
   }
@@ -1633,6 +1750,7 @@ function qualify(
     return
   }
   const record = value as Record<string, unknown>
+  qualifyRoutineId(hostId, record)
   if (record.kind === 'artifact' && typeof record.artifactId === 'string') {
     hintArtifactHost(record.artifactId, hostId)
   }
@@ -1662,6 +1780,12 @@ function qualify(
       ) {
         outcome.botId = botKey(hostId, outcome.botId)
       }
+    }
+  } else {
+    // entry.update patches for settled bot_change cards carry `outcome` without repeating `kind`.
+    const outcome = record.outcome as { kind?: unknown; botId?: unknown } | null | undefined
+    if (outcome?.kind === 'done' && typeof outcome.botId === 'string' && outcome.botId.length > 0) {
+      outcome.botId = botKey(hostId, outcome.botId)
     }
   }
   if (record.from !== undefined && typeof record.from === 'object' && record.from !== null) {
@@ -1731,11 +1855,11 @@ export function terminalsAt<M extends TerminalMethod>(
   method: M,
   params: TerminalParams<M>,
 ): Promise<TerminalResult<M>> {
-  if (hostId === null) return window.kettu.terminals.request(method, params)
+  if (hostId === null) return window.kettu.terminals.request(method, params).catch(rethrowPortError)
   return window.kettu.hosts.request(hostId, method, toHost(method, params, 0)).then((result) => {
     learnTerminals(hostId, result)
     return result as TerminalResult<M>
-  })
+  }, rethrowPortError)
 }
 
 /**
@@ -1776,6 +1900,7 @@ function learnTerminals(hostId: string, value: unknown): void {
     if (hostOfPath(record.projectPath) === null) {
       record.projectPath = onHost(hostId, record.projectPath)
     }
+    qualifyRemoteTerminalSessionIds(hostId, record)
     terminalHosts.set(record.id, hostId)
   }
 }
@@ -1786,11 +1911,8 @@ export const errorCode = portErrorCode
 const UNTRUSTED_IPC_ERROR = /Rejected "[^"]+" (?:call|message) from untrusted sender/
 
 function rawErrorMessage(error: unknown): string {
-  return error instanceof Error
-    ? error.message
-    : typeof error === 'object' && error !== null && 'message' in error
-      ? String((error as { message: unknown }).message)
-      : String(error)
+  if (error instanceof Error && error.message === '' && portErrorCode(error) === null) return ''
+  return formatPortErrorMessage(error)
 }
 
 /** Whether `error` indicates main revoked this window's IPC access until it reloads. */
@@ -1821,8 +1943,11 @@ export function reloadAppWindow(): void {
 export function errorMessage(error: unknown): string {
   // The preload cannot translate, so its one error a user meets is worded here.
   if (errorCode(error) === 'window_revoked') return i18n.t('errors.windowRevoked')
-  if (errorCode(error) === 'host_restarted') return i18n.t('errors.hostRestarted')
+  if (errorCode(error) === 'host_restarted') {
+    return hostDownReason(error) ?? i18n.t('errors.hostRestarted')
+  }
   if (errorCode(error) === 'host_offline') return i18n.t('errors.hostOffline')
+  if (errorCode(error) === 'host_unknown') return i18n.t('errors.hostUnknown')
   if (errorCode(error) === 'timeout') return i18n.t('errors.hostTimeout')
   if (errorCode(error) === 'terminal_not_allowed') return i18n.t('errors.terminalNotAllowed')
   const raw = rawErrorMessage(error)
@@ -1836,6 +1961,7 @@ const TRANSLATED_PORT_ERROR_CODES = new Set([
   'window_revoked',
   'host_restarted',
   'host_offline',
+  'host_unknown',
   'timeout',
   'terminal_not_allowed',
 ])

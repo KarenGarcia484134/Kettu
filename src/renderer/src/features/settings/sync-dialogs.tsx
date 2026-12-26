@@ -34,6 +34,7 @@ import {
 import { Checkbox } from '@renderer/components/ui/checkbox'
 import { Dialog } from '@renderer/components/ui/dialog'
 import { toast } from '@renderer/components/ui/toast'
+import { copyText } from '@renderer/lib/copy-text'
 import { isWeb } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import {
@@ -43,8 +44,10 @@ import {
   formatKeyFingerprint,
   isHighRiskPermission,
   resolveKeyDialogMode,
+  resolveSyncActionErrorTarget,
   resolveSyncHandoffDialogView,
   splitRecoverySegments,
+  syncActionErrorForTarget,
   toggleGateSelection,
   useConfigSyncStore,
   useSyncDialogStore,
@@ -52,7 +55,8 @@ import {
   type SyncHandoffDialogRole,
 } from '@renderer/stores/config-sync'
 import { formatStorageBytes } from '@renderer/stores/remote-data-services'
-import { CONFIRM, ControlError, Pill, SetButton } from './controls'
+import { ControlError, Pill, SetButton } from './controls'
+import { syncConflictBadge, syncConflictTitle, syncSnapshotKind } from './sync-labels'
 import {
   SettingsDialogBody,
   SettingsDialogContent,
@@ -117,7 +121,9 @@ function SyncGateDialogBody({
 }) {
   const { t } = useTranslation('settings')
   const busy = useConfigSyncStore((s) => s.busy)
-  const actionError = useConfigSyncStore((s) => s.actionError)
+  const actionError = useConfigSyncStore((s) =>
+    syncActionErrorForTarget(s.actionError, s.actionErrorFor, 'dialog-gate'),
+  )
   const resolveGateItems = useConfigSyncStore((s) => s.resolveGateItems)
   const formatAge = useFormatRelativeAge()
   const [selected, setSelected] = useState<Set<string>>(() => createInitialGateSelection(items))
@@ -278,10 +284,12 @@ function SyncKeyDialogBody({
   initialHandoffRole?: SyncHandoffDialogRole
   onClose: () => void
 }) {
-  const { t } = useTranslation('settings')
+  const { t } = useTranslation(['settings', 'common'])
   const state = useConfigSyncStore((s) => s.state)
   const busy = useConfigSyncStore((s) => s.busy)
-  const actionError = useConfigSyncStore((s) => s.actionError)
+  const actionError = useConfigSyncStore((s) =>
+    syncActionErrorForTarget(s.actionError, s.actionErrorFor, 'dialog-key'),
+  )
   const latestRecovery = useConfigSyncStore((s) => s.latestRecovery)
   const loadRecoveryCode = useConfigSyncStore((s) => s.loadRecoveryCode)
   const restoreWithRecoveryCode = useConfigSyncStore((s) => s.restoreWithRecoveryCode)
@@ -302,10 +310,6 @@ function SyncKeyDialogBody({
   const hasCachedRecovery = latestRecovery !== null
 
   useEffect(() => {
-    setActionError(null)
-  }, [setActionError])
-
-  useEffect(() => {
     if (mode === 'recovery' && keyInitialized && !hasCachedRecovery) {
       void loadRecoveryCode().catch(() => {})
     }
@@ -317,21 +321,50 @@ function SyncKeyDialogBody({
   const fingerprint = formatKeyFingerprint(
     latestRecovery?.fingerprint ?? state?.keyFingerprint ?? null,
   )
-  const handoffView = resolveSyncHandoffDialogView(state, handoffRole)
+  // A transfer that ended before the dialog opened says nothing about replacing the key now.
+  const [endedHandoffId] = useState(() =>
+    state?.keyInitialized && state.handoff?.status !== 'pending' ? state.handoff?.requestId : null,
+  )
+  const handoffView = resolveSyncHandoffDialogView(
+    state?.handoff && state.handoff.requestId === endedHandoffId
+      ? { ...state, handoff: null }
+      : state,
+    handoffRole,
+  )
   const pendingIncoming = handoffView.pendingIncomingHandoff
   const outgoingHandoff = handoffView.outgoingHandoff
   const onlinePeers = state?.onlinePeers ?? []
 
+  const clearKeyDialogError = () => {
+    if (
+      resolveSyncActionErrorTarget(useConfigSyncStore.getState().actionErrorFor) === 'dialog-key'
+    ) {
+      setActionError(null)
+    }
+  }
+
+  const showReceive = () => {
+    clearKeyDialogError()
+    setRestoreInput('')
+    setHandoffRole('receive')
+    setMode('handoff')
+  }
+
+  const showRestore = () => {
+    clearKeyDialogError()
+    setRestoreInput('')
+    setMode('restore')
+  }
+
   const copyRecovery = async () => {
     if (!latestRecovery?.recoveryCode) return
-    try {
-      await navigator.clipboard.writeText(latestRecovery.recoveryCode)
-      setActionError(null)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1800)
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : String(error))
+    if (!(await copyText(latestRecovery.recoveryCode))) {
+      setActionError(t('common:copyFailed'), 'copy-recovery')
+      return
     }
+    clearKeyDialogError()
+    setCopied(true)
+    setTimeout(() => setCopied(false), 1800)
   }
 
   const handleRestoreSubmit = async () => {
@@ -385,21 +418,16 @@ function SyncKeyDialogBody({
               <Icon icon={Alert02Icon} size={15} />
               <span>{t('sync.dialogs.key.zeroKnowledgeWarn')}</span>
             </div>
-            {!isWeb && (
-              <div className="ks-handoff-actions">
-                <SetButton
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setActionError(null)
-                    setRestoreInput('')
-                    setMode('restore')
-                  }}
-                >
+            <div className="ks-handoff-actions">
+              <SetButton variant="ghost" size="sm" onClick={showReceive}>
+                {t('sync.onboarding.handoffFromPeer')}
+              </SetButton>
+              {!isWeb && (
+                <SetButton variant="ghost" size="sm" onClick={showRestore}>
                   {t('sync.dialogs.key.replaceWithRecoveryCode')}
                 </SetButton>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         )}
 
@@ -438,12 +466,22 @@ function SyncKeyDialogBody({
                   size="sm"
                   disabled={busy === 'restore-code'}
                   onClick={() => {
-                    setActionError(null)
+                    clearKeyDialogError()
                     setRestoreInput('')
                     setMode('recovery')
                   }}
                 >
                   {t('sync.dialogs.key.backToRecovery')}
+                </SetButton>
+              )}
+              {keyInitialized && (
+                <SetButton
+                  variant="ghost"
+                  size="sm"
+                  disabled={busy === 'restore-code'}
+                  onClick={showReceive}
+                >
+                  {t('sync.onboarding.handoffFromPeer')}
                 </SetButton>
               )}
               <SetButton
@@ -524,6 +562,13 @@ function SyncKeyDialogBody({
               )}
             </div>
 
+            {keyInitialized && handoffView.showPeerList && (
+              <div className="ks-key-warn">
+                <Icon icon={Alert02Icon} size={15} />
+                <span>{t('sync.dialogs.key.receiveWarn')}</span>
+              </div>
+            )}
+
             {outgoingHandoff && (
               <div className="ks-handoff-sas-row">
                 <span className="ks-handoff-sas-hint">
@@ -567,6 +612,14 @@ function SyncKeyDialogBody({
 
             {handoffView.showWaitingNewDeviceHint && (
               <div className="ks-empty-note">{t('sync.dialogs.key.waitingNewDeviceHint')}</div>
+            )}
+
+            {keyInitialized && handoffView.showPeerList && !isWeb && (
+              <div className="ks-handoff-actions">
+                <SetButton variant="ghost" size="sm" onClick={showRestore}>
+                  {t('sync.dialogs.key.switchToRestore')}
+                </SetButton>
+              </div>
             )}
           </div>
         )}
@@ -644,7 +697,9 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
   const { t } = useTranslation('settings')
   const state = useConfigSyncStore((s) => s.state)
   const busy = useConfigSyncStore((s) => s.busy)
-  const actionError = useConfigSyncStore((s) => s.actionError)
+  const actionError = useConfigSyncStore((s) =>
+    syncActionErrorForTarget(s.actionError, s.actionErrorFor, 'dialog-conflict'),
+  )
   const resolveConflict = useConfigSyncStore((s) => s.resolveConflict)
   const restoreSnapshot = useConfigSyncStore((s) => s.restoreSnapshot)
   const formatAge = useFormatRelativeAge()
@@ -653,6 +708,7 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
   const conflicts = state?.conflicts ?? []
   const snapshots = state?.snapshots ?? []
   const maxSnapshots = state?.maxSnapshots ?? 10
+  const automaticCount = snapshots.filter((snapshot) => snapshot.automatic).length
 
   const handleResolve = (id: string, strategy: ConfigSyncConflictStrategy) => {
     void resolveConflict(id, strategy).catch(() => {})
@@ -678,12 +734,8 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                       <div className="ks-gate-card__head">
                         <span className="ks-gate-card__title">
                           <Icon icon={File02Icon} size={14} />
-                          <span>{conflict.title}</span>
-                          <Pill className="ks-badge-warn">
-                            {conflict.domain === 'workflows'
-                              ? t('sync.dialogs.conflict.badgeWorkflow')
-                              : t('sync.dialogs.conflict.badgeCommand')}
-                          </Pill>
+                          <span>{syncConflictTitle(t, conflict)}</span>
+                          <Pill className="ks-badge-warn">{syncConflictBadge(t, conflict)}</Pill>
                         </span>
                         {ageText && (
                           <span className="ks-gate-card__src">
@@ -706,9 +758,11 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                         <div className="ks-diff-col">
                           <div className="ks-diff-col__head">
                             <b>
-                              {t('sync.dialogs.conflict.remoteVersion', {
-                                device: conflict.remoteDeviceName,
-                              })}
+                              {conflict.remoteDeviceName
+                                ? t('sync.dialogs.conflict.remoteVersion', {
+                                    device: conflict.remoteDeviceName,
+                                  })
+                                : t('sync.dialogs.conflict.remoteVersionUnnamed')}
                             </b>
                             <span>{formatClockTime(conflict.remoteUpdatedAt)}</span>
                           </div>
@@ -732,14 +786,16 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                         >
                           {t('sync.dialogs.conflict.useRemote')}
                         </SetButton>
-                        <SetButton
-                          variant="primary"
-                          size="sm"
-                          loading={resolving}
-                          onClick={() => handleResolve(conflict.id, 'both')}
-                        >
-                          {t('sync.dialogs.conflict.keepBoth')}
-                        </SetButton>
+                        {conflict.canKeepBoth && (
+                          <SetButton
+                            variant="primary"
+                            size="sm"
+                            loading={resolving}
+                            onClick={() => handleResolve(conflict.id, 'both')}
+                          >
+                            {t('sync.dialogs.conflict.keepBoth')}
+                          </SetButton>
+                        )}
                       </div>
                     </div>
                   )
@@ -764,7 +820,7 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
                           t('sync.age.yesterday'),
                         )}
                         {' · '}
-                        {snap.reason}
+                        {syncSnapshotKind(t, snap)}
                       </b>
                       <small>
                         {t('sync.dialogs.conflict.snapshotMeta', {
@@ -791,7 +847,8 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
             start={
               <span className="k-fact">
                 {t('sync.dialogs.conflict.snapshotCount', {
-                  count: snapshots.length,
+                  manual: snapshots.length - automaticCount,
+                  automatic: automaticCount,
                   max: maxSnapshots,
                 })}
               </span>
@@ -809,18 +866,19 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
         open={confirmSnapshot !== null}
         onOpenChange={(next) => !next && setConfirmSnapshot(null)}
       >
-        <AlertDialogContent className={CONFIRM}>
+        <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('sync.dialogs.conflict.confirmRestoreTitle')}</AlertDialogTitle>
             <AlertDialogDescription>
               {t('sync.dialogs.conflict.confirmRestoreDesc', {
-                reason: confirmSnapshot?.reason ?? '',
+                kind: confirmSnapshot ? syncSnapshotKind(t, confirmSnapshot) : '',
               })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t('sync.dialogs.cancel')}</AlertDialogCancel>
             <AlertDialogAction
+              variant="destructive"
               onClick={() => {
                 if (!confirmSnapshot) return
                 const targetId = confirmSnapshot.id
@@ -841,42 +899,31 @@ function SyncConflictSnapshotDialog({ open, onClose }: { open: boolean; onClose:
 function SyncResetVaultDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { t } = useTranslation('settings')
   const resetCloudVault = useConfigSyncStore((s) => s.resetCloudVault)
-  const busy = useConfigSyncStore((s) => s.busy)
-  const actionError = useConfigSyncStore((s) => s.actionError)
-  const resetting = busy === 'reset-vault'
 
-  const handleConfirm = async () => {
-    try {
-      await resetCloudVault()
-      onClose()
-    } catch {
-      // Error is stored in actionError and displayed inside the dialog.
-    }
+  const handleConfirm = () => {
+    onClose()
+    void resetCloudVault().catch(() => {
+      // Error is stored in actionError and displayed on the Cloud Sync settings page.
+    })
   }
 
   return (
     <AlertDialog
+      protected
+      surface="confirm"
       open={open}
       onOpenChange={(next) => {
-        if (!next && !resetting) onClose()
+        if (!next) onClose()
       }}
     >
-      <AlertDialogContent className={CONFIRM}>
+      <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{t('sync.danger.confirmTitle')}</AlertDialogTitle>
           <AlertDialogDescription>{t('sync.danger.confirmDescription')}</AlertDialogDescription>
         </AlertDialogHeader>
-        <ControlError error={actionError} wrap />
         <AlertDialogFooter>
-          <AlertDialogCancel disabled={resetting}>{t('sync.dialogs.cancel')}</AlertDialogCancel>
-          <AlertDialogAction
-            variant="destructive"
-            disabled={resetting}
-            onClick={(event) => {
-              event.preventDefault()
-              void handleConfirm()
-            }}
-          >
+          <AlertDialogCancel>{t('sync.dialogs.cancel')}</AlertDialogCancel>
+          <AlertDialogAction variant="destructive" onClick={handleConfirm}>
             {t('sync.danger.confirmAction')}
           </AlertDialogAction>
         </AlertDialogFooter>

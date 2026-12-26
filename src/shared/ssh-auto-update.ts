@@ -3,7 +3,7 @@
 
 import type { HostInfo } from './remote/host-admin'
 import type { HostStatus } from './remote/hosts'
-import type { UpdateChannel, UpdatePhase, UpdateStatus } from './updates'
+import { isUpdateSkipped, type UpdateChannel, type UpdatePhase, type UpdateStatus } from './updates'
 
 export interface ParsedSemver {
   major: number
@@ -30,6 +30,7 @@ export type SshAutoUpdateSkipReason =
   | 'unsupported_remote'
   | 'channel_mismatch'
   | 'already_attempted'
+  | 'version_skipped'
 
 export type SshAutoUpdateDecision =
   | { action: 'skip'; reason: SshAutoUpdateSkipReason }
@@ -242,6 +243,9 @@ export function evaluateSshAutoUpdate(input: SshAutoUpdateCandidateInput): SshAu
     if (input.remoteStatus.state.kind === 'off') {
       return { action: 'skip', reason: 'unsupported_remote' }
     }
+    if (isUpdateSkipped(input.remoteStatus, desktopParsed.normalized)) {
+      return { action: 'skip', reason: 'version_skipped' }
+    }
     const remoteChannel: UpdateChannel = input.remoteStatus.channel === 'beta' ? 'beta' : 'stable'
     if (desktopIsBeta && remoteChannel !== 'beta') {
       return { action: 'skip', reason: 'channel_mismatch' }
@@ -285,23 +289,13 @@ export interface BusyTerminalLike {
   exitCode: number | null
 }
 
-/** Counts active non-subagent sessions and busy terminals that would be interrupted by a restart. */
-export function countBusyHostWork(
-  sessions: readonly BusySessionLike[],
-  terminals: readonly BusyTerminalLike[],
-): { sessions: number; terminals: number } {
-  let busySessions = 0
-  for (const session of sessions) {
-    if (session.origin === 'subagent' || session.archivedAt !== null) continue
-    if (session.status === 'running' || session.status === 'awaiting_permission') {
-      busySessions++
-    }
-  }
-  let busyTerminals = 0
-  for (const terminal of terminals) {
-    if (terminal.busy && terminal.exitCode === null) {
-      busyTerminals++
-    }
-  }
-  return { sessions: busySessions, terminals: busyTerminals }
+/** Whether a restart would interrupt a turn of this session; its parent counts for a subagent. */
+export function isBusySession(session: BusySessionLike): boolean {
+  if (session.origin === 'subagent' || session.archivedAt !== null) return false
+  return session.status === 'running' || session.status === 'awaiting_permission'
+}
+
+/** Whether a restart would end what this terminal runs in its foreground. */
+export function isBusyTerminal(terminal: BusyTerminalLike): boolean {
+  return terminal.busy && terminal.exitCode === null
 }

@@ -5,7 +5,10 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
 } from 'react'
@@ -31,18 +34,30 @@ import {
   ViewIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { useDefaultLayout } from 'react-resizable-panels'
 import { useShallow } from 'zustand/react/shallow'
 import { filterProjectPaths, projectTurnPaths } from '@shared/file-location'
 import {
+  clampFilesRailWidth,
+  dragFilesRailWidth,
+  filesRailWidthBounds,
+  isFilesRailWidthClamped,
+  resolveFilesRailResizeCommit,
+  stepFilesRailWidth,
+  type FilesRailMode,
+} from '@shared/files-rail-width'
+import {
   initialFilesNarrowDrawerOpen,
   nextFilesDrawerOpenOnWidthChange,
-  type FileSearch,
+  resolveFileSearchTruncationNotice,
+  resolveFileSearchView,
+  resolveSettledFileSearch,
+  type RootFileSearchState,
 } from '@shared/files'
 import type { ChangeStatus } from '@shared/git'
+import { resolveMultiRootOpenFile } from '@shared/multi-root-tree'
 import type { ThreadState } from '@shared/thread'
 import { onAppEvent } from '@renderer/app/events'
-import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
+import { beginShellResize, createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import {
   DropdownMenu,
@@ -53,11 +68,6 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
-import {
-  ResizableHandle,
-  ResizablePanel,
-  ResizablePanelGroup,
-} from '@renderer/components/ui/resizable'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
@@ -74,8 +84,13 @@ import {
 } from '@renderer/features/shell/panel-button'
 import { errorMessage, host } from '@renderer/lib/host'
 import { formatShortcut, isWeb } from '@renderer/lib/platform'
-import { layoutStorage } from '@renderer/lib/storage'
-import { useFileReviews } from '@renderer/stores/file-reviews'
+import { cn } from '@renderer/lib/utils'
+import { fileReviewTabId, useFileReviews } from '@renderer/stores/file-reviews'
+import {
+  resetFilesRailWidth,
+  setFilesRailWidth,
+  useFilesRailWidth,
+} from '@renderer/stores/files-rail-width'
 import {
   openDiff,
   openFile,
@@ -88,12 +103,13 @@ import { useGitStore } from '@renderer/stores/git'
 import { sameRepoPath } from '@renderer/stores/project-repos'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { useThreadsStore } from '@renderer/stores/threads'
+import { usePanelProjectOwner } from '@renderer/stores/panel-owner'
 import {
   fileDocsOf,
+  type FileDocTab,
   panelSession,
   shownFileTab,
   useViewStore,
-  type FileDocTab,
 } from '@renderer/stores/view'
 import { ChangeBadge } from './change-badge'
 import { useFileChanges } from './changes'
@@ -112,14 +128,16 @@ import {
   mergeFileSearchResults,
   rankMultiRootPaths,
   resolveWorkspaceRoots,
-  type MergedFileSearch,
+  rootFileTabId,
   type MultiRootPathMatch,
   type WorkspaceRoot,
 } from './multi-root'
 import { MultiRootFileTree } from './multi-root-tree'
 import { openInEditor } from './open-in-editor'
-import { isLocalProject } from './operations'
+import { toLocalDesktopPath, useIsLocallyOpenablePath } from './wsl-local'
 import { collectKnownFolders, folderOf, isWithin, rankPaths, type PathMatch } from './paths'
+import { TruncatedListNotice } from './truncated-notice'
+import { TruncatedName } from './truncated-name'
 import { uploadInto, useUploadDrop, type Incoming } from './upload'
 import { ReplacePrompt } from './upload-prompt'
 import { VirtualRows } from './virtual-rows'
@@ -208,7 +226,11 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
   const { t } = useTranslation(['files', 'common'])
   const columnKey = `${panel}\0${projectPath}`
   const projects = useProjectsStore((s) => s.projects)
-  const roots = useMemo(() => resolveWorkspaceRoots(projectPath, projects), [projectPath, projects])
+  const projectOwner = usePanelProjectOwner(panel)
+  const roots = useMemo(
+    () => resolveWorkspaceRoots(projectPath, projects, projectOwner),
+    [projectPath, projects, projectOwner],
+  )
   const rootPathsKey = roots.map((r) => r.path).join('\0')
   const sessionId = panelSession(panel)
   const fileTabs = useViewStore(useShallow((s) => fileDocsOf(s, panel)))
@@ -230,11 +252,14 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
     return new Set([...kept, ...keptIgnored])
   }, [rawAgentTurnPaths, projectFiles, hideIgnored, projectPath])
   const isRepo = useGitStore((s) => !!s.status[projectPath]?.repo)
-  const local = isLocalProject(projectPath)
+  const local = useIsLocallyOpenablePath(projectPath)
 
   const reviewCounts = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const item of reviews) counts.set(item.path, (counts.get(item.path) ?? 0) + 1)
+    for (const item of reviews) {
+      const key = fileReviewTabId(item)
+      counts.set(key, (counts.get(key) ?? 0) + 1)
+    }
     return counts
   }, [reviews])
 
@@ -245,8 +270,13 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
   const [prevHasOpenFiles, setPrevHasOpenFiles] = useState(hasOpenFiles)
 
   const wsRef = useRef<HTMLDivElement>(null)
+  const railRef = useRef<HTMLElement>(null)
+  const resizerRef = useRef<HTMLDivElement>(null)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
   const [wide, setWide] = useState(true)
+  const [workspaceWidth, setWorkspaceWidth] = useState(0)
   const prevWideRef = useRef<boolean | null>(null)
+  const preferredRailWidth = useFilesRailWidth((s) => s.width)
 
   if (prevHasOpenFiles !== hasOpenFiles) {
     setPrevHasOpenFiles(hasOpenFiles)
@@ -285,8 +315,10 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
     const el = wsRef.current
     if (!el) return
     const check = () => {
-      if (el.clientWidth === 0) return
-      syncWidth(el.clientWidth >= WIDE_WORKSPACE_PX)
+      const width = el.clientWidth
+      if (width === 0) return
+      setWorkspaceWidth((prev) => (prev === width ? prev : width))
+      syncWidth(width >= WIDE_WORKSPACE_PX)
     }
     check()
     const resizeDefer = createShellResizeDeferrer(el, check)
@@ -369,18 +401,209 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
     const ignoredOnlyFolder =
       !insideIgnored &&
       files.knownFolders.has(matchingReveal.path) &&
-      !collectKnownFolders(files.paths, files.folders).has(matchingReveal.path)
+      !collectKnownFolders(files.paths, [...files.folders, ...files.partialFolders]).has(
+        matchingReveal.path,
+      )
     if (insideIgnored || ignoredOnlyFolder) setHideIgnored(false)
   }, [columnKey, matchingReveal])
 
   const effectiveScope: RailScope = agentTurnPaths.size > 0 ? scope : 'all'
+  const railMode: FilesRailMode = wide ? 'docked' : 'overlay'
+  const railBounds = filesRailWidthBounds(workspaceWidth, railMode)
+  const railClamped = isFilesRailWidthClamped(preferredRailWidth, workspaceWidth, railMode)
+  const [clampedRailWidth, setClampedRailWidth] = useState<number | null>(null)
+  const [prevRailClamped, setPrevRailClamped] = useState(railClamped)
+  if (prevRailClamped !== railClamped) {
+    setPrevRailClamped(railClamped)
+    if (!railClamped && clampedRailWidth !== null) setClampedRailWidth(null)
+  }
+  const clampedRailWidthRef = useRef<number | null>(null)
+  const effectiveClampedWidth = railClamped ? clampedRailWidth : null
+  const renderedRailWidth = clampFilesRailWidth(
+    effectiveClampedWidth ?? preferredRailWidth,
+    workspaceWidth,
+    railMode,
+  )
 
-  const railLayout = useDefaultLayout({
-    id: 'files-right-rail',
-    panelIds: railOpen && wide ? ['files-stage', 'files-rail'] : ['files-stage'],
-    storage: layoutStorage,
-    onlySaveAfterUserInteractions: true,
-  })
+  useEffect(() => {
+    clampedRailWidthRef.current = effectiveClampedWidth
+  }, [effectiveClampedWidth])
+
+  useEffect(() => () => dragCleanupRef.current?.(), [])
+  useEffect(() => {
+    if (!railOpen) dragCleanupRef.current?.()
+  }, [railOpen])
+
+  const applyRailDomWidth = (width: number) => {
+    if (railRef.current) railRef.current.style.width = `${width}px`
+    wsRef.current?.style.setProperty('--files-drawer-width', `${width}px`)
+    resizerRef.current?.setAttribute('aria-valuenow', String(width))
+  }
+
+  const onRailResizePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return
+    const wsEl = wsRef.current
+    const railEl = railRef.current
+    const handle = resizerRef.current ?? event.currentTarget
+    if (!wsEl || !railEl) return
+    const room = wsEl.clientWidth || workspaceWidth
+    if (room <= 0) return
+
+    dragCleanupRef.current?.()
+    event.preventDefault()
+    event.stopPropagation()
+
+    const pointerId = event.pointerId
+    handle.setPointerCapture?.(pointerId)
+
+    const wsRect = wsEl.getBoundingClientRect()
+    const scale = wsEl.offsetWidth > 0 && wsRect.width > 0 ? wsRect.width / wsEl.offsetWidth : 1
+    const modeAtStart: FilesRailMode = room >= WIDE_WORKSPACE_PX ? 'docked' : 'overlay'
+    const startX = event.clientX
+    const startWidth = railEl.offsetWidth || renderedRailWidth
+    const releaseShellResize = beginShellResize(wsEl)
+
+    wsEl.dataset.railResizing = ''
+    handle.dataset.separator = 'active'
+
+    let latest = startWidth
+    let moved = false
+    let finished = false
+
+    const finish = (commit: boolean) => {
+      if (finished) return
+      finished = true
+
+      handle.removeEventListener('pointermove', onMove)
+      handle.removeEventListener('pointerup', onUp)
+      handle.removeEventListener('pointercancel', onCancel)
+      handle.removeEventListener('lostpointercapture', onUp)
+      window.removeEventListener('blur', onUp)
+      window.removeEventListener('keydown', onEscape, true)
+      dragCleanupRef.current = null
+
+      try {
+        if (handle.hasPointerCapture?.(pointerId)) {
+          handle.releasePointerCapture?.(pointerId)
+        }
+      } catch {
+        // Ignore if capture was already released.
+      }
+
+      delete wsEl.dataset.railResizing
+      delete handle.dataset.separator
+
+      if (commit && moved) {
+        const commitRoom = wsEl.clientWidth || room
+        const stored = useFilesRailWidth.getState().width
+        const decision = resolveFilesRailResizeCommit(
+          stored,
+          startWidth,
+          latest,
+          commitRoom,
+          modeAtStart,
+        )
+        if (decision.persistedWidth !== null) {
+          setClampedRailWidth(null)
+          setFilesRailWidth(decision.persistedWidth)
+        } else if (
+          isFilesRailWidthClamped(stored, commitRoom, modeAtStart) &&
+          decision.renderedWidth !== Math.round(startWidth)
+        ) {
+          setClampedRailWidth(decision.renderedWidth)
+        }
+        applyRailDomWidth(decision.renderedWidth)
+      } else {
+        const restoreRoom = wsEl.clientWidth || room
+        const stored = useFilesRailWidth.getState().width
+        const restored = clampFilesRailWidth(
+          isFilesRailWidthClamped(stored, restoreRoom, modeAtStart) &&
+            clampedRailWidthRef.current !== null
+            ? clampedRailWidthRef.current
+            : stored,
+          restoreRoom,
+          modeAtStart,
+        )
+        applyRailDomWidth(restored)
+      }
+
+      releaseShellResize()
+    }
+
+    const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerId !== pointerId) return
+      if (moveEvent.isTrusted && moveEvent.buttons === 0) {
+        finish(true)
+        return
+      }
+      const next = dragFilesRailWidth(
+        startWidth,
+        (moveEvent.clientX - startX) / (scale || 1),
+        room,
+        modeAtStart,
+      )
+      if (next === latest) return
+      moved = true
+      latest = next
+      applyRailDomWidth(next)
+    }
+
+    const onUp = (upEvent: Event) => {
+      if (upEvent instanceof PointerEvent && upEvent.pointerId !== pointerId) return
+      finish(true)
+    }
+    const onCancel = (cancelEvent: PointerEvent) => {
+      if (cancelEvent.pointerId !== pointerId) return
+      finish(false)
+    }
+    const onEscape = (keyEvent: globalThis.KeyboardEvent) => {
+      if (keyEvent.key !== 'Escape') return
+      keyEvent.preventDefault()
+      finish(false)
+    }
+
+    dragCleanupRef.current = () => finish(false)
+    handle.addEventListener('pointermove', onMove)
+    handle.addEventListener('pointerup', onUp)
+    handle.addEventListener('pointercancel', onCancel)
+    handle.addEventListener('lostpointercapture', onUp)
+    window.addEventListener('blur', onUp)
+    window.addEventListener('keydown', onEscape, true)
+  }
+
+  const onRailResizeDoubleClick = () => {
+    dragCleanupRef.current?.()
+    setClampedRailWidth(null)
+    const next = resetFilesRailWidth()
+    const room = wsRef.current?.clientWidth || workspaceWidth
+    applyRailDomWidth(clampFilesRailWidth(next, room, railMode))
+  }
+
+  const onRailResizeKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const room = wsRef.current?.clientWidth || workspaceWidth
+    if (room <= 0) return
+    const next = stepFilesRailWidth(renderedRailWidth, room, railMode, event.key, event.shiftKey)
+    if (next === undefined) return
+    event.preventDefault()
+    if (next === null) {
+      setClampedRailWidth(null)
+      const reset = resetFilesRailWidth()
+      applyRailDomWidth(clampFilesRailWidth(reset, room, railMode))
+    } else {
+      const stored = useFilesRailWidth.getState().width
+      const decision = resolveFilesRailResizeCommit(stored, renderedRailWidth, next, room, railMode)
+      if (decision.persistedWidth !== null) {
+        setClampedRailWidth(null)
+        setFilesRailWidth(decision.persistedWidth)
+      } else if (
+        isFilesRailWidthClamped(stored, room, railMode) &&
+        decision.renderedWidth !== renderedRailWidth
+      ) {
+        setClampedRailWidth(decision.renderedWidth)
+      }
+      applyRailDomWidth(decision.renderedWidth)
+    }
+  }
 
   const pendingFocusRef = useRef(false)
   const [focusTick, setFocusTick] = useState(0)
@@ -431,7 +654,18 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
   }
 
   const stage = (
-    <div className="kp-files-ws__stage" onPointerDown={() => dismissNarrowDrawer()}>
+    <div
+      className="kp-files-ws__stage"
+      onPointerDownCapture={() => dismissNarrowDrawer()}
+      onFocusCapture={(event) => {
+        if (
+          event.target instanceof Element &&
+          event.target.closest('.cm-panel.cm-search, .km-find')
+        ) {
+          dismissNarrowDrawer()
+        }
+      }}
+    >
       <div className="kp-files-ws__doc">
         {activeTab ? (
           <ActiveFileDoc
@@ -441,17 +675,19 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
             tab={activeTab}
           />
         ) : (
-          <PaneEmpty
-            icon={<PaneIcon icon={Folder01Icon} size={20} />}
-            title={t('workspace.emptyTitle')}
-            text={t('workspace.emptyDescription', { shortcut: formatShortcut('Mod+P') })}
-          >
-            {!railOpen && (
-              <button type="button" className="kp-btn mt-2" onClick={toggleRail}>
-                {t('rail.show')}
-              </button>
-            )}
-          </PaneEmpty>
+          <div className="kp-files-ws__empty" data-drawer={(!wide && drawerOpen) || undefined}>
+            <PaneEmpty
+              icon={<PaneIcon icon={Folder01Icon} size={20} />}
+              title={t('workspace.emptyTitle')}
+              text={t('workspace.emptyDescription', { shortcut: formatShortcut('Mod+P') })}
+            >
+              {!railOpen && (
+                <button type="button" className="kp-btn mt-2" onClick={toggleRail}>
+                  {t('rail.show')}
+                </button>
+              )}
+            </PaneEmpty>
+          </div>
         )}
       </div>
       <FileReviewDock panel={panel} projectPath={projectPath} />
@@ -497,7 +733,11 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
 
   return (
     <PaneBody data-files-panel={projectPath}>
-      <div ref={wsRef} className="kp-files-ws">
+      <div
+        ref={wsRef}
+        className="kp-files-ws"
+        style={{ '--files-drawer-width': `${renderedRailWidth}px` } as CSSProperties}
+      >
         <FileTabBar
           panel={panel}
           projectPath={projectPath}
@@ -508,47 +748,36 @@ function FilesWorkspace({ projectPath, panel }: FilesPanelProps) {
           onSelectTab={dismissNarrowDrawer}
         />
         <div className="kp-files-ws__body">
-          {wide ? (
-            <ResizablePanelGroup
-              orientation="horizontal"
-              defaultLayout={railLayout.defaultLayout}
-              onLayoutChanged={railLayout.onLayoutChanged}
-              className="h-full min-h-0 min-w-0 flex-1"
+          {stage}
+          {railOpen && (
+            <aside
+              ref={railRef}
+              className={cn('kp-rail', !wide && 'kp-rail--drawer')}
+              style={{ width: renderedRailWidth }}
+              aria-label={t('panel.title')}
+              onPointerDown={!wide ? (event) => event.stopPropagation() : undefined}
             >
-              <ResizablePanel id="files-stage" minSize={240} className="min-w-0">
-                {stage}
-              </ResizablePanel>
-              {railOpen && (
-                <>
-                  <ResizableHandle className="kp-rail-resizer app-region-no-drag" />
-                  <ResizablePanel
-                    id="files-rail"
-                    defaultSize="236px"
-                    minSize={180}
-                    maxSize={380}
-                    groupResizeBehavior="preserve-pixel-size"
-                    className="min-w-0"
-                  >
-                    <aside className="kp-rail" aria-label={t('panel.title')}>
-                      {rail}
-                    </aside>
-                  </ResizablePanel>
-                </>
-              )}
-            </ResizablePanelGroup>
-          ) : (
-            <>
-              {stage}
-              {drawerOpen && (
-                <aside
-                  className="kp-rail kp-rail--drawer"
-                  aria-label={t('panel.title')}
-                  onPointerDown={(event) => event.stopPropagation()}
-                >
-                  {rail}
-                </aside>
-              )}
-            </>
+              <div
+                ref={resizerRef}
+                role="separator"
+                tabIndex={0}
+                aria-orientation="vertical"
+                aria-label={t('rail.resize')}
+                aria-valuemin={railBounds.min}
+                aria-valuemax={railBounds.max}
+                aria-valuenow={renderedRailWidth}
+                title={t('rail.resizeHint')}
+                data-slot="resizable-handle"
+                className="kp-rail-resizer app-region-no-drag"
+                onMouseDown={(event) => {
+                  if (event.button === 0) event.preventDefault()
+                }}
+                onPointerDown={onRailResizePointerDown}
+                onDoubleClick={onRailResizeDoubleClick}
+                onKeyDown={onRailResizeKeyDown}
+              />
+              {rail}
+            </aside>
           )}
         </div>
       </div>
@@ -669,12 +898,13 @@ function FilesRail({
   const primaryBare = useFilesStore((s) => {
     const files = s.byProject[projectPath]
     if (!files || files.error) return false
-    const { paths, folders, ignored, ignoredFolders, externalSymlinks } = files
+    const { paths, folders, ignored, ignoredFolders, partialFolders, externalSymlinks } = files
     return (
       paths.length +
         folders.length +
         ignored.length +
         ignoredFolders.length +
+        partialFolders.length +
         externalSymlinks.length ===
       0
     )
@@ -780,11 +1010,13 @@ function FilesRail({
                   )}
                   {local && (
                     <DropdownMenuItem
-                      onClick={() =>
-                        void openInEditor(projectPath).catch((failure: unknown) =>
+                      onClick={() => {
+                        const target = toLocalDesktopPath(projectPath)
+                        if (!target) return
+                        void openInEditor(target).catch((failure: unknown) =>
                           toast(errorMessage(failure)),
                         )
-                      }
+                      }}
                     >
                       <PaneIcon icon={CodeIcon} size={16} />
                       {t('panel.openInEditor')}
@@ -1003,6 +1235,7 @@ function Browser({
         projectPath={projectPath}
         sessionId={sessionId}
         paths={files!.paths}
+        truncated={files!.truncated}
         query={query}
         openPath={openPath}
         changes={changes}
@@ -1069,6 +1302,10 @@ function MultiRootFilteredList({
   const byProject = useFilesStore((s) => s.byProject)
   const typed = useDeferredValue(query)
   const hover = useAnchoredFileHover()
+  const openTarget = useMemo(
+    () => resolveMultiRootOpenFile(projectPath, openPath, roots),
+    [projectPath, openPath, roots],
+  )
   const { matches, total } = useMemo(
     () =>
       rankMultiRootPaths(
@@ -1078,9 +1315,26 @@ function MultiRootFilteredList({
       ),
     [typed, roots, byProject],
   )
+  const truncatedRoots = useMemo(() => {
+    const names: string[] = []
+    for (const root of roots) {
+      if (byProject[root.path]?.truncated) names.push(root.label)
+    }
+    return names
+  }, [roots, byProject])
   const anyLoaded = roots.some((root) => byProject[root.path] !== undefined)
   if (!anyLoaded) return <LoadingRows />
-  if (total === 0) return <Message>{t('files:browser.noMatch', { query: typed.trim() })}</Message>
+  if (total === 0) {
+    return (
+      <div className="kp-tree">
+        <TruncatedListNotice
+          truncated={truncatedRoots.length > 0}
+          truncatedRoots={truncatedRoots}
+        />
+        <Message>{t('files:browser.noMatch', { query: typed.trim() })}</Message>
+      </div>
+    )
+  }
   const more = total - matches.length
 
   const onDragStart = (event: DragStartEvent) => {
@@ -1125,18 +1379,26 @@ function MultiRootFilteredList({
       onDragEnd={onDragEnd}
     >
       <div className="kp-tree">
+        <TruncatedListNotice
+          truncated={truncatedRoots.length > 0}
+          truncatedRoots={truncatedRoots}
+        />
         <VirtualRows count={matches.length} className="flex-1" roving onScrollTop={hover.clear}>
           {(i, tabIndex) => {
             const match = matches[i]!
-            const isCurrentRoot = match.root.path === projectPath
-            const tabId = isCurrentRoot ? match.path : `${match.root.path}\0${match.path}`
+            const isCurrentRoot = sameRepoPath(match.root.path, projectPath)
+            const tabId = rootFileTabId(projectPath, match.root.path, match.path)
+            const isSelected =
+              openTarget !== null
+                ? openTarget.rootPath === match.root.path && openTarget.relativePath === match.path
+                : tabId === openPath
             return (
               <FileRow
                 key={`${match.root.path}\0${match.path}`}
                 projectPath={projectPath}
                 root={match.root}
                 match={match}
-                selected={tabId === openPath}
+                selected={isSelected}
                 change={isCurrentRoot ? changes.get(match.path) : undefined}
                 reviewCount={reviewCounts.get(tabId) ?? 0}
                 tabIndex={tabIndex}
@@ -1176,6 +1438,7 @@ function FilteredList({
   projectPath,
   sessionId,
   paths,
+  truncated,
   query,
   openPath,
   changes,
@@ -1185,6 +1448,7 @@ function FilteredList({
   projectPath: string
   sessionId: string | null
   paths: string[]
+  truncated: boolean
   query: string
   openPath: string | undefined
   changes: ReadonlyMap<string, ChangeStatus>
@@ -1196,7 +1460,14 @@ function FilteredList({
   const hover = useAnchoredFileHover()
   const { matches, total } = useMemo(() => rankPaths(typed, paths, MENTION_LIMIT), [typed, paths])
 
-  if (total === 0) return <Message>{t('files:browser.noMatch', { query: typed.trim() })}</Message>
+  if (total === 0) {
+    return (
+      <div className="kp-tree">
+        <TruncatedListNotice truncated={truncated} />
+        <Message>{t('files:browser.noMatch', { query: typed.trim() })}</Message>
+      </div>
+    )
+  }
   const more = total - matches.length
 
   const onDragStart = (event: DragStartEvent) => {
@@ -1230,6 +1501,7 @@ function FilteredList({
       onDragEnd={onDragEnd}
     >
       <div className="kp-tree">
+        <TruncatedListNotice truncated={truncated} />
         <VirtualRows count={matches.length} className="flex-1" roving onScrollTop={hover.clear}>
           {(i, tabIndex) => {
             const match = matches[i]!
@@ -1300,20 +1572,20 @@ function FileRow({
 }) {
   const { path, positions } = match
   const targetRoot = root?.path
-  const displayPath = root && root.path !== projectPath ? `${root.label}/${path}` : undefined
+  const displayPath =
+    root && !sameRepoPath(root.path, projectPath) ? `${root.label}/${path}` : undefined
   const { ref: dragRef } = useDraggable({
     id: `filtered:${targetRoot ?? ''}\0${path}`,
     data: { path, rootPath: targetRoot, displayPath },
   })
   const nameStart = path.lastIndexOf('/') + 1
+  const name = path.slice(nameStart)
   const marked = new Set(positions)
   const folder = folderOf(path)
-  const title = root ? `${root.label}/${path}` : path
   return (
     <button
       ref={dragRef}
       type="button"
-      title={title}
       tabIndex={tabIndex}
       aria-current={selected || undefined}
       onPointerEnter={onPointerEnter}
@@ -1332,11 +1604,11 @@ function FileRow({
     >
       <FileTypeIcon path={path} projectPath={targetRoot ?? projectPath} className="size-4" />
       <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-        <span className="max-w-full shrink-0 truncate text-primary">
-          {[...path.slice(nameStart)].map((char, i) =>
+        <TruncatedName text={name} className="max-w-full shrink-0 truncate text-primary">
+          {[...name].map((char, i) =>
             marked.has(nameStart + i) ? <mark key={i}>{char}</mark> : char,
           )}
-        </span>
+        </TruncatedName>
         {folder && <span className="min-w-0 truncate text-caption text-disabled">{folder}</span>}
       </span>
       {root && <span className="shrink-0 pl-2 text-caption text-disabled">{root.label}</span>}
@@ -1346,11 +1618,7 @@ function FileRow({
   )
 }
 
-type SearchState =
-  | { status: 'idle' }
-  | { status: 'searching'; query: string }
-  | { status: 'done'; query: string; result: MergedFileSearch; partialError?: boolean }
-  | { status: 'failed'; query: string; error: string }
+type SearchState = RootFileSearchState<WorkspaceRoot>
 
 function SearchResults({
   projectPath,
@@ -1367,12 +1635,13 @@ function SearchResults({
   const [state, setState] = useState<SearchState>({ status: 'idle' })
   const multiRoot = roots.length > 1
   const rootsKey = roots.map((r) => r.path).join('\0')
+  const scopeKey = `${projectPath}\0${rootsKey}`
 
   useEffect(() => {
     if (!query) return
     let current = true
     const timer = setTimeout(() => {
-      setState({ status: 'searching', query })
+      setState({ status: 'searching', query, scopeKey })
       if (!multiRoot) {
         const primary = roots[0]!
         host('files.search', { projectPath, query })
@@ -1381,11 +1650,15 @@ function SearchResults({
             setState({
               status: 'done',
               query,
+              scopeKey,
               result: mergeFileSearchResults([{ root: primary, result }]),
+              partialError: false,
             })
           })
           .catch((error: unknown) => {
-            if (current) setState({ status: 'failed', query, error: errorMessage(error) })
+            if (current) {
+              setState({ status: 'failed', query, scopeKey, error: errorMessage(error) })
+            }
           })
         return
       }
@@ -1396,22 +1669,7 @@ function SearchResults({
         })),
       ).then((settled) => {
         if (!current) return
-        const succeeded: { root: WorkspaceRoot; result: FileSearch }[] = []
-        let firstError: unknown = null
-        for (const outcome of settled) {
-          if (outcome.status === 'fulfilled') succeeded.push(outcome.value)
-          else firstError ??= outcome.reason
-        }
-        if (succeeded.length === 0) {
-          setState({ status: 'failed', query, error: errorMessage(firstError) })
-          return
-        }
-        setState({
-          status: 'done',
-          query,
-          result: mergeFileSearchResults(succeeded),
-          partialError: firstError !== null,
-        })
+        setState(resolveSettledFileSearch(query, settled, errorMessage, scopeKey))
       })
     }, SEARCH_DELAY_MS)
     return () => {
@@ -1421,25 +1679,31 @@ function SearchResults({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectPath, rootsKey, query])
 
+  const view = useMemo(
+    () => resolveFileSearchView(query, state, scopeKey),
+    [query, state, scopeKey],
+  )
+  const truncationNotice = useMemo(() => resolveFileSearchTruncationNotice(view), [view])
+
   const rows = useMemo(() => {
-    if (state.status !== 'done') return []
+    if (view.kind !== 'results') return []
     const out: (
       | { kind: 'file'; root: WorkspaceRoot; path: string }
       | { kind: 'line'; root: WorkspaceRoot; path: string; line: number; text: string }
     )[] = []
     let last = ''
-    for (const match of state.result.matches) {
+    for (const match of view.matches) {
       const fileKey = `${match.root.path}\0${match.path}`
       if (fileKey !== last) out.push({ kind: 'file', root: match.root, path: match.path })
       last = fileKey
       out.push({ kind: 'line', ...match })
     }
     return out
-  }, [state])
+  }, [view])
 
-  if (!query) return <Message>{t('browser.searchHint')}</Message>
-  if (state.status === 'failed') return <Message tone="error">{state.error}</Message>
-  if (state.status !== 'done' || state.query !== query) {
+  if (view.kind === 'hint') return <Message>{t('browser.searchHint')}</Message>
+  if (view.kind === 'failed') return <Message tone="error">{view.error}</Message>
+  if (view.kind === 'searching') {
     return (
       <Message>
         <PaneSpinner />
@@ -1447,18 +1711,30 @@ function SearchResults({
       </Message>
     )
   }
-  if (rows.length === 0) return <Message>{t('browser.noLine', { query })}</Message>
+  if (view.kind === 'empty') {
+    if (truncationNotice === null && !view.partialError) {
+      return <Message>{t('browser.noLine', { query })}</Message>
+    }
+    return (
+      <div className="kp-tree">
+        <Message>{t('browser.noLine', { query })}</Message>
+        {truncationNotice !== null && (
+          <p className="kp-tree__more">{t('browser.searchIncomplete')}</p>
+        )}
+        {view.partialError && <p className="kp-tree__more">{t('browser.partialSearchError')}</p>}
+      </div>
+    )
+  }
   return (
     <div className="kp-tree">
       <VirtualRows count={rows.length} className="flex-1">
         {(i) => {
           const row = rows[i]!
           if (row.kind === 'file') {
-            const title = multiRoot ? `${row.root.label}/${row.path}` : row.path
             return (
-              <div key={`f:${row.root.path}\0${row.path}`} title={title} className="kp-node__group">
+              <div key={`f:${row.root.path}\0${row.path}`} className="kp-node__group">
                 <FileTypeIcon path={row.path} projectPath={row.root.path} className="size-4" />
-                <span className="min-w-0 flex-1 truncate">{row.path}</span>
+                <TruncatedName text={row.path} className="min-w-0 flex-1 truncate" />
                 {multiRoot && (
                   <span className="shrink-0 pl-2 text-caption font-normal text-disabled">
                     {row.root.label}
@@ -1488,12 +1764,13 @@ function SearchResults({
           )
         }}
       </VirtualRows>
-      {state.result.truncated && (
-        <p className="kp-tree__more">
-          {t('browser.truncated', { count: state.result.matches.length })}
-        </p>
+      {truncationNotice === 'limit' && (
+        <p className="kp-tree__more">{t('browser.truncated', { count: view.matches.length })}</p>
       )}
-      {state.partialError && <p className="kp-tree__more">{t('browser.partialSearchError')}</p>}
+      {truncationNotice === 'incomplete' && (
+        <p className="kp-tree__more">{t('browser.searchIncomplete')}</p>
+      )}
+      {view.partialError && <p className="kp-tree__more">{t('browser.partialSearchError')}</p>}
     </div>
   )
 }

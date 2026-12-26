@@ -10,7 +10,7 @@ import { ARTIFACT_ENTRY, artifactFileType, isHtmlPath } from '@shared/artifact-f
 import { parseServed, servedHtml, type ServedFile } from '@shared/artifact-page'
 import { errorAnswer, type RuntimeAnswer } from '@shared/artifact-capabilities'
 import {
-  MESSAGE_BYTES,
+  pageMessageLimit,
   parsePageMessage,
   received,
   type PageErrorMessage,
@@ -18,7 +18,9 @@ import {
 } from '@shared/artifact-runtime/page-messages'
 import { VIEWER_PREFIX, viewerBase, viewerPage } from '@shared/artifact-types'
 import { parseArtifactRef } from '@shared/artifacts'
-import type { ArtifactContentResult } from '@shared/host-control'
+import { fileAnswer } from '@shared/byte-range'
+import { EMBEDDED_DIAGRAMS_PATH } from '@shared/diagram-embed'
+import type { ArtifactContentResult, ArtifactEmbeddedDiagramsResult } from '@shared/host-control'
 import type { Locale } from '@shared/locale'
 import { createLogger } from '../log'
 import { ARTIFACT_SCHEME, artifactHost } from './origins'
@@ -74,6 +76,8 @@ export interface ArtifactSource {
   viewers?: ViewerFiles
   /** The interface language, which a type's viewer speaks. */
   locale?: () => Locale
+  /** Resolved embedded diagrams for document/slides print and thumbnail views. */
+  embeddedDiagrams?: (id: string, version: number | null) => Promise<ArtifactEmbeddedDiagramsResult>
 }
 
 export interface ArtifactRequest extends ServedFile {
@@ -145,7 +149,7 @@ function editorMessage(
   message: unknown,
   bytes: number,
 ): Response {
-  const parsed = bytes > MESSAGE_BYTES ? null : parsePageMessage(message)
+  const parsed = bytes > pageMessageLimit(message) ? null : parsePageMessage(message)
   if (parsed?.kind === 'error') {
     source.pageError?.(host, parsed.message)
     return json(200, received(parsed.message.id))
@@ -210,6 +214,37 @@ export async function respond(request: Request, source: ArtifactSource): Promise
       if (!file) return answer(404)
       return streamed(file, artifactFileType(wanted.path))
     }
+    if (
+      wanted.path === EMBEDDED_DIAGRAMS_PATH &&
+      (found.type.name === 'document' || found.type.name === 'slides') &&
+      source.embeddedDiagrams
+    ) {
+      const resolved = await withinWait<ArtifactEmbeddedDiagramsResult>(
+        source.embeddedDiagrams(wanted.id, found.version),
+        wait,
+        { kind: 'failed', message: 'timeout' },
+        'resolved no embedded diagrams',
+      )
+      if (resolved.kind === 'not_found') return answer(404)
+      if (resolved.kind === 'unsupported') {
+        return new Response(JSON.stringify({ error: 'unsupported' }), {
+          status: 501,
+          headers: {
+            ...artifactHeaders(found.strict),
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          },
+        })
+      }
+      if (resolved.kind === 'failed') return answer(503)
+      return new Response(JSON.stringify(resolved.resolved.snapshots), {
+        headers: {
+          ...artifactHeaders(found.strict),
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      })
+    }
   }
   const file = found.files.find((f) => f.path === wanted.path)
   if (!file) return answer(404)
@@ -243,12 +278,33 @@ export async function respond(request: Request, source: ArtifactSource): Promise
       })
       return new Response(html, { headers })
     }
-    const handle = await open(file.file, 'r')
-    const body = Readable.toWeb(handle.createReadStream()) as ReadableStream<Uint8Array>
-    return new Response(body, { headers })
+    return await fileResponse(request, file.file, headers)
   } catch (error) {
     log.error(`Could not read ${file.path} of ${wanted.id} version ${found.version}`, error)
     return answer(404)
+  }
+}
+
+/** A file of an artifact, or the part the request asks for, read from the disk as it is sent. */
+async function fileResponse(
+  request: Request,
+  file: string,
+  headers: Record<string, string>,
+): Promise<Response> {
+  const handle = await open(file, 'r')
+  try {
+    const { size } = await handle.stat()
+    const answer = fileAnswer(request.headers.get('range'), request.headers.get('if-range'), size)
+    const init = { status: answer.status, headers: { ...headers, ...answer.headers } }
+    if (answer.status === 416) {
+      await handle.close()
+      return new Response(null, init)
+    }
+    const stream = handle.createReadStream(answer.range ?? {})
+    return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, init)
+  } catch (error) {
+    await handle.close().catch(() => {})
+    throw error
   }
 }
 

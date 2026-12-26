@@ -18,8 +18,11 @@ import {
 } from '@shared/themes'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
+import { SegmentedControl } from '@renderer/components/affect/segmented-control'
+import { ThemeVideo } from '@renderer/components/theme-video'
 import { themeColors } from '@renderer/features/settings/theme-colors'
 import { useThemeAssetUrl } from '@renderer/lib/theme-assets'
+import { usePrefersReducedMotion } from '@renderer/stores/settings'
 
 type PreviewScreen = 'session' | 'files' | 'settings'
 
@@ -34,6 +37,7 @@ function PreviewRegionLayer({
   spec: ThemeBackground | undefined
   revision: number
 }) {
+  const reducedMotion = usePrefersReducedMotion()
   const url = useThemeAssetUrl(spec ? themeId : null, spec?.src, revision)
   if (!spec || !url) return null
 
@@ -51,12 +55,10 @@ function PreviewRegionLayer({
   return (
     <span className="mx-tweak-bg" aria-hidden>
       {isVideo ? (
-        <video
-          src={url}
-          muted
-          loop
-          playsInline
-          autoPlay
+        <ThemeVideo
+          asset={`${themeId}:${spec.src}`}
+          url={url}
+          still={reducedMotion}
           className="mx-tweak-bg__media"
           style={{
             ...mediaStyle,
@@ -216,25 +218,19 @@ export function ThemeTweakPreview({
           {t('marketplace:themes.tweaks.livePreview')}
         </span>
         <div className="mx-tweak-preview__controls">
-          <div
-            className="mx-tweak-seg"
-            role="tablist"
+          <SegmentedControl
+            kind="tabs"
+            variant="tray"
+            size="sm"
+            className="ui-segc--row"
             aria-label={t('marketplace:themes.preview.screenLabel')}
-          >
-            {(['session', 'files', 'settings'] as const).map((item) => (
-              <button
-                key={item}
-                type="button"
-                role="tab"
-                aria-selected={screen === item}
-                className="mx-tweak-seg__btn"
-                data-active={screen === item || undefined}
-                onClick={() => setScreen(item)}
-              >
-                {t(`marketplace:themes.preview.screens.${item}`)}
-              </button>
-            ))}
-          </div>
+            value={screen}
+            onChange={setScreen}
+            options={(['session', 'files', 'settings'] as const).map((item) => ({
+              value: item,
+              label: t(`marketplace:themes.preview.screens.${item}`),
+            }))}
+          />
           {headerExtra}
         </div>
       </div>

@@ -66,6 +66,8 @@ export const DARK_TILE_APP_ICONS: ReadonlySet<AppIcon> = new Set<AppIcon>([
   'origami-ink',
   'origami-night',
   'origami-indigo',
+  'curled-night',
+  'curled-snow',
 ])
 
 export const LIGHT_TILE_APP_ICONS: ReadonlySet<AppIcon> = new Set<AppIcon>([
@@ -73,6 +75,8 @@ export const LIGHT_TILE_APP_ICONS: ReadonlySet<AppIcon> = new Set<AppIcon>([
   'paper-sheets',
   'origami-warm',
   'origami-paper',
+  'curled-warm',
+  'curled-ink',
 ])
 
 /** Preview bar background luminance samples (matching the CSS preview tokens in tokens.css). */
@@ -129,6 +133,38 @@ export function normalizeTrayIconColor(value: unknown): string | null {
   }
   if (/^#[0-9a-f]{6}$/i.test(trimmed)) {
     return trimmed.toUpperCase()
+  }
+  return null
+}
+
+/**
+ * Parses a complete 6-digit hex color (with or without `#`) for live preview while typing.
+ * Never expands 3-digit shorthand so users can type a 6-digit color character by character.
+ */
+export function parseLiveHexColor(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  const digits = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed
+  if (/^[0-9a-f]{6}$/i.test(digits)) {
+    return `#${digits.toUpperCase()}`
+  }
+  return null
+}
+
+/**
+ * Normalizes a hex color on commit (Enter or blur): adds a missing `#`, expands 3-digit
+ * shorthand, and uppercases to `#RRGGBB`, or returns null when invalid.
+ */
+export function commitHexColorInput(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  const digits = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed
+  if (/^[0-9a-f]{3}$/i.test(digits)) {
+    const [r, g, b] = digits
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase()
+  }
+  if (/^[0-9a-f]{6}$/i.test(digits)) {
+    return `#${digits.toUpperCase()}`
   }
   return null
 }

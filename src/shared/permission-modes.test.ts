@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
-import { ANTIGRAVITY_FULL_ACCESS } from './agents'
+import { ANTIGRAVITY_FULL_ACCESS, isFullAccessMode, isUnrestrictedSandboxMode } from './agents'
 import type { ConfigOption } from './thread'
+import { stepPermissionCapMode } from './workflow'
 import {
   botModeAllowedByCeiling,
   captureTaskPermissionFromConfig,
@@ -8,6 +9,7 @@ import {
   effectiveTaskPermissionLevel,
   explicitTaskPermission,
   isTaskPermissionPolicy,
+  narrowTaskPermissionPolicy,
   normalizeModeAlias,
   resolveInheritedParentMode,
   resolveSessionAlwaysAllowAction,
@@ -904,5 +906,181 @@ describe('resolveSessionAlwaysAllowAction (#3312)', () => {
         policy: null,
       }),
     ).toBeNull()
+  })
+
+  it('#7709: narrowTaskPermissionPolicy strictly narrows without ever widening and honors readOnly', () => {
+    const taskFull = { source: 'inherited' as const, level: 'full-access' as const }
+    const taskAsk = { source: 'explicit' as const, level: 'ask' as const }
+    const taskAccept = { source: 'inherited' as const, level: 'accept-edits' as const }
+
+    // Narrowing full-access down to read-only sets level='ask' + readOnly=true.
+    const narrowedReadOnly = narrowTaskPermissionPolicy(taskFull, {
+      level: stepPermissionCapMode('read-only'),
+      readOnly: true,
+    })
+    expect(narrowedReadOnly).toEqual({ source: 'explicit', level: 'ask', readOnly: true })
+    expect(isTaskPermissionPolicy(narrowedReadOnly)).toBe(true)
+    expect(isTaskPermissionPolicy({ source: 'explicit', level: 'ask', readOnly: 'yes' })).toBe(
+      false,
+    )
+
+    // Narrowing full-access down to accept-edits lowers the ceiling without marking readOnly.
+    expect(
+      narrowTaskPermissionPolicy(taskFull, { level: stepPermissionCapMode('accept-edits') }),
+    ).toEqual({
+      source: 'explicit',
+      level: 'accept-edits',
+    })
+
+    // Step cap MUST NOT widen a stricter task policy (ask + cap='auto' stays ask; accept-edits + cap='auto' stays accept-edits).
+    expect(narrowTaskPermissionPolicy(taskAsk, { level: stepPermissionCapMode('auto') })).toEqual(
+      taskAsk,
+    )
+    expect(
+      narrowTaskPermissionPolicy(taskAccept, { level: stepPermissionCapMode('auto') }),
+    ).toEqual(taskAccept)
+
+    // Already readOnly policy stays readOnly even when narrowed by 'ask' or 'auto'.
+    expect(
+      narrowTaskPermissionPolicy(narrowedReadOnly, { level: stepPermissionCapMode('ask') }),
+    ).toEqual(narrowedReadOnly)
+    expect(
+      narrowTaskPermissionPolicy(narrowedReadOnly, { level: stepPermissionCapMode('auto') }),
+    ).toEqual(narrowedReadOnly)
+
+    // Null base policy + read-only cap yields explicit readOnly policy; null cap returns base.
+    expect(
+      narrowTaskPermissionPolicy(null, {
+        level: stepPermissionCapMode('read-only'),
+        readOnly: true,
+      }),
+    ).toEqual({
+      source: 'explicit',
+      level: 'ask',
+      readOnly: true,
+    })
+    expect(narrowTaskPermissionPolicy(taskFull, null)).toEqual(taskFull)
+
+    // resolveWorkflowStepPermission clamps readOnly policies to rank 1 (fullAccess=false) on every harness.
+    expect(
+      resolveWorkflowStepPermission({
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('bypassPermissions', CLAUDE_CHOICES)],
+        policy: narrowedReadOnly,
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'default' }, fullAccess: false })
+    expect(
+      resolveWorkflowStepPermission({
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('agent-full-access', CODEX_CHOICES)],
+        policy: narrowedReadOnly,
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'read-only' }, fullAccess: false })
+  })
+
+  it('#8544: guards Codex danger-full-access-ask across Bot ceilings, inheritance, workflows, and session allow', () => {
+    const CODEX_ASK_CHOICES = [
+      'read-only',
+      'workspace-write',
+      'agent',
+      'danger-full-access-ask',
+      'agent-full-access',
+    ]
+
+    expect(isFullAccessMode('danger-full-access-ask')).toBe(false)
+    expect(isUnrestrictedSandboxMode('danger-full-access-ask')).toBe(true)
+
+    // Unrestricted sandbox is blocked under read / write / commands Bot ceilings and allowed only at full.
+    expect(botModeAllowedByCeiling('codex', 'danger-full-access-ask', 'read')).toBe(false)
+    expect(botModeAllowedByCeiling('codex', 'danger-full-access-ask', 'write')).toBe(false)
+    expect(botModeAllowedByCeiling('codex', 'danger-full-access-ask', 'commands')).toBe(false)
+    expect(botModeAllowedByCeiling('codex', 'danger-full-access-ask', 'full')).toBe(true)
+
+    // Same-harness inheritance preserves danger-full-access-ask when offered and allowed, clamps
+    // to agent when full access is disallowed or the mode is not offered, and NEVER escalates to
+    // agent-full-access or bypassPermissions.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'codex',
+        parentConfig: [modeSelect('danger-full-access-ask', CODEX_ASK_CHOICES)],
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('agent', CODEX_ASK_CHOICES)],
+        allowFullAccess: true,
+      }),
+    ).toEqual({ optionId: 'mode', value: 'danger-full-access-ask' })
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'codex',
+        parentConfig: [modeSelect('danger-full-access-ask', CODEX_ASK_CHOICES)],
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('agent', CODEX_CHOICES)],
+        allowFullAccess: true,
+      }),
+    ).toEqual({ optionId: 'mode', value: 'agent' })
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'codex',
+        parentConfig: [modeSelect('danger-full-access-ask', CODEX_ASK_CHOICES)],
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('agent', CODEX_ASK_CHOICES)],
+        allowFullAccess: false,
+      }),
+    ).toEqual({ optionId: 'mode', value: 'agent' })
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'codex',
+        parentConfig: [modeSelect('danger-full-access-ask', CODEX_ASK_CHOICES)],
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+        allowFullAccess: true,
+      }),
+    ).toEqual({ optionId: 'mode', value: 'auto' })
+
+    // Workflow task capture never escalates an asking danger-full-access-ask origin to full-access.
+    const captured = captureTaskPermissionFromConfig('codex', [
+      modeSelect('danger-full-access-ask', CODEX_ASK_CHOICES),
+    ])
+    expect(captured).toEqual({
+      source: 'inherited',
+      level: 'auto',
+      agentId: 'codex',
+      mode: 'danger-full-access-ask',
+    })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: captured,
+        targetAgentId: 'claude-code',
+        targetConfig: [modeSelect('default', CLAUDE_CHOICES)],
+        allowFullAccess: true,
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'auto' }, fullAccess: false })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: captured,
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('agent', CODEX_ASK_CHOICES)],
+        allowFullAccess: false,
+      }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'agent' }, fullAccess: false })
+
+    // "Always allow in this session" offers upgrading to agent-full-access when allowed and
+    // returns null when full access is disabled (never downgrading to agent).
+    const plainTool = {
+      agentId: 'codex' as const,
+      origin: 'user',
+      config: [modeSelect('danger-full-access-ask', CODEX_ASK_CHOICES)],
+      hasRoutineScope: false,
+      isPlainToolRequest: true,
+      toolKind: 'execute' as const,
+      risk: 'safe' as const,
+      heuristicRisky: false,
+      options: [{ id: 'allow_once', kind: 'allow_once' as const }],
+    }
+    expect(resolveSessionAlwaysAllowAction({ ...plainTool, allowFullAccess: true })).toEqual({
+      kind: 'mode',
+      optionId: 'mode',
+      value: 'agent-full-access',
+    })
+    expect(resolveSessionAlwaysAllowAction({ ...plainTool, allowFullAccess: false })).toBeNull()
   })
 })

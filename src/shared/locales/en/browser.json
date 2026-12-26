@@ -104,7 +104,7 @@
       "body": "Nothing came over. Try again, or sign in to the site in Kettu’s browser."
     },
     "actions": {
-      "continue": "Continue",
+      "continue": "Next",
       "back": "Back",
       "cancel": "Cancel",
       "close": "Close",
@@ -116,7 +116,12 @@
     "chip": "Use sign-in from {{browser}}",
     "chipTitle": "Use the sign-in for {{site}} from {{browser}}’s {{profile}} profile",
     "offer": "Bring your sign-ins from {{browser}}",
-    "offerNote": "Pick the sites. Passwords stay in {{browser}}."
+    "offerNote": "Pick the sites. Passwords stay in {{browser}}.",
+    "stepDesc": {
+      "source": "Step 1 of 3: Choose a browser.",
+      "sites": "Step 2 of 3: Choose sites. Nothing is unlocked until you pick them.",
+      "import": "Step 3 of 3: Import sign-ins."
+    }
   },
   "loading": "Loading",
   "actions": {
@@ -140,6 +145,8 @@
     "done": "Done",
     "activeHint": "Click an element on the page to reference it in the composer",
     "disabledNoPage": "Annotate · Open a web page first",
+    "disabledLoading": "Annotate · Page is still loading",
+    "disabledUnresponsive": "Annotate · Page is not responding",
     "disabledAgent": "Annotate · Take over the page from {{agent}} first"
   },
   "find": {
@@ -186,9 +193,29 @@
   },
   "notice": {
     "downloadBlocked": "Downloads are blocked in Kettu's browser",
+    "formResubmit": "Allowed {{origin}}. Submit the form again to send your data.",
     "loadFailed": "This page did not load: {{error}}",
+    "openWithHttp": "Open with http://",
     "crashed": "This page crashed",
     "unresponsive": "This page stopped responding"
+  },
+  "cert": {
+    "title": "Certificate not trusted for {{origin}}",
+    "description": "This site presented a self-signed or untrusted certificate. Review the details before continuing.",
+    "showDetails": "Certificate details",
+    "hideDetails": "Hide details",
+    "subject": "Issued to",
+    "issuer": "Issued by",
+    "validity": "Validity",
+    "validityRange": "{{start}} – {{end}}",
+    "fingerprint": "SHA-256 fingerprint",
+    "errorCode": "Error",
+    "unknown": "Unknown",
+    "continueAnyway": "Continue anyway (this session only)",
+    "exceptionBadge": "Certificate exception",
+    "exceptionRevoke": "Revoke certificate exception for {{origin}}",
+    "exceptionTooltip": "Certificate exception active for {{origin}} (this session only) · Click to revoke and re-enforce TLS",
+    "exceptionTooltipReadOnly": "Certificate exception active for {{origin}} (this session only)"
   },
   "origin": {
     "decision": {
@@ -203,6 +230,17 @@
       "timeout": "Not answered in time"
     },
     "asks": "{{agent}} wants to open"
+  },
+  "dialog": {
+    "page": "This page",
+    "says": "{{site}} says",
+    "beforeUnloadTitle": "Leave {{site}}?",
+    "beforeUnloadBody": "Changes you made may not be saved.",
+    "promptPlaceholder": "Enter response",
+    "ok": "OK",
+    "cancel": "Cancel",
+    "leave": "Leave",
+    "stay": "Stay"
   },
   "tabs": {
     "label": "Tabs",
@@ -231,6 +269,16 @@
     "pickTabs": "Pick tabs…",
     "pickTabsTitle": "Share an open Chrome tab with this session",
     "pickTabsEmpty": "No shareable web tabs are open in Chrome.",
+    "pickTabsFailed": "Could not read Chrome’s tabs",
+    "shareTabFailed": "Could not share this Chrome tab",
+    "revokeTabFailed": "Could not revoke this Chrome tab",
+    "tabClosed": "That tab is no longer open.",
+    "internalTabNotShareable": "Internal browser pages cannot be shared.",
+    "profilesFailed": "Could not read the browser profiles",
+    "browserTimeout": "The browser did not answer in time.",
+    "searchTabs": "Search tabs by title or address",
+    "searchTabsEmpty": "No open tab matches “{{query}}”.",
+    "searchTabsClear": "Clear search",
     "settings": "Browser settings",
     "focusWindow": "Show in Chrome",
     "takeOver": "Take over",

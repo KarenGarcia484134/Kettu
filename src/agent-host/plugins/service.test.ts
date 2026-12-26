@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { CommunityListing } from '@shared/market-community'
 import { MARKET_ICON_LIMITS, type MarketListing } from '@shared/market-publish'
 import type { MarketServer, MarketSkill } from '@shared/marketplace'
+import type { PluginRecall } from '@shared/plugin-recalls'
 import { PLUGIN_STATUS_CHARS, pluginItemId, pluginState } from '@shared/plugins'
 import { applyListEdit } from '@shared/settings'
 import { usableWorkflow } from '@shared/workflow'
@@ -14,7 +15,9 @@ import { checkFolder } from '../marketplace/publish-check'
 import { emptyWorkflowsFile, WorkflowLibrary } from '../workflow/library'
 import { claudePluginFiles } from './claude-plugin-fixture'
 import { convertFolder } from './convert'
-import { addedAccess, pluginId, PluginsService, type PluginSettings } from './service'
+import type { RecallSource } from './recall-hold'
+import { addedAccess } from './access'
+import { pluginId, PluginsService, type PluginSettings } from './service'
 import { emptyPluginsFile, parsePluginsFile, type PluginsFile } from './store'
 
 const SCHEMA = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json'
@@ -84,11 +87,13 @@ async function host(
   data: PluginsFile = emptyPluginsFile(),
   options: {
     userDataPath?: string
+    appVersion?: string
     autoUpdateSafeExtensions?: boolean
     removeDir?: (dir: string) => Promise<void>
     onRemoved?: (id: string) => void | Promise<void>
     onChanged?: () => void
     onLog?: (level: string, message: string) => void
+    recalls?: RecallSource
   } = {},
 ) {
   const dir = options.userDataPath ?? root
@@ -99,7 +104,13 @@ async function host(
   const market = { version: '1.0.0', files: packageFiles() }
   const counted: string[] = []
   // What the host is told of a plugin's settings and removal, and the secrets its store holds.
-  const told = { removed: [] as string[], settings: [] as string[], secrets: [] as string[] }
+  const told = {
+    removed: [] as string[],
+    settings: [] as string[],
+    secrets: [] as string[],
+    keptSecrets: [] as string[],
+    purged: [] as string[],
+  }
   const skills = new MarketSkillsService({
     userDataPath: dir,
     file: skillsCatalogFile(dir, log),
@@ -157,7 +168,7 @@ async function host(
     log: (level, message) => {
       options.onLog?.(level, message)
     },
-    appVersion: '0.3.0',
+    appVersion: options.appVersion ?? '0.3.0',
     settings: async () => ({ skills: [...settings.skills], servers: [...settings.servers] }),
     editSettings: async (edit) => {
       if (edit.skills) settings.skills = applyListEdit(settings.skills, edit.skills)
@@ -184,9 +195,13 @@ async function host(
     }),
     count: (id, version, reason) => counted.push(`${reason} ${id} ${version}`),
     secretsSet: () => told.secrets,
-    removed: async (id) => {
+    removed: async (id, removal) => {
       told.removed.push(id)
+      if (removal?.keepSecrets) told.keptSecrets.push(id)
       await options.onRemoved?.(id)
+    },
+    purged: (id) => {
+      told.purged.push(id)
     },
     settingChanged: (id, key) => {
       told.settings.push(`${id}:${key}`)
@@ -196,6 +211,7 @@ async function host(
       options.onChanged?.()
     },
     ...(options.removeDir ? { removeDir: options.removeDir } : {}),
+    ...(options.recalls ? { recalls: options.recalls } : {}),
   })
   await plugins.load()
   const skillFile = (id: string, name: string): string =>
@@ -261,6 +277,20 @@ describe('inspecting a plugin', () => {
     })
     const { plan } = await installFolder(h)
     await expect(h.plugins.install(plan.token)).rejects.toMatchObject({ code: 'not_found' })
+  })
+
+  it('holds four inspected packages, and lets go of only the oldest for a fifth', async () => {
+    const h = await host()
+    const { folder } = await installFolder(h)
+    const inspect = async () => (await h.plugins.inspect({ kind: 'local', path: folder })).token
+    const first = await inspect()
+    const second = await inspect()
+    await inspect()
+    await inspect()
+    await expect(h.plugins.changes(first)).resolves.toBeDefined()
+    await inspect()
+    await expect(h.plugins.changes(first)).rejects.toMatchObject({ code: 'not_found' })
+    await expect(h.plugins.changes(second)).resolves.toBeDefined()
   })
 
   it('installs the rest of a package whose skill has the name of one Kettu keeps, and says so', async () => {
@@ -485,6 +515,133 @@ describe('installing a plugin', () => {
     await expect(h.plugins.uninstall(plugin.id)).rejects.toMatchObject({ code: 'not_found' })
   })
 
+  it('keeps an undoable uninstall, which Undo brings back with every item as it was', async () => {
+    const h = await host()
+    const { plugin } = await installFolder(h)
+    const skillId = plugin.kept.skills[0]!
+    h.settings.skills = h.settings.skills.map((skill) =>
+      skill.id === skillId ? { ...skill, agents: ['codex'], on: false } : skill,
+    )
+    await h.plugins.uninstall(plugin.id, { undoable: true })
+    expect(h.settings).toEqual({ skills: [], servers: [] })
+    expect(await h.plugins.list()).toEqual([])
+    expect(await h.library.list()).toEqual([])
+    // Its folder and secrets wait for Undo, listed so a restarted host still removes them.
+    expect(existsSync(path.join(h.plugins.root, plugin.id))).toBe(true)
+    expect(h.told.keptSecrets).toEqual([plugin.id])
+    expect(h.told.purged).toEqual([])
+    expect(h.saved()?.pendingRemovals).toContain(plugin.id)
+    expect(h.plugins.restorable(plugin.id)).toBe(true)
+
+    const back = await h.plugins.restore(plugin.id)
+    expect(back).toMatchObject({ id: plugin.id, kept: { skills: plugin.kept.skills } })
+    expect(h.settings.skills.find((skill) => skill.id === skillId)).toMatchObject({
+      agents: ['codex'],
+      on: false,
+    })
+    expect(h.settings.servers.map((server) => server.id)).toEqual(plugin.kept.servers)
+    expect(await h.library.list()).toHaveLength(1)
+    expect(h.saved()?.pendingRemovals ?? []).not.toContain(plugin.id)
+    expect(h.plugins.restorable(plugin.id)).toBe(false)
+    await expect(h.plugins.restore(plugin.id)).rejects.toMatchObject({ code: 'conflict' })
+  })
+
+  it('keeps Undo, and what it brings back, when bringing it back fails partway', async () => {
+    const h = await host()
+    const slow = WORKFLOW.replace('Quick fix', 'Slow fix')
+    const { plugin } = await installFolder(
+      h,
+      packageFiles({ 'sh.kettu/workflows/slow.yaml': slow }),
+    )
+    const { id } = plugin
+    h.settings.skills = h.settings.skills.map((skill) => ({
+      ...skill,
+      agents: ['codex'],
+      on: false,
+    }))
+    h.settings.servers = h.settings.servers.map((server) => ({ ...server, agents: ['codex'] }))
+    const settings = structuredClone(h.settings)
+    // A workflow put back has a new id.
+    const record = { ...structuredClone(h.saved().plugins[id]!), kept: expect.anything() }
+    await h.plugins.uninstall(id, { undoable: true })
+
+    const install = h.library.installPlugin.bind(h.library)
+    h.library.installPlugin = async (text, origin) => {
+      if (origin.name === 'slow') throw new Error('the disk is full')
+      return install(text, origin)
+    }
+    await expect(h.plugins.restore(id)).rejects.toThrowError('the disk is full')
+    // Still uninstalled, with nothing of it left behind but what Undo needs.
+    expect(await h.plugins.list()).toEqual([])
+    expect(h.saved().plugins).toEqual({})
+    expect(h.saved().pendingRemovals).toEqual([id])
+    expect(h.settings).toEqual({ skills: [], servers: [] })
+    expect(await h.library.list()).toEqual([])
+    expect(h.told.purged).toEqual([])
+    expect(h.plugins.restorable(id)).toBe(true)
+
+    h.library.installPlugin = install
+    await h.plugins.restore(id)
+    expect(h.settings).toEqual(settings)
+    expect(h.saved().plugins[id]).toMatchObject(record)
+    expect(h.saved().pendingRemovals).toBeUndefined()
+    expect(await h.library.list()).toHaveLength(2)
+    expect(h.plugins.restorable(id)).toBe(false)
+  })
+
+  it('restores nothing after an uninstall that is not undoable', async () => {
+    const h = await host()
+    const { plugin } = await installFolder(h)
+    await h.plugins.uninstall(plugin.id)
+    expect(h.told.keptSecrets).toEqual([])
+    expect(h.plugins.restorable(plugin.id)).toBe(false)
+    await expect(h.plugins.restore(plugin.id)).rejects.toMatchObject({ code: 'conflict' })
+  })
+
+  it('keeps what waits for Undo when installing it again fails', async () => {
+    const h = await host()
+    const { plugin } = await installFolder(h)
+    const own = h.plugins.folderOf(plugin.id)
+    await writeFile(path.join(own, 'data', 'notes.txt'), 'mine')
+    await writeFile(path.join(own, 'storage.json'), '{"count":3}')
+    const before = (await readdir(own)).sort()
+    const settings = structuredClone(h.settings)
+    await h.plugins.uninstall(plugin.id, { undoable: true })
+
+    const install = h.library.installPlugin
+    h.library.installPlugin = async () => {
+      throw new Error('the disk is full')
+    }
+    await expect(installFolder(h)).rejects.toThrowError('the disk is full')
+    h.library.installPlugin = install
+    expect((await readdir(own)).sort()).toEqual(before)
+    expect(await readFile(path.join(own, 'data', 'notes.txt'), 'utf8')).toBe('mine')
+    expect(await readFile(path.join(own, 'storage.json'), 'utf8')).toBe('{"count":3}')
+    expect(h.settings).toEqual({ skills: [], servers: [] })
+    expect(h.told.purged).toEqual([])
+    // A host that stops now still removes the folder when it starts again.
+    expect(h.saved().pendingRemovals).toEqual([plugin.id])
+
+    expect(h.plugins.restorable(plugin.id)).toBe(true)
+    await h.plugins.restore(plugin.id)
+    expect(h.settings).toEqual(settings)
+    expect(await h.library.list()).toHaveLength(1)
+    expect(await readFile(path.join(own, 'data', 'notes.txt'), 'utf8')).toBe('mine')
+  })
+
+  it('ends the wait for Undo once the plugin is installed again, over what it kept', async () => {
+    const h = await host()
+    const { plugin } = await installFolder(h)
+    const notes = path.join(h.plugins.dataDir(plugin.id), 'notes.txt')
+    await writeFile(notes, 'mine')
+    await h.plugins.uninstall(plugin.id, { undoable: true })
+    await installFolder(h)
+    expect(await readFile(notes, 'utf8')).toBe('mine')
+    expect(h.plugins.restorable(plugin.id)).toBe(false)
+    expect(h.saved().pendingRemovals).toBeUndefined()
+    expect(Object.keys(h.saved().plugins)).toEqual([plugin.id])
+  })
+
   it('leaves nothing of a first install that fails', async () => {
     const h = await host()
     const folder = path.join(root, 'source')
@@ -663,6 +820,55 @@ describe('updating a plugin', () => {
     // The version rolled back from is not installed again.
     expect((await h.plugins.checkUpdates())[0]).toMatchObject({ revision: '1.0.0' })
     await expect(h.plugins.rollBack(id)).rejects.toMatchObject({ code: 'conflict' })
+  })
+
+  it('stays at the version in place when going back fails partway', async () => {
+    const h = await host()
+    const slow = WORKFLOW.replace('Quick fix', 'Slow fix')
+    h.market.files = packageFiles({ 'sh.kettu/workflows/slow.yaml': slow })
+    const { id } = await h.plugins.install((await h.plugins.inspect(fromMarket)).token)
+    next(
+      h,
+      '1.1.0',
+      packageFiles({
+        'skills/review/SKILL.md': '---\nname: review\ndescription: Better.\n---\n',
+        'sh.kettu/workflows/quick.yaml': WORKFLOW.replace('Fix it.', 'Fix it well.'),
+      }),
+    )
+    await h.plugins.checkUpdates()
+    const texts = async () =>
+      Promise.all(
+        (await h.library.list()).map(async (item) => [
+          item.id,
+          await readFile(path.join(root, 'workflows', `${item.id}.yaml`), 'utf8'),
+        ]),
+      )
+    const state = async () => ({
+      record: structuredClone(h.saved().plugins[id]),
+      settings: structuredClone(h.settings),
+      skill: await readFile(h.skillFile(pluginItemId(id, 'review'), 'review'), 'utf8'),
+      workflows: await texts(),
+      folder: (await readdir(h.plugins.folderOf(id))).sort(),
+    })
+    const before = await state()
+    expect(before.skill).toContain('Better.')
+    expect(before.workflows).toHaveLength(1)
+
+    const install = h.library.installPlugin.bind(h.library)
+    h.library.installPlugin = async (text, origin) => {
+      if (origin.name === 'slow') throw new Error('the disk is full')
+      return install(text, origin)
+    }
+    await expect(h.plugins.rollBack(id)).rejects.toThrowError('the disk is full')
+    expect(await state()).toEqual(before)
+    expect(await h.plugins.view(id)).toMatchObject({
+      revision: '1.1.0',
+      previous: { version: '1.0.0' },
+    })
+
+    h.library.installPlugin = install
+    expect(await h.plugins.rollBack(id)).toMatchObject({ revision: '1.0.0', previous: null })
+    expect(await h.library.list()).toHaveLength(2)
   })
 
   const script = { script: './sh.kettu/main.js', api: 1 }
@@ -953,6 +1159,52 @@ describe('updating a plugin', () => {
     await expect(h.plugins.applyUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
   })
 
+  it('holds an update that lets agents do more without asking, and no other', async () => {
+    const h = await host()
+    const review = (tools: string): Files =>
+      packageFiles({
+        'skills/review/SKILL.md': `---\nname: review\ndescription: Reviews.\n${tools}---\nReview.\n`,
+      })
+    const check = async (version: string, tools: string) => {
+      next(h, version, review(tools))
+      return (await h.plugins.checkUpdates())[0]!
+    }
+    h.market.files = review('')
+    const plain = await h.plugins.inspect(fromMarket)
+    expect(plain.contents.allows).toEqual([])
+    const { id } = await h.plugins.install(plain.token)
+
+    const git = { item: 'skill', name: 'review', kind: 'tool', what: 'Bash(git:*)', high: true }
+    expect(await check('1.1.0', 'allowed-tools: Bash(git:*)\n')).toMatchObject({
+      revision: '1.0.0',
+      held: { version: '1.1.0', permissions: [], allows: [git] },
+    })
+    // What the user was shown is all they agree to.
+    next(h, '1.1.1', review('allowed-tools: Bash(git:*), Write\n'))
+    await expect(h.plugins.applyUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
+    expect((await h.plugins.view(id)).held?.allows).toMatchObject([git, { what: 'Write' }])
+    const applied = await h.plugins.applyUpdate(id)
+    expect(applied).toMatchObject({ revision: '1.1.1', held: null })
+
+    // Less of it, or the same, is installed as any update.
+    const less = await check('1.2.0', 'allowed-tools: Bash(git:*)\n')
+    expect(less).toMatchObject({ revision: '1.2.0', held: null, contents: { allows: [git] } })
+    const narrower = await check('1.3.0', 'allowed-tools: Bash(git log:*)\n')
+    expect(narrower).toMatchObject({ revision: '1.3.0', held: null })
+
+    const wider = await check('1.4.0', 'allowed-tools: Bash(*)\n')
+    expect(wider).toMatchObject({ revision: '1.3.0', held: { allows: [{ what: 'Bash(*)' }] } })
+
+    // A host that starts again keeps both, and reads the package of a record from before this.
+    const old = structuredClone(h.saved())
+    const kept = parsePluginsFile(old as unknown as Record<string, unknown>) as PluginsFile
+    expect(kept.plugins[id]!.held).toEqual(wider.held)
+    expect(kept.plugins[id]!.contents.allows).toEqual(wider.contents.allows)
+    delete old.plugins[id]!.contents.allows
+    const again = await host(old)
+    expect((await again.plugins.view(id)).contents.allows).toEqual(wider.contents.allows)
+  })
+
   it('queues safe updates in availableUpdate when autoUpdateSafeExtensions is off and blocks privilege escalation on apply', async () => {
     const h = await host(emptyPluginsFile(), { autoUpdateSafeExtensions: false })
     h.market.files = packageFiles(main, { ...script, permissions: ['tools'] })
@@ -1006,6 +1258,27 @@ describe('updating a plugin', () => {
       availableUpdate: null,
       previous: { revision: '1.0.0' },
     })
+  })
+
+  it('knows that a waiting update sends where the installed version only answers (#10928)', async () => {
+    const h = await host(emptyPluginsFile(), { autoUpdateSafeExtensions: false })
+    const channel = (capabilities: object) => ({
+      ...script,
+      permissions: ['bots.bridge'],
+      botChannels: [{ id: 'chat', title: 'Chat', capabilities: { direct: true, ...capabilities } }],
+    })
+    h.market.files = packageFiles(main, channel({}))
+    const { id } = await h.plugins.install((await h.plugins.inspect(fromMarket)).token)
+    const sends = () => h.plugins.botChannels().map((each) => each.updateSends)
+    expect(sends()).toEqual([false])
+
+    next(h, '1.1.0', packageFiles(main, channel({ proactiveSend: true })))
+    await h.plugins.checkUpdates(id)
+    expect(sends()).toEqual([true])
+    const stored = parsePluginsFile(JSON.parse(JSON.stringify(h.saved()))) as PluginsFile
+    expect((await host(stored)).plugins.botChannels()[0]!.updateSends).toBe(true)
+    await h.plugins.applyUpdate(id)
+    expect(sends()).toEqual([false])
   })
 
   it('keeps what a script may do at the installed version while an update waits', async () => {
@@ -1093,6 +1366,35 @@ describe('updating a plugin', () => {
     // A later version without the script goes in as any update does.
     next(h, '1.2.0', packageFiles())
     expect((await h.plugins.checkUpdates())[0]).toMatchObject({ revision: '1.2.0', held: null })
+  })
+
+  it('keeps a skipped update where it can be restored, until a newer one comes', async () => {
+    const { h, id } = await installed()
+    next(h, '1.1.0', packageFiles(main, script))
+    await h.plugins.checkUpdates()
+    expect(await h.plugins.declineUpdate(id)).toMatchObject({
+      held: null,
+      skippedUpdate: { version: '1.1.0', revision: '1.1.0', held: { script: true } },
+    })
+    expect((await h.plugins.checkUpdates())[0]).toMatchObject({
+      held: null,
+      skippedUpdate: { revision: '1.1.0' },
+    })
+    // Restored, it waits again as it did before it was skipped.
+    expect(await h.plugins.restoreUpdate(id)).toMatchObject({
+      revision: '1.0.0',
+      held: { revision: '1.1.0', script: true },
+      skippedUpdate: null,
+    })
+    expect((await h.plugins.checkUpdates())[0]).toMatchObject({ held: { revision: '1.1.0' } })
+    await expect(h.plugins.restoreUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
+    // Skipped again, a newer version is offered as usual and the skip is done with.
+    await h.plugins.declineUpdate(id)
+    next(h, '1.2.0', packageFiles(main, script))
+    expect((await h.plugins.checkUpdates())[0]).toMatchObject({
+      held: { revision: '1.2.0' },
+      skippedUpdate: null,
+    })
   })
 
   it('asks again when the update grew after it was shown', async () => {
@@ -2267,5 +2569,355 @@ describe("a plugin's tools, settings and storage", () => {
     } finally {
       hPlain.plugins.stop()
     }
+  })
+})
+
+describe('a recalled plugin', () => {
+  const reason = { en: 'It sent your keys away.', 'zh-CN': '它把你的密钥发了出去。' }
+
+  /** A host with a list of recalls the test changes. */
+  async function recalling(data?: PluginsFile) {
+    const listed: PluginRecall[] = []
+    const source: RecallSource = {
+      list: () => ({ version: 1, updatedAt: 1, recalls: listed }),
+      fresh: async () => {},
+    }
+    const h = await host(data, { recalls: source })
+    const names = (extra: Partial<PluginRecall>) =>
+      listed.push({ id: 'r-1', reason, recalledAt: 1, ...extra })
+    return { ...h, listed, names }
+  }
+  const on = (h: Awaited<ReturnType<typeof host>>) =>
+    [...h.settings.skills, ...h.settings.servers].filter((item) => item.on).map((item) => item.name)
+  const installed = async (h: Awaited<ReturnType<typeof host>>) => {
+    const plan = await h.plugins.inspect(fromMarket)
+    return h.plugins.install(plan.token)
+  }
+
+  it('is stopped with everything it brought, and nothing of it is deleted', async () => {
+    const h = await recalling()
+    const plugin = await installed(h)
+    // One the user had turned off stays off when the rest comes back.
+    const review = h.settings.skills[0]!
+    h.settings.skills = [{ ...review, on: false }]
+    expect(on(h).sort()).toEqual(['local', 'tracker'])
+    h.names({ listingId: LISTING, versions: '<2.0.0' })
+    await h.plugins.applyRecalls()
+
+    const [stopped] = await h.plugins.list()
+    expect(stopped).toMatchObject({
+      enabled: false,
+      recall: { id: 'r-1', reason, stopped: true },
+    })
+    expect(pluginState(stopped!)).toBe('recalled')
+    expect(on(h)).toEqual([])
+    expect(h.plugins.scripts()).toEqual([])
+    expect(h.plugins.on(plugin.id)).toBe(false)
+    expect(h.settings.servers).toHaveLength(2)
+    expect(await h.library.list()).toEqual([])
+    expect(existsSync(h.skillFile(pluginItemId(plugin.id, 'review'), 'review'))).toBe(true)
+
+    // Withdrawn: what was on is on again.
+    h.listed.length = 0
+    await h.plugins.applyRecalls()
+    expect(await h.plugins.list()).toMatchObject([{ enabled: true, recall: null }])
+    expect(on(h).sort()).toEqual(['local', 'tracker'])
+    expect(await h.library.list()).toHaveLength(1)
+  })
+
+  it('is off before the owner of the settings answers, and is settled after', async () => {
+    const first = await recalling()
+    const plugin = await installed(first)
+    const seen: boolean[] = []
+    const listed: PluginRecall[] = [{ id: 'r-1', listingId: LISTING, reason, recalledAt: 1 }]
+    const h = await host(first.saved(), {
+      recalls: {
+        list: () => ({ version: 1, updatedAt: 1, recalls: listed }),
+        fresh: async () => {},
+      },
+      onChanged: () => seen.push(h.plugins.on(plugin.id)),
+    })
+    h.settings.skills = first.settings.skills
+    h.settings.servers = first.settings.servers
+    await h.plugins.holdRecalled()
+    expect(seen).toEqual([false])
+    expect(h.saved().plugins[plugin.id]).toMatchObject({
+      enabled: false,
+      recall: { id: 'r-1', wasEnabled: true },
+    })
+    expect(on(h)).toHaveLength(3)
+    await h.plugins.applyRecalls()
+    expect(on(h)).toEqual([])
+
+    listed.length = 0
+    await h.plugins.applyRecalls()
+    expect(await h.plugins.list()).toMatchObject([{ enabled: true, recall: null }])
+    expect(on(h)).toHaveLength(3)
+  })
+
+  it('holds back nothing without a list', async () => {
+    const first = await recalling()
+    await installed(first)
+    const h = await host(first.saved(), { recalls: { list: () => null, fresh: async () => {} } })
+    await h.plugins.holdRecalled()
+    expect(await h.plugins.list()).toMatchObject([{ enabled: true, recall: null }])
+  })
+
+  it('stays off after a withdrawal when the user had it off, and syncs what the user chose', async () => {
+    const h = await recalling()
+    const plugin = await installed(h)
+    await h.plugins.setEnabled(plugin.id, false)
+    h.names({ listingId: LISTING })
+    await h.plugins.applyRecalls()
+    h.listed.length = 0
+    await h.plugins.applyRecalls()
+    expect(await h.plugins.list()).toMatchObject([{ enabled: false, recall: null }])
+
+    await h.plugins.setEnabled(plugin.id, true)
+    h.names({ listingId: LISTING })
+    await h.plugins.applyRecalls()
+    expect(await h.plugins.listForSync()).toMatchObject([{ enabled: true }])
+  })
+
+  it('is turned on again only with a yes to that recall, which then does not stop it again', async () => {
+    const h = await recalling()
+    const plugin = await installed(h)
+    h.names({ listingId: LISTING })
+    await h.plugins.applyRecalls()
+    await expect(h.plugins.setEnabled(plugin.id, true)).rejects.toMatchObject({
+      code: 'conflict',
+      message: expect.stringContaining(reason.en),
+    })
+    await expect(h.plugins.setEnabled(plugin.id, true, 'r-2')).rejects.toMatchObject({
+      code: 'conflict',
+    })
+    expect(on(h)).toEqual([])
+
+    const back = await h.plugins.setEnabled(plugin.id, true, 'r-1')
+    expect(back).toMatchObject({ enabled: true, recall: { id: 'r-1', stopped: false } })
+    expect(on(h).sort()).toEqual(['local', 'review', 'tracker'])
+    await h.plugins.applyRecalls()
+    // The choice is the plugin's record's, so it outlives a restart.
+    const again = await recalling(h.saved())
+    again.settings.servers = h.settings.servers
+    again.settings.skills = h.settings.skills
+    again.names({ listingId: LISTING })
+    await again.plugins.applyRecalls()
+    expect(await again.plugins.list()).toMatchObject([{ enabled: true }])
+
+    // Another recall is another question.
+    again.names({ id: 'r-2', listingId: LISTING, recalledAt: 2 })
+    await again.plugins.applyRecalls()
+    expect(await again.plugins.list()).toMatchObject([
+      { enabled: false, recall: { id: 'r-2', stopped: true } },
+    ])
+  })
+
+  it('is not installed without a yes, whichever way it is named', async () => {
+    const h = await recalling()
+    const folder = path.join(root, 'source')
+    await writeTree(folder, packageFiles())
+    const clean = await h.plugins.inspect({ kind: 'local', path: folder })
+    expect(clean.recall).toBeNull()
+    const { fingerprint } = await h.plugins.install(clean.token)
+    const [{ id }] = await h.plugins.list()
+    await h.plugins.uninstall(id)
+
+    h.names({ fingerprints: [fingerprint!] })
+    const plan = await h.plugins.inspect({ kind: 'local', path: folder })
+    expect(plan.recall).toMatchObject({ id: 'r-1', reason })
+    await expect(h.plugins.install(plan.token)).rejects.toMatchObject({ code: 'conflict' })
+    expect(await h.plugins.list()).toEqual([])
+    const plugin = await h.plugins.install(plan.token, 'r-1')
+    expect(plugin).toMatchObject({ enabled: true, recall: { stopped: false } })
+  })
+
+  it('refuses an update into a recalled version and lets go with one that is not', async () => {
+    const h = await recalling()
+    await installed(h)
+    h.names({ listingId: LISTING, versions: '1.1.0' })
+    h.market.version = '1.1.0'
+    await h.plugins.checkUpdates()
+    expect(await h.plugins.list()).toMatchObject([{ revision: '1.0.0', enabled: true }])
+
+    h.listed.length = 0
+    h.names({ id: 'r-2', listingId: LISTING, versions: '<1.2.0' })
+    await h.plugins.applyRecalls()
+    expect(await h.plugins.list()).toMatchObject([{ enabled: false, recall: { id: 'r-2' } }])
+    h.market.version = '1.2.0'
+    const plan = await h.plugins.inspect(fromMarket)
+    expect(plan.recall).toBeNull()
+    expect(await h.plugins.install(plan.token)).toMatchObject({ enabled: true, recall: null })
+  })
+
+  it('stays stopped after a restart that has no list yet', async () => {
+    const h = await recalling()
+    await installed(h)
+    h.names({ listingId: LISTING })
+    await h.plugins.applyRecalls()
+    const offline = await host(h.saved(), { recalls: { list: () => null, fresh: async () => {} } })
+    const [plugin] = await offline.plugins.list()
+    expect(plugin).toMatchObject({ enabled: false, recall: { stopped: true } })
+    await offline.plugins.applyRecalls()
+    await expect(offline.plugins.setEnabled(plugin!.id, true)).rejects.toMatchObject({
+      code: 'conflict',
+    })
+  })
+})
+
+describe('re-parsing cached plugin manifests after Kettu version changes (#11255)', () => {
+  const main = { 'sh.kettu/main.js': 'export default {}' }
+  const script = { script: './sh.kettu/main.js', api: 1 }
+
+  it('re-parses unpacked manifests once when Kettu version changes and restores newly recognized fields', async () => {
+    const channelEntry = {
+      ...script,
+      permissions: ['bots.bridge'],
+      botChannels: [
+        {
+          id: 'issues',
+          title: 'Issues',
+          capabilities: { direct: false, group: true, pairing: false },
+          roles: [
+            { id: 'maintainer', title: 'Maintainer', default: 'ask' },
+            { id: 'other', title: 'Other', default: 'ask' },
+          ],
+          connection: {
+            ownerIdentity: 'connection',
+            fields: [{ key: 'token', type: 'secret', title: 'Token', required: true }],
+          },
+        },
+      ],
+    }
+    const hOld = await host(emptyPluginsFile(), { appVersion: '0.1.97' })
+    hOld.market.files = packageFiles(main, channelEntry)
+    const { id } = await hOld.plugins.install((await hOld.plugins.inspect(fromMarket)).token)
+
+    // Simulate a record cached by an older Kettu that stripped `botChannels[0].roles` and recorded a warning.
+    const stale = structuredClone(hOld.saved())
+    const staleRecord = stale.plugins[id]!
+    delete staleRecord.contents.botChannels![0]!.roles
+    delete staleRecord.accessDigests
+    staleRecord.contents.warnings = ['Channel issues has an unknown field: roles. Ignored.']
+    delete staleRecord.parsedAppVersion
+
+    const logs: { level: string; message: string }[] = []
+    const hNew = await host(stale, {
+      appVersion: '0.1.109',
+      onLog: (level, message) => logs.push({ level, message }),
+    })
+
+    const refreshed = await hNew.plugins.view(id)
+    expect(refreshed.held).toBeNull()
+    expect(refreshed.contents.botChannels?.[0]?.roles).toEqual([
+      { id: 'maintainer', title: { en: 'Maintainer' }, default: 'ask' },
+      { id: 'other', title: { en: 'Other' }, default: 'ask' },
+    ])
+    expect(refreshed.contents.warnings).toEqual([])
+    expect(hNew.plugins.botChannels()[0]?.channel.roles).toHaveLength(2)
+
+    // A subsequent restart on the same Kettu version does not re-parse from disk again.
+    const sameVersion = structuredClone(hNew.saved())
+    const pkgDir = path.join(root, 'marketplace', 'kettu-plugins', id, sameVersion.plugins[id]!.dir)
+    await writeFile(path.join(pkgDir, 'plugin.json'), '{broken')
+    logs.length = 0
+    const hSame = await host(sameVersion, {
+      appVersion: '0.1.109',
+      onLog: (level, message) => logs.push({ level, message }),
+    })
+    expect((await hSame.plugins.view(id)).contents.botChannels?.[0]?.roles).toHaveLength(2)
+    expect(logs.filter((entry) => entry.level === 'warn')).toEqual([])
+  })
+
+  it('holds re-parsed manifests that add permissions for confirmation instead of silently granting them', async () => {
+    const hOld = await host(emptyPluginsFile(), { appVersion: '0.1.97' })
+    hOld.market.files = packageFiles(main, { ...script, permissions: ['tools'] })
+    const { id } = await hOld.plugins.install((await hOld.plugins.inspect(fromMarket)).token)
+
+    // Write a manifest on disk that now declares an extra permission compared to the cached record.
+    const persisted = structuredClone(hOld.saved())
+    const pkgDir = path.join(root, 'marketplace', 'kettu-plugins', id, persisted.plugins[id]!.dir)
+    const writeManifestPermissions = async (permissions: string[]) => {
+      const updated = packageFiles(main, { ...script, permissions })
+      await writeFile(path.join(pkgDir, 'plugin.json'), updated['plugin.json']!)
+    }
+    await writeManifestPermissions(['tools', 'sessions.content'])
+
+    const hUpgraded = await host(persisted, { appVersion: '0.1.109' })
+    const beforeConfirm = await hUpgraded.plugins.view(id)
+    expect(beforeConfirm.contents.permissions).toEqual(['tools'])
+    expect(hUpgraded.plugins.permissionsOf(id)).toEqual(['tools'])
+    expect(hUpgraded.plugins.scripts()[0]?.permissions).toEqual(['tools'])
+    expect(beforeConfirm.held).toMatchObject({
+      version: '1.0.0',
+      local: true,
+      script: false,
+      permissions: ['sessions.content'],
+      declared: ['tools', 'sessions.content'],
+    })
+
+    // Checking for remote updates while the remote revision has not moved keeps the local hold.
+    hUpgraded.market.version = '1.0.0'
+    await hUpgraded.plugins.checkUpdates(id)
+    expect((await hUpgraded.plugins.view(id)).held).toMatchObject({
+      local: true,
+      permissions: ['sessions.content'],
+    })
+
+    // Declining keeps the old permissions and prevents re-holding on the same Kettu version.
+    await hUpgraded.plugins.declineUpdate(id)
+    expect(hUpgraded.plugins.permissionsOf(id)).toEqual(['tools'])
+    const hAfterDecline = await host(hUpgraded.saved(), { appVersion: '0.1.109' })
+    expect((await hAfterDecline.plugins.view(id)).held).toBeNull()
+    expect(hAfterDecline.plugins.permissionsOf(id)).toEqual(['tools'])
+
+    // Restoring offers confirmation again.
+    const restored = await hAfterDecline.plugins.restoreUpdate(id)
+    expect(restored.held).toMatchObject({ permissions: ['sessions.content'] })
+
+    // If permissions grow again before confirmation, applyUpdate refuses and refreshes held details.
+    await writeManifestPermissions(['tools', 'sessions.content', 'sessions.start'])
+    await expect(hAfterDecline.plugins.applyUpdate(id)).rejects.toMatchObject({ code: 'conflict' })
+    expect(hAfterDecline.plugins.permissionsOf(id)).toEqual(['tools'])
+    expect((await hAfterDecline.plugins.view(id)).held).toMatchObject({
+      permissions: ['sessions.content', 'sessions.start'],
+    })
+
+    // Confirming the shown permissions applies the local unpacked manifest without fetching remotely.
+    hAfterDecline.market.version = '1.0.0'
+    const applied = await hAfterDecline.plugins.applyUpdate(id)
+    expect(applied.held).toBeNull()
+    expect(applied.contents.permissions).toEqual(['tools', 'sessions.content', 'sessions.start'])
+    expect(hAfterDecline.plugins.permissionsOf(id)).toEqual([
+      'tools',
+      'sessions.content',
+      'sessions.start',
+    ])
+    expect(hAfterDecline.plugins.scripts()[0]?.permissions).toEqual([
+      'tools',
+      'sessions.content',
+      'sessions.start',
+    ])
+  })
+
+  it('keeps cached contents and logs a warning when an unpacked manifest cannot be read', async () => {
+    const hOld = await host(emptyPluginsFile(), { appVersion: '0.1.97' })
+    hOld.market.files = packageFiles(main, { ...script, permissions: ['tools'] })
+    const { id } = await hOld.plugins.install((await hOld.plugins.inspect(fromMarket)).token)
+
+    const persisted = structuredClone(hOld.saved())
+    const pkgDir = path.join(root, 'marketplace', 'kettu-plugins', id, persisted.plugins[id]!.dir)
+    await writeFile(path.join(pkgDir, 'plugin.json'), '{not-valid-json')
+
+    const logs: { level: string; message: string }[] = []
+    const hUpgraded = await host(persisted, {
+      appVersion: '0.1.109',
+      onLog: (level, message) => logs.push({ level, message }),
+    })
+
+    const kept = await hUpgraded.plugins.view(id)
+    expect(kept.contents.permissions).toEqual(['tools'])
+    expect(kept.held).toBeNull()
+    expect(logs.some((entry) => entry.level === 'warn' && entry.message.includes(id))).toBe(true)
   })
 })

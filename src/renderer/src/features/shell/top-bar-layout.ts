@@ -1,3 +1,4 @@
+import { isWeb } from '@renderer/lib/platform'
 import { onThemeStyleChange } from '@renderer/lib/theme-style'
 import { createShellResizeDeferrer, type ShellResizeDeferrer } from './shell-resize'
 
@@ -13,6 +14,9 @@ export const TOP_BAR_CHROME_GAP = 10
 /** 右侧单个快捷工具按钮的占位宽度（px）及为标题预留的最小宽度（px）。 */
 export const TOP_BAR_TOOL_SLOT = 30
 export const TOP_BAR_TOOL_RESERVE = 150
+
+/** What a title bar keeps free to drag the window by (px); the same as `--bar-room`. */
+export const TOP_BAR_DRAG_ROOM = isWeb ? 0 : 48
 
 /** 供外层容器测宽与单测桩共用的轻量元素接口。 */
 export interface TopBarContainerLike {
@@ -53,18 +57,23 @@ let cornerInsetThemeVersion = 0
 let cornerInsetThemeSubscribed = false
 const cornerInsetCache = new Map<string, number>()
 
-function cornerInsetEnvKey(): string {
+function cornerInsetEnvKey(bar: Element): string {
   if (typeof document === 'undefined') return ''
   const root = document.documentElement
   const phone = typeof window !== 'undefined' && window.innerWidth <= 719 ? '1' : '0'
+  const narrow = typeof window !== 'undefined' && window.innerWidth <= 759 ? '1' : '0'
+  const sidebarStyle = bar.closest('.ui-as-app')?.getAttribute('data-sidebar-style') ?? ''
   return [
     root.style.getPropertyValue('--zoom'),
+    root.style.getPropertyValue('--ui-px'),
     root.hasAttribute('data-installed-theme') ? '1' : '0',
     root.getAttribute('data-theme') ?? '',
     root.getAttribute('data-platform') ?? '',
     root.getAttribute('data-client') ?? '',
     root.hasAttribute('data-fullscreen') ? '1' : '0',
     phone,
+    narrow,
+    sidebarStyle,
     String(cornerInsetThemeVersion),
   ].join('|')
 }
@@ -79,7 +88,7 @@ function defaultReadPaddingLeft(bar: TopBarElementLike): number {
         cornerInsetCache.clear()
       })
     }
-    const key = cornerInsetEnvKey()
+    const key = cornerInsetEnvKey(bar)
     const cached = cornerInsetCache.get(key)
     if (cached !== undefined) return cached
     const measured = Number.parseFloat(getComputedStyle(bar).paddingLeft) || 0
@@ -112,10 +121,16 @@ export function observeTopBarOuterContainer(
   observer.observe(bar, { box: 'border-box' })
 }
 
+/** Windows 与 Linux 上标题行右端为系统窗口按钮让出的宽度（含 flex 间距）；不在行尾时为 0。 */
+function captionSpace(bar: TopBarElementLike): number {
+  const width = bar.querySelector('[data-caption-space]')?.offsetWidth ?? 0
+  return width > 0 ? width + TOP_BAR_CHROME_GAP : 0
+}
+
 /**
  * 采集 TopBar 外层容器宽度及不受 `compactBar` 内边距影响的基准 chrome 尺寸。
  * - `cornered` 态下 `TopBar` 的左内边距恒为 `var(--corner-inset)`，读取其计算值；
- * - 非 `cornered` 态下固定扣除基准 `pl-5`（20px），右内边距始终固定扣除基准 `pr-3`（12px）。
+ * - 非 `cornered` 态下固定扣除基准 `pl-5`（20px），右内边距扣除基准 `pr-3`（12px）及系统窗口按钮的让位。
  */
 export function measureTopBarOuterMetrics(
   bar: TopBarElementLike,
@@ -136,7 +151,7 @@ export function measureTopBarOuterMetrics(
     cornered,
     cornerSpace: Number.isFinite(cornerSpace) && cornerSpace > 0 ? cornerSpace : 0,
     padLeft,
-    padRight: TOP_BAR_BASE_PAD_RIGHT,
+    padRight: TOP_BAR_BASE_PAD_RIGHT + captionSpace(bar),
     toolsWidth: Number.isFinite(toolsWidth) && toolsWidth > 0 ? toolsWidth : 0,
   }
 }
@@ -152,7 +167,12 @@ export function computeTopBarToolSlots(
   barReserve = TOP_BAR_TOOL_RESERVE,
 ): number {
   const room =
-    metrics.outerWidth - metrics.padLeft - metrics.padRight - metrics.cornerSpace - barReserve
+    metrics.outerWidth -
+    metrics.padLeft -
+    metrics.padRight -
+    metrics.cornerSpace -
+    barReserve -
+    TOP_BAR_DRAG_ROOM
   return Math.max(0, Math.floor(room / toolSlot) - fixedSlots)
 }
 
@@ -283,7 +303,7 @@ export function subscribeTopBarOuterMetrics(
           cornered,
           cornerSpace: Number.isFinite(cornerSpace) && cornerSpace > 0 ? cornerSpace : 0,
           padLeft,
-          padRight: TOP_BAR_BASE_PAD_RIGHT,
+          padRight: TOP_BAR_BASE_PAD_RIGHT + captionSpace(bar),
           toolsWidth: Number.isFinite(toolsWidth) && toolsWidth > 0 ? toolsWidth : 0,
         }
       } else {
@@ -381,3 +401,9 @@ export function subscribeTopBarOuterMetrics(
     }
   }
 }
+
+/**
+ * The group with a bar's title before its BarRoom: it is cut off before the room shrinks, down to
+ * its mark, the start of the title and the menu after it.
+ */
+export const BAR_TITLE = isWeb ? 'min-w-0' : 'min-w-[calc(84px*var(--ui-scale))] shrink-1000'

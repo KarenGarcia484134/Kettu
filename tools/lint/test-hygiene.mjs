@@ -29,21 +29,48 @@ const FORBIDDEN_TEST_PREFIXES = [
 // Audited security, isolation, privacy, or sign-in boundary tests explicitly permitted inside
 // otherwise UI/non-core directories. Keep this list tight; new entries require a real boundary.
 const ALLOWED_CORE_EXCEPTIONS = new Set([
+  // Which connection's answer may write another host's lists, and when its watches come back.
+  'src/renderer/src/app/host-lists-retry.test.ts',
   'src/renderer/src/app/host-sessions.test.ts',
+  'src/renderer/src/features/board/use-task-log.test.ts',
+  'src/renderer/src/features/files/use-preview-chat-resize.test.ts',
+  'src/renderer/src/features/git/use-git-data.test.ts',
   'src/renderer/src/features/remote-desktop/remote-desktop-client.test.ts',
+  'src/renderer/src/features/requests/use-model-requests.test.ts',
+  // The one stored copy of an unsent message: cleared wrongly, what the user wrote is lost.
+  'src/renderer/src/features/session/composer/draft-send.test.ts',
+  'src/renderer/src/features/session/composer/image-work.test.ts',
+  'src/renderer/src/features/session/composer/use-pick.test.ts',
+  'src/renderer/src/features/session/composer/use-prompt-stash.test.ts',
+  'src/renderer/src/features/session/link-open.test.ts',
+  'src/renderer/src/features/session/markdown/diff-pool.test.ts',
+  'src/renderer/src/features/session/markdown/mermaid-render.test.ts',
+  'src/renderer/src/features/settings/providers/providers-section.test.ts',
+  'src/renderer/src/features/sidebar/use-import-sessions.test.ts',
+  // Stops replayed xterm history from echoing old terminal query responses back into a live pty.
+  'src/renderer/src/features/terminal/xterm-replay.test.ts',
+  'src/renderer/src/features/usage/plan-limits.test.ts',
   'src/renderer/src/lib/host.test.ts',
   'src/renderer/src/lib/markdown-reader-safe-html.test.ts',
   'src/renderer/src/lib/protected-surface-core.test.ts',
   'src/renderer/src/stores/artifacts-isolation.test.ts',
+  'src/renderer/src/stores/bots-targets-isolation.test.ts',
   'src/renderer/src/stores/media-grants.test.ts',
+  'src/renderer/src/stores/routines-isolation.test.ts',
   'src/renderer/src/stores/store-sync.test.ts',
+  'src/renderer/src/stores/usage-isolation.test.ts',
   'src/renderer/src/stores/web-previews.test.ts',
+  // What the grid holds as the workbook that is saved: a cell missed here is lost from the file.
+  'src/renderer/src/viewers/sheet/univer-data.test.ts',
   'src/agent-host/harnesses/sign-in-refresh.test.ts',
   'src/agent-host/model-requests/acp-messages.test.ts',
+  'src/agent-host/model-requests/antigravity.test.ts',
   'src/agent-host/model-requests/pages.test.ts',
   'src/agent-host/vendor-usage/kilo.test.ts',
   'src/agent-host/vendor-usage/qoder.test.ts',
   'src/agent-host/vendor-usage/stored-sign-in.test.ts',
+  // These rules guard against crashes that only show at runtime.
+  'tools/lint/eslint-plugin.test.mjs',
 ])
 
 // Only `src/agent-host/integration/**/*.test.ts` may use a wildcard in INTEGRATION_TESTS; other
@@ -51,6 +78,10 @@ const ALLOWED_CORE_EXCEPTIONS = new Set([
 const ALLOWED_INTEGRATION_GLOBS = new Set(['src/agent-host/integration/**/*.test.ts'])
 
 const REACT_DOM_IMPORT_RE = /\bfrom\s+['"]react-dom(?:\/[^'"]+)?['"]/
+const TESTING_LIBRARY_IMPORT_RE = /\bfrom\s+['"]@testing-library\//
+// The render smoke tests: they mount every view to prove it opens, and assert nothing it shows.
+const RENDER_SMOKE_DIR = 'src/renderer/src/smoke/'
+const RENDER_SMOKE_FILE_RE = /\.render\.test\.tsx$/
 const RENDERER_LOCALE_IMPORT_RE = /\bfrom\s+['"]@shared\/locales\//
 const SOURCE_CSS_TSX_READ_RE = /\breadFile(?:Sync)?\([^)\n]*['"`][^'"`\n]*\.(?:tsx|css)['"`]/
 const START_TEST_HOST_RE = /\bstartTestHost\s*\(/
@@ -148,8 +179,13 @@ for (const rel of files) {
 
   const text = readFileSync(join(ROOT, rel), 'utf8')
 
-  // 4. Disallow React DOM rendering tests and renderer locale copy assertions.
-  if (REACT_DOM_IMPORT_RE.test(text)) {
+  // 4. Disallow React DOM rendering tests and renderer locale copy assertions, except the render
+  // smoke tests, which live in their own folder and only check that each view mounts.
+  const renderSmoke = rel.startsWith(RENDER_SMOKE_DIR) && RENDER_SMOKE_FILE_RE.test(rel)
+  if (RENDER_SMOKE_FILE_RE.test(rel) && !renderSmoke) {
+    errors.push(`${rel}: render smoke tests belong in ${RENDER_SMOKE_DIR}`)
+  }
+  if (REACT_DOM_IMPORT_RE.test(text) || (!renderSmoke && TESTING_LIBRARY_IMPORT_RE.test(text))) {
     errors.push(`${rel}: React DOM rendering tests are disallowed by AGENTS.md`)
   }
   if (rel.startsWith('src/renderer/') && RENDERER_LOCALE_IMPORT_RE.test(text)) {

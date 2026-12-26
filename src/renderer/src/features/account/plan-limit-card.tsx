@@ -1,16 +1,19 @@
-import { useState } from 'react'
+import { useState, type ReactElement, type ReactNode } from 'react'
 import { useSortable } from '@dnd-kit/react/sortable'
 import { ArrowReloadHorizontalIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { PlanLimit } from '@shared/agent-host'
-import { resolvePlanCardFaceLayout } from '@shared/plan-limits'
+import { formatPlanCardAmountRows, resolvePlanCardFaceLayout } from '@shared/plan-limits'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { AgentMark, AgentTile } from '@renderer/components/agents/agent-mark'
+import { ProviderMark } from '@renderer/components/providers/provider-mark'
 import { PlanRings } from '@renderer/components/plan-rings'
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
 import { useHostInfo } from '@renderer/features/session/composer/host-info'
 import { PlanPart } from '@renderer/features/session/composer/usage'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
+import { opensOnPress } from '@renderer/features/theme-components/opens-on-press'
+import { LimitsPart } from '@renderer/features/usage/limits-part'
 import { ringStroke } from '@renderer/features/usage/plan-cards'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
 import {
@@ -56,33 +59,100 @@ export function PlanLimitCard({
     transition: prefersReducedMotion() ? null : undefined,
   })
   const [detailsOpen, setDetailsOpen] = useState(false)
+  const element = {
+    ref,
+    'aria-describedby': sortHint,
+    'aria-keyshortcuts': sortHint && 'Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight',
+    'data-sortable': sortHint ? '' : undefined,
+    'data-dragging': isDragging ? '' : undefined,
+  }
   return (
     <HoverCard open={detailsOpen && !dragging} onOpenChange={setDetailsOpen}>
-      <HoverCardTrigger
-        delay={100}
-        closeDelay={100}
-        render={
-          <button
-            ref={ref}
-            type="button"
-            aria-describedby={sortHint}
-            aria-keyshortcuts={sortHint && 'Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight'}
-            data-sortable={sortHint ? '' : undefined}
-            data-dragging={isDragging ? '' : undefined}
-            onClick={onOpen}
-            className={cn(
-              'kettu-plan-card min-w-0 rounded-tile outline-none select-none',
-              fullWidth && 'col-span-2',
-            )}
+      <CardLimits
+        card={card}
+        place="account"
+        onOpen={onOpen}
+        root={
+          <HoverCardTrigger
+            delay={100}
+            closeDelay={100}
+            render={
+              <div
+                {...element}
+                {...opensOnPress(onOpen)}
+                className={cn('min-w-0', fullWidth && 'col-span-2')}
+              />
+            }
           />
         }
       >
-        <CardFace card={card} fullWidth={fullWidth} />
-      </HoverCardTrigger>
+        <HoverCardTrigger
+          delay={100}
+          closeDelay={100}
+          render={
+            <button
+              {...element}
+              type="button"
+              onClick={onOpen}
+              className={cn(
+                'kettu-plan-card min-w-0 rounded-tile outline-none select-none',
+                fullWidth && 'col-span-2',
+              )}
+            />
+          }
+        >
+          <CardFace card={card} fullWidth={fullWidth} />
+        </HoverCardTrigger>
+      </CardLimits>
       <HoverCardContent side="right" align="start" sideOffset={6} className="w-77 p-3">
         <PlanLimitCardDetails card={card} />
       </HoverCardContent>
     </HoverCard>
+  )
+}
+
+/** An account's limits as a theme may draw them, on its card and in the details beside it. */
+function CardLimits({
+  card,
+  ...part
+}: {
+  card: PlanCard
+  place: 'account' | 'details'
+  holding?: PlanLimit[]
+  onOpen?: () => void
+  root: ReactElement
+  children: ReactNode
+}) {
+  const hostName = useHostName()
+  const all = useWindowHost().kind === 'all'
+  const label = card.account?.label
+  const full = part.place === 'details'
+  return (
+    <LimitsPart
+      {...part}
+      name={full ? card.agentName : card.name}
+      agent={card.agentId}
+      plan={full && label ? joinPlanTier(label, card.account?.tier) : card.tier}
+      host={
+        !all
+          ? null
+          : full
+            ? card.hostIds.map(hostName).join(' · ')
+            : card.hostScoped
+              ? hostName(card.hostId)
+              : null
+      }
+      limits={card.limits}
+      balances={card.balances}
+      resets={card.resets}
+      mark={
+        card.externalSourceTitle ? (
+          <ProviderMark id={card.externalBrand ?? undefined} name={card.name} size={16} />
+        ) : (
+          <AgentMark agent={card.agentId} hostId={card.hostId} size={16} />
+        )
+      }
+    />
   )
 }
 
@@ -98,17 +168,25 @@ export function PlanLimitCardDetails({ card, holding }: { card: PlanCard; holdin
   const hasLimits = card.limits.length > 0
   const hasFooter = card.balances.length > 0 || Boolean(card.resets)
   return (
-    <>
+    <CardLimits card={card} place="details" holding={holding} root={<div />}>
       <div className={cn('flex flex-col gap-0.5', hasLimits && 'mb-2.5')}>
         <div className="flex min-w-0 items-center justify-between gap-2">
-          <span className="flex min-w-0 items-center gap-1.5">
-            <AgentTile agent={card.agentId} hostId={card.hostId} size={18} />
+          <span
+            className={cn('flex items-center gap-1.5', plan ? 'max-w-3/5 flex-none' : 'min-w-0')}
+          >
+            {card.externalSourceTitle ? (
+              <ProviderMark id={card.externalBrand ?? undefined} name={card.name} size={18} />
+            ) : (
+              <AgentTile agent={card.agentId} hostId={card.hostId} size={18} />
+            )}
             <span className="min-w-0 truncate text-small font-semibold text-primary">
               {card.agentName}
             </span>
           </span>
           {plan ? (
-            <span className="kettu-ctx__tier">{plan}</span>
+            <span className="kettu-ctx__tier" title={plan}>
+              {plan}
+            </span>
           ) : (
             hosts && (
               <span className="min-w-0 shrink truncate text-hint text-tertiary">{hosts}</span>
@@ -126,7 +204,7 @@ export function PlanLimitCardDetails({ card, holding }: { card: PlanCard; holdin
         />
       )}
       {hasFooter && <HoverFooter balances={card.balances} resets={card.resets} />}
-    </>
+    </CardLimits>
   )
 }
 
@@ -141,7 +219,7 @@ function ResetBadge({ resets, inline = false }: { resets: CardResets; inline?: b
   return (
     <span
       className={cn(
-        'flex h-3.5 shrink-0 items-center justify-center gap-0.5 rounded-full bg-[color-mix(in_srgb,var(--shell-accent)_14%,var(--bg-surface))] px-1.25 text-badge leading-3.5 font-medium text-(--primary-foreground) tabular',
+        'flex h-3.5 shrink-0 items-center justify-center gap-0.5 rounded-full bg-[color-mix(in_srgb,var(--shell-accent)_9%,var(--bg-surface))] px-1.25 text-badge leading-3.5 font-medium text-link tabular',
         !inline && 'absolute -right-1.5 -bottom-px shadow-[0_0_0_1.5px_var(--bg-surface)]',
       )}
     >
@@ -163,17 +241,20 @@ function CardFace({ card, fullWidth }: { card: PlanCard; fullWidth: boolean }) {
   const groups = hasModelGroups(card)
   const poolGroups = fullWidth ? planCardModelGroups(card) : null
   const headerResets = poolGroups ? card.resets : null
-  const amounts = card.windows.flatMap((window) => {
-    if (!window.amount) return []
-    const unit =
-      window.amount.unit === 'credits'
-        ? t('usage:limits.units.credits')
-        : window.amount.unit === 'requests'
-          ? t('usage:limits.units.premiumRequests')
-          : window.amount.unit
-    const amount = planAmount(window.amount.used, window.amount.total, window.amount.unit, unit)
-    return [{ id: window.id, amount }]
-  })
+  const amounts = formatPlanCardAmountRows(
+    card.windows.flatMap((window) => {
+      if (!window.amount) return []
+      const unit =
+        window.amount.unit === 'credits'
+          ? t('usage:limits.units.credits')
+          : window.amount.unit === 'requests'
+            ? t('usage:limits.units.premiumRequests')
+            : window.amount.unit
+      const amount = planAmount(window.amount.used, window.amount.total, window.amount.unit, unit)
+      const prefix = windowShort({ kind: window.window, count: null, scope: window.model })
+      return [{ id: window.id, prefix, amount }]
+    }),
+  )
   const { hasFooterRows, centerBody } = resolvePlanCardFaceLayout({
     amountCount: amounts.length,
     balanceCount: card.balances.length,
@@ -181,7 +262,11 @@ function CardFace({ card, fullWidth }: { card: PlanCard; fullWidth: boolean }) {
   return (
     <>
       <span className="flex h-4 min-w-0 shrink-0 items-center gap-1.25">
-        <AgentMark agent={card.agentId} hostId={card.hostId} size={14} />
+        {card.externalSourceTitle ? (
+          <ProviderMark id={card.externalBrand ?? undefined} name={card.name} size={14} />
+        ) : (
+          <AgentMark agent={card.agentId} hostId={card.hostId} size={14} />
+        )}
         <span className="min-w-0 truncate text-small font-medium text-primary">{card.name}</span>
         {(headerResets || card.tier) && (
           <span className="ml-auto flex shrink-0 items-center gap-1.25">

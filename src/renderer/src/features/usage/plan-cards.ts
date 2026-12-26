@@ -1,20 +1,37 @@
-import type { AgentStatus, PlanLimit, ProviderBalance } from '@shared/agent-host'
+import { accountBalanceRead, accountBalances, walletTotals } from '@shared/account-balances'
+import type { AgentStatus, LimitsErrorAction, PlanLimit, ProviderBalance } from '@shared/agent-host'
+import type { MergedQuotaProvenance, ReconciledExternalCard } from '@shared/external-quotas'
 import type { AgentId, HarnessId } from '@shared/thread'
 import {
   collectAccountPlaces,
   mergedAccountTitle,
+  planAccountKeys,
+  workspaceNames,
+  workspaceUsageKey,
+  type PlanAccountKeys,
   type PlanAccountPlace,
 } from '@shared/plan-accounts'
 import { windowParts } from '@shared/plan-limits'
-import { windowLength, windowPace, type WindowPace } from '@shared/plan-quota'
+import {
+  PLAN_CARD_DETAIL_WINDOW_LIMIT,
+  planCardResetPlan,
+  windowLength,
+  windowPace,
+  type CardRing,
+  type FooterResetSlot,
+  type PlanCardResetPlan,
+  type WindowPace,
+  type WindowResetSlot,
+} from '@shared/plan-quota'
 import { joinPlanTier, planTier } from '@renderer/lib/plan-tier'
 import { planName } from '@shared/session-groups'
-import { limitLevel, orderPlanWindows, type LimitLevel } from '@renderer/lib/plan-limit'
+import { limitLevel, orderPlanWindows } from '@renderer/lib/plan-limit'
 import {
   accountCardKey,
   accountKey,
   newerResets,
   newestLimits,
+  newestProviders,
   ownKey,
   readAtOf,
   resetsOf,
@@ -23,20 +40,21 @@ import {
   type PlanReading,
 } from '@renderer/lib/plan-readings'
 
-export { windowLength, windowPace, type WindowPace }
+export {
+  PLAN_CARD_DETAIL_WINDOW_LIMIT,
+  planCardResetPlan,
+  windowLength,
+  windowPace,
+  type CardRing,
+  type FooterResetSlot,
+  type PlanCardResetPlan,
+  type WindowPace,
+  type WindowResetSlot,
+}
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
-
-export interface CardRing {
-  limit: PlanLimit
-  /** The whole percentage used; 0 once its reset has passed, since the window starts again. */
-  percent: number
-  level: LimitLevel
-  /** Used up: the window shows when it comes back instead of its percentage. */
-  reached: boolean
-}
 
 /**
  * The windows with a percentage in display order (outermost ring first). Cards composed of
@@ -66,10 +84,7 @@ export function cardRings(limits: readonly PlanLimit[], now: number): CardRing[]
       limit,
       percent: stale ? 0 : Math.round(limit.usedPercent!),
       level,
-      reached:
-        !stale &&
-        limit.resetsAt !== null &&
-        (limit.state === 'reached' || Math.round(limit.usedPercent!) >= 100),
+      reached: !stale && (limit.state === 'reached' || Math.round(limit.usedPercent!) >= 100),
     }
   })
 }
@@ -93,11 +108,13 @@ export interface UsageCard {
   hostId: string | null
   /**
    * The agent's name, or the account's email when its computers call it by different names, the
-   * one thing they agree on.
+   * one thing they agree on; followed by the plan when that email has another workspace here.
    */
   name: string
   /** The account's email when its card stands for an account on every computer. */
   email: string | null
+  /** The vendor's own id for the account, hashed; null when only the email tells it. */
+  accountId?: string | null
   /** The whole plan, such as "Claude Ultra", for the tooltip; null when unknown. */
   plan: string | null
   /** The plan without the brand its mark shows, such as "Ultra"; null when unknown. */
@@ -106,7 +123,11 @@ export interface UsageCard {
   /** Windows reporting an amount without a percentage (e.g. remaining-only windows). */
   unmeasured?: PlanLimit[]
   balances?: ProviderBalance[]
+  /** The sums to say before `balances`, for an account paid from several wallets. */
+  totals?: { amount: number; currency: string }[]
   state: CardState
+  /** Set with `notYet` when the agent was read and none of its providers has plan usage. */
+  noPlanUsage?: true
   /** When its windows were last read; null when they never were. */
   readAt: number | null
   /** The computers shown that it is on, in their order. */
@@ -119,6 +140,66 @@ export interface UsageCard {
    * explicitly.
    */
   showHostLabel: boolean
+  /** Canonical brand token for external quota cards (used for brand mark rendering). */
+  externalBrand?: string | null
+  /** External quota source metadata when this card originates from a plugin or HTTP provider. */
+  externalSource?: {
+    sourceKey: string
+    kind: 'plugin' | 'provider'
+    title: string
+    pooledCount: number | null
+    activeRoute: boolean
+    error: string | null
+  }
+  /** Last failed plan-limits error string for this card; cleared once a read succeeds. */
+  limitsError?: string | null
+  /** Structured recovery details paired with `limitsError` (e.g. account verification). */
+  limitsErrorAction?: LimitsErrorAction | null
+  /** The agent whose next run renews its token, until when the readings stay as they are. */
+  awaitsRun?: string
+  /** Contributing sources recorded by global N-to-1 deduplication. */
+  provenance?: readonly MergedQuotaProvenance[]
+  /** Number of external cards absorbed into this card by global deduplication. */
+  mergedExternalCount?: number
+}
+
+/** Converts one reconciled external quota card into the unified `UsageCard` presentation model. */
+export function externalUsageCard(entry: ReconciledExternalCard, now: number): UsageCard {
+  const { hostId, card, provenance } = entry
+  const rings = cardRings(card.limits, now)
+  const unmeasured = card.limits.filter((l) => l.usedPercent === null && l.amount !== undefined)
+  const hasData = rings.length > 0 || unmeasured.length > 0 || card.balances.length > 0
+  const state: CardState = card.state === 'error' ? 'failed' : hasData ? 'ready' : 'notYet'
+  const mergedExternalCount = Math.max(0, provenance.length - 1)
+  return {
+    key: `${hostId ?? ''}\0${card.key}`,
+    agentId: (card.brand ?? 'custom') as AgentId,
+    harnessId: (card.brand ?? 'custom') as HarnessId,
+    hostId,
+    name: card.title,
+    email: null,
+    plan: card.tier,
+    tier: card.tier,
+    rings,
+    ...(unmeasured.length > 0 ? { unmeasured } : {}),
+    balances: card.balances,
+    state,
+    readAt: card.observedAt,
+    places: [],
+    resets: null,
+    showHostLabel: false,
+    externalBrand: card.brand,
+    externalSource: {
+      sourceKey: card.sourceKey,
+      kind: card.sourceKind,
+      title: card.sourceTitle,
+      pooledCount: card.pooled?.count ?? null,
+      activeRoute: card.route?.active === true,
+      error: card.error,
+    },
+    ...(state === 'failed' && card.error ? { limitsError: card.error } : {}),
+    ...(provenance.length > 1 ? { provenance, mergedExternalCount } : {}),
+  }
 }
 
 /** How the page's own read of a card's limits went, by the card's key. */
@@ -137,8 +218,12 @@ function isLimitsOff(agent: AgentStatus): boolean {
  * Whether `agent` is already represented among `cards`, so listing it again as unreported or
  * turned off would contradict the card shown right beside the notice.
  */
-function representedInCards(agent: AgentStatus, cards: readonly UsageCard[]): boolean {
-  const account = accountKey(agent)
+function representedInCards(
+  agent: AgentStatus,
+  cards: readonly UsageCard[],
+  keys: PlanAccountKeys,
+): boolean {
+  const account = keys.of(agent)
   const cardKey = account === null ? null : accountCardKey(account)
   const name = normalizeName(agent.name)
   return cards.some((card) => {
@@ -165,8 +250,9 @@ function sameListedAgent(a: AgentStatus, b: AgentStatus): boolean {
 /**
  * A card per account that reports plan limits, in the computers' order and their agents': an
  * account is one card however many computers and agents it is signed in on, with its newest
- * reading in `readings`; what cannot be told to be one account stays each computer's own, and
- * OpenCode's go by provider, named without the "OpenCode" its mark shows. Agents with usage that
+ * reading in `readings`; what cannot be told to be one account stays each computer's own.
+ * OpenCode's go by provider, named without the "OpenCode" its mark shows, and are one card on
+ * several computers only for one workspace by OpenCode's own id. Agents with usage that
  * report none are split into genuinely unsupported (`unreported`) and manually turned off in
  * Settings (`limitsOff`), omitting any agent already represented in `cards`.
  */
@@ -177,6 +263,7 @@ export function usageCards(
   used: Readonly<Record<string, readonly AgentId[]>>,
   reads: Readonly<Partial<Record<string, LimitRead>>>,
   now: number,
+  readErrors: Readonly<Partial<Record<string, string>>> = {},
 ): { cards: UsageCard[]; unreported: AgentStatus[]; limitsOff: AgentStatus[] } {
   const cards: UsageCard[] = []
   const unreportedCandidates: AgentStatus[] = []
@@ -184,13 +271,16 @@ export function usageCards(
   // Unidentified cards keyed by their disambiguation group (harness, or opencode provider) so we
   // can mark cards that appear on more than one shown host with an explicit host label.
   const unidentifiedGroups: { card: UsageCard; group: string }[] = []
+  // The cards of OpenCode workspaces, by the workspace's usage.
+  const workspaceCards = new Map<string, { card: UsageCard; group: string }>()
   const accountPlaces = collectAccountPlaces(hosts)
+  const keys = planAccountKeys(hosts.flatMap(({ agents }) => agents))
   const accountByCardKey = new Map<string, string>()
   const agentsByAccount = new Map<string, { hostId: string | null; agent: AgentStatus }[]>()
   for (const { hostId, agents } of hosts) {
     for (const agent of agents) {
       if (agent.disabled || agent.registered === false || agent.officialDisabled === true) continue
-      const account = accountKey(agent)
+      const account = keys.of(agent)
       if (account === null) continue
       const list = agentsByAccount.get(account)
       if (list) list.push({ hostId, agent })
@@ -203,11 +293,17 @@ export function usageCards(
       if (agent.officialDisabled === true) continue
       const place = { hostId, agentId: agent.id, agentName: agent.name }
       // A provider with only a balance, such as DeepSeek's, shows it in Settings, not as a card.
-      const providers = (agent.providers ?? []).filter(
+      const providers = newestProviders(readings, agent).filter(
         (provider) => (provider.usage?.limits.length ?? 0) > 0 || provider.usage?.state === 'error',
       )
       if (agent.harnessId === 'opencode' && providers.length > 0) {
         for (const provider of providers) {
+          const workspace = workspaceUsageKey(provider)
+          const merged = workspace === null ? undefined : workspaceCards.get(workspace)
+          if (merged) {
+            merged.card.places.push(place)
+            continue
+          }
           const limits = provider.usage!.limits
           const rings = cardRings(limits, now)
           const unmeasured = limits.filter((l) => l.usedPercent === null && l.amount !== undefined)
@@ -233,22 +329,35 @@ export function usageCards(
             places: [place],
             resets: null,
             showHostLabel: false,
+            ...(provider.usage!.state === 'error' && provider.usage!.error
+              ? { limitsError: provider.usage!.error }
+              : {}),
           }
           cards.push(card)
-          unidentifiedGroups.push({ card, group: `${agent.harnessId}:${provider.id}` })
+          const group = `${agent.harnessId}:${provider.id}`
+          if (workspace === null) unidentifiedGroups.push({ card, group })
+          else workspaceCards.set(workspace, { card, group })
         }
         continue
       }
-      const account = accountKey(agent)
+      const account = keys.of(agent)
       const limits = newestLimits(readings, agent)
-      const balances = agent.balances ?? []
-      const shown = limits.length > 0 || balances.length > 0 || usedHere.includes(agent.id)
+      const balances = accountBalances(agent)
+      const balanceRead = accountBalanceRead(agent)
+      const balanceError = balanceRead?.error ?? null
+      const shown =
+        limits.length > 0 ||
+        balances.length > 0 ||
+        balanceError !== null ||
+        agent.limitsPending === true ||
+        usedHere.includes(agent.id)
       if (!shown) continue
       // An API key or a gateway pays per request: with nothing read, it has no plan to wait for.
       const perRequest = agent.account?.kind === 'api_key' || agent.account?.kind === 'gateway'
       if (
         limits.length === 0 &&
         balances.length === 0 &&
+        balanceError === null &&
         (perRequest || !agent.capabilities.reports)
       ) {
         if (!perRequest && isLimitsOff(agent)) {
@@ -271,6 +380,27 @@ export function usageCards(
       const rings = cardRings(limits, now)
       const unmeasured = limits.filter((l) => l.usedPercent === null && l.amount !== undefined)
       const read = reads[key]
+      const localError = read === 'failed' ? (readErrors[key] ?? null) : null
+      const state: CardState =
+        read === 'reading'
+          ? rings.length > 0 || unmeasured.length > 0 || balances.length > 0
+            ? 'ready'
+            : 'reading'
+          : read === 'failed' || Boolean(agent.limitsError) || balanceError !== null
+            ? 'failed'
+            : rings.length > 0 || unmeasured.length > 0 || balances.length > 0
+              ? 'ready'
+              : agent.limitsPending
+                ? 'reading'
+                : 'notYet'
+      const limitsError =
+        state === 'failed' ? (localError ?? agent.limitsError ?? balanceError) : null
+      const limitsErrorAction =
+        state === 'failed' &&
+        agent.limitsErrorAction &&
+        (!localError || agent.limitsError === localError)
+          ? agent.limitsErrorAction
+          : null
       const signedIn = agent.account?.kind === 'account' ? agent.account : null
       const card: UsageCard = {
         key,
@@ -279,25 +409,27 @@ export function usageCards(
         hostId,
         name: agent.name,
         email: account === null ? null : (agent.account?.email ?? null),
+        accountId: account === null ? null : (agent.account?.id ?? null),
         plan: signedIn ? joinPlanTier(signedIn.label, signedIn.tier) : null,
-        tier: planTier(agent.account),
+        // An account that only holds money has no plan to name.
+        tier: agent.balance ? null : planTier(agent.account),
         rings,
         ...(unmeasured.length > 0 ? { unmeasured } : {}),
         balances,
-        state:
-          read === 'reading'
-            ? rings.length > 0 || unmeasured.length > 0 || balances.length > 0
-              ? 'ready'
-              : 'reading'
-            : read === 'failed' || Boolean(agent.limitsError)
-              ? 'failed'
-              : rings.length > 0 || unmeasured.length > 0 || balances.length > 0
-                ? 'ready'
-                : 'notYet',
-        readAt: readAtOf(limits),
+        ...(balanceRead ? { totals: walletTotals(balances) } : {}),
+        state,
+        ...(state === 'notYet' && agent.providers?.some((provider) => provider.usage !== null)
+          ? { noPlanUsage: true as const }
+          : {}),
+        readAt: readAtOf(limits) ?? balanceRead?.readAt ?? null,
         places: [place],
         resets: resetsOf(agent, hostId),
         showHostLabel: false,
+        ...(limitsError ? { limitsError } : {}),
+        ...(limitsErrorAction ? { limitsErrorAction } : {}),
+        ...(agent.limitsAwaitRun && (state === 'ready' || state === 'notYet')
+          ? { awaitsRun: agent.name }
+          : {}),
       }
       cards.push(card)
       if (account === null) unidentifiedGroups.push({ card, group: agent.harnessId })
@@ -311,13 +443,36 @@ export function usageCards(
       if (collected && collected.length > 0) card.places = collected
       for (const sibling of agentsByAccount.get(account) ?? []) {
         card.resets = newerResets(card.resets, resetsOf(sibling.agent, sibling.hostId))
-        if ((card.balances?.length ?? 0) === 0 && (sibling.agent.balances?.length ?? 0) > 0) {
-          card.balances = sibling.agent.balances
+        if ((card.balances?.length ?? 0) === 0) card.balances = accountBalances(sibling.agent)
+        // Another agent of the account still reads it, so nothing waits.
+        if (!sibling.agent.limitsAwaitRun) delete card.awaitsRun
+        if (card.state === 'failed') {
+          if (!card.limitsError && sibling.agent.limitsError) {
+            card.limitsError = sibling.agent.limitsError
+            if (sibling.agent.limitsErrorAction) {
+              card.limitsErrorAction = sibling.agent.limitsErrorAction
+            }
+          } else if (
+            !card.limitsErrorAction &&
+            sibling.agent.limitsErrorAction &&
+            (!card.limitsError || sibling.agent.limitsError === card.limitsError)
+          ) {
+            card.limitsErrorAction = sibling.agent.limitsErrorAction
+          }
         }
       }
     }
     card.name = mergedAccountTitle(card.name, card.email, card.places)
   }
+  const workspaces = workspaceNames(
+    cards.flatMap((card) => {
+      const agent = agentsByAccount.get(accountByCardKey.get(card.key) ?? '')?.[0]?.agent
+      return agent
+        ? [{ ...card, harnessId: agent.harnessId, account: agent.account, plan: card.tier }]
+        : []
+    }),
+  )
+  for (const card of cards) card.name = workspaces.get(card.key) ?? card.name
   const hostsByGroup = new Map<string, Set<string | null>>()
   const addGroupHost = (group: string, hostId: string | null) => {
     let set = hostsByGroup.get(group)
@@ -330,6 +485,9 @@ export function usageCards(
   for (const { card, group } of unidentifiedGroups) {
     addGroupHost(group, card.hostId)
   }
+  for (const { card, group } of workspaceCards.values()) {
+    for (const place of card.places) addGroupHost(group, place.hostId)
+  }
   for (const card of cards) {
     if (!accountByCardKey.has(card.key)) continue
     for (const place of card.places) addGroupHost(card.harnessId, place.hostId)
@@ -339,13 +497,13 @@ export function usageCards(
   }
   const limitsOff: AgentStatus[] = []
   for (const agent of limitsOffCandidates) {
-    if (representedInCards(agent, cards)) continue
+    if (representedInCards(agent, cards, keys)) continue
     const name = normalizeName(agent.name)
     if (!limitsOff.some((other) => normalizeName(other.name) === name)) limitsOff.push(agent)
   }
   const unreported: AgentStatus[] = []
   for (const agent of unreportedCandidates) {
-    if (representedInCards(agent, cards)) continue
+    if (representedInCards(agent, cards, keys)) continue
     if (limitsOff.some((other) => sameListedAgent(agent, other))) continue
     const name = normalizeName(agent.name)
     if (!unreported.some((other) => normalizeName(other.name) === name)) unreported.push(agent)
@@ -376,106 +534,6 @@ export function ringStroke(count: number, size: number): { stroke: number; gap: 
     if (inner >= stroke) return { stroke, gap }
   }
   return { stroke: 2, gap: 1 }
-}
-
-/** 卡片内默认逐行展示重置时间的窗口数上限；超过时仅对已用完或预计提前用完的窗口常驻次行。 */
-export const PLAN_CARD_DETAIL_WINDOW_LIMIT = 2
-
-/** 单个窗口在套餐限额卡片正面的展示规划，确保每个窗口的实际重置时间整卡只出现一次。 */
-export interface WindowResetSlot {
-  ring: CardRing
-  /** 主行右侧显示已用完状态还是百分比数值；已用完不再把倒计时塞入主行。 */
-  primaryKind: 'reached' | 'percent'
-  /** 窗口当前的消耗速率估算；已用完或不可估算时为 null。 */
-  pace: WindowPace | null
-  /** 按当前速率预计提前用完的时间戳；仅用于与实际重置分离展示预测提示。 */
-  projectedOutAt: number | null
-  /** 实际重置时间的展示归宿：常驻次行、仅宽卡行尾显示、或不显示（无未来重置）。 */
-  resetPlacement: 'below' | 'inline-wide' | 'none'
-}
-
-/** 套餐限额卡片底栏的重置摘要规划，只在最早重置窗口尚未于上方窗口行展示时才出现。 */
-export type FooterResetSlot =
-  { kind: 'none' } | { kind: 'not-started' } | { kind: 'compact-next'; ring: CardRing }
-
-/** 单张套餐限额卡片的窗口与底栏重置去重规划结果。 */
-export interface PlanCardResetPlan {
-  windows: WindowResetSlot[]
-  footerReset: FooterResetSlot
-}
-
-/** Whether two future resets format to the same countdown bucket, deduplicating batch windows. */
-function sameResetBucket(a: number, b: number, now: number): boolean {
-  if (a === b) return true
-  const leftA = a - now
-  const leftB = b - now
-  if (leftA < DAY && leftB < DAY) {
-    return Math.max(1, Math.floor(leftA / MINUTE)) === Math.max(1, Math.floor(leftB / MINUTE))
-  }
-  if (leftA >= DAY && leftB >= DAY) {
-    return Math.floor(leftA / HOUR) === Math.floor(leftB / HOUR)
-  }
-  return false
-}
-
-/**
- * 统一规划单张套餐限额卡片内各窗口与底栏的重置时间展示位置：
- * - 单/双窗口：每个未来窗口只在各自次行展示 1 次重置时间，底栏不再重复最早重置；
- * - 已用完窗口：主行显示“已用完”状态，次行展示唯一重置时间；
- * - 预计提前用完窗口：次行分离展示“预计用完（预测）”与“实际重置时间”；
- * - 多窗口（> 2）：普通未超速窗口在窄卡省略次行，仅当最早重置窗口尚未在上方行内展示时，
- *   由底栏在窄卡下兜底展示 1 次，并在宽卡行尾展开时隐藏底栏以保持零重复。
- */
-export function planCardResetPlan(rings: readonly CardRing[], now: number): PlanCardResetPlan {
-  const showAllBelow = rings.length <= PLAN_CARD_DETAIL_WINDOW_LIMIT
-  const windows: WindowResetSlot[] = rings.map((ring) => {
-    const resetsAt = ring.limit.resetsAt
-    const hasFutureReset = resetsAt !== null && resetsAt > now
-    const pace = ring.reached ? null : windowPace(ring.limit, now)
-    const projectedOutAt =
-      !ring.reached && hasFutureReset && pace?.outAt != null ? pace.outAt : null
-    const resetPlacement: WindowResetSlot['resetPlacement'] = !hasFutureReset
-      ? 'none'
-      : showAllBelow || ring.reached || projectedOutAt !== null
-        ? 'below'
-        : 'inline-wide'
-    return {
-      ring,
-      primaryKind: ring.reached && hasFutureReset ? 'reached' : 'percent',
-      pace,
-      projectedOutAt,
-      resetPlacement,
-    }
-  })
-
-  if (windows.length === 0) {
-    return { windows, footerReset: { kind: 'none' } }
-  }
-
-  const upcoming = windows
-    .filter((slot) => slot.ring.limit.resetsAt !== null && slot.ring.limit.resetsAt > now)
-    .sort((a, b) => a.ring.limit.resetsAt! - b.ring.limit.resetsAt!)
-
-  if (upcoming.length === 0) {
-    const allUntimed = windows.every((slot) => windowLength(slot.ring.limit) === null)
-    return { windows, footerReset: allUntimed ? { kind: 'none' } : { kind: 'not-started' } }
-  }
-
-  const earliest = upcoming[0]!
-  const earliestAt = earliest.ring.limit.resetsAt!
-  const earliestAlreadyShownBelow = windows.some(
-    (slot) =>
-      slot.resetPlacement === 'below' &&
-      slot.ring.limit.resetsAt !== null &&
-      sameResetBucket(slot.ring.limit.resetsAt, earliestAt, now),
-  )
-
-  return {
-    windows,
-    footerReset: earliestAlreadyShownBelow
-      ? { kind: 'none' }
-      : { kind: 'compact-next', ring: earliest.ring },
-  }
 }
 
 /** A window of a card that resets soon, for the list after the cards. */

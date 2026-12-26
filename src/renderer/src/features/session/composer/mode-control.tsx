@@ -5,14 +5,17 @@ import { formatShortcut } from '@renderer/lib/platform'
 import { Glyph } from '@renderer/features/shell/glyph'
 import type { SelectOption } from './levels'
 import { MODE_GLYPH, modeLook, nextMode } from './modes'
+import { useOptionNames } from './option-names'
 import { useSelectPick, type Select } from './use-pick'
 
-/** 权限模式下拉菜单的可选扩展配置（如 Bot 外部入口上限禁用与底部说明）。 */
+/** Optional extensions for the permission mode dropdown (e.g. Bot ceiling gating and footer note). */
 export interface ModeControlOptions {
-  /** 返回 true 时禁用对应模式项（不可点选、不参与 Shift+Tab 循环）。 */
+  /** Returns true when a mode choice is disabled and excluded from Shift+Tab cycling. */
   isDisabled?: (value: string) => boolean
-  /** 权限模式菜单底部的说明或设置跳转注脚。 */
+  /** Optional footer note or settings link rendered at the bottom of the mode menu. */
   foot?: ReactNode
+  /** Owner scope key isolating optimistic picks across host, agent, and session switches. */
+  scopeKey?: string
 }
 
 export type ModeControlProps = Pick<
@@ -37,19 +40,28 @@ export function useModeControl(
   options?: ModeControlOptions,
 ): ModeControlProps {
   const { t } = useTranslation('composer')
-  const [value, pick] = useSelectPick(option, onSelect)
+  const names = useOptionNames()
+  const scopeKey = options?.scopeKey
+  const [value, pick] = useSelectPick(option, onSelect, { scopeKey })
   // Tracks rapid Shift+Tab presses before React commits the updated selection value.
-  const stepped = useRef<{ optionId: string; from: string | undefined; to: string } | null>(null)
+  const stepped = useRef<{
+    scopeKey: string | undefined
+    optionId: string
+    from: string | undefined
+    to: string
+  } | null>(null)
   const actual = option?.value === undefined ? undefined : String(option.value)
   const reported = value !== actual ? value : (option?.pending?.value ?? actual)
   useEffect(() => {
     if (
       stepped.current &&
-      (stepped.current.optionId !== option?.id || stepped.current.from !== reported)
+      (stepped.current.scopeKey !== scopeKey ||
+        stepped.current.optionId !== option?.id ||
+        stepped.current.from !== reported)
     ) {
       stepped.current = null
     }
-  }, [option?.id, reported])
+  }, [scopeKey, option?.id, reported])
   if (!option) return { approvalModes: [] as ComposerMode[] }
   const pending = option.pending
   const pendingHint = pending
@@ -67,7 +79,7 @@ export function useModeControl(
     const note = pending && choice.value === pending.value && pendingHint ? pendingHint : undefined
     return {
       id: choice.value,
-      label: choice.name,
+      label: names.choice(choice.name),
       icon: <Glyph icon={MODE_GLYPH[look]} />,
       ...(note ? { note } : {}),
       ...(look === 'full' ? { tone: 'alert' as const } : {}),
@@ -84,13 +96,14 @@ export function useModeControl(
       ? () => {
           const current =
             stepped.current &&
+            stepped.current.scopeKey === scopeKey &&
             stepped.current.optionId === option.id &&
             stepped.current.from === reported
               ? stepped.current.to
               : reported
           const next = nextMode(enabledChoices, current)
           if (next === undefined || next === current) return true
-          stepped.current = { optionId: option.id, from: reported, to: next }
+          stepped.current = { scopeKey, optionId: option.id, from: reported, to: next }
           pick(next)
           return true
         }

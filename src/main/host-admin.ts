@@ -2,6 +2,7 @@
 // settings and the host's actions in Settings, with the checks the window's calls have. Main and
 // the daemon each hand it what they run, so it never imports Electron.
 
+import type { ThemeComponentSource } from '@shared/theme-components/files'
 import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { ComputerUseStatus } from '@shared/computer-use'
@@ -11,6 +12,7 @@ import type { Platform } from '@shared/platform'
 import type { MarketKeyState } from '@shared/marketplace'
 import { PortRequestError, type PortErrorCode } from '@shared/port-rpc'
 import type { DeviceActivity } from '@shared/remote/activity'
+import { MAX_MESSAGE } from '@shared/remote/channel'
 import {
   DEVICE_ID,
   isDesktopPairingDevice,
@@ -21,6 +23,7 @@ import {
 } from '@shared/remote/device'
 import {
   parseReverseHost,
+  type DiscoveryApprover,
   type DiscoveryRequestEvent,
   type ReverseGrant,
   type ReverseHost,
@@ -58,10 +61,7 @@ import {
 } from '@shared/config-sync'
 import { parseBotTakeoverFallback, parseTakeoverBotId } from './sync/ipc'
 import {
-  parseArchivedBotWorkRetentionDays,
   parseCleanableCategories,
-  type ArchivedBotWorkPruneOptions,
-  type ArchivedBotWorkPruneResult,
   type CleanableStorageCategoryId,
   type StorageCleanResult,
   type StorageScanResult,
@@ -92,7 +92,7 @@ import {
   type ThemeMarketplaceInstallResult,
 } from '@shared/themes'
 import { isRetiredHarness } from '@shared/agents'
-import { isHarnessId } from '@shared/thread'
+import { isHarnessId, type HarnessId } from '@shared/thread'
 import type {
   SshAuditQuery,
   SshBatchImportOptions,
@@ -104,6 +104,7 @@ import type {
   SshVaultSnapshot,
 } from '@shared/ssh-vault'
 import {
+  skipTarget,
   isReleaseHighlightLang,
   isReleaseHighlightTheme,
   isUpdateConfirmationAction,
@@ -121,13 +122,19 @@ import { isDesktopAppBinary } from '../agent-host/desktop-app-binary'
 import { isAbsolutePath } from '../agent-host/paths'
 import type { AgentFolders } from './agent-folders'
 import type { Avatars } from './avatars'
-import { isExecutableFile } from './executable'
+import { isExecutableFile, type ExecutableFileOptions } from './executable'
 import { t } from './i18n'
+import type { AgentStatus } from '@shared/agent-host'
 import { createLogger } from './log'
 import { MarketKeysError } from './market-keys'
 import { SshSecretsError } from './ssh-secrets'
 import type { SettingsStore } from './settings'
-import { assertSafeScratchRootOnDisk, SettingsError } from './settings-schema'
+import {
+  assertSafeScratchSettingsOnDisk,
+  mergeSettings,
+  SettingsError,
+  validateSettingsPatch,
+} from './settings-schema'
 import {
   parseAddOwnRelayInput,
   parseOwnRelayInput,
@@ -150,6 +157,7 @@ import {
   checkThemeZipBytes,
   zipThemePackageFiles,
   type ThemeReadResult,
+  type ThemeRefreshOptions,
   type ThemeSelect,
 } from './themes'
 
@@ -159,6 +167,9 @@ const log = createLogger('host-admin')
 const PATH_CHARS = 32_767
 const FILE_NAME_CHARS = 255
 const AVATAR_URL_CHARS = 8_192
+
+/** The largest PDF whose base64, with room for the answer around it, fits one channel message. */
+export const PRINT_PDF_MAX_BYTES = Math.floor((MAX_MESSAGE - 64 * 1024) / 4) * 3
 
 /** A call refused with the code its caller is answered, such as `invalid_params`. */
 export class AdminError extends Error {
@@ -192,14 +203,27 @@ export function pairingCode(value: unknown): number {
 }
 
 /** A program the host may run, as a dialog picked it or a device typed it; refused otherwise. */
-export async function runnableProgram(file: string, platform: Platform): Promise<string> {
-  if (!(await isExecutableFile(file, platform))) {
+export async function runnableProgram(
+  file: string,
+  platform: Platform,
+  options?: ExecutableFileOptions,
+): Promise<string> {
+  if (!(await isExecutableFile(file, platform, options))) {
     throw invalid(t('hostAdmin.notProgram', { path: file }))
   }
   if (await isDesktopAppBinary(file, platform)) {
     throw invalid(t('hostAdmin.desktopAppProgram', { path: file }))
   }
   return file
+}
+
+/** The program the agent host found on PATH for a harness whose picked one is gone, if any. */
+export function foundProgram(
+  statuses: readonly Pick<AgentStatus, 'harnessId' | 'reason'>[],
+  harnessId: HarnessId,
+): string | null {
+  const reason = statuses.find((status) => status.harnessId === harnessId)?.reason
+  return (reason?.kind === 'cannot-run' && reason.missing?.found) || null
 }
 
 /** An absolute path on the host as a device typed it, normalized. */
@@ -236,7 +260,12 @@ export interface AdminRemote {
   /** The request of a device of the account that waits now, if any. */
   pendingDiscovery(): DiscoveryRequestEvent | null
   /** An answer to it from the paired device named `by`: true when it was the first and counted. */
-  answerDiscovery(requestId: number, add: boolean, name: string, by: string): Promise<boolean>
+  answerDiscovery(
+    requestId: number,
+    add: boolean,
+    name: string,
+    by: DiscoveryApprover,
+  ): Promise<boolean>
   /**
    * Keeps the calling device's own host as a host of this computer's client; `unsupported` where
    * there is none, as under the daemon, and null when it could not be kept.
@@ -271,21 +300,30 @@ export interface AdminSharing {
   refresh(): Promise<SharingStatus>
   connect(token: unknown, accountId: unknown): Promise<SharingConnectResult>
   remove(): SharingStatus
-  publish(id: unknown, version: unknown, target: unknown, access: unknown): Promise<SharingResult>
+  publish(
+    id: unknown,
+    version: unknown,
+    target: unknown,
+    access: unknown,
+    code?: unknown,
+  ): Promise<SharingResult>
   update(id: unknown, version: unknown): Promise<SharingResult>
-  setAccess(id: unknown, access: unknown): Promise<SharingResult>
+  setAccess(id: unknown, access: unknown, code?: unknown): Promise<SharingResult>
+  setCode(id: unknown, code: unknown): Promise<SharingResult>
   newCode(id: unknown): Promise<SharingResult>
   openLink(id: unknown): Promise<SharingOpenResult>
   visitors(id: unknown): Promise<number | null>
   unpublish(id: unknown): Promise<SharingResult>
+  openPage(ref: unknown): Promise<SharingOpenResult>
+  stopPage(ref: unknown): Promise<SharingResult>
   setAuto(enabled: unknown): SharingResult
 }
 
 /** The themes folder, as main's and the daemon's theme stores keep it. */
 export interface AdminThemes {
   hostThemes(): HostThemes
-  /** Reads the folder again, so a file changed by hand shows. */
-  refresh(): Promise<unknown>
+  /** Refreshes the themes index; pass `{ force: true }` to bypass cached fingerprints. */
+  refresh(options?: ThemeRefreshOptions): Promise<unknown>
   add(file: string, read: ThemeReadResult, select: ThemeSelect): Promise<ThemeInstallResult>
   replace(token: unknown): Promise<ThemeInstallResult>
   remove(id: unknown): Promise<void>
@@ -296,6 +334,7 @@ export interface AdminThemes {
     select: ThemeSelect,
   ): Promise<ThemeMarketplaceInstallResult>
   readPackageCss?(id: string): Promise<string | null>
+  readComponents?(id: string): Promise<ThemeComponentSource[]>
   readTweakCss?(id: string): Promise<string>
   readPackageAssetBytes?(
     id: string,
@@ -333,6 +372,8 @@ export interface AdminUpdates {
   ): UpdateStatus
   revokeRemoteDevice?(deviceId: string): void
   dismiss(): void
+  /** Skips a version on this computer, or with null stops skipping. */
+  skip?(version: string | null): UpdateStatus
   releaseNotes?(version: unknown, options?: ReleaseNotesRequestOptions): Promise<ReleaseNotes>
   releaseNotesRange?(
     version: unknown,
@@ -361,7 +402,6 @@ export interface AdminDiagnostics {
 export interface AdminStorage {
   scan(): Promise<StorageScanResult>
   clean(categories: readonly CleanableStorageCategoryId[]): Promise<StorageCleanResult>
-  pruneArchivedBotWork?(options?: ArchivedBotWorkPruneOptions): Promise<ArchivedBotWorkPruneResult>
 }
 
 export interface HostAdminDeps {
@@ -433,7 +473,7 @@ export interface HostAdminDeps {
   /** A page as a PNG; the host's own windows render it, so the daemon has none. */
   png:
     ((id: unknown, version: unknown, page: unknown, size: unknown) => Promise<Buffer | null>) | null
-  /** A typed version's PDF; null where nothing renders artifacts. */
+  /** An artifact version's PDF; null where nothing renders artifacts. */
   printPdf?: ((id: unknown, version: unknown) => Promise<Buffer>) | null
   /** A problem report's bundle for an owner's device, built with the host's own logs. */
   report?: (request: ReportRequest) => Promise<DeviceReport>
@@ -491,7 +531,14 @@ export class HostAdmin {
         return { error: { code: error.code, message: error.message } }
       }
       if (error instanceof PortRequestError) {
-        return { error: { code: error.code, message: error.message } }
+        return {
+          error: {
+            code: error.code,
+            message: error.message,
+            ...(error.log !== undefined ? { log: error.log } : {}),
+            ...(error.data !== undefined ? { data: error.data } : {}),
+          },
+        }
       }
       if (error instanceof SettingsError) {
         return { error: { code: 'invalid_params', message: error.message } }
@@ -626,7 +673,7 @@ export class HostAdmin {
 
   /** Reads the themes again, as when plugins bring or take away their own. */
   refreshThemes(): void {
-    void this.deps.themes.refresh().catch((error: unknown) => {
+    void this.deps.themes.refresh({ rescan: true }).catch((error: unknown) => {
       log.error('Could not read the themes plugins bring', error)
     })
   }
@@ -657,7 +704,14 @@ export class HostAdmin {
         sessionId: message.sessionId,
         title,
         body,
+        ...(message.parts ? { parts: message.parts } : {}),
+        ...(message.agentId !== undefined ? { agentId: message.agentId } : {}),
+        ...(message.changedFiles !== undefined ? { changedFiles: message.changedFiles } : {}),
+        ...(message.backgroundTasks !== undefined
+          ? { backgroundTasks: message.backgroundTasks }
+          : {}),
         ...(message.allowOnce ? { allowOnce: message.allowOnce } : {}),
+        ...(message.reminder ? { reminder: message.reminder, soundScenario: 'approval' } : {}),
       }
     }
     this.deps.send({ type: 'attention', attention }, null)
@@ -689,6 +743,19 @@ export class HostAdmin {
   /** The paired device record for `deviceId`, if currently paired on this host. */
   private deviceOf(deviceId: string): PairedDevice | undefined {
     return this.deps.remoteStatus().devices.find((entry) => entry.id === deviceId)
+  }
+
+  /**
+   * Remote access as `deviceId` reads it: the device sessions, which say where each of the
+   * owner's devices connects from, go only to a device paired with this host.
+   */
+  private remoteStatusFor(deviceId: string): RemoteStatus {
+    const status = this.deps.remoteStatus()
+    if (status.sessions === undefined) return status
+    if (status.devices.some((entry) => entry.id === deviceId)) return status
+    const hidden: RemoteStatus = { ...status }
+    delete hidden.sessions
+    return hidden
   }
 
   /** Whether headless web remote administration is both supported by this host and enabled. */
@@ -772,6 +839,20 @@ export class HostAdmin {
 
   private async run(deviceId: string, method: HostAdminMethod, params: unknown): Promise<unknown> {
     const { settings, agentFolders, platform, remote } = this.deps
+    const isSettingsWrite =
+      (method.startsWith('settings.') && method !== 'settings.get') ||
+      method === 'remote.useOwnRelay' ||
+      method === 'remote.addOwnRelay' ||
+      method === 'remote.updateOwnRelay' ||
+      method === 'remote.removeOwnRelay' ||
+      method === 'remote.reorderRelays' ||
+      method === 'remote.setRelayMode'
+    if (isSettingsWrite && (settings.unread || settings.cannotSaveReason)) {
+      throw new AdminError(
+        'unavailable',
+        settings.unread ? t('hostAdmin.settingsUnread') : settings.cannotSaveReason!,
+      )
+    }
     switch (method) {
       case 'settings.get':
         return this.hostPart()
@@ -802,17 +883,11 @@ export class HostAdmin {
           throw invalid('Remote desktop is not supported on this host')
         }
         assertRemoteSettingsPatchAllowed(settings.get(), record)
-        const generalPatch = record.general
-        if (
-          typeof generalPatch === 'object' &&
-          generalPatch !== null &&
-          !Array.isArray(generalPatch) &&
-          typeof (generalPatch as Record<string, unknown>).scratchRoot === 'string'
-        ) {
-          await assertSafeScratchRootOnDisk(
-            (generalPatch as Record<string, unknown>).scratchRoot as string,
-          )
-        }
+        const validated = validateSettingsPatch(record)
+        const merged = mergeSettings(settings.get(), validated)
+        await assertSafeScratchSettingsOnDisk(merged, validated, {
+          userDataPath: settings.dataPath,
+        })
         settings.update(record)
         return this.hostPart()
       }
@@ -850,7 +925,9 @@ export class HostAdmin {
         const { harnessId, path: file } = fields(params)
         if (!isHarnessId(harnessId) || isRetiredHarness(harnessId))
           throw invalid(`Unknown harness "${String(harnessId)}"`)
-        const program = await runnableProgram(typedPath(file, 'path', platform), platform)
+        const program = await runnableProgram(typedPath(file, 'path', platform), platform, {
+          allowNodeScripts: true,
+        })
         settings.setAgentBinary(harnessId, program)
         return this.hostPart()
       }
@@ -873,7 +950,7 @@ export class HostAdmin {
         return this.deps.marketKeys.setAgentEnv(agentId, variable, value)
       }
       case 'remote.status':
-        return this.deps.remoteStatus()
+        return this.remoteStatusFor(deviceId)
       case 'remote.pair': {
         if (!this.canPairDevice(deviceId)) {
           throw new AdminError('forbidden', t('hostAdmin.pairHostOnly'))
@@ -926,7 +1003,7 @@ export class HostAdmin {
         }
         const { requestId, add, name } = fields(params)
         if (typeof add !== 'boolean') throw invalid('"add" must be a boolean')
-        const by = this.deviceNamed(deviceId)
+        const by = { id: deviceId, name: this.deviceNamed(deviceId) }
         const counted = await remote.answerDiscovery(
           pairingCode(requestId),
           add,
@@ -953,6 +1030,8 @@ export class HostAdmin {
         }
         return (await remote.removeDevice(targetId)) ? null : 'not_removed'
       }
+      case 'remote.disconnectDevice':
+        throw new AdminError('forbidden', t('hostAdmin.disconnectHostOnly'))
       case 'remote.activity':
         return remote.activity(deviceIdArg(fields(params).id))
       case 'remote.reset':
@@ -1059,16 +1138,20 @@ export class HostAdmin {
       case 'sharing.remove':
         return this.sharing().remove()
       case 'sharing.publish': {
-        const { id, version, target, access } = fields(params)
-        return this.sharing().publish(id, version, target, access)
+        const { id, version, target, access, code } = fields(params)
+        return this.sharing().publish(id, version, target, access, code)
       }
       case 'sharing.update': {
         const { id, version } = fields(params)
         return this.sharing().update(id, version)
       }
       case 'sharing.setAccess': {
-        const { id, access } = fields(params)
-        return this.sharing().setAccess(id, access)
+        const { id, access, code } = fields(params)
+        return this.sharing().setAccess(id, access, code)
+      }
+      case 'sharing.setCode': {
+        const { id, code } = fields(params)
+        return this.sharing().setCode(id, code)
       }
       case 'sharing.newCode':
         return this.sharing().newCode(fields(params).id)
@@ -1078,6 +1161,10 @@ export class HostAdmin {
         return this.sharing().visitors(fields(params).id)
       case 'sharing.unpublish':
         return this.sharing().unpublish(fields(params).id)
+      case 'sharing.openPage':
+        return this.sharing().openPage(fields(params).ref)
+      case 'sharing.stopPage':
+        return this.sharing().stopPage(fields(params).ref)
       case 'sharing.setAuto':
         return this.sharing().setAuto(fields(params).enabled)
       case 'updates.status': {
@@ -1202,6 +1289,16 @@ export class HostAdmin {
       case 'updates.dismiss':
         this.updates().dismiss()
         return null
+      case 'updates.skip': {
+        const { version } = fields(params)
+        const updates = this.requireUpdatePermission(deviceId)
+        const target = version === null ? null : skipTarget(version, updates.getStatus().current)
+        if (version !== null && !target) {
+          throw invalid('"version" must be null or a release version newer than the running one')
+        }
+        if (!updates.skip) throw new AdminError('unavailable', t('hostAdmin.noUpdates'))
+        return updates.skip(target)
+      }
       case 'updates.releaseNotes': {
         const record = fields(params)
         const version = normalizeReleaseVersion(record.version)
@@ -1324,9 +1421,16 @@ export class HostAdmin {
         this.deps.diagnostics.restartNormally()
         return null
       }
-      case 'themes.get':
-        await this.deps.themes.refresh()
+      case 'themes.get': {
+        const force =
+          params !== undefined &&
+          params !== null &&
+          typeof params === 'object' &&
+          !Array.isArray(params) &&
+          (params as { force?: unknown }).force === true
+        await this.deps.themes.refresh(force ? { force: true } : undefined)
         return this.deps.themes.hostThemes()
+      }
       case 'themes.add': {
         const { file, text, zipBase64 } = fields(params)
         if (
@@ -1373,6 +1477,11 @@ export class HostAdmin {
         const { id } = fields(params)
         if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
         return (await this.deps.themes.readPackageCss?.(id)) ?? null
+      }
+      case 'themes.components': {
+        const { id } = fields(params)
+        if (typeof id !== 'string' || !THEME_ID.test(id)) throw invalid('Not a theme id')
+        return (await this.deps.themes.readComponents?.(id)) ?? []
       }
       case 'themes.readTweakCss': {
         const { id } = fields(params)
@@ -1527,7 +1636,15 @@ export class HostAdmin {
       case 'artifacts.printPdf': {
         if (!this.deps.printPdf) throw new AdminError('unavailable', t('hostAdmin.noPrint'))
         const { id, version } = fields(params)
-        return (await this.deps.printPdf(id, version)).toString('base64')
+        const pdf = await this.deps.printPdf(id, version)
+        if (pdf.byteLength > PRINT_PDF_MAX_BYTES) {
+          throw new PortRequestError({
+            code: 'unsupported',
+            message: t('hostAdmin.pdfTooLarge'),
+            log: `PDF of ${pdf.byteLength} bytes exceeds the ${PRINT_PDF_MAX_BYTES} byte limit`,
+          })
+        }
+        return pdf.toString('base64')
       }
       case 'host.report': {
         if (!this.deps.report) throw new AdminError('unavailable', t('hostAdmin.noReports'))
@@ -1846,23 +1963,6 @@ export class HostAdmin {
           throw invalid('categories must be a non-empty list of cleanable storage categories')
         }
         return this.deps.storage.clean(categories)
-      }
-      case 'storage.pruneArchivedBotWork': {
-        if (!this.deps.storage?.pruneArchivedBotWork) {
-          throw new AdminError('unavailable', t('hostAdmin.noStorage'))
-        }
-        let options: ArchivedBotWorkPruneOptions | undefined
-        if (params !== undefined) {
-          const obj = fields(params)
-          if (obj.retentionDays !== undefined) {
-            const days = parseArchivedBotWorkRetentionDays(obj.retentionDays)
-            if (days === null) {
-              throw invalid('retentionDays must be an integer between 1 and 365')
-            }
-            options = { retentionDays: days }
-          }
-        }
-        return this.deps.storage.pruneArchivedBotWork(options)
       }
     }
   }

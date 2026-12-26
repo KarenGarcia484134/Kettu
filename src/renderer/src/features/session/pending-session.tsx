@@ -1,4 +1,4 @@
-import { useCallback } from 'react'
+import { useCallback, useRef } from 'react'
 import { ArrowLeft02Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
@@ -10,14 +10,17 @@ import {
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Button } from '@renderer/components/ui/button'
 import { AccountMovedAlert } from '@renderer/features/agents/moved-accounts'
-import { HarnessPageButton } from '@renderer/features/agents/fix-button'
-import { harnessAtFault } from '@renderer/features/agents/problem-fix'
+import { FixButton, HarnessPageButton } from '@renderer/features/agents/fix-button'
+import { foundBinaryAction, harnessAtFault } from '@renderer/features/agents/problem-fix'
 import { openHostSettings } from '@renderer/features/settings/host-sections'
+import { FloatingBoardStage } from '@renderer/features/board/floating-board-stage'
 import { HeaderTools } from '@renderer/features/shell/header-tools'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
+import { BAR_TITLE } from '@renderer/features/shell/top-bar-layout'
 import { usePane } from '@renderer/features/split/pane-context'
 import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
 import { routeOf } from '@renderer/lib/host'
+import { cn } from '@renderer/lib/utils'
 import { useMissingCopy } from '@renderer/features/settings/harness-install'
 import { agentName, agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import {
@@ -36,6 +39,7 @@ import {
   ThreadSkeleton,
 } from './session-states'
 import { SignIn } from './sign-in'
+import { useStartAccessFix } from './use-start-access-fix'
 
 /** A session being created: the agent starts, asks you to sign in, or fails. */
 export function PendingSessionView({ pending }: { pending: PendingSession }) {
@@ -58,8 +62,10 @@ export function PendingSessionView({ pending }: { pending: PendingSession }) {
   const retry = useCallback(() => retryPendingSession(pending.id), [pending.id])
   const cancel = useCallback(() => cancelPendingSession(pending.id), [pending.id])
   const gutter = useScrollbarGutter()
+  const composerGutterRef = useRef<HTMLDivElement>(null)
   const error = pending.error
   const missing = useMissingCopy(pending.agentId, hostId)
+  const accessFix = useStartAccessFix(error?.message ?? null, hostId)
   const panel =
     pending.projectPath !== null
       ? newSessionPanel(pending.projectPath)
@@ -97,18 +103,29 @@ export function PendingSessionView({ pending }: { pending: PendingSession }) {
   } else if (error) {
     const fromHarness =
       !!status && (error.code === 'agent_unavailable' || harnessAtFault(status)) ? status : null
+    const useFound = fromHarness && foundBinaryAction(fromHarness, hostId)
     body = (
       <ColumnScroller>
         <div className="ks-thread__column mx-auto w-full px-8 pt-8">
           <FailedState
             title={t('pending.couldntStart', { agent: name })}
             message={error.message}
+            note={accessFix?.note}
             onRetry={retry}
             action={
-              missing ? (
+              accessFix ? (
+                <Button size="compact" onClick={accessFix.run}>
+                  {accessFix.label}
+                </Button>
+              ) : missing ? (
                 <InstallCopyButton missing={missing} />
               ) : (
-                fromHarness && <HarnessPageButton status={fromHarness} hostId={hostId} />
+                fromHarness && (
+                  <>
+                    {useFound && <FixButton action={useFound} size="compact" />}
+                    <HarnessPageButton status={fromHarness} hostId={hostId} />
+                  </>
+                )
               )
             }
             report={{
@@ -140,7 +157,7 @@ export function PendingSessionView({ pending }: { pending: PendingSession }) {
   return (
     <div className="ks-session flex h-full min-h-0 flex-col">
       <TopBar cornered={usePane()?.cornered}>
-        <NoDrag className="min-w-0 gap-1.5">
+        <BarGroup className={cn('gap-1.5', BAR_TITLE)}>
           {error && (
             <Button
               variant="quiet"
@@ -160,18 +177,29 @@ export function PendingSessionView({ pending }: { pending: PendingSession }) {
             <AgentMark agent={pending.agentId} size={12} hostId={hostId} />
             {name}
           </span>
-        </NoDrag>
-        <span className="flex-1" />
+        </BarGroup>
+        <BarRoom />
         <HeaderTools projectPath={pending.projectPath} panel={panel} />
       </TopBar>
-      <div className="flex min-h-0 flex-1 flex-col">{body}</div>
-      {/* Leaves the width the column's scrollbar takes, as the session's composer row does. */}
-      <StartingComposer
-        agentId={pending.agentId}
-        hostId={hostId}
-        error={Boolean(error)}
+      <FloatingBoardStage
+        panel={panel}
+        projectPath={pending.projectPath}
+        enabled={pending.projectPath !== null}
         gutter={gutter}
-      />
+        composerGutterRef={composerGutterRef}
+      >
+        <div className="ks-session-stage__main flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="ks-session-stage__body relative flex min-h-0 flex-1 flex-col">{body}</div>
+          {/* Leaves the width the column's scrollbar takes, as the session's composer row does. */}
+          <StartingComposer
+            ref={composerGutterRef}
+            agentId={pending.agentId}
+            hostId={hostId}
+            error={Boolean(error)}
+            gutter={gutter}
+          />
+        </div>
+      </FloatingBoardStage>
     </div>
   )
 }

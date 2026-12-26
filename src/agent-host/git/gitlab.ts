@@ -2,11 +2,14 @@
 
 import { parse as parseYaml } from 'yaml'
 import {
+  gitlabFullPath,
   TRANSIENT_GH_NETWORK_ERROR,
   type CheckRun,
   type GitLabRepository,
   type PullRequest,
   type PullRequestAuthor,
+  type PullRequestReviewer,
+  type PullRequestReviewerVerdict,
   type PullRequestState,
 } from '@shared/git'
 import { LocalizedError } from '../localized-error'
@@ -145,6 +148,9 @@ function effectiveGitlabTarget(
   for (const candidate of [baseEnv?.GITLAB_HOST, baseEnv?.GITLAB_URI]) {
     if (!candidate) continue
     const parsed = parseKnownGitlabHost(candidate)
+    // A port the remote names itself is another server than one on another port.
+    const ownPort = /:\d+$/.exec(remote.glabHost)?.[0]
+    if (ownPort && parsed?.hostPort !== `${remote.host}${ownPort}`) continue
     if (parsed && parsed.host === remote.host) {
       const trimmed = candidate.trim().replace(/\/+$/, '')
       const repoOrigin = parsed.webOrigin ?? `https://${parsed.host}`
@@ -181,7 +187,7 @@ export function listBranchMergeRequestsArgs(
     `--source-branch=${branch}`,
     '--per-page=10',
     '--output=json',
-    `--repo=${repoOrigin}/${remote.projectPath}`,
+    `--repo=${repoOrigin}/${gitlabFullPath(remote)}`,
   ]
 }
 
@@ -195,7 +201,13 @@ export function viewMergeRequestArgs(
     throw new LocalizedError({ key: 'git.unexpected.mergeRequestObject' })
   }
   const { repoOrigin } = effectiveGitlabTarget(remote, baseEnv)
-  return ['mr', 'view', String(iid), '--output=json', `--repo=${repoOrigin}/${remote.projectPath}`]
+  return [
+    'mr',
+    'view',
+    String(iid),
+    '--output=json',
+    `--repo=${repoOrigin}/${gitlabFullPath(remote)}`,
+  ]
 }
 
 /**
@@ -258,6 +270,33 @@ export function parseMergeRequestUrl(
   const repo = segments[segments.length - 1]!
   const owner = segments.slice(0, -1).join('/')
   return { owner, repo, number }
+}
+
+/**
+ * The project's path as the API takes it. On a server that lives below a path of its host the web
+ * URL starts with that path too, so GitLab's own reference (`group/app!5`) goes first.
+ */
+function referencedProject(
+  raw: Json,
+  parts: { owner: string; repo: string; number: number },
+): { owner: string; repo: string } {
+  const references = isObject(raw.references) ? raw.references : null
+  const match = /^(.+)\/([^/]+)!(\d+)$/.exec(references ? text(references.full) : '')
+  if (!match || Number(match[3]) !== parts.number) return parts
+  const [, owner, repo] = match as unknown as [string, string, string]
+  return `/${parts.owner}/${parts.repo}`.endsWith(`/${owner}/${repo}`) ? { owner, repo } : parts
+}
+
+/** Whether `pr` is a merge request of the project `remote` names. */
+export function isProjectOf(
+  remote: GitLabRepository,
+  pr: Pick<PullRequest, 'url' | 'owner' | 'repo'>,
+): boolean {
+  const path = gitlabFullPath(remote).toLowerCase()
+  // An HTTPS remote has the path its server lives below, as the web URL does.
+  return [pr, parseMergeRequestUrl(pr.url)].some(
+    (one) => one !== null && `${one.owner}/${one.repo}`.toLowerCase() === path,
+  )
 }
 
 function mergeRequestState(json: Json, title: string): PullRequestState {
@@ -459,6 +498,69 @@ export interface MapMergeRequestOptions {
    * confirmed no-CI.
    */
   pipelineConfirmed?: boolean
+  /** Takes only merge requests from another project, or only those of the project itself. */
+  crossProject?: boolean | null
+}
+
+const GITLAB_VERDICT_ORDER: Record<PullRequestReviewerVerdict, number> = {
+  changes_requested: 0,
+  pending: 1,
+  approved: 2,
+}
+
+function mergeRequestReviewers(raw: Json, authorLogin: string | null): PullRequestReviewer[] {
+  const authorKey = authorLogin?.toLowerCase() ?? null
+  const byKey = new Map<string, PullRequestReviewer>()
+
+  if (Array.isArray(raw.reviewers)) {
+    for (const item of raw.reviewers) {
+      if (!isObject(item)) continue
+      const login = text(item.username) || text(item.login)
+      if (!login) continue
+      const key = login.toLowerCase()
+      if (key === authorKey) continue
+      const interaction = isObject(item.merge_request_interaction)
+        ? text(item.merge_request_interaction.review_state).toUpperCase()
+        : ''
+      const verdict: PullRequestReviewerVerdict =
+        interaction === 'APPROVED'
+          ? 'approved'
+          : interaction === 'REQUESTED_CHANGES'
+            ? 'changes_requested'
+            : 'pending'
+      const avatarUrl = httpOrHttpsUrl(item.avatar_url)
+      byKey.set(key, {
+        login,
+        name: text(item.name) || null,
+        verdict,
+        ...(avatarUrl ? { avatarUrl } : {}),
+      })
+    }
+  }
+
+  if (Array.isArray(raw.approved_by)) {
+    for (const entry of raw.approved_by) {
+      if (!isObject(entry)) continue
+      const user = isObject(entry.user) ? entry.user : entry
+      const login = text(user.username) || text(user.login)
+      if (!login) continue
+      const key = login.toLowerCase()
+      if (key === authorKey) continue
+      const avatarUrl = httpOrHttpsUrl(user.avatar_url) ?? byKey.get(key)?.avatarUrl ?? null
+      byKey.set(key, {
+        login,
+        name: text(user.name) || byKey.get(key)?.name || null,
+        verdict: 'approved',
+        ...(avatarUrl ? { avatarUrl } : {}),
+      })
+    }
+  }
+
+  return [...byKey.values()].sort(
+    (a, b) =>
+      GITLAB_VERDICT_ORDER[a.verdict] - GITLAB_VERDICT_ORDER[b.verdict] ||
+      (a.name ?? a.login).localeCompare(b.name ?? b.login, 'en'),
+  )
 }
 
 /** Maps a GitLab REST/glab Merge Request JSON object to Kettu's shared PullRequest model. */
@@ -478,18 +580,23 @@ export function mapMergeRequest(
       params: { url: url || '(none)' },
     })
   }
+  const project = referencedProject(raw, parts)
   const iid = positiveInt(raw.iid) ?? parts.number
   const title = text(raw.title)
   const state = mergeRequestState(raw, title)
   const diffRefs = isObject(raw.diff_refs) ? raw.diff_refs : null
   const headOid = text(raw.sha) || (diffRefs ? text(diffRefs.head_sha) : '') || null
   const checks = summarizeMergeRequestChecks(raw, state, options?.pipelineConfirmed ?? true)
+  const author = mergeRequestAuthor(raw.author)
+  const reviewers = mergeRequestReviewers(raw, author?.login ?? null)
+  const pipeline = pickPipelinePayload(raw)
+  const pipelineId = pipeline ? positiveInt(pipeline.id) : null
 
   return {
     provider: 'gitlab',
     url,
-    owner: parts.owner || remote?.namespace || '',
-    repo: parts.repo || remote?.repo || '',
+    owner: project.owner || remote?.namespace || '',
+    repo: project.repo || remote?.repo || '',
     number: iid,
     title,
     state,
@@ -498,9 +605,11 @@ export function mapMergeRequest(
     headOid,
     checks,
     review: mergeRequestReview(raw),
+    ...(reviewers.length > 0 ? { reviewers } : {}),
+    ...(pipelineId !== null ? { pipelineId } : {}),
     mergeable: mergeRequestMergeable(raw, checks.unknown === true),
     updatedAt: timeOf(raw.updated_at) ?? 0,
-    author: mergeRequestAuthor(raw.author),
+    author,
     createdAt: timeOf(raw.created_at) ?? 0,
     mergedAt: timeOf(raw.merged_at),
     closedAt: timeOf(raw.closed_at),
@@ -542,6 +651,15 @@ export function pickBranchMergeRequestEntry(
     if (!isObject(item)) continue
     const sourceBranch = text(item.source_branch)
     if (sourceBranch && sourceBranch !== branch) continue
+    const [source, target] = [item.source_project_id, item.target_project_id]
+    if (
+      typeof options?.crossProject === 'boolean' &&
+      typeof source === 'number' &&
+      typeof target === 'number' &&
+      (source !== target) !== options.crossProject
+    ) {
+      continue
+    }
     let candidate: PullRequest
     try {
       candidate = mapMergeRequest(item, remote, options)

@@ -11,11 +11,14 @@ import type {
   HostResult,
   SessionSummary,
 } from '@shared/agent-host'
+import type { BotRemoteAnswer, BotRemoteCall } from '@shared/bots'
 import type { HostToMain } from '@shared/host-control'
+import type { PluginRecall } from '@shared/plugin-recalls'
 import type { PortChannel } from '@shared/port-channel'
 import { PortRequestError, type FromPort } from '@shared/port-rpc'
 import type { PortDevice } from '@shared/remote/device'
-import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
+import { DEFAULT_SETTINGS, type AddedAgent, type HostSettings } from '@shared/settings'
+import { addedAgentId } from '@shared/agents'
 import type { TerminalCall, TerminalCallAnswer } from '@shared/terminal-agent'
 import {
   applyPatches,
@@ -28,18 +31,19 @@ import {
 } from '@shared/thread'
 import { inProcessTransport } from '../acp/connection'
 import type { ExitInfo } from '../agent-process'
-import type { AgentLauncher, AgentTimings } from '../agents'
+import type { AgentLauncher, AgentTimings } from '../agent-manager/deps'
 import { detectAgent, fakeAgent } from '../catalog'
 import type { Env } from '../find-command'
-import type { GitServiceApi } from '../git/api'
 import { electronNodeRuntime } from '@shared/node-runtime'
-import { AgentHost, type HostOptions } from '../host'
+import { AgentHost } from '../host'
+import type { HostOptions } from '../host/options'
 import type { ProcessControl } from '../process-tree'
 import type { CacheTtlReader } from '../prompt-cache'
-import type { SessionTimings } from '../sessions'
+import type { SessionTimings } from '../sessions/deps'
 import type { RoutineTimings } from '../routines/manager'
 import type { RoutineClock } from '../routines/scheduler'
 import type { LogReader } from '../usage/model'
+import { isolateEnv } from './env'
 import type { FakeAppServer } from './fake-app-server'
 import type { TestPluginHost } from './plugin-host'
 import { tempFolder } from './temp'
@@ -282,7 +286,7 @@ export interface TestHostOptions {
   userDataPath?: string
   agentEnv?: Env
   settings?: HostSettings
-  git?: GitServiceApi | null
+  git?: HostOptions['git']
   agentTimings?: Partial<AgentTimings>
   sessionTimings?: Partial<SessionTimings>
   routineTimings?: Partial<RoutineTimings>
@@ -322,14 +326,26 @@ export interface TestHostOptions {
   pluginHost?: boolean
   /** Optional mock OS system proxy resolver for proxy-fallback integration tests. */
   resolveSystemProxy?: HostOptions['resolveSystemProxy']
+  /** Optional mock fetch, release URL & pinned helper for external migration integration tests. */
+  migratorFetch?: HostOptions['migratorFetch']
+  migratorReleaseBaseUrl?: HostOptions['migratorReleaseBaseUrl']
+  migratorKeys?: HostOptions['migratorKeys']
   /** Whether the test host models a desktop app with its own local main browser. */
   hasMainBrowser?: boolean
   /** The limits on the sessions agents start, the defaults unless given. */
   startedSessions?: HostSettings['startedSessions']
   /** 可选跨主机桥接回调，用于双主机端到端集成测试。 */
   hostBridge?: HostOptions['hostBridge']
+  /** The same for what a Bot asks of its computers. */
+  botRemote?: (call: BotRemoteCall) => Promise<BotRemoteAnswer>
   /** 可选终端控制通道回调，用于验证 `host:terminal-call`（如项目脚本或回复代码块运行）。 */
   onTerminalCall?: (call: TerminalCall) => TerminalCallAnswer | Promise<TerminalCallAnswer>
+  /** Called when the host ends itself for its parent to start another. */
+  onExit?: () => void
+  /** Hears every message to the main process, also of a host whose start fails. */
+  onSent?: (message: HostToMain) => void
+  /** The recalls the Marketplace lists, read at each request; none unless given. */
+  recalls?: () => PluginRecall[]
 }
 
 export interface TestHost {
@@ -345,11 +361,15 @@ export interface TestHost {
   stop(): Promise<void>
 }
 
-/** A whole agent host on a temp data directory, with the fake agent and no other agent found. */
+/**
+ * A whole agent host on a temp data directory, with the fake agent and no other agent found. That
+ * directory is the home folder too, and the developer's own variables are out of the environment.
+ */
 export async function startTestHost(options: TestHostOptions = {}): Promise<TestHost> {
   const dir = options.userDataPath ?? (await tempFolder('kettu-host-'))
   const project = options.projectDir ?? path.join(dir, 'project')
   await mkdir(project, { recursive: true })
+  isolateEnv(dir)
   const module = await loadFakeAgent()
   const base = options.launcher ?? inProcessLauncher(module, options.agentEnv)
   const launcher = options.fakeAppServer ? appServerLauncher(base, options.fakeAppServer) : base
@@ -362,6 +382,48 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
   }
   let started: AgentHost | null = null
   const pluginSecrets: Record<string, Record<string, string>> = {}
+  const channelSecrets: Record<string, Record<string, string>> = {}
+  const initialSettings: HostSettings = options.settings ?? {
+    // A test that runs the clock ahead would come to a timed check, which asks the real registry.
+    checkAgentUpdates: false,
+    locale: 'en',
+    agents: Object.fromEntries(
+      [
+        'fake-agent',
+        ...(options.fakeAppServer ? ['codex'] : []),
+        ...(options.fakeAs ?? []),
+        ...(options.fakeThroughRouter?.agentIds ?? []),
+      ].map((id) => [id, { enabled: true }]),
+    ),
+    addedAgents: DEFAULT_SETTINGS.addedAgents,
+    disabledAgents: DEFAULT_SETTINGS.disabledAgents,
+    proxy: DEFAULT_SETTINGS.proxy,
+    git: DEFAULT_SETTINGS.git,
+    mcp: DEFAULT_SETTINGS.mcp,
+    marketplace: DEFAULT_SETTINGS.marketplace,
+    startModes: DEFAULT_SETTINGS.startModes,
+    idleSessions: DEFAULT_SETTINGS.idleSessions,
+    workflow: DEFAULT_SETTINGS.workflow,
+    startedSessions: options.startedSessions ?? DEFAULT_SETTINGS.startedSessions,
+    usage: { fromComputer: false },
+    sessionTitles: true,
+    promptSuggestions: true,
+    continueAfterLimit: true,
+    agentPasswords: false,
+    lightModel: { mode: 'small' },
+    localizeUpstreamTitles: true,
+    sessionTitleConstraints: '',
+    thinkingTranslationModel: { mode: 'follow' },
+    initialSetupDone: true,
+    defaultAgent: null,
+    computerUse: DEFAULT_SETTINGS.computerUse,
+    // Tests never reach Kettu's download service.
+    downloadService: false,
+  }
+  let testSettings = {
+    ...structuredClone(DEFAULT_SETTINGS),
+    addedAgents: structuredClone(initialSettings.addedAgents),
+  }
   // The fake agent speaks ACP under every id it runs as, unless a test overrides its protocol.
   const protocols: HostOptions['protocols'] = {
     ...Object.fromEntries(
@@ -378,46 +440,18 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
     platform: process.platform,
     nodeRuntime: electronNodeRuntime(),
     fakeAgentPath: FAKE_AGENT_MAIN,
-    settings: options.settings ?? {
-      locale: 'en',
-      agents: Object.fromEntries(
-        [
-          'fake-agent',
-          ...(options.fakeAppServer ? ['codex'] : []),
-          ...(options.fakeAs ?? []),
-          ...(options.fakeThroughRouter?.agentIds ?? []),
-        ].map((id) => [id, { enabled: true }]),
-      ),
-      addedAgents: DEFAULT_SETTINGS.addedAgents,
-      disabledAgents: DEFAULT_SETTINGS.disabledAgents,
-      proxy: DEFAULT_SETTINGS.proxy,
-      git: DEFAULT_SETTINGS.git,
-      mcp: DEFAULT_SETTINGS.mcp,
-      marketplace: DEFAULT_SETTINGS.marketplace,
-      startModes: DEFAULT_SETTINGS.startModes,
-      idleSessions: DEFAULT_SETTINGS.idleSessions,
-      workflow: DEFAULT_SETTINGS.workflow,
-      startedSessions: options.startedSessions ?? DEFAULT_SETTINGS.startedSessions,
-      usage: { fromComputer: false },
-      sessionTitles: true,
-      promptSuggestions: true,
-      continueAfterLimit: true,
-      agentPasswords: false,
-      lightModel: { mode: 'small' },
-      localizeUpstreamTitles: true,
-      sessionTitleConstraints: '',
-      thinkingTranslationModel: { mode: 'follow' },
-      initialSetupDone: true,
-      defaultAgent: null,
-      computerUse: DEFAULT_SETTINGS.computerUse,
-      // Tests never reach Kettu's download service.
-      downloadService: false,
-    },
+    settings: initialSettings,
     baseEnv: { ...process.env, ...options.agentEnv },
     ...(options.hasMainBrowser !== undefined ? { hasMainBrowser: options.hasMainBrowser } : {}),
     ...(options.resolveSystemProxy ? { resolveSystemProxy: options.resolveSystemProxy } : {}),
+    ...(options.migratorFetch ? { migratorFetch: options.migratorFetch } : {}),
+    ...(options.migratorKeys ? { migratorKeys: options.migratorKeys } : {}),
+    ...(options.migratorReleaseBaseUrl
+      ? { migratorReleaseBaseUrl: options.migratorReleaseBaseUrl }
+      : {}),
     send: (message) => {
       sent.push(structuredClone(message))
+      options.onSent?.(message)
       if (message.type === 'host:plugin-host') plugins?.want(message.run)
       // The key store main keeps the secrets of plugins in, as it answers the host.
       if (message.type === 'host:plugin-secret') {
@@ -430,14 +464,54 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
           started?.pluginSecretResult(callId, null)
         })
       }
-      // The settings a plugin install reads are the defaults.
-      if (message.type === 'host:settings-call') {
+      if (message.type === 'host:bot-channel-secret') {
+        const { callId, connectionId, values } = message
+        if (values) channelSecrets[connectionId] = values
+        else delete channelSecrets[connectionId]
+        queueMicrotask(() => started?.botChannelSecretResult(callId, null))
+      }
+      if (message.type === 'host:provider-key') {
         const { callId } = message
-        queueMicrotask(() =>
+        queueMicrotask(() => started?.providerKeyResult(callId, null))
+      }
+      // The settings a plugin install reads are the defaults; also supports registering isolated config dirs.
+      if (message.type === 'host:settings-call') {
+        const { callId, call } = message
+        queueMicrotask(() => {
+          if (call.kind === 'addAgent') {
+            const existing = testSettings.addedAgents.find((a) => a.configDir === call.configDir)
+            if (existing) {
+              started?.settingsResult(callId, {
+                result: { file: testSettings, desktop: false, facts: {} },
+                addedAgentId: existing.id,
+              })
+              return
+            }
+            const id = addedAgentId(
+              call.harnessId,
+              call.name,
+              testSettings.addedAgents.map((a) => a.id),
+            )
+            const added: AddedAgent = {
+              id,
+              name: call.name,
+              configDir: call.configDir,
+              created: false,
+            }
+            testSettings = {
+              ...testSettings,
+              addedAgents: [...testSettings.addedAgents, added],
+            }
+            started?.settingsResult(callId, {
+              result: { file: testSettings, desktop: false, facts: {} },
+              addedAgentId: id,
+            })
+            return
+          }
           started?.settingsResult(callId, {
-            result: { file: DEFAULT_SETTINGS, desktop: false, facts: {} },
-          }),
-        )
+            result: { file: testSettings, desktop: false, facts: {} },
+          })
+        })
       }
       if (message.type === 'host:theme-call') {
         const { callId, call } = message
@@ -456,13 +530,33 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
         })
       }
       // Single-host tests have no paired remote computers unless a test injects a bridge.
-      if (message.type === 'host:bot-remote-call' && message.call.kind === 'list_targets') {
+      if (message.type === 'host:bot-remote-call' && options.botRemote) {
+        const { callId, call } = message
+        void options.botRemote(call).then((result) => {
+          // The first calls come while the host still starts, as the Marketplace's below.
+          const answer = () => {
+            if (started) started.botRemoteResult(callId, result)
+            else setTimeout(answer, 1).unref()
+          }
+          answer()
+        })
+      } else if (message.type === 'host:bot-remote-call' && message.call.kind === 'list_targets') {
         const { callId } = message
         queueMicrotask(() => started?.botRemoteResult(callId, { ok: true, data: [] }))
       }
       if (message.type === 'host:bridge-call' && message.call.kind === 'list_targets') {
         const { callId } = message
         queueMicrotask(() => started?.hostBridgeResult(callId, { ok: true, data: [] }))
+      }
+      if (message.type === 'host:market-call' && message.call.kind === 'recalls') {
+        const { callId } = message
+        const list = { version: 1, updatedAt: 0, recalls: options.recalls?.() ?? [] }
+        // The first call comes while the host still starts; the answer waits for it, as main's does.
+        const answer = () => {
+          if (started) started.marketResult(callId, { result: { changed: true, etag: null, list } })
+          else setTimeout(answer, 1).unref()
+        }
+        queueMicrotask(answer)
       }
       if (message.type === 'host:terminal-call' && options.onTerminalCall) {
         const { callId, call } = message
@@ -471,6 +565,7 @@ export async function startTestHost(options: TestHostOptions = {}): Promise<Test
         })
       }
     },
+    ...(options.onExit ? { exit: options.onExit } : {}),
     git: options.git ?? null,
     launcher,
     resolveEnv:

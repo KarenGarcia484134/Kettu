@@ -3,7 +3,7 @@
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { SessionOutputs } from '@shared/agent-host'
-import { botChatOfSession, botSessionTitle } from '@shared/bots'
+import { botSessionTitle } from '@shared/bots'
 import { toast } from '@renderer/components/ui/toast'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
 import { openActiveRun } from '@renderer/features/routines/actions'
@@ -15,12 +15,14 @@ import { basename } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { hostPath } from '@renderer/lib/host-paths'
 import { agentName } from '@renderer/stores/agents'
+import { useBotChatOfSession } from '@renderer/stores/bot-pages'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useRoutinesStore } from '@renderer/stores/routines'
 import { sessionTitle } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { openRoutine, openSession, openTask } from '@renderer/stores/view'
 import { useHostName, useNamesHosts } from '@renderer/stores/window-host'
+import { modelWaitText } from './inbox-model'
 import {
   formatOverviewSourceLabel,
   frontStep,
@@ -109,6 +111,9 @@ export function useRowFacts(row: OverviewRow): RowFacts {
         ? (row.routine.botId ?? row.node?.summary.bot?.botId ?? null)
         : null
   const bot = useBotsStore((s) => (botId ? s.byId[botId] : undefined))
+  // A Bot's chat is titled as the Bot has it, which its view may leave out until it is loaded.
+  const chatOf = row.kind === 'session' && row.node.summary.origin === 'bot_main' ? row.node : null
+  const botChat = useBotChatOfSession(chatOf ? bot : null, chatOf?.summary.id)
   const fallbackRoutineId =
     row.kind === 'session' && row.node.summary.origin === 'routine'
       ? (row.node.summary.routine?.routineId ?? null)
@@ -234,11 +239,7 @@ export function useRowFacts(row: OverviewRow): RowFacts {
         : row.state === 'stopped'
           ? t('now.failed')
           : row.state === 'running'
-            ? summary.phase === 'waiting_model'
-              ? summary.modelWait?.attempt !== undefined
-                ? t('now.retryingModel', { attempt: summary.modelWait.attempt })
-                : t('now.waitingModel')
-              : (front?.name ?? t('now.working'))
+            ? (modelWaitText(t, summary) ?? front?.name ?? t('now.working'))
             : row.state === 'waiting'
               ? background && hasNamedBackground(background)
                 ? t('now.waiting', { work: backgroundText(ts, background) })
@@ -252,9 +253,8 @@ export function useRowFacts(row: OverviewRow): RowFacts {
                 : (replyLine(read?.reply) ?? summary.lastTurn?.summary ?? t('now.finished'))
     const isBotMain = summary.origin === 'bot_main'
     const isRoutine = summary.origin === 'routine'
-    const chat = isBotMain && bot ? botChatOfSession(bot, summary.id) : null
     const rawBotTitle =
-      chat?.title || (chat?.kind === 'main' ? tb('chats.main') : sessionTitle(summary))
+      botChat?.title || (botChat?.kind === 'main' ? tb('chats.main') : sessionTitle(summary))
     const title = isBotMain
       ? botSessionTitle(summary.bot, rawBotTitle, bot?.name)
       : isRoutine && !summary.title?.trim() && fallbackRoutine?.name?.trim()
@@ -289,6 +289,7 @@ export function useRowFacts(row: OverviewRow): RowFacts {
     row,
     view,
     bot,
+    botChat,
     botId,
     fallbackRoutine,
     fallbackRoutineId,

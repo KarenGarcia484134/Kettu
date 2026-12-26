@@ -7,7 +7,10 @@
 // d dismissed notice (hidden),
 // e normal turn end, E abnormal turn end (cancelled, token limit, refusal),
 // m direct project/Bot memory write (folds as work),
+// k SSH command that succeeded (folds with the ones next to it), K SSH command that runs, failed or
+// was stopped (a row of its own, never folded),
 // i agent/extension info notice (folds alongside turn work, stays top-level when standalone),
+// b line that opens a round set off by background work that ended,
 // o anything else (warnings, errors, Kettu notices, questions, cards -- never folded).
 
 const HIDDEN = /[nvxd]/g
@@ -46,6 +49,9 @@ export function gapSplitIndex(
   return visibleBefore
 }
 
+/** An SSH command's call, which shows how the command went. */
+const isSshCommand = (char: string | undefined): boolean => char === 'k' || char === 'K'
+
 /** Work, as opposed to what an agent says: what a reply's answer comes after. */
 const isWork = (char: string | undefined): boolean =>
   char === 'h' ||
@@ -54,7 +60,8 @@ const isWork = (char: string | undefined): boolean =>
   char === 'w' ||
   char === 'r' ||
   char === 'p' ||
-  char === 'm'
+  char === 'm' ||
+  isSshCommand(char)
 
 /**
  * Tool calls, thoughts and direct project or Bot memory writes fold into a run. A request for
@@ -69,7 +76,23 @@ const joinsRun = (char: string | undefined): boolean => foldsIntoRun(char) || ch
 
 /** A tool call's character in the signature. */
 const isTool = (char: string | undefined): boolean =>
-  char === 'g' || char === 't' || char === 'w' || char === 'r'
+  char === 'g' || char === 't' || char === 'w' || char === 'r' || isSshCommand(char)
+
+/**
+ * The index a run of SSH commands starting at `start` ends at: the ones that succeeded one after
+ * another, with the thoughts between them. Any other work or words end it.
+ */
+function sshRunEnd(signature: string, start: number): number {
+  let end = start
+  if (signature[start] !== 'k') return end
+  for (let i = start + 1; signature[i] === 'k' || signature[i] === 'h'; i++) {
+    if (signature[i] === 'k') end = i
+  }
+  return end
+}
+
+/** Whether a run is of SSH commands, which its line counts by their servers. */
+export const isSshRun = (signature: string): boolean => isSshCommand(signature[0])
 
 /** A turn-end marker's character in the signature: normal (`e`) or abnormal (`E`). */
 const isTurnEnd = (char: string | undefined): boolean => char === 'e' || char === 'E'
@@ -178,14 +201,33 @@ function collapseCompletedTurns(
       continue
     }
 
-    let firstFinalAnswer = turnEnd
-    for (let i = lastWork + 1; i < turnEnd; i++) {
-      if (signature[i] === 'a') {
-        firstFinalAnswer = i
-        break
-      }
+    // A steered message ('s') starts a sub-segment within the completed turn so a reply already
+    // finished before it is not folded into the steps of what followed.
+    const subStarts = [turnStart]
+    for (let i = turnStart + 1; i < turnEnd; i++) {
+      if (signature[i] === 's') subStarts.push(i)
     }
-    const hasFinalAnswer = firstFinalAnswer < turnEnd
+    const segments = subStarts.map((segStart, n) => {
+      const segEnd = subStarts[n + 1] ?? turnEnd
+      let segLastWork = -1
+      for (let i = segStart; i < segEnd; i++) {
+        if (isWork(signature[i])) segLastWork = i
+      }
+      let segFirstAnswer = segEnd
+      for (let i = Math.max(segStart, segLastWork + 1); i < segEnd; i++) {
+        if (signature[i] === 'a') {
+          segFirstAnswer = i
+          break
+        }
+      }
+      return {
+        start: segStart,
+        end: segEnd,
+        lastWork: segLastWork,
+        firstAnswer: segFirstAnswer,
+      }
+    })
+    const hasFinalAnswer = segments.some((seg) => seg.firstAnswer < seg.end)
 
     const turnOut: Item[] = []
     let buffer: RangedItem[] = []
@@ -204,15 +246,21 @@ function collapseCompletedTurns(
       buffer = []
     }
 
+    let segIndex = 0
     for (const rangedItem of turnItems) {
       const { item, start } = rangedItem
+      while (segIndex + 1 < segments.length && start >= segments[segIndex + 1]!.start) {
+        segIndex++
+      }
+      const seg = segments[segIndex]!
       const collapsible =
-        item.type === 'run' ||
+        // An SSH command that did not succeed stays in sight.
+        (item.type === 'run' && item.signature !== 'K') ||
         (item.type === 'entry' &&
           (item.char === 'r' ||
             item.char === 'p' ||
-            (item.char === 'i' && start < firstFinalAnswer) ||
-            (item.char === 'a' && hasFinalAnswer && start < lastWork)))
+            (item.char === 'i' && start < seg.firstAnswer) ||
+            (item.char === 'a' && hasFinalAnswer && start < seg.lastWork)))
       if (collapsible) {
         buffer.push(rangedItem)
       } else {
@@ -289,6 +337,19 @@ function buildSegmentItems(
       push(footer, i, i + 1)
       continue
     }
+    if (isSshCommand(signature[i])) {
+      const end = sshRunEnd(signature, i)
+      const ids = order.slice(i, end + 1)
+      push(
+        { key: `run:${ids[0]}`, type: 'run', ids, signature: signature.slice(i, end + 1) },
+        i,
+        end + 1,
+      )
+      i = end
+      const closing = after.get(i)
+      if (closing) push(closing, i, i + 1)
+      continue
+    }
     if (joinsRun(signature[i])) {
       let end = i
       let hasRealWork = foldsIntoRun(signature[i])
@@ -344,7 +405,8 @@ function buildSegmentItems(
 }
 
 /**
- * The turns: [start, end) indexes into the signature. Each starts at a user message, or after a
+ * The turns: [start, end) indexes into the signature. Each starts at a user message, at the line
+ * of background work that ended, which history can have with no turn's end before it, or after a
  * turn's end where the agent goes on with no message, as when its background command ended.
  */
 function turnsOf(signature: string): [number, number][] {
@@ -352,7 +414,7 @@ function turnsOf(signature: string): [number, number][] {
   let ended = isTurnEnd(signature[0]) ? 0 : -1
   for (let i = 1; i < signature.length; i++) {
     const char = signature[i]
-    if (char === 'u') {
+    if (char === 'u' || char === 'b') {
       starts.push(i)
       ended = -1
     } else if (isTurnEnd(char)) {

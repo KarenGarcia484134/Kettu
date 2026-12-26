@@ -1,4 +1,5 @@
 import {
+  BubbleChatIcon,
   ComputerIcon,
   FlowIcon,
   KanbanIcon,
@@ -12,9 +13,10 @@ import {
 } from '@hugeicons/core-free-icons'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
-import { SUBAGENT_ICON } from '@renderer/features/session/subagent/icon'
+import { pluginPlace } from '@renderer/features/slots/place'
 import { TaskRing } from '@renderer/features/tasks/task-ring'
 import { useBotsStore } from '@renderer/stores/bots'
+import { usePluginSurfacesStore } from '@renderer/stores/plugin-surfaces'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import type { HistoryPlace } from '@renderer/stores/view'
@@ -38,7 +40,7 @@ export function PlaceIcon({ place }: { place: HistoryPlace }) {
 
 function SessionMark({ sessionId }: { sessionId: string }) {
   const summary = useSessionsStore((s) => s.byId[sessionId])
-  if (!summary || summary.origin === 'subagent') return <Glyph icon={SUBAGENT_ICON} size={15} />
+  if (!summary) return <Glyph icon={BubbleChatIcon} size={15} />
   return <AgentMark agent={summary.agentId} size={15} hostId={hostOfSession(summary)} />
 }
 
@@ -53,6 +55,11 @@ function TaskMark({ taskId }: { taskId: string }) {
   return task ? <TaskRing task={task} size={15} /> : <Glyph icon={FlowIcon} size={15} />
 }
 
+function PluginMark({ place }: { place: Extract<HistoryPlace, { kind: 'plugin-page' }> }) {
+  const byHost = usePluginSurfacesStore((s) => s.byHost)
+  return <Glyph icon={pluginPlace({ byHost }, place, '').icon} size={15} />
+}
+
 function PageIcon({ place }: { place: HistoryPlace }) {
   switch (place.kind) {
     case 'settings':
@@ -65,6 +72,7 @@ function PageIcon({ place }: { place: HistoryPlace }) {
     case 'routine':
       return <Glyph icon={TimeScheduleIcon} size={15} />
     case 'bot':
+    case 'bot-settings':
       return <BotMark botId={place.botId} />
     case 'bot-edit':
       return <BotMark botId={place.botId} />
@@ -78,6 +86,8 @@ function PageIcon({ place }: { place: HistoryPlace }) {
     case 'remote-desktop-hub':
     case 'remote-desktop':
       return <Glyph icon={ComputerIcon} size={15} />
+    case 'plugin-page':
+      return <PluginMark place={place} />
     default:
       return <Glyph icon={PencilEdit02Icon} size={15} />
   }

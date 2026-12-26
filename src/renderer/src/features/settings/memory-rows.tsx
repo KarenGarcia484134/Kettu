@@ -10,6 +10,7 @@ import {
   PlugSocketIcon,
   RoboticIcon,
   Search01Icon,
+  PuzzleIcon,
   UserIcon,
 } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
@@ -29,6 +30,7 @@ import type {
 import { BUILTIN_MEMORY_BACKEND_ID, MEMORY_LAYERS } from '@shared/plugin-memory'
 import { Dropdown, Icon, type MenuItem } from '@renderer/components/affect/app-shell'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { ListFailed, type ListFailedProps } from '@renderer/components/list-failed'
 import { Checkbox } from '@renderer/components/ui/checkbox'
 import { Dialog, DialogClose } from '@renderer/components/ui/dialog'
 import { toast } from '@renderer/components/ui/toast'
@@ -54,7 +56,7 @@ import {
   SettingSwitch,
   Skel,
 } from './controls'
-import { useImportScan, writerName } from './memory-data'
+import { useImportScan, useWriter, type FailedProjectRead } from './memory-data'
 import { memoryItemKey, NEW_MEMORY } from './memory-items'
 import {
   backendDisplayName,
@@ -284,7 +286,11 @@ export function MemoryDefaultProviderRow({
     <div className="ui-sg-row">
       <span className="ui-sg-label">
         <b>{t('memory.providers.default.label')}</b>
-        <small>{t('memory.providers.default.hint')}</small>
+        <small>
+          {selectedPlugin
+            ? t('memory.providers.default.receives', { name: selectedPlugin.name })
+            : t('memory.providers.default.hint')}
+        </small>
       </span>
       <span className="ui-sg-control">
         <ControlError error={error} />
@@ -364,10 +370,11 @@ export function MemoryPerLayerProvidersRow({
     <div className="k-mem-disclosure">
       <button
         type="button"
-        className="ui-sg-row k-mem-disclosure__trigger"
+        className="ui-sg-row k-item k-mem-disclosure__trigger"
         aria-expanded={expanded}
         onClick={onToggle}
       >
+        <span className="k-hit" aria-hidden />
         <span className="ui-sg-label">
           <b className="k-mem-disclosure__title">
             <span>{t('memory.providers.perLayer.label')}</span>
@@ -606,7 +613,7 @@ export function EntryRow({
   const { t } = useTranslation('settings')
   const { hostId } = useHostScope()
   const now = useNow()
-  const who = writerName(entry, hostId) ?? t('memory.you')
+  const who = useWriter(entry, hostId)
   const projectLabel = project ? project.name || basename(project.path) : null
   return (
     <div className="ui-sg-row k-item k-mem-row">
@@ -638,11 +645,7 @@ export function EntryRow({
           </button>
         )}
         <span className="k-mem-row__who" title={who}>
-          {entry.source.agentId !== null ? (
-            <AgentMark agent={entry.source.agentId} size={14} hostId={hostId} mono />
-          ) : (
-            <Icon icon={UserIcon} size={14} />
-          )}
+          <WriterMark entry={entry} hostId={hostId} mono />
         </span>
         <span className="k-num">{mediumAgo(entry.updatedAt, now)}</span>
         <span className="k-chevron">
@@ -651,6 +654,21 @@ export function EntryRow({
       </span>
     </div>
   )
+}
+
+/** Whose mark an entry carries: its agent's, a plugin's or the user's. */
+export function WriterMark({
+  entry,
+  hostId,
+  mono,
+}: {
+  entry: MemoryEntry
+  hostId: string | null
+  mono?: boolean
+}) {
+  const { agentId, sessionId } = entry.source
+  if (agentId !== null) return <AgentMark agent={agentId} size={14} hostId={hostId} mono={mono} />
+  return <Icon icon={sessionId === null ? UserIcon : PuzzleIcon} size={14} />
 }
 
 const add = (scope: MemoryScope) => openSettingsItem('memory', memoryItemKey(scope, NEW_MEMORY))
@@ -780,7 +798,8 @@ export function MemorySearch({
 export function ShowMoreRow({ count, onClick }: { count: number; onClick: () => void }) {
   const { t } = useTranslation('settings')
   return (
-    <button type="button" onClick={onClick} className="ui-sg-row k-add-row k-mem-more">
+    <button type="button" onClick={onClick} className="ui-sg-row k-item k-add-row k-mem-more">
+      <span className="k-hit" aria-hidden />
       {t('memory.showMore', { count })}
     </button>
   )
@@ -794,8 +813,9 @@ export function LoadMoreRow({ loading, onClick }: { loading: boolean; onClick: (
       type="button"
       disabled={loading}
       onClick={onClick}
-      className="ui-sg-row k-add-row k-mem-more"
+      className="ui-sg-row k-item k-add-row k-mem-more"
     >
+      <span className="k-hit" aria-hidden />
       {loading ? <LoadingDots decorative className="size-3" /> : t('memory.loadMore')}
     </button>
   )
@@ -933,15 +953,35 @@ export function MemoryPending() {
   )
 }
 
-export function ListFailed({ error, onRetry }: { error: string; onRetry: () => void }) {
-  const { t } = useTranslation('settings')
+/** Above a layer's list: `text` tells what failed when it is not a refresh of what shows. */
+export function MemoryFailed(props: ListFailedProps) {
   return (
     <div className="ui-sg-row">
-      <ControlError error={t('memory.loadFailed', { error })} wrap />
-      <span className="ui-sg-control">
-        <SetButton onClick={onRetry}>{t('memory.retry')}</SetButton>
-      </span>
+      <ListFailed {...props} />
     </div>
+  )
+}
+
+/** The projects an all-projects list could not read, each with why. */
+export function ProjectsFailed({
+  failed,
+  onRetry,
+}: {
+  failed: readonly FailedProjectRead[]
+  onRetry: () => void
+}) {
+  const { t } = useTranslation('settings')
+  return (
+    <MemoryFailed text={t('memory.project.failed', { count: failed.length })} onRetry={onRetry}>
+      <ul className="k-mem-failed__list">
+        {failed.map(({ project, error }) => (
+          <li key={project.path} title={`${project.path}\n${error}`}>
+            <b>{project.name || basename(project.path)}</b>
+            <span>{error}</span>
+          </li>
+        ))}
+      </ul>
+    </MemoryFailed>
   )
 }
 

@@ -24,13 +24,15 @@ import { WidgetGrid } from './drag-grid'
 import { t } from './i18n'
 import type { TrayUsageRange } from './model'
 import { useTrayStore, type TrayController } from './store'
+import { useThemeParts } from './theme-parts'
 import { AddWidgetDrawer, HostDownBar, TrayWidgetView } from './widgets'
 
 /** The panel's page: nothing until its settings and language are read. */
 export function TrayRoot({ api, controller }: { api: TrayPanelApi; controller: TrayController }) {
   const ready = useTrayStore((s) => s.settings !== null)
   const language = useTrayStore((s) => s.language)
-  if (!ready || !language) return null
+  const held = useThemeParts((s) => s.held)
+  if (!ready || !language || held) return null
   return (
     <PanelApiContext.Provider value={api}>
       <ControllerContext.Provider value={controller}>
@@ -164,12 +166,17 @@ function TrayPanel({ api, controller }: { api: TrayPanelApi; controller: TrayCon
     controller.saveWidgets(cloneTrayWidgets(DEFAULT_TRAY_WIDGETS))
   }, [controller])
 
-  const availCount = Math.max(0, TRAY_WIDGET_CATALOG.length - items.length)
+  const tiles = useTrayStore((s) => s.tiles)
+  const availCount = [
+    ...TRAY_WIDGET_CATALOG.map(({ kind }) => kind),
+    ...tiles.map(({ key }) => key),
+  ].filter((kind) => !items.some((item) => item.kind === kind)).length
 
   return (
     <TipContext.Provider value={{ show: showTip, hide: hideTip }}>
       <div
         ref={rootRef}
+        data-kettu-region="tray"
         className={editing ? 'tray-root is-editing' : 'tray-root'}
         aria-label={t('label')}
       >
@@ -250,6 +257,13 @@ function TrayPanel({ api, controller }: { api: TrayPanelApi; controller: TrayCon
                 >
                   <Glyph icon={SlidersHorizontalIcon} size={12} />
                   {t('edit.button')}
+                </button>
+                <button
+                  type="button"
+                  className="tray-footer-btn"
+                  onClick={() => api.tray.restart()}
+                >
+                  {t('restartShort')}
                 </button>
                 <button type="button" className="tray-footer-btn" onClick={() => api.tray.quit()}>
                   {t('quitShort')}

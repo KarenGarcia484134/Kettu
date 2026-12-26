@@ -1,14 +1,13 @@
-// A Bot's chat channels in Manage > Entries: a row for each channel it uses, the menu that connects
+// A Bot's chat channels in Manage > Channels: a row for each channel it uses, the menu that connects
 // another, and a channel's own page with the Bot's own bot or app, the pairing code and the
-// accounts that count as the owner, then what happens to a message: its chat, the agent a new chat
-// starts on, the groups taken and how replies go back.
+// accounts that count as the owner, who else may call it, its groups, how answers go back and the
+// agent a new chat starts on.
 
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import {
   Add01Icon,
   ArrowLeft01Icon,
   ArrowRight01Icon,
-  Cancel01Icon,
   Copy01Icon,
   Plug01Icon,
   RefreshIcon,
@@ -17,7 +16,10 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { TFunction } from 'i18next'
+import { BOT_OWNER_ROLE, suggestedRoleAccess, type BotRoleChoices } from '@shared/bot-channel-roles'
 import {
+  botAccessOfLevel,
+  botChannelCeiling,
   botChannelConnection,
   botChats,
   channelModeOf,
@@ -25,9 +27,8 @@ import {
   isBotPrivate,
   type BotChannelBindingPatch,
   type BotChannelConnectionView,
-  type BotChat,
   type BotChannelView,
-  type BotGrantLevel,
+  type BotChatStart,
   type BotPairingCode,
   type BotView,
 } from '@shared/bots'
@@ -40,6 +41,7 @@ import {
 } from '@shared/plugins'
 import { Icon, Popover } from '@renderer/components/affect/app-shell'
 import { eventOriginTarget } from '@renderer/lib/affect-popover'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { attachGlideFill, supportsFineHover } from '@renderer/lib/glide-fill'
 import {
   AlertDialog,
@@ -51,16 +53,12 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
-import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Dialog } from '@renderer/components/ui/dialog'
-import { RadioGroup, RadioGroupItem } from '@renderer/components/ui/radio-group'
 import { toast } from '@renderer/components/ui/toast'
 import { openPluginPage as openMarketplacePluginPage } from '@renderer/features/marketplace/plugin-landing'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import {
-  CONFIRM,
   DangerButton,
-  IconAction,
   Pill,
   SetButton,
   SettingSelect,
@@ -68,8 +66,6 @@ import {
 } from '@renderer/features/settings/controls'
 import {
   EmptyRow,
-  GroupLabel,
-  GroupNote,
   ItemLine,
   ItemPageHeader,
   ItemRow,
@@ -84,28 +80,26 @@ import {
   SettingsDialogHeader,
   SettingsField,
 } from '@renderer/features/settings/settings-dialog'
-import { countdown, mediumAgo, monthDay } from '@renderer/lib/format'
+import { countdown, monthDay } from '@renderer/lib/format'
 import { botHost, errorMessage } from '@renderer/lib/host'
 import { useNow } from '@renderer/lib/use-now'
-import { agentName } from '@renderer/stores/agents'
 import { useBackLayersStore } from '@renderer/stores/back-layers'
 import { requestsOfBot, useBotsStore } from '@renderer/stores/bots'
 import { useOverlayStore } from '@renderer/stores/overlays'
-import { useSessionsStore } from '@renderer/stores/sessions'
-import { closeBotManage, openMarketplace } from '@renderer/stores/view'
-import { AgentModelPicker } from './agent-model-picker'
+import { openMarketplace } from '@renderer/stores/view'
 import { useBotChannels } from './bot-page-model'
 import { botChannelTodayCount } from './bot-tasks'
-import {
-  grantedProjects,
-  isPrivateEntry,
-  projectKey,
-  takesPrivateChats,
-  usesChannel,
-} from './channel-view'
+import { RoleRows, WhoSection } from './channel-access'
+import { ChannelSectionsBeforeRoles } from './channel-before-roles'
+import { GroupsSection } from './channel-groups'
+import { ProjectSelect } from './channel-project-select'
+import { entryRolesOf, useRoleWords } from './channel-roles'
+import { isPrivateEntry, takesPrivateChats, usesChannel } from './channel-view'
+import { Fact, PlainRow, Section } from './entry-rows'
+import { HeldGrants } from './held-grants'
+import { StartAgentPicker } from './start-agent-picker'
+import { clearBeat, setBeatInterval } from '@renderer/lib/beat'
 
-const LEVELS = ['read', 'write', 'commands', 'full'] as const satisfies readonly BotGrantLevel[]
-type Level = (typeof LEVELS)[number]
 type T = TFunction<'bots'>
 
 function warn(error: unknown): void {
@@ -113,7 +107,6 @@ function warn(error: unknown): void {
 }
 
 function openPluginPage(pluginId: string, hostId: string | null): void {
-  closeBotManage()
   openMarketplacePluginPage(pluginId, { tab: 'plugins', hostId })
 }
 
@@ -154,6 +147,12 @@ function trouble(conn: BotChannelConnectionView, t: T): string | null {
   return null
 }
 
+/** The first groups a Bot is in by name, and how many more. */
+function joinedLine(joined: readonly string[], t: T): string {
+  const names = joined.slice(0, 2).join(t('manage.listSep'))
+  return joined.length > 2 ? t('channel.joinedMore', { names, count: joined.length - 2 }) : names
+}
+
 function chatsLine(channel: BotChannelView, t: T): string {
   const { direct, group } = channel.capabilities
   if (direct && group) return t('channel.chatsBoth')
@@ -166,62 +165,6 @@ function ChannelIcon({ channel, size }: { channel: BotChannelView; size: number 
     <img src={channel.pluginIcon} alt="" width={size} height={size} className="kbc-icon" />
   ) : (
     <Icon icon={Plug01Icon} size={size} />
-  )
-}
-
-/** A row with an icon before its words, drawn as the grants' rows are. */
-function LeadRow({
-  lead,
-  name,
-  line,
-  dim,
-  children,
-}: {
-  lead: ReactNode
-  name: ReactNode
-  line?: ReactNode
-  /** An entry that is off for now, such as every outside entry of a private Bot. */
-  dim?: boolean
-  children?: ReactNode
-}) {
-  return (
-    <div className="k-row">
-      <div className="ui-sg-row kbg-row" data-dim={dim || undefined}>
-        <span className="kbg-row__lead" aria-hidden>
-          {lead}
-        </span>
-        <span className="ui-sg-label">
-          <b>{name}</b>
-          {line && <small title={typeof line === 'string' ? line : undefined}>{line}</small>}
-        </span>
-        {children && <span className="ui-sg-control">{children}</span>}
-      </div>
-    </div>
-  )
-}
-
-/** A group on a Bot's settings: its head, its card and the line under it. */
-export function Section({
-  label,
-  count,
-  description,
-  actions,
-  foot,
-  children,
-}: {
-  label: string
-  count?: number
-  description?: ReactNode
-  actions?: ReactNode
-  foot?: ReactNode
-  children: ReactNode
-}) {
-  return (
-    <section aria-label={label} className="k-group">
-      <GroupLabel group={{ id: label, label, count, description, actions }} />
-      <RowGroup>{children}</RowGroup>
-      {foot && <GroupNote>{foot}</GroupNote>}
-    </section>
   )
 }
 
@@ -241,21 +184,28 @@ export function ChannelEntryRows({
   onOpen: (channelKey: string) => void
 }) {
   const { t, title, shown } = useWords()
+  const roleWords = useRoleWords()
   const home = useBotsStore((s) => s.homes[bot.id] ?? null) ?? botHost(bot.id)
   const channels = useBotChannels(bot.id)
   const bindChannel = useBotsStore((s) => s.bindChannel)
   const bind = (channel: BotChannelView, binding: BotChannelBindingPatch) =>
     void bindChannel(bot.id, channel.channelKey, binding).catch(warn)
 
+  /** Who may call it, on a line of its own under what it is connected to. */
+  const accessLine = (channel: BotChannelView) => {
+    const entry = entryRolesOf(bot, channel)
+    return entry ? roleWords.summary(entry) : null
+  }
+
   const connectRow = (channel: BotChannelView, name: string) => (
-    <LeadRow
+    <PlainRow
       key={channel.channelKey}
       lead={<ChannelIcon channel={channel} size={16} />}
       name={name}
       line={t('channel.connectOwn')}
     >
       <SetButton onClick={() => onOpen(channel.channelKey)}>{t('channel.connect')}</SetButton>
-    </LeadRow>
+    </PlainRow>
   )
 
   const closed = isBotPrivate(bot)
@@ -296,7 +246,7 @@ export function ChannelEntryRows({
             )
           }
           return (
-            <LeadRow
+            <PlainRow
               key={channel.channelKey}
               lead={<ChannelIcon channel={channel} size={16} />}
               name={name}
@@ -304,7 +254,7 @@ export function ChannelEntryRows({
               dim
             >
               <Fact>{t('collab.entryOff')}</Fact>
-            </LeadRow>
+            </PlainRow>
           )
         })}
         <ChannelPicker bot={bot} homeName={homeName} channels={channels} onOpen={onOpen} />
@@ -315,13 +265,14 @@ export function ChannelEntryRows({
     return used.map((channel) => {
       const name = title(channel)
       const conn = botChannelConnection(channel, bot.id)!
+      const access = accessLine(channel)
       const parts = [
         shown(conn),
         ...(channel.capabilities.pairing !== false
           ? [conn.owners.length > 0 ? t('channel.paired') : t('channel.notPaired')]
           : []),
-        trouble(conn, t) ?? t('channel.chatsPrivate'),
-      ]
+        trouble(conn, t) ?? (access === null ? t('channel.chatsPrivate') : ''),
+      ].filter(Boolean)
       return (
         <div key={channel.channelKey} className="k-row">
           <ItemRow
@@ -329,6 +280,7 @@ export function ChannelEntryRows({
             label={t('channel.open', { name })}
             tile={<ChannelIcon channel={channel} size={16} />}
             name={t('manage.privateChat', { name })}
+            className="kbc-row"
             right={
               <SettingSwitch
                 label={t('manage.channelEnabled', { name })}
@@ -338,7 +290,8 @@ export function ChannelEntryRows({
             }
             onOpen={() => onOpen(channel.channelKey)}
           >
-            <ItemLine>{parts.join(' · ')}</ItemLine>
+            <ItemLine wrap>{parts.join(' · ')}</ItemLine>
+            {access && <ItemLine wrap>{access}</ItemLine>}
           </ItemRow>
         </div>
       )
@@ -355,7 +308,7 @@ export function ChannelEntryRows({
         const lead = <ChannelIcon channel={channel} size={16} />
         if (mode === 'legacy') {
           return (
-            <LeadRow
+            <PlainRow
               key={channel.channelKey}
               lead={lead}
               name={name}
@@ -364,12 +317,12 @@ export function ChannelEntryRows({
               <SetButton onClick={() => openPluginPage(channel.pluginId, home)}>
                 {t('channel.update')}
               </SetButton>
-            </LeadRow>
+            </PlainRow>
           )
         }
         if (mode === 'shared' && channel.missingRequiredSettings.length > 0) {
           return (
-            <LeadRow
+            <PlainRow
               key={channel.channelKey}
               lead={lead}
               name={name}
@@ -378,33 +331,27 @@ export function ChannelEntryRows({
               <SetButton onClick={() => openPluginPage(channel.pluginId, home)}>
                 {t('manage.channelSetup')}
               </SetButton>
-            </LeadRow>
+            </PlainRow>
           )
         }
         if (mode === 'connections' && !conn) return connectRow(channel, name)
+        const access = accessLine(channel)
         const joined = (conn?.groups ?? [])
           .filter((group) => group.state === 'joined')
           .map((group) => group.title)
         const parts = conn
           ? [
               shown(conn),
-              ...(joined.length > 0 ? [joined.join(t('manage.listSep'))] : []),
-              trouble(conn, t) ?? chatsLine(channel, t),
-            ]
+              ...(joined.length > 0 ? [joinedLine(joined, t)] : []),
+              trouble(conn, t) ?? (access === null ? chatsLine(channel, t) : ''),
+            ].filter(Boolean)
           : [formatChannelHowToAsk(channel.howToAsk, bot.handle), t('channel.perThing')]
-        const level: Level = binding?.maxLevel ?? 'read'
+        const canChange = botAccessOfLevel(botChannelCeiling(bot, channel.channelKey)) === 'write'
         const controls = (
           <span className="kbm-pair">
-            <SettingSelect
-              label={t('manage.channelLevel', { name })}
-              value={level}
-              className="kbm-select"
-              options={LEVELS.map((value) => ({
-                value,
-                label: t(`manage.channelMax.${value}`),
-              }))}
-              onChange={(maxLevel) => bind(channel, { maxLevel })}
-            />
+            {access === null && (
+              <Fact>{canChange ? t('channel.canChangeShort') : t('channel.readOnlyShort')}</Fact>
+            )}
             <SettingSwitch
               label={t('manage.channelEnabled', { name })}
               checked={binding?.enabled === true}
@@ -420,18 +367,25 @@ export function ChannelEntryRows({
                 label={t('channel.open', { name })}
                 tile={lead}
                 name={name}
+                className="kbc-row"
                 right={controls}
                 onOpen={() => onOpen(channel.channelKey)}
               >
-                <ItemLine>{parts.join(' · ')}</ItemLine>
+                <ItemLine wrap>{parts.join(' · ')}</ItemLine>
+                {access && <ItemLine wrap>{access}</ItemLine>}
               </ItemRow>
             </div>
           )
         }
         return (
-          <LeadRow key={channel.channelKey} lead={lead} name={name} line={parts.join(' · ')}>
+          <PlainRow
+            key={channel.channelKey}
+            lead={lead}
+            name={name}
+            line={[...parts, ...(access ? [access] : [])].join(' · ')}
+          >
             {controls}
-          </LeadRow>
+          </PlainRow>
         )
       })}
       <ChannelPicker bot={bot} homeName={homeName} channels={channels} onOpen={onOpen} />
@@ -513,6 +467,7 @@ function ChannelPicker({
           aria-expanded={open}
           onClick={() => setOpen((o) => !o)}
         >
+          <span className="kbg-add__fill" aria-hidden />
           <Icon icon={Add01Icon} size={15} />
           {t('channel.add')}
         </button>
@@ -573,7 +528,6 @@ function ChannelPicker({
               null,
               () => {
                 setOpen(false)
-                closeBotManage()
                 openMarketplace({ tab: 'plugins', hostId: home })
               },
             )}
@@ -588,9 +542,9 @@ function ChannelPicker({
 }
 
 /**
- * A chat channel's page under a Bot's Entries: the Bot's own bot or app with its credentials,
- * binding the owner's account with a pairing code, the accounts that count as the owner, and
- * disconnecting.
+ * A chat channel's page under a Bot's Channels: the Bot's own bot or app with its credentials,
+ * binding the owner's account with a pairing code, the accounts that count as the owner, who may
+ * call it, its groups, its answers, the agent new chats start on, and disconnecting.
  */
 export function ChannelEntryPage({
   bot,
@@ -636,7 +590,7 @@ export function ChannelEntryPage({
     return () => window.removeEventListener('keydown', onKey, true)
   }, [onBack])
 
-  const entries = t('manage.pages.entries')
+  const entries = t('manage.pages.channels')
   if (!channel) {
     return (
       <>
@@ -658,6 +612,7 @@ export function ChannelEntryPage({
   const mode = channelModeOf(channel)
   const conn = botChannelConnection(channel, bot.id)
   const binding = bot.channels?.[channelKey]
+  const entry = entryRolesOf(bot, channel)
   const pairs = channel.capabilities.pairing !== false
   const fields = channel.connection?.fields ?? []
 
@@ -752,13 +707,14 @@ export function ChannelEntryPage({
         )}
       </ItemPageHeader>
 
-      <div className="k-groups">
+      <div className="k-groups kbc-page">
+        {conn && entry && <HeldGrants bot={bot} page="channels" channelKey={channelKey} />}
         {mode === 'connections' ? (
           <Section
             label={t('channel.ownTitle', { name: bot.name, noun: thing })}
             foot={[help(channel), t('channel.oneBot', { noun: thing })].filter(Boolean).join(' ')}
           >
-            <LeadRow
+            <PlainRow
               lead={<ChannelIcon channel={channel} size={16} />}
               name={
                 conn ? (conn.identity?.label ?? t('channel.unnamed')) : t('channel.notConnected')
@@ -778,7 +734,7 @@ export function ChannelEntryPage({
                     ? t('channel.changeField', { field: fieldTitle(fields[0]!) })
                     : t('channel.changeCredentials')}
               </SetButton>
-            </LeadRow>
+            </PlainRow>
           </Section>
         ) : (
           <Section label={t('channel.ownTitle', { name: bot.name, noun: thing })}>
@@ -806,7 +762,19 @@ export function ChannelEntryPage({
 
         {conn && pairs && <OwnerSection bot={bot} channel={channel} conn={conn} />}
 
-        {conn && <ChannelChatSections bot={bot} channel={channel} />}
+        {conn &&
+          (entry ? (
+            <>
+              <WhoSection bot={bot} channel={channel} entry={entry} />
+              {channel.capabilities.group && (
+                <GroupsSection bot={bot} channel={channel} entry={entry} />
+              )}
+              <AnswersSection bot={bot} channel={channel} />
+              <AgentSection bot={bot} channel={channel} />
+            </>
+          ) : (
+            <ChannelSectionsBeforeRoles bot={bot} channel={channel} />
+          ))}
 
         {conn && (
           <Section label={t('channel.leaveTitle')}>
@@ -844,8 +812,8 @@ export function ChannelEntryPage({
         )}
       </Dialog>
 
-      <AlertDialog open={leaving} onOpenChange={setLeaving}>
-        <AlertDialogContent className={CONFIRM}>
+      <AlertDialog protected surface="confirm" open={leaving} onOpenChange={setLeaving}>
+        <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>
               {t('channel.leave', { name: bot.name, channel: name })}
@@ -965,7 +933,7 @@ function OwnerSection({
     return (
       <Section
         label={t('channel.pairTitle', { channel: name })}
-        description={t('channel.pairNote')}
+        description={channel.roles ? t('channel.pairNoteRoles') : t('channel.pairNote')}
         foot={rules}
       >
         {card}
@@ -974,7 +942,7 @@ function OwnerSection({
   }
   return (
     <Section
-      label={t('channel.ownersTitle')}
+      label={channel.roles ? t('channel.accountsTitle') : t('channel.ownersTitle')}
       actions={
         !code && (
           <SetButton loading={busy} onClick={() => void newCode()}>
@@ -983,7 +951,7 @@ function OwnerSection({
         )
       }
       foot={[
-        t('channel.ownersFoot'),
+        channel.roles ? '' : t('channel.ownersFoot'),
         platform ? t('channel.unbindPlatform', { channel: name }) : '',
         code ? rules : '',
       ]
@@ -991,7 +959,7 @@ function OwnerSection({
         .join(' ')}
     >
       {conn.owners.map((owner) => (
-        <LeadRow
+        <PlainRow
           key={owner.id}
           lead={<Icon icon={UserIcon} size={16} />}
           name={owner.label}
@@ -1009,7 +977,7 @@ function OwnerSection({
           >
             {t('channel.unbind')}
           </SetButton>
-        </LeadRow>
+        </PlainRow>
       ))}
       {code && card}
     </Section>
@@ -1035,8 +1003,8 @@ function PairingCard({
   const { t } = useTranslation('bots')
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(timer)
+    const timer = setBeatInterval(() => setNow(Date.now()), 1000)
+    return () => clearBeat(timer)
   }, [])
   const left = code ? code.expiresAt - now : 0
   if (!code || left <= 0) {
@@ -1070,12 +1038,7 @@ function PairingCard({
         <div className="kbc-code__acts">
           <SetButton
             icon={<Icon icon={Copy01Icon} size={14} />}
-            onClick={() =>
-              void navigator.clipboard.writeText(command).then(
-                () => toast(t('channel.copied')),
-                () => toast(t('channel.copyFailed'), undefined, { tone: 'warning' }),
-              )
-            }
+            onClick={() => void copyOrTell(command, () => toast(t('channel.copied')))}
           >
             {t('channel.copy')}
           </SetButton>
@@ -1093,7 +1056,10 @@ function PairingCard({
   )
 }
 
-/** Connects the Bot's own bot or app, or changes its credentials; a secret left empty is kept. */
+/**
+ * Connects the Bot's own bot or app, with who may call it and the agent its chats start on, or
+ * changes its credentials alone; a secret left empty is kept.
+ */
 function CredentialsDialog({
   bot,
   channel,
@@ -1109,7 +1075,17 @@ function CredentialsDialog({
 }) {
   const { t, title, noun, help, field: fieldTitle, fieldHint } = useWords()
   const connectChannel = useBotsStore((s) => s.connectChannel)
+  const bindChannel = useBotsStore((s) => s.bindChannel)
   const fields = channel.connection?.fields ?? []
+  // Connecting again starts from what the owner chose the last time.
+  const before = bot.channels?.[channel.channelKey]
+  const [entry] = useState(() => (conn ? null : entryRolesOf(bot, channel)))
+  const [access, setAccess] = useState<BotRoleChoices>(() => ({
+    ...suggestedRoleAccess(entry?.roles ?? []),
+    ...(entry && before ? { [BOT_OWNER_ROLE]: entry.accessOf(BOT_OWNER_ROLE) } : {}),
+    ...before?.access,
+  }))
+  const [start, setStart] = useState<BotChatStart | null>(before?.start ?? null)
   const baseId = useId()
   const [values, setValues] = useState<Record<string, string>>(() =>
     Object.fromEntries(
@@ -1139,6 +1115,15 @@ function CredentialsDialog({
       for (const field of fields) {
         const value = (values[field.key] ?? '').trim()
         if (value) sent[field.key] = value
+      }
+      // The choices are in place before the first message can come.
+      if (entry) {
+        await bindChannel(bot.id, channel.channelKey, {
+          access: Object.fromEntries(
+            entry.roles.map((role) => [role.id, access[role.id] ?? role.default]),
+          ),
+          start,
+        })
       }
       await connectChannel(bot.id, channel.channelKey, sent)
       onClose()
@@ -1204,6 +1189,26 @@ function CredentialsDialog({
           )
         })}
         <p className="kettu-sd__hint">{t('channel.dialogNote', { home: homeName })}</p>
+        {entry && (
+          <>
+            <SettingsField label={t('channel.who.title')} hint={t('channel.who.foot')}>
+              <RowGroup>
+                <RoleRows
+                  roles={entry.roles}
+                  accessOf={(role) => access[role] ?? 'ignore'}
+                  onChange={(role, next) => setAccess((prev) => ({ ...prev, [role]: next }))}
+                />
+              </RowGroup>
+            </SettingsField>
+            <SettingsField
+              label={t('channel.agentModel')}
+              hint={start?.agentId ? undefined : t('channel.sameAsBot')}
+            >
+              <StartAgentPicker bot={bot} start={start} onChange={setStart} />
+            </SettingsField>
+            <p className="kettu-sd__hint">{t('channel.speaksForYou')}</p>
+          </>
+        )}
         {error && (
           <p role="alert" className="kettu-sd__error">
             {error}
@@ -1222,339 +1227,79 @@ function CredentialsDialog({
   )
 }
 
-/** A row of words and a control, with an icon before its words when given one. */
-export function PlainRow({
-  name,
-  line,
-  lead,
-  dim,
-  children,
-}: {
-  name: ReactNode
-  line?: ReactNode
-  lead?: ReactNode
-  /** An entry that is off for now, such as every outside entry of a private Bot. */
-  dim?: boolean
-  children?: ReactNode
-}) {
-  return (
-    <div className="k-row">
-      <div className={lead ? 'ui-sg-row kbg-row' : 'ui-sg-row'} data-dim={dim || undefined}>
-        {lead && (
-          <span className="kbg-row__lead" aria-hidden>
-            {lead}
-          </span>
-        )}
-        <span className="ui-sg-label">
-          <b>{name}</b>
-          {line && <small title={typeof line === 'string' ? line : undefined}>{line}</small>}
-        </span>
-        {children && <span className="ui-sg-control">{children}</span>}
-      </div>
-    </div>
-  )
-}
-
-export function Fact({ children }: { children: ReactNode }) {
-  return <span className="k-fact">{children}</span>
-}
-
-const REPLY_SENDS = ['review_first', 'auto', 'kettu_only'] as const
-const REPLY_HINTS = {
-  review_first: ['channel.reviewFirst', 'channel.reviewFirstHint'],
-  auto: ['channel.autoReply', 'channel.autoReplyHint'],
-  kettu_only: ['channel.kettuOnly', 'channel.kettuOnlyHint'],
-} as const
-
 /**
- * What happens to a message once it comes: the chat it goes into, the agent and model a new chat
- * starts on, the groups taken, where a group's chat works and how far, and how replies go back.
+ * How answers go back: to those whose changes wait, shown to the owner first or not, unless every
+ * answer stays in Kettu.
  */
-function ChannelChatSections({ bot, channel }: { bot: BotView; channel: BotChannelView }) {
-  const { t, title } = useWords()
+function AnswersSection({ bot, channel }: { bot: BotView; channel: BotChannelView }) {
+  const { t } = useTranslation('bots')
   const bindChannel = useBotsStore((s) => s.bindChannel)
-  const home = useBotsStore((s) => s.homes[bot.id] ?? null)
   const binding = bot.channels?.[channel.channelKey]
-  const name = title(channel)
-  const { direct, group } = channel.capabilities
   const bind = (patch: BotChannelBindingPatch) =>
     void bindChannel(bot.id, channel.channelKey, patch).catch(warn)
-  const start = binding?.start
-  const directChat = botChats(bot).find(
-    (chat) =>
-      chat.kind === 'channel' &&
-      !chat.archived &&
-      chat.channel?.channelKey === channel.channelKey &&
-      chat.channel.direct === true,
-  )
-
-  const picker = (
-    <span className="kbm-pair">
-      {start?.agentId && (
-        <SetButton onClick={() => bind({ start: null })}>{t('channel.useBot')}</SetButton>
-      )}
-      <AgentModelPicker
-        hostId={home}
-        owner={bot.name}
-        value={
-          start?.agentId
-            ? { agentId: start.agentId, model: start.model ?? null, effort: start.effort ?? null }
-            : { agentId: bot.agentId, model: bot.model, effort: bot.effort }
-        }
-        onChange={(next) => bind({ start: next })}
-        side="bottom"
-        align="end"
-      />
-    </span>
-  )
-  const pickerLine = (hint: string) =>
-    start?.agentId ? hint : `${t('channel.sameAsBot')} · ${hint}`
-
+  const usual = channel.replyReview === false ? 'auto' : 'review_first'
+  const mode = binding?.replyMode ?? usual
+  const kept = mode === 'kettu_only'
   return (
-    <>
-      {direct && (
-        <Section label={t('channel.afterTitle')}>
-          <PlainRow
-            name={t('channel.whichChat')}
-            line={t('channel.whichChatHint', { channel: name, name: bot.name })}
-          >
-            <Fact>{directChat?.title || t('channel.privateChat', { channel: name })}</Fact>
-          </PlainRow>
-          {!group && (
-            <PlainRow name={t('channel.agentModel')} line={pickerLine(t('channel.agentModelHint'))}>
-              {picker}
-            </PlainRow>
-          )}
-          <PlainRow name={t('channel.replyTo')} line={t('channel.replyToHint')}>
-            <Fact>{t('channel.replyToValue', { channel: name })}</Fact>
-          </PlainRow>
-          <PlainRow name={t('channel.level')} line={t('channel.levelOwnerHint')}>
-            <Fact>{t('channel.levelOwner')}</Fact>
-          </PlainRow>
-        </Section>
-      )}
-      {group && (
-        <>
-          <Section label={t('channel.agentTitle')}>
-            <PlainRow
-              name={direct ? t('channel.newChatsUse') : t('channel.newGroupsUse')}
-              line={pickerLine(t('channel.newGroupsHint', { name: bot.name }))}
-            >
-              {picker}
-            </PlainRow>
-          </Section>
-          <GroupsSection bot={bot} channel={channel} />
-          <Section label={t('channel.whereTitle')} foot={t('channel.whereFoot')}>
-            <PlainRow
-              name={t('channel.project')}
-              line={t('channel.projectHint', { name: bot.name })}
-            >
-              <SettingSelect
-                label={t('channel.project')}
-                value={binding?.project ? projectKey(binding.project) : ''}
-                className="kbm-select"
-                options={[
-                  { value: '', label: t('channel.projectNone', { name: bot.name }) },
-                  ...grantedProjects(bot, binding?.project).map((project) => ({
-                    value: projectKey(project),
-                    label: project.name,
-                  })),
-                ]}
-                onChange={(value) =>
-                  bind({
-                    project:
-                      grantedProjects(bot, binding?.project).find(
-                        (project) => projectKey(project) === value,
-                      ) ?? null,
-                  })
-                }
-              />
-            </PlainRow>
-            <PlainRow name={t('channel.ceiling')} line={t('channel.ceilingHint')}>
-              <SettingSelect
-                label={t('channel.ceiling')}
-                value={binding?.maxLevel ?? 'read'}
-                className="kbm-select"
-                options={LEVELS.map((value) => ({
-                  value,
-                  label: t(`manage.channelMax.${value}`),
-                }))}
-                onChange={(maxLevel) => bind({ maxLevel })}
-              />
-            </PlainRow>
-          </Section>
-          <section aria-label={t('channel.replyTitle')} className="k-group">
-            <GroupLabel group={{ id: 'reply', label: t('channel.replyTitle') }} />
-            <RowGroup>
-              <RadioGroup
-                aria-label={t('channel.replyTitle')}
-                value={binding?.replyMode ?? 'review_first'}
-                onValueChange={(next) => {
-                  if (REPLY_SENDS.includes(next as (typeof REPLY_SENDS)[number])) {
-                    bind({ replyMode: next as (typeof REPLY_SENDS)[number] })
-                  }
-                }}
-                className="gap-0"
-              >
-                {REPLY_SENDS.map((mode) => (
-                  <label key={mode} className="k-row cursor-pointer">
-                    <div className="ui-sg-row kbg-row">
-                      <span className="kbg-row__lead">
-                        <RadioGroupItem value={mode} />
-                      </span>
-                      <span className="ui-sg-label">
-                        <b>
-                          {t(REPLY_HINTS[mode][0])}
-                          {mode === 'review_first' && (
-                            <Pill tone="primary">{t('channel.recommended')}</Pill>
-                          )}
-                        </b>
-                        <small>{t(REPLY_HINTS[mode][1])}</small>
-                      </span>
-                    </div>
-                  </label>
-                ))}
-              </RadioGroup>
-              <PlainRow name={t('channel.replyLength')} line={t('channel.replyLengthHint')}>
-                <SettingSelect
-                  label={t('channel.replyLength')}
-                  value={binding?.replyLength ?? 'summary'}
-                  className="kbm-select"
-                  options={(['summary', 'full'] as const).map((value) => ({
-                    value,
-                    label: t(`channel.lengths.${value}`),
-                  }))}
-                  onChange={(replyLength) => bind({ replyLength })}
-                />
-              </PlainRow>
-            </RowGroup>
-          </section>
-        </>
-      )}
-    </>
-  )
-}
-
-/**
- * The groups the Bot's own bot was mentioned in: each joined one with its chat, the ones asking to
- * be let in, and the ones declined.
- */
-function GroupsSection({ bot, channel }: { bot: BotView; channel: BotChannelView }) {
-  const { t } = useWords()
-  const answer = useBotsStore((s) => s.answerChannelGroup)
-  const remove = useBotsStore((s) => s.removeChannelGroup)
-  const showChat = useBotsStore((s) => s.showChat)
-  const home = useBotsStore((s) => s.homes[bot.id] ?? null)
-  const summaries = useSessionsStore((s) => s.byId)
-  const now = useNow()
-  const groups = [...(botChannelConnection(channel, bot.id)?.groups ?? [])].sort(
-    (a, b) => (b.lastAt ?? b.at) - (a.lastAt ?? a.at),
-  )
-  const act = (run: () => Promise<unknown>) => void run().catch(warn)
-  return (
-    <Section label={t('channel.groupsTitle')} foot={t('channel.groupsFoot', { name: bot.name })}>
-      {groups.length === 0 && (
-        <div className="k-row">
-          <EmptyRow
-            title={t('channel.groupsEmpty')}
-            hint={t('channel.groupsEmptyHint', { name: bot.name })}
+    <Section label={t('channel.answersTitle')} foot={kept ? undefined : t('channel.answersFoot')}>
+      <PlainRow name={t('channel.reviewAsked')}>
+        <SettingSwitch
+          label={t('channel.reviewAsked')}
+          checked={mode === 'review_first'}
+          disabled={kept}
+          onChange={(on) => bind({ replyMode: on ? 'review_first' : 'auto' })}
+        />
+      </PlainRow>
+      <PlainRow name={t('channel.keepAnswers')} line={t('channel.keepAnswersHint')}>
+        <SettingSwitch
+          label={t('channel.keepAnswers')}
+          checked={kept}
+          onChange={(on) => bind({ replyMode: on ? 'kettu_only' : usual })}
+        />
+      </PlainRow>
+      {channel.capabilities.group && (
+        <PlainRow name={t('channel.replyLength')} line={t('channel.replyLengthHint')}>
+          <SettingSelect
+            label={t('channel.replyLength')}
+            value={binding?.replyLength ?? 'summary'}
+            className="kbm-select"
+            options={(['summary', 'full'] as const).map((value) => ({
+              value,
+              label: t(`channel.lengths.${value}`),
+            }))}
+            onChange={(replyLength) => bind({ replyLength })}
           />
-        </div>
+        </PlainRow>
       )}
-      {groups.map((group) => {
-        const chat = botChannelChatOf(bot, channel.channelKey, group.chatId)
-        const summary = chat?.sessionId ? summaries[chat.sessionId] : undefined
-        const line =
-          group.state === 'asking'
-            ? t('channel.groupAsking', { text: group.ask?.text ?? '' })
-            : group.state === 'declined'
-              ? t('channel.groupDeclined', { name: bot.name })
-              : chat
-                ? t('channel.groupLine', {
-                    name: bot.name,
-                    when: mediumAgo(group.lastAt ?? group.at, now),
-                  })
-                : t('channel.groupNoChat')
-        const removeButton = (
-          <IconAction
-            label={t('channel.remove', { group: group.title })}
-            icon={Cancel01Icon}
-            danger
-            onClick={() => act(() => remove(bot.id, channel.channelKey, group.chatId))}
-          />
-        )
-        return (
-          <LeadRow
-            key={group.chatId}
-            lead={<ChannelIcon channel={channel} size={16} />}
-            name={group.title}
-            line={line}
-          >
-            <span className="kbm-pair">
-              {group.state === 'asking' ? (
-                <>
-                  <SetButton
-                    onClick={() =>
-                      act(() => answer(bot.id, channel.channelKey, group.chatId, false))
-                    }
-                  >
-                    {t('channel.decline')}
-                  </SetButton>
-                  <SetButton
-                    variant="primary"
-                    onClick={() =>
-                      act(() => answer(bot.id, channel.channelKey, group.chatId, true))
-                    }
-                  >
-                    {t('channel.join')}
-                  </SetButton>
-                </>
-              ) : group.state === 'declined' ? (
-                <>
-                  <SetButton
-                    onClick={() =>
-                      act(() => answer(bot.id, channel.channelKey, group.chatId, true))
-                    }
-                  >
-                    {t('channel.join')}
-                  </SetButton>
-                  {removeButton}
-                </>
-              ) : (
-                <>
-                  {summary && (
-                    <span className="flex items-center gap-1.5 text-control text-secondary">
-                      <AgentMark agent={summary.agentId} size={14} hostId={home} />
-                      {agentName(summary.agentId, home)}
-                    </span>
-                  )}
-                  {chat && (
-                    <SetButton
-                      onClick={() => {
-                        closeBotManage()
-                        showChat(bot.id, chat.id)
-                      }}
-                    >
-                      {t('channel.openChat')}
-                    </SetButton>
-                  )}
-                  {removeButton}
-                </>
-              )}
-            </span>
-          </LeadRow>
-        )
-      })}
     </Section>
   )
 }
 
-function botChannelChatOf(bot: BotView, channelKey: string, chatId: string): BotChat | undefined {
-  return botChats(bot).find(
-    (chat) =>
-      chat.kind === 'channel' &&
-      !chat.archived &&
-      chat.channel?.channelKey === channelKey &&
-      chat.channel.chatId === chatId,
+/** The agent and model new chats start on, and the project a group's chats work in. */
+function AgentSection({ bot, channel }: { bot: BotView; channel: BotChannelView }) {
+  const { t } = useTranslation('bots')
+  const bindChannel = useBotsStore((s) => s.bindChannel)
+  const binding = bot.channels?.[channel.channelKey]
+  const bind = (patch: BotChannelBindingPatch) =>
+    void bindChannel(bot.id, channel.channelKey, patch).catch(warn)
+  const start = binding?.start ?? null
+  return (
+    <Section label={t('channel.agentModel')}>
+      <PlainRow
+        name={t('channel.newChatsUse')}
+        line={start?.agentId ? undefined : t('channel.sameAsBot')}
+      >
+        <StartAgentPicker bot={bot} start={start} onChange={(next) => bind({ start: next })} />
+      </PlainRow>
+      {channel.capabilities.group && (
+        <PlainRow name={t('channel.where')}>
+          <ProjectSelect
+            bot={bot}
+            project={binding?.project ?? null}
+            onChange={(project) => bind({ project })}
+          />
+        </PlainRow>
+      )}
+    </Section>
   )
 }

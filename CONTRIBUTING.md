@@ -6,7 +6,7 @@ Thanks for helping shape Kettu.
 
 ## How to contribute
 
-Starting with v0.2, Kettu welcomes community pull requests alongside bug reports and feature ideas. Every pull request is reviewed and approved by the maintainer (`@Amigoer`) before merge.
+Bug reports and feature ideas are welcome now, and accepted ones are credited in the release notes. This repository does not take outside pull requests yet: GitHub lets only collaborators open them. If you already have a fix, open an issue that says what is wrong and how to see it. What follows about pull requests applies once they open, planned for v0.2; every one will be reviewed and approved by the maintainer (`@Amigoer`) before merge.
 
 - **Bugs and ideas**: open an issue through the [issue forms](https://github.com/KettuAI/Kettu/issues/new/choose), in any language. A screenshot helps.
 - **Security problems**: follow [SECURITY.md](./SECURITY.md); never post them in a public issue or pull request.
@@ -74,7 +74,9 @@ Development builds also list a **Fake agent**, which needs no account or network
 
 Computer use runs Cua Driver's `cua-driver` program, which is not an npm package: `pnpm fetch:cua-driver` downloads the pinned release for your platform into `resources/cua-driver/` and checks its SHA-256. Without it, Settings › Computer use says the build has no driver. The Fake agent's `/computer` scenario calls the `computer_*` tools, for trying the checks, cards and label without a model: calls separated by `;` run in turn, and `wait <ms>` holds the turn between them, such as `/computer computer_get_window_state {"pid": 123, "window_id": 4} ; wait 20000`. Turn computer use off in Settings to see the setup card.
 
-On macOS the Dynamic Island runs a native helper, which `node native/island/build.mjs out/helpers` builds where a development run looks for it; without it, Settings › Notifications says the build has none and notifications show as before. `KETTU_ISLAND_DEBUG=log pnpm dev` has the helper log every row and request it receives; [its README](./native/island/README.md) lists the other development options.
+Remote Desktop captures the screen and sends input with a program of its own, `kettu-remote-desktop`, written in Rust in [KettuAI/plugins](https://github.com/KettuAI/plugins/tree/HEAD/remote-desktop): `pnpm fetch:remote-desktop` downloads the pinned release into `resources/remote-desktop/` and checks its SHA-256. There is one for macOS and one for Windows on x64; without it, Settings › Remote control says the build cannot share the screen, and other computers can still be viewed. `KETTU_REMOTE_DESKTOP_BIN` runs another build of it. On macOS the program counts as the app that started it, so its permissions are that app's.
+
+On macOS the Dynamic Island runs a native helper, `kettu-island`, written in Swift in [KettuAI/plugins](https://github.com/KettuAI/plugins/blob/main/dynamic-island/README.md). Check that repository out beside this one, as `../plugins`, and run `node dynamic-island/build.mjs dynamic-island/out` from its root, not from here. A development run that starts with the island turned on installs the program it finds at `../plugins/dynamic-island/out/kettu-island`, or at the path in `KETTU_ISLAND_BIN`; without the island, notifications show as before. `KETTU_ISLAND_DEBUG=log pnpm dev` has the helper log every row and request it receives; its README lists the other development options.
 
 | Command                                               | What it does                                         |
 | ----------------------------------------------------- | ---------------------------------------------------- |
@@ -88,7 +90,7 @@ On macOS the Dynamic Island runs a native helper, which `node native/island/buil
 
 Packaging on macOS also needs Xcode 26 or later, whose `actool` compiles the app icon.
 
-`pnpm build` also builds the daemon into `out/daemon/`: the `kettu` CLI and the hosts it runs under Node.js, without Electron. Give it a data folder of its own and run it in the foreground, such as `KETTU_DAEMON_DATA=/tmp/kettu-daemon node out/daemon/main.cjs run`; `status` with the same folder asks the running daemon, `direct` shows the port and the addresses devices connect to directly, which `direct port`, `direct add` and `direct remove` change, `terminal` says whether devices may use the terminal, which `terminal on` and `terminal off` change, and `KETTU_FAKE_AGENT=tools/fake-agent/main.ts` adds the Fake agent. `kettu service install` sets up a real system service, so never run it on a contributor's computer.
+`pnpm build` also builds the daemon into `out/daemon/`: the `kettu` CLI and the hosts it runs under Node.js, without Electron. Give it a data folder of its own and run it in the foreground, such as `KETTU_DAEMON_DATA=/tmp/kettu-daemon node out/daemon/main.cjs run`; `status` with the same folder asks the running daemon, `direct` shows the port and the addresses devices connect to directly, which `direct port`, `direct listen`, `direct add` and `direct remove` change, `terminal` says whether devices may use the terminal, which `terminal on` and `terminal off` change, and `KETTU_FAKE_AGENT=tools/fake-agent/main.ts` adds the Fake agent. `kettu service install` sets up a real system service, so never run it on a contributor's computer.
 
 It builds the web client into `out/web/` as well, which the app and the daemon serve on the direct port while remote access is on: a browser pairs from the link in Settings › Remote access › Add device › Browser or from `kettu pair`. `pnpm dev:web` serves it with hot reload; `KETTU_WEB_HOST=http://localhost:<direct port> pnpm dev:web` passes its channel on to a running host.
 

@@ -17,6 +17,8 @@ import type { ProgramRun } from './adapter-install'
 import {
   AntigravityLimitsError,
   antigravityLimitsErrorAction,
+  AntigravityRegionError,
+  DEFAULT_AGY_USAGE_RETRY_DELAYS_MS,
   parseAgyAccountVerification,
   readAntigravityUsage,
   withForcedFileTokenEnv,
@@ -35,6 +37,7 @@ import {
   parseAntigravityAcpResetTime,
   parseAntigravityAcpUsage,
   parseAntigravityUsage,
+  pruneFabricatedAntigravityLimits,
   type AntigravityTierCategory,
 } from './vendor-usage/antigravity'
 import { windowParts } from '@shared/plan-limits'
@@ -311,6 +314,105 @@ describe('readAntigravityUsage account verification classification', () => {
 
     expect(caught).toBeInstanceOf(Error)
     expect(antigravityLimitsErrorAction(caught)).toBeNull()
+  })
+})
+
+describe('readAntigravityUsage region refusals (#8021)', () => {
+  const WARNING =
+    'W1222 10:00:00.000000 1 server_oauth.go:258] Account ineligible: Your current account is not eligible for Antigravity, because it is not currently available in your location.\n'
+  const usageJson = (groups: unknown[]) =>
+    JSON.stringify({ status: 'SUCCESS', command: { name: 'usage', data: { groups } } })
+
+  async function read(reply: {
+    stdout?: string
+    stderr?: string
+    log?: string
+    priorLog?: string
+    code?: number
+  }) {
+    const home = await tempFolder('kettu-agy-usage-ineligible-')
+    const logDir = path.join(home, '.gemini', 'antigravity-cli', 'log')
+    if (reply.priorLog) {
+      await mkdir(logDir, { recursive: true })
+      await writeFile(path.join(logDir, 'cli-20261222_095959.log'), reply.priorLog)
+    }
+    let calls = 0
+    const result = await readAntigravityUsage(
+      {
+        name: 'agy1',
+        program: '/usr/local/bin/agy',
+        args: [],
+        env: { HOME: home },
+        cwd: home,
+        platform: 'darwin',
+        timeoutMs: 5_000,
+        version: '1.6.1',
+        run: async () => {
+          calls++
+          if (reply.log) {
+            await mkdir(logDir, { recursive: true })
+            await writeFile(path.join(logDir, 'cli-20261222_100000.log'), reply.log)
+          }
+          const stdout = reply.stdout ?? ''
+          return makeProgramRun(stdout, stdout + (reply.stderr ?? ''), reply.code ?? 1)
+        },
+      },
+      Date.now(),
+    ).catch((error: unknown) => error)
+    return { result, calls }
+  }
+
+  it('names the region when agy refuses the account in its output or only in its log', async () => {
+    const refusals = [
+      { stderr: WARNING },
+      { stderr: `${WARNING}HTTP 403 Forbidden\n` },
+      {
+        log: `${WARNING}I1222 10:00:00.000000 1 manager.go:1270] CLI store manager shutting down\n`,
+      },
+      { log: WARNING, stderr: 'Error: Please sign in to view account usage.\n' },
+      { log: WARNING, stdout: JSON.stringify({ status: 'ERROR', error: 'failed' }) },
+      { log: WARNING, stdout: usageJson([]), code: 0 },
+      { stdout: JSON.stringify({ status: 'ERROR', error: 'UNSUPPORTED_LOCATION' }) },
+    ]
+    for (const refusal of refusals) {
+      const { result, calls } = await read(refusal)
+      expect(result, JSON.stringify(refusal)).toBeInstanceOf(AntigravityRegionError)
+      expect(calls).toBe(1)
+    }
+  })
+
+  it('ignores a region warning another account just logged in the same folder (#9121)', async () => {
+    const signIn = await read({
+      priorLog: WARNING,
+      stderr: 'Error: Please sign in to view account usage.\n',
+    })
+    expect(signIn.result).toMatchObject({ kind: 'auth_required' })
+    const empty = await read({ priorLog: WARNING, stdout: usageJson([]), code: 0 })
+    expect(empty.result).not.toBeInstanceOf(AntigravityRegionError)
+    const own = await read({ priorLog: 'I1222 10:00:00.000000 1 started\n', log: WARNING })
+    expect(own.result).toBeInstanceOf(AntigravityRegionError)
+  })
+
+  it('keeps the numbers agy reports despite the warning, and other refusals as they were', async () => {
+    const groups = [
+      {
+        name: 'Gemini Models',
+        buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.85 }],
+      },
+    ]
+    const { result } = await read({
+      stdout: usageJson(groups),
+      stderr: WARNING,
+      log: WARNING,
+      code: 0,
+    })
+    expect(result).toMatchObject({ limits: [{ usedPercent: 15 }] })
+
+    const verify = await read({
+      stderr: 'Error: Account ineligible: Verify your account to continue.\n',
+    })
+    expect(verify.result).not.toBeInstanceOf(AntigravityRegionError)
+    expect(antigravityLimitsErrorAction(verify.result)?.kind).toBe('verify-account')
   })
 })
 
@@ -1284,6 +1386,51 @@ describe('Antigravity tier classification and Workspace Team plan support (#7264
     expect(parseAntigravityUsage(thirdPartyOnlyReply, now)).toEqual({ limits: [], balances: [] })
     expect(isAntigravityAdminManagedUsage(thirdPartyOnlyReply)).toBe(false)
 
+    // Unenabled Third-Party Models with a disabled placeholder bucket is also omitted, while a
+    // sibling Gemini group with real timed buckets stays intact (#7411).
+    const mixedWithUnenabledThirdParty = {
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              description: 'Models within this group: Gemini 4 Neon',
+              buckets: [
+                {
+                  window: '5h',
+                  remaining_fraction: 0.9,
+                  reset_time: '2026-12-18T16:00:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Third-Party Models',
+              description:
+                'Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access.',
+              buckets: [{ name: 'Access', disabled: true }],
+            },
+          ],
+        },
+      },
+    }
+    expect(parseAntigravityUsage(mixedWithUnenabledThirdParty, now)).toEqual({
+      limits: [
+        {
+          window: 'five_hour_gemini_models',
+          label: '5-hour · Gemini Models',
+          usedPercent: 10,
+          resetsAt: Date.UTC(2026, 11, 18, 16, 0, 0),
+          state: 'ok',
+          observedAt: now,
+          models: ['Gemini 4 Neon'],
+        },
+      ],
+      balances: [],
+    })
+    expect(isAntigravityAdminManagedUsage(mixedWithUnenabledThirdParty)).toBe(false)
+
     const emptyPersonalGroupReply = {
       status: 'SUCCESS',
       command: {
@@ -1354,6 +1501,94 @@ describe('Antigravity tier classification and Workspace Team plan support (#7264
           state: 'ok',
           observedAt: now,
           models: ['Gemini 4 Neon', 'Gemini 4 Carbon'],
+        },
+      ],
+      balances: [],
+    })
+  })
+
+  it('clamps remaining_fraction slightly above 1 to 100% remaining on both timed and untimed buckets while dropping negative and non-numeric values', () => {
+    const now = Date.UTC(2026, 11, 25, 1, 0, 0)
+    const parsed = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                description: 'Models within this group: Gemini 4 Neon',
+                buckets: [
+                  {
+                    id: 'gemini-weekly',
+                    name: 'Weekly Limit Remaining',
+                    window: 'weekly',
+                    remaining_fraction: 1.0052348375320435,
+                    reset_time: '2026-12-28T02:05:54Z',
+                  },
+                  {
+                    id: 'gemini-5h',
+                    name: 'Five Hour Limit Remaining',
+                    window: '5h',
+                    remaining_fraction: 0.98,
+                    reset_time: '2026-12-25T04:45:11Z',
+                  },
+                ],
+              },
+              {
+                name: 'Untimed Pool',
+                buckets: [{ name: 'Shared Quota', remaining_fraction: 1.02 }],
+              },
+              {
+                name: 'Invalid Timed',
+                buckets: [
+                  { window: '5h', remaining_fraction: -0.05 },
+                  { window: 'weekly', remaining_fraction: 'not-a-number' },
+                ],
+              },
+              {
+                name: 'Invalid Untimed',
+                buckets: [
+                  { name: 'Negative', remaining_fraction: -1 },
+                  { name: 'NaN', remaining_fraction: Number.NaN },
+                  { name: 'Inf', remaining_fraction: Number.POSITIVE_INFINITY },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      now,
+    )
+
+    expect(parsed).toEqual({
+      limits: [
+        {
+          window: 'seven_day_gemini_models',
+          label: 'Weekly · Gemini Models',
+          usedPercent: 0,
+          resetsAt: Date.UTC(2026, 11, 28, 2, 5, 54),
+          state: 'ok',
+          observedAt: now,
+          models: ['Gemini 4 Neon'],
+        },
+        {
+          window: 'five_hour_gemini_models',
+          label: '5-hour · Gemini Models',
+          usedPercent: expect.closeTo(2, 5),
+          resetsAt: Date.UTC(2026, 11, 25, 4, 45, 11),
+          state: 'ok',
+          observedAt: now,
+          models: ['Gemini 4 Neon'],
+        },
+        {
+          window: 'untimed_pool_usage',
+          label: 'Usage · Untimed Pool',
+          usedPercent: 0,
+          resetsAt: null,
+          state: 'ok',
+          observedAt: now,
         },
       ],
       balances: [],
@@ -1437,5 +1672,395 @@ describe('Antigravity tier classification and Workspace Team plan support (#7264
       expect(errParsed?.usage).toEqual({ limits: [], balances: [] })
       expect(errParsed?.adminManaged).toBeUndefined()
     }
+
+    // Live Workspace Team Standard ACP /usage markdown with both Gemini Models (admin-managed) and
+    // unenabled Third-Party Models never fabricates 0% or 100% limits (#7411).
+    const liveWorkspaceInline = [
+      '### Session',
+      '- Context: 2,048 / 1,048,576 tokens (0%)',
+      '- Total tokens: 2,048',
+      '',
+      '### Quota',
+      '- **Gemini Models**: Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator. Contact your administrator for usage details.',
+      '- **Third-Party Models**: Not included in base quota. Usage is billed pay-as-you-go. Contact your administrator for access.',
+    ].join('\n')
+    expect(parseAntigravityAcpUsage(liveWorkspaceInline, now)).toEqual({
+      usage: { limits: [], balances: [] },
+      context: { used: 2048, size: 1048576 },
+      totalTokens: 2048,
+      hasQuotaSection: true,
+      adminManaged: true,
+    })
+
+    // Indented prose bullets and key-value notices under group headings preserve adminManaged and
+    // ignore not-included Third-Party Models even if they mention "disabled" or percentages (#7411).
+    const liveWorkspaceIndented = [
+      '### Quota',
+      '- **Gemini Models**',
+      '  - Your Gemini usage draws from your quota, with optional pay-as-you-go overages managed by your administrator. Contact your administrator for usage details.',
+      '- **Third-Party Models**',
+      '  - Access: Not included in base quota. Disabled by administrator. Contact your administrator for access.',
+    ].join('\n')
+    expect(parseAntigravityAcpUsage(liveWorkspaceIndented, now)).toEqual({
+      usage: { limits: [], balances: [] },
+      context: null,
+      totalTokens: null,
+      hasQuotaSection: true,
+      adminManaged: true,
+    })
+
+    const unenabledThirdPartyOnly = [
+      '### Quota',
+      '- **Third-Party Models**: Not included in base quota (0% included). Usage is billed pay-as-you-go. Contact your administrator for access.',
+    ].join('\n')
+    expect(parseAntigravityAcpUsage(unenabledThirdPartyOnly, now)).toBeNull()
+  })
+
+  it('prunes legacy persisted fabricated 0% Workspace Team limits while keeping real timed and numeric buckets (#7411)', () => {
+    const now = Date.UTC(2026, 11, 18, 12, 0, 0)
+    const kept = pruneFabricatedAntigravityLimits([
+      {
+        window: 'gemini_models_usage',
+        label: 'Usage · Gemini Models',
+        usedPercent: 0,
+        resetsAt: null,
+        state: 'ok',
+        observedAt: now,
+      },
+      {
+        window: 'third_party_models_usage',
+        label: 'Usage · Third-Party Models',
+        usedPercent: 0,
+        resetsAt: null,
+        state: 'ok',
+        observedAt: now,
+      },
+      {
+        window: 'gemini_teams_quota_usage',
+        label: 'Usage · Gemini Teams Quota',
+        usedPercent: 0,
+        resetsAt: null,
+        state: 'ok',
+        observedAt: now,
+      },
+      {
+        window: 'five_hour_gemini_models',
+        label: '5-hour · Gemini Models',
+        usedPercent: 0,
+        resetsAt: null,
+        state: 'ok',
+        observedAt: now,
+      },
+      {
+        window: 'seven_day_gemini_models',
+        label: 'Weekly · Gemini Models',
+        usedPercent: 15,
+        resetsAt: now + 3 * 24 * 3600_000,
+        state: 'ok',
+        observedAt: now,
+      },
+      {
+        window: 'gemini_teams_quota_usage',
+        label: 'Usage · Gemini Teams Quota',
+        usedPercent: 25,
+        resetsAt: null,
+        state: 'ok',
+        observedAt: now,
+        models: ['Gemini 4 Neon'],
+      },
+    ])
+    expect(kept.map((limit) => `${limit.window}:${limit.usedPercent}`)).toEqual([
+      'five_hour_gemini_models:0',
+      'seven_day_gemini_models:15',
+      'gemini_teams_quota_usage:25',
+    ])
+  })
+})
+
+describe('readAntigravityUsage transient network retries (#8381)', () => {
+  const VALID_USAGE_JSON = JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              {
+                id: 'gemini-5h',
+                window: '5h',
+                remaining_fraction: 0.85,
+                reset_time: '2099-01-01T05:00:00Z',
+              },
+            ],
+          },
+        ],
+      },
+    },
+  })
+
+  it('retries transient EOF/timeout errors with bounded backoff and succeeds on retry', async () => {
+    const home = await tempFolder('kettu-agy-retry-ok-')
+    const delays: number[] = []
+    let calls = 0
+    const usage = await readAntigravityUsage(
+      {
+        name: 'agy1',
+        program: '/usr/local/bin/agy',
+        args: [],
+        env: { HOME: home },
+        cwd: home,
+        platform: 'darwin',
+        timeoutMs: 5_000,
+        version: '1.6.1',
+        random: () => 0.5,
+        sleep: async (ms) => {
+          delays.push(ms)
+        },
+        run: async () => {
+          calls++
+          if (calls === 1) {
+            const stderr =
+              'Error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+            return makeProgramRun('', stderr, 1)
+          }
+          if (calls === 2) {
+            const stderr =
+              'Error: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": net/http: TLS handshake timeout\n'
+            return makeProgramRun('', stderr, 1)
+          }
+          return makeProgramRun(VALID_USAGE_JSON, VALID_USAGE_JSON, 0)
+        },
+      },
+      Date.now(),
+    )
+
+    expect(calls).toBe(3)
+    expect(delays).toEqual([...DEFAULT_AGY_USAGE_RETRY_DELAYS_MS])
+    expect(usage.limits).toHaveLength(1)
+    expect(usage.limits[0]?.usedPercent).toBe(15)
+  })
+
+  it('retries CLI-log transient timeout behind a sign-in prompt and JSON ERROR transient EOF', async () => {
+    const home = await tempFolder('kettu-agy-retry-log-')
+    const logDir = path.join(home, '.gemini', 'antigravity-cli', 'log')
+    const delays: number[] = []
+    let calls = 0
+
+    const usage = await readAntigravityUsage(
+      {
+        name: 'agy1',
+        program: '/usr/local/bin/agy',
+        args: [],
+        env: { HOME: home },
+        cwd: home,
+        platform: 'darwin',
+        timeoutMs: 5_000,
+        version: '1.6.1',
+        retryDelaysMs: [100, 300],
+        random: () => 0.5,
+        sleep: async (ms) => {
+          delays.push(ms)
+        },
+        run: async () => {
+          calls++
+          if (calls === 1) {
+            await mkdir(logDir, { recursive: true })
+            await writeFile(
+              path.join(logDir, 'cli-20261221_120000.log'),
+              'W1221 12:00:00.100 1 auth.go:90] keyringAuth: Post "https://oauth2.googleapis.com/token": TLS handshake timeout\n',
+              'utf8',
+            )
+            return makeProgramRun(
+              '',
+              'Authentication required. Please sign in to view account usage.\n',
+              1,
+            )
+          }
+          if (calls === 2) {
+            const errJson = JSON.stringify({
+              status: 'ERROR',
+              error:
+                'Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": connection reset by peer',
+            })
+            // Simulate stdout-only JSON error without stderr text.
+            return makeProgramRun(errJson, '', 0)
+          }
+          return makeProgramRun(VALID_USAGE_JSON, VALID_USAGE_JSON, 0)
+        },
+      },
+      Date.now(),
+    )
+
+    expect(calls).toBe(3)
+    expect(delays).toEqual([100, 300])
+    expect(usage.limits).toHaveLength(1)
+  })
+
+  it('fails cleanly with actionable hostname and cause after bounded retries are exhausted', async () => {
+    const home = await tempFolder('kettu-agy-retry-exhausted-')
+    const delays: number[] = []
+    let calls = 0
+
+    let caught: unknown = null
+    try {
+      await readAntigravityUsage(
+        {
+          name: 'agy1',
+          program: '/usr/local/bin/agy',
+          args: [],
+          env: { HOME: home },
+          cwd: home,
+          platform: 'darwin',
+          timeoutMs: 5_000,
+          version: '1.6.1',
+          random: () => 0.5,
+          sleep: async (ms) => {
+            delays.push(ms)
+          },
+          run: async () => {
+            calls++
+            const stderr =
+              'Error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+            return makeProgramRun('', stderr, 1)
+          },
+        },
+        Date.now(),
+      )
+    } catch (error) {
+      caught = error
+    }
+
+    expect(calls).toBe(3)
+    expect(delays).toEqual([...DEFAULT_AGY_USAGE_RETRY_DELAYS_MS])
+    expect(caught).toBeInstanceOf(Error)
+    expect(caught).not.toBeInstanceOf(AgentRequestError)
+    expect((caught as Error).message).toContain('daily-cloudcode-pa.googleapis.com')
+    expect((caught as Error).message).toContain('EOF')
+  })
+
+  it('does not retry non-transient auth, verification, region, or spawn errors', async () => {
+    const home = await tempFolder('kettu-agy-no-retry-')
+    const cases: Array<{ label: string; run: () => Promise<ProgramRun> }> = [
+      {
+        label: 'invalid_grant token refresh failure',
+        run: async () =>
+          makeProgramRun(
+            '',
+            'Error: oauth2: cannot fetch token: 400 Bad Request {"error":"invalid_grant"}\n',
+            1,
+          ),
+      },
+      {
+        label: 'sign-in required prompt',
+        run: async () =>
+          makeProgramRun('', 'Authentication required. Please sign in to view account usage.\n', 1),
+      },
+      {
+        label: 'account verification required',
+        run: async () =>
+          makeProgramRun(
+            '',
+            'Error: Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.\n',
+            1,
+          ),
+      },
+      {
+        label: 'unsupported location',
+        run: async () =>
+          makeProgramRun(
+            '',
+            'Error: Eligibility check failed: Antigravity is not available in your region.\n',
+            1,
+          ),
+      },
+      {
+        label: 'missing binary spawn error',
+        run: async () => ({
+          code: null,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          error: 'spawn /usr/local/bin/agy ENOENT',
+          output: new TextRing(1024),
+          stdout: '',
+        }),
+      },
+      {
+        label: 'hard subprocess timeout without transient output',
+        run: async () => ({
+          code: null,
+          signal: 'SIGTERM',
+          timedOut: true,
+          aborted: false,
+          output: new TextRing(1024),
+          stdout: '',
+        }),
+      },
+    ]
+
+    for (const testCase of cases) {
+      let calls = 0
+      const delays: number[] = []
+      await expect(
+        readAntigravityUsage(
+          {
+            name: 'agy1',
+            program: '/usr/local/bin/agy',
+            args: [],
+            env: { HOME: home },
+            cwd: home,
+            platform: 'darwin',
+            timeoutMs: 5_000,
+            version: '1.6.1',
+            sleep: async (ms) => {
+              delays.push(ms)
+            },
+            run: async () => {
+              calls++
+              return testCase.run()
+            },
+          },
+          Date.now(),
+        ),
+        testCase.label,
+      ).rejects.toThrow()
+      expect(calls, testCase.label).toBe(1)
+      expect(delays, testCase.label).toEqual([])
+    }
+  })
+
+  it('respects AbortSignal cancellation during backoff without running further retries', async () => {
+    const home = await tempFolder('kettu-agy-retry-abort-')
+    const controller = new AbortController()
+    let calls = 0
+
+    await expect(
+      readAntigravityUsage(
+        {
+          name: 'agy1',
+          program: '/usr/local/bin/agy',
+          args: [],
+          env: { HOME: home },
+          cwd: home,
+          platform: 'darwin',
+          timeoutMs: 5_000,
+          version: '1.6.1',
+          retryDelaysMs: [5_000, 10_000],
+          signal: controller.signal,
+          run: async () => {
+            calls++
+            queueMicrotask(() => controller.abort())
+            const stderr =
+              'Error: Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\n'
+            return makeProgramRun('', stderr, 1)
+          },
+        },
+        Date.now(),
+      ),
+    ).rejects.toThrow()
+
+    expect(calls).toBe(1)
   })
 })

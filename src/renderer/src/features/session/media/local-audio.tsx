@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { playedUrl, type PlayedMedia } from './carried'
+import { playedUrl, samePlayed, type PlayedMedia } from './carried'
 import { playerFailure } from './failure'
 import { MediaCaption } from './media-caption'
 import { playOneAtATime } from './playback'
@@ -17,17 +17,19 @@ export function LocalAudio({
   name: string
   onFailed: (message: string | null) => void
 }) {
-  const [seconds, setSeconds] = useState<number | null>(null)
+  // The length goes with what it was read from, so an overwritten file never shows its old one.
+  const [read, setRead] = useState<{ media: PlayedMedia; seconds: number } | null>(null)
+  const seconds = read && samePlayed(read.media, media) ? read.seconds : null
   const src = useMemo(() => playedUrl(media), [media])
   useEffect(playOneAtATime, [])
   return (
-    <span className="group/media block w-full max-w-[420px]">
+    <span className="group/media block w-full max-w-[calc(420px*var(--ui-scale))]">
       <audio
         src={src}
         controls
         preload="metadata"
         aria-label={name}
-        onLoadedMetadata={(event) => setSeconds(event.currentTarget.duration)}
+        onLoadedMetadata={(event) => setRead({ media, seconds: event.currentTarget.duration })}
         onError={(event) => onFailed(playerFailure(event.currentTarget))}
         className="block w-full"
       />

@@ -1,9 +1,10 @@
-/* A web page artifact: the page fills the content area and the pills and dock float over it. The
+/* A web page artifact: the page fills the content area and the notice and tools float over it. The
    page's own colors are never changed, in dark too, so the sheet stays the page's own ground. */
 
 .aps-room {
   position: absolute;
   inset: 0;
+  overflow: auto hidden;
 }
 .aps-sheet {
   position: absolute;
@@ -17,8 +18,8 @@
     0.5px 0 0 var(--line-strong);
   /* A change of width moves it; the page reflows once, at the end. */
   transition:
-    left var(--duration-card-in) var(--ease-out-quint),
-    width var(--duration-card-in) var(--ease-out-quint);
+    left var(--avs-card-time) var(--ease-out-quint),
+    width var(--avs-card-time) var(--ease-out-quint);
 }
 .aps-sheet[data-fill] {
   box-shadow: none;
@@ -46,15 +47,15 @@
   text-align: center;
 }
 .aps-stopped > b {
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-scale));
   font-weight: var(--weight-medium);
-  line-height: 20px;
+  line-height: calc(20px * var(--ui-scale));
   color: var(--ink);
 }
 .aps-stopped > span {
   margin-bottom: 12px;
-  font-size: calc(12.5px * var(--type-scale-small));
-  line-height: 18px;
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
+  line-height: calc(18px * var(--ui-scale));
   color: var(--muted);
 }
 
@@ -64,11 +65,11 @@
   z-index: 2;
   display: inline-flex;
   align-items: center;
-  height: 20px;
+  height: calc(20px * var(--ui-scale));
   padding: 0 7px;
   border-radius: var(--radius);
   background: var(--ink);
-  font-size: calc(11.5px * var(--type-scale-caption));
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
   font-weight: var(--weight-medium);
   font-variant-numeric: tabular-nums;
   color: var(--card);
@@ -84,21 +85,6 @@
 
 /* ---------- The dock ---------- */
 
-.aps-width {
-  gap: var(--space-1);
-}
-.aps-width svg {
-  color: var(--faint);
-}
-.aps-width__label {
-  font-variant-numeric: tabular-nums;
-}
-.aps-ask {
-  gap: calc(7px * var(--spacing-scale));
-}
-.aps-ask:not([data-text]) {
-  width: 28px;
-}
 .aps-ask__mark {
   display: inline-flex;
   flex: none;
@@ -118,13 +104,8 @@
   background: var(--danger);
   box-shadow: 0 0 0 3px var(--tone-red-fill);
 }
-.avs-ctx .aps-errchip__dot {
-  width: 6px;
-  height: 6px;
-  box-shadow: 0 0 0 2px var(--tone-red-fill);
-}
 .aps-errpop.ui-as-popover {
-  width: min(360px, calc(100vw - 32px));
+  width: min(360px * var(--ui-scale), calc(100vw - 32px));
   padding: 14px;
   border-radius: var(--radius-card);
   background: var(--card);
@@ -140,7 +121,7 @@
 .aps-errpop__in > b {
   font-size: var(--ui-size);
   font-weight: var(--weight-medium);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--ink);
 }
 .aps-errpop__list {
@@ -156,8 +137,8 @@
 .aps-errpop__path,
 .aps-errpop__more {
   font-family: var(--font-mono);
-  font-size: calc(11.5px * var(--type-scale-caption));
-  line-height: 16px;
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   color: var(--muted);
 }
 .aps-errpop__code {
@@ -171,14 +152,14 @@
   font-family: var(--font-mono);
   font-size: var(--text-small);
   font-variant-ligatures: none;
-  line-height: 17px;
+  line-height: calc(17px * var(--ui-scale));
   color: var(--ink);
   overflow-wrap: anywhere;
 }
 .aps-errpop__code small {
   font-family: var(--font-mono);
-  font-size: calc(11.5px * var(--type-scale-caption));
-  line-height: 16px;
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   color: var(--muted);
   overflow-wrap: anywhere;
 }
@@ -197,55 +178,6 @@
   color: var(--success);
 }
 
-/* The pill a new version puts over the sheet. */
-.aps-pill {
-  padding-right: 4px;
-}
-.aps-pill__dot {
-  background: var(--focus);
-}
-.aps-pill__row {
-  display: contents;
-}
-/* A change newer versions followed: its line under the pill's row. */
-.aps-pill[data-later] {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 0;
-  height: auto;
-  padding: 0;
-  border-radius: calc(var(--radius) * 7 / 3);
-}
-.aps-pill[data-later] .aps-pill__row {
-  display: flex;
-  align-items: center;
-  gap: calc(6px * var(--spacing-scale));
-  height: 36px;
-  padding: 4px 4px 4px 12px;
-}
-.aps-pill__later {
-  margin-top: -3px;
-  padding: 0 14px 9px 24px;
-  font-size: var(--text-small);
-  line-height: 1.2;
-  color: var(--muted);
-  white-space: normal;
-}
-.aps-pill__then {
-  color: var(--text);
-  text-decoration: underline;
-  text-decoration-color: var(--line-strong);
-  text-underline-offset: 2px;
-  border-radius: calc(var(--radius) * 2 / 3);
-}
-.aps-pill__then:hover {
-  text-decoration-color: currentColor;
-}
-.aps-pill__then:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .aps-sheet,
   .aps-before {
@@ -260,14 +192,6 @@
     animation: none;
   }
 }
-.aps-pill__count {
-  min-width: 36px;
-  font-size: var(--text-small);
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-  color: var(--muted);
-}
-
 /* An agent writing the page holds it whole: the sheet's edge and its tag, in the one orange. */
 .aps-sheet[data-writing]::after {
   content: '';
@@ -281,11 +205,4 @@
   position: absolute;
   z-index: 3;
   max-width: 50%;
-}
-
-/* What a workbook's change pill names after its count: the sheets and the versions, lighter. */
-.aps-pill__sub {
-  margin-left: 6px;
-  font-weight: var(--weight-normal);
-  color: var(--text-tertiary);
 }

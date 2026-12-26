@@ -1,10 +1,11 @@
-// Where publishing starts from anywhere in the Marketplace: the rail's Publish item, Your
-// listings, a listing's New version, or Publish on a local item. Signed in, it opens the Publish
-// sheet or the review page of a known folder/archive; signed out with Kettu cloud on, it opens
-// Your listings so sign-in happens in one place.
+// Where publishing starts from anywhere in the Marketplace: something new, a listing's new version,
+// or Publish on something of this computer. Signed in, it opens the sheet, or the page of a known
+// folder or archive; signed out with Kettu cloud on, it opens Publish, where signing in is.
 
-import { lazy, Suspense, useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { startReviewFailureMessage } from '@shared/market-publish-flow'
 import { toast } from '@renderer/components/ui/toast'
 import { useCloudOffHere } from '@renderer/features/settings/use-cloud-off-here'
@@ -12,11 +13,21 @@ import { errorMessage } from '@renderer/lib/host'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { openMarketplace } from '@renderer/stores/view'
 import { homeShort } from './model'
-import { openPublishReview, reviewPlan, useSheetRequest, type PublishSource } from './publish-flow'
+import {
+  openPublishReview,
+  reviewPlan,
+  useSheetRequest,
+  useVersionRequest,
+  type PublishSource,
+} from './publish-flow'
 import { useCanPublishNow } from './published-hooks'
 
-const PublishSheet = lazy(() =>
+const PublishSheet = lazyPart(() =>
   import('./publish-sheet').then((module) => ({ default: module.PublishSheet })),
+)
+
+const NewVersionHost = lazyPart(() =>
+  import('./publish-version').then((module) => ({ default: module.NewVersionHost })),
 )
 
 /** Starts the review of a source once, and lets go of the request. */
@@ -64,8 +75,23 @@ function StartReview({ source, onStarted }: { source: PublishSource; onStarted: 
   return null
 }
 
-/** The sheet or the review of a source while it is asked for; signed out routes to Your listings. */
+/** Everything publishing opens over a page: the way to publish something new, and a new version. */
 export function PublishSheetHost() {
+  const asksVersion = useVersionRequest((s) => s.listing !== null)
+  return (
+    <>
+      <NewListing />
+      {asksVersion && (
+        <PartBoundary>
+          <NewVersionHost />
+        </PartBoundary>
+      )}
+    </>
+  )
+}
+
+/** The sheet or the review of a source while it is asked for; signed out routes to Publish. */
+function NewListing() {
   const { open, asked, github, source } = useSheetRequest()
   const cloudOff = useCloudOffHere()
   const canPublish = useCanPublishNow()
@@ -82,8 +108,8 @@ export function PublishSheetHost() {
   if (!open || !canPublish) return null
   if (source) return <StartReview key={asked} source={source} onStarted={close} />
   return (
-    <Suspense fallback={null}>
+    <PartBoundary>
       <PublishSheet key={asked} github={github} onClose={close} />
-    </Suspense>
+    </PartBoundary>
   )
 }

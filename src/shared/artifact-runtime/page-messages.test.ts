@@ -8,8 +8,24 @@ import {
   docKeptOf,
 } from './document-sheet'
 import { DECK_NOTES_CHARS, mergeDeckKept, resolveDeckKept } from './deck-sheet'
-import { BOOK_KEPT_CHARS } from './workbook-sheet'
-import { MAX_MULTI_SELECT, SNIPPET_CHARS, parseSelectMessage } from './page-messages'
+import {
+  BOOK_KEPT_CHARS,
+  BOOK_START_CHARS,
+  fitBookLayout,
+  sameBookCell,
+  type BookReport,
+} from './workbook-sheet'
+import { MAX_ARTIFACT_SCROLL_PX } from '../artifact-scroll'
+import {
+  COPY_MESSAGE_BYTES,
+  pageMessageLimit,
+  MESSAGE_BYTES,
+  MAX_MULTI_SELECT,
+  SNIPPET_CHARS,
+  parseSelectMessage,
+  selectRate,
+  isModeKey,
+} from './page-messages'
 
 const keyMessage = (extra: Record<string, unknown>) => ({
   v: RUNTIME_VERSION,
@@ -24,6 +40,15 @@ describe('a key a page passes on', () => {
   it('reads one of the keys the viewer steps with', () => {
     expect(parseSelectMessage(keyMessage({ key: 'ArrowRight' }))?.key).toBe('ArrowRight')
     expect(parseSelectMessage(keyMessage({ key: 'g' }))?.key).toBe('g')
+  })
+
+  it('reads the keys that change the mode', () => {
+    for (const key of ['v', 'c', 'e']) {
+      expect(parseSelectMessage(keyMessage({ key }))?.key).toBe(key)
+      expect(isModeKey(key)).toBe(true)
+    }
+    expect(isModeKey('g')).toBe(false)
+    expect(parseSelectMessage(keyMessage({ key: 'V' }))).toBeNull()
   })
 
   it('drops any other key', () => {
@@ -344,6 +369,63 @@ describe('document viewer diagram and image preview reports', () => {
   })
 })
 
+describe('cells a sheet viewer reports as copied', () => {
+  const copied = (book: unknown) => parseSelectMessage(keyMessage({ book }))?.book
+
+  it('takes text with a table, text alone and neither, and only text', () => {
+    for (const book of [
+      { t: 'copy', text: 'a\tb', html: '<table></table>' },
+      { t: 'copy', text: 'a\tb', html: null },
+      { t: 'copy', text: null, html: null },
+    ]) {
+      expect(copied({ ...book, more: 1 })).toEqual(book)
+    }
+    expect(copied({ t: 'copy', text: null, html: '<table></table>' })).toBeUndefined()
+    expect(copied({ t: 'copy', text: 'a', html: 1 })).toBeUndefined()
+    expect(copied({ t: 'copy', text: ['a'], html: null })).toBeUndefined()
+  })
+
+  it('gives only them more room than another message', () => {
+    expect(pageMessageLimit(keyMessage({ book: { t: 'copy' } }))).toBe(COPY_MESSAGE_BYTES)
+    expect(pageMessageLimit(keyMessage({ book: { t: 'save' } }))).toBe(MESSAGE_BYTES)
+    expect(pageMessageLimit(keyMessage({ doc: { t: 'copy' } }))).toBe(MESSAGE_BYTES)
+    expect(pageMessageLimit(null)).toBe(MESSAGE_BYTES)
+  })
+})
+
+describe('comment pin hover, repin, and sheet cell hit reports', () => {
+  it('parses hoverPin and repinned select messages and rejects malformed shapes', () => {
+    expect(
+      parseSelectMessage(
+        keyMessage({ hoverPin: { n: 2, box: { x: 10, y: 20, width: 22, height: 22 } } }),
+      )?.hoverPin,
+    ).toEqual({ n: 2, box: { x: 10, y: 20, width: 22, height: 22 } })
+    expect(parseSelectMessage(keyMessage({ hoverPin: null }))?.hoverPin).toBeNull()
+    expect(
+      parseSelectMessage(
+        keyMessage({ hoverPin: { n: 0, box: { x: 0, y: 0, width: 1, height: 1 } } }),
+      ),
+    ).toBeNull()
+
+    expect(
+      parseSelectMessage(keyMessage({ repinned: { n: 3, selection: null } }))?.repinned,
+    ).toEqual({ n: 3, selection: null })
+    expect(parseSelectMessage(keyMessage({ repinned: { n: -1, selection: null } }))).toBeNull()
+  })
+
+  it('parses workbook cell hit reports for drag-to-repin and rejects ranges or invalid cells', () => {
+    expect(
+      parseSelectMessage(keyMessage({ book: { t: 'hit', seq: 1, sheet: 0, cell: 'B4' } }))?.book,
+    ).toEqual({ t: 'hit', seq: 1, sheet: 0, cell: 'B4' })
+    expect(
+      parseSelectMessage(keyMessage({ book: { t: 'hit', seq: 2, sheet: 1, cell: null } }))?.book,
+    ).toEqual({ t: 'hit', seq: 2, sheet: 1, cell: null })
+    expect(
+      parseSelectMessage(keyMessage({ book: { t: 'hit', seq: 3, sheet: 0, cell: 'A1:B2' } })),
+    ).toBeNull()
+  })
+})
+
 describe('sheet viewer save reports with kept spans', () => {
   const validKept = {
     version: 3,
@@ -397,6 +479,64 @@ describe('sheet viewer save reports with kept spans', () => {
         )?.book,
       ).toEqual({ t: 'save', state: 'editing', version: null, undo: false, kept: null })
     }
+  })
+})
+
+describe('the cell a workbook selection reports', () => {
+  const bytes = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).length
+  const layout = (input: string) => ({
+    t: 'layout' as const,
+    version: 1,
+    sheets: ['Sheet1'],
+    sheet: 0,
+    selection: { range: 'B1', cell: 'B1', input, stats: null },
+    places: [],
+  })
+  /** What the window learns of a B1 that holds `input`; nothing of a report over the size limit. */
+  const seen = (input: string) => {
+    const book: BookReport = fitBookLayout(layout(input), MESSAGE_BYTES - 2_048, bytes)
+    const message = keyMessage({ book })
+    if (bytes(message) > MESSAGE_BYTES) return null
+    const parsed = parseSelectMessage(message)?.book
+    return parsed?.t === 'layout' ? parsed.selection : null
+  }
+
+  it.each([8_192, 8_193, 32_767])('follows to a cell of %i characters, whole', (length) => {
+    const input = 'x'.repeat(length)
+    expect(seen(input)).toEqual({ range: 'B1', cell: 'B1', input, stats: null })
+  })
+
+  it.each([
+    ['more than a cell may hold', 'x'.repeat(32_768)],
+    ['more bytes than a report may take', '\u8868'.repeat(32_767)],
+    ['characters of two units at the cut', 'x' + '\u{1f600}'.repeat(16_383)],
+  ])('follows to a cell of %s, with its start marked as cut', (_, input) => {
+    const selection = seen(input)
+    expect(selection).toMatchObject({ range: 'B1', cell: 'B1', cut: true })
+    expect(input.startsWith(selection!.input)).toBe(true)
+    expect(selection!.input.length).toBeGreaterThanOrEqual(BOOK_START_CHARS - 1)
+    expect(selection!.input).not.toMatch(/[\ud800-\udbff]$/)
+  })
+
+  it('still follows when a page reports too long an input itself', () => {
+    const parsed = parseSelectMessage(keyMessage({ book: layout('x'.repeat(40_000)) }))?.book
+    expect(parsed).toMatchObject({ selection: { cell: 'B1', cut: true } })
+  })
+
+  it('writes only into the cell the bar showed', () => {
+    const shown = { sheet: 'Sheet1', was: 'old' }
+    expect(sameBookCell(shown, { sheet: 'Sheet1', held: 'old' })).toBe(true)
+    expect(sameBookCell(shown, { sheet: 'Sheet1', held: 'other' })).toBe(false)
+    expect(sameBookCell(shown, { sheet: 'Sheet2', held: 'old' })).toBe(false)
+    expect(sameBookCell({ sheet: null, was: null }, { sheet: 'Sheet2', held: 'x' })).toBe(true)
+  })
+
+  it('takes a cell left unwritten only with its address', () => {
+    const report = (cell: unknown) =>
+      parseSelectMessage(keyMessage({ book: { t: 'unwritten', cell } }))?.book
+    expect(report('A1')).toEqual({ t: 'unwritten', cell: 'A1' })
+    expect(report('A1:B2')).toBeUndefined()
+    expect(report(7)).toBeUndefined()
   })
 })
 
@@ -543,5 +683,112 @@ describe('document and deck kept-edit protocol and reconciliation', () => {
       { path: ['slides', 0, 'title'], text: 'Intro', version: 2, autoSave: true },
       noteKept,
     ])
+  })
+})
+
+describe('document scroll reports', () => {
+  it('accepts valid HTML scroll offsets and rounds fractional coordinates', () => {
+    expect(
+      parseSelectMessage(
+        keyMessage({ scroll: { path: 'pages/about.html', x: 12.346, y: 1480.25 } }),
+      )?.scroll,
+    ).toEqual({
+      path: 'pages/about.html',
+      x: 12.35,
+      y: 1480.25,
+    })
+  })
+
+  it('rejects malformed paths, out-of-range offsets, and mixed select payloads', () => {
+    expect(
+      parseSelectMessage(keyMessage({ scroll: { path: '../secret.html', x: 0, y: 100 } })),
+    ).toBeNull()
+    expect(
+      parseSelectMessage(keyMessage({ scroll: { path: 'data.json', x: 0, y: 100 } })),
+    ).toBeNull()
+    expect(
+      parseSelectMessage(keyMessage({ scroll: { path: 'index.html', x: -1, y: 100 } })),
+    ).toBeNull()
+    expect(
+      parseSelectMessage(
+        keyMessage({ scroll: { path: 'index.html', x: 0, y: MAX_ARTIFACT_SCROLL_PX + 1 } }),
+      ),
+    ).toBeNull()
+    expect(
+      parseSelectMessage(keyMessage({ scroll: { path: 'index.html', x: Number.NaN, y: 100 } })),
+    ).toBeNull()
+    expect(
+      parseSelectMessage(
+        keyMessage({
+          key: 'Escape',
+          scroll: { path: 'index.html', x: 0, y: 100 },
+        }),
+      ),
+    ).toBeNull()
+    expect(
+      parseSelectMessage(
+        keyMessage({
+          anchor: { box: null, viewport: { width: 800, height: 600 } },
+          scroll: { path: 'index.html', x: 0, y: 100 },
+        }),
+      ),
+    ).toBeNull()
+  })
+})
+
+describe('how a frame may flood the window', () => {
+  it("counts an editor's save reports apart from what typing reports besides", () => {
+    const rate = (extra: Record<string, unknown>) =>
+      selectRate(parseSelectMessage(keyMessage(extra))!)
+    const save = { t: 'save', state: 'saved', version: 2, undo: true }
+    expect(rate({ doc: save })).toBe('save')
+    expect(rate({ deck: save })).toBe('save')
+    expect(rate({ book: save })).toBe('save')
+    expect(rate({ key: 'Escape' })).toBe('pick')
+    expect(rate({ scroll: { path: 'index.html', x: 0, y: 1 } })).toBe('anchor')
+  })
+})
+
+describe('follow movement and held document reports', () => {
+  it('accepts moved: true alone and rejects false or mixed payloads', () => {
+    expect(parseSelectMessage(keyMessage({ moved: true }))?.moved).toBe(true)
+    expect(parseSelectMessage(keyMessage({ moved: false }))).toBeNull()
+    expect(parseSelectMessage(keyMessage({ moved: true, key: 'Escape' }))).toBeNull()
+  })
+
+  it('accepts document held edit report', () => {
+    expect(parseSelectMessage(keyMessage({ doc: { t: 'held' } }))?.doc).toEqual({ t: 'held' })
+  })
+
+  it('accepts valid kettu://artifact/... open-artifact document reports and rejects invalid hrefs (#11028)', () => {
+    const validHrefs = [
+      'kettu://artifact/art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3',
+      'kettu://artifact/art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3/page/canvas-1',
+      'kettu://artifact/art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3/frame/frame-a1',
+      'kettu://artifact/art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3/section/overview/2-summary',
+      'kettu://artifact/art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3/slide/3-roadmap',
+      'kettu://artifact/art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3/file/pages/about.html',
+      'kettu://artifact/art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3/range/Sheet1/A1:B2',
+      'kettu://artifact/art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3/node/p1/n1',
+    ]
+    for (const href of validHrefs) {
+      expect(parseSelectMessage(keyMessage({ doc: { t: 'open-artifact', href } }))?.doc).toEqual({
+        t: 'open-artifact',
+        href,
+      })
+    }
+
+    for (const bad of [
+      '',
+      'https://example.com',
+      'javascript:alert(1)',
+      'kettu://settings',
+      'kettu://artifact/not-a-valid-id',
+      'kettu://artifact/art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3/file/../secret.html',
+      42,
+      null,
+    ]) {
+      expect(parseSelectMessage(keyMessage({ doc: { t: 'open-artifact', href: bad } }))).toBeNull()
+    }
   })
 })

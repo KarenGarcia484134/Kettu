@@ -10,13 +10,16 @@ import {
   Settings01Icon,
 } from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
-import type {
-  SettingsFile,
-  SettingsPatch,
-  ToolbarHideableItem,
-  ToolbarItem,
-  ToolbarSide,
+import {
+  isKettuToolbarItem,
+  type KettuToolbarItem,
+  type SettingsFile,
+  type SettingsPatch,
+  type ToolbarHideableItem,
+  type ToolbarItem,
+  type ToolbarSide,
 } from '@shared/settings'
+
 import { resolveShortcut, type CustomShortcutOverrides } from '@shared/shortcuts'
 import { newSession } from '@renderer/app/actions'
 import { toggleAlwaysOnTop } from '@renderer/app/always-on-top'
@@ -25,7 +28,7 @@ import { toast } from '@renderer/components/ui/toast'
 import { focusedPane } from '@renderer/features/split/layout'
 import type { ActivityBucket } from '@renderer/features/sidebar/activity-sessions'
 import { errorMessage } from '@renderer/lib/host'
-import { hasBand, isWeb } from '@renderer/lib/platform'
+import { isWeb } from '@renderer/lib/platform'
 import { readJson } from '@renderer/lib/storage'
 import { SIDEBAR_WIDTH_DEFAULT, clampSidebarWidth } from '@renderer/lib/toolbar-fold'
 import { useProjectsStore } from '@renderer/stores/projects'
@@ -47,14 +50,11 @@ import {
 /** Storage key shared with Workbench for persisting the sidebar width. */
 export const SIDEBAR_WIDTH_STORAGE_KEY = 'sidebar-width'
 
-/**
- * Whether Always on top belongs in the customizable toolbar: macOS desktop only.
- * Windows and Linux keep it beside the window controls in TitleBandActions; Web has none.
- */
-export const canCustomizeToolbarPin = !isWeb && !hasBand
+/** Whether Always on top belongs in the toolbar: a browser has no window to keep on top. */
+export const canCustomizeToolbarPin = !isWeb
 
 /** Each movable toolbar item's Hugeicon glyph, matching its action elsewhere in the app. */
-export const TOOLBAR_ITEM_ICON: Record<ToolbarItem, IconSvgElement> = {
+export const TOOLBAR_ITEM_ICON: Record<KettuToolbarItem, IconSvgElement> = {
   pin: PinIcon,
   search: Search01Icon,
   activity: Activity01Icon,
@@ -87,6 +87,8 @@ export function toolbarItemShortcut(
       return resolveShortcut('toggleTerminal', overrides)
     case 'settings':
       return resolveShortcut('settings', overrides)
+    default:
+      return null
   }
 }
 
@@ -131,8 +133,8 @@ export function useFocusedTerminalPanel(): string | null {
   return null
 }
 
-/** Runs the action for a movable toolbar item. */
-export function runToolbarItem(item: ToolbarItem): void {
+/** Runs the action for one of Kettu's movable toolbar items. */
+export function runToolbarItem(item: KettuToolbarItem): void {
   switch (item) {
     case 'pin':
       toggleAlwaysOnTop()
@@ -163,9 +165,19 @@ export function runToolbarItem(item: ToolbarItem): void {
   }
 }
 
-/** Visible optional buttons on each side after platform and hidden filtering. */
+/** Whether a button can be in the toolbar: not one the platform lacks, nor of a plugin that is off. */
+export function toolbarItemThere(
+  item: ToolbarItem,
+  plugins: ReadonlyMap<ToolbarItem, unknown>,
+): boolean {
+  if (!isKettuToolbarItem(item)) return plugins.has(item)
+  return canCustomizeToolbarPin || item !== 'pin'
+}
+
+/** Visible optional buttons on each side, of those that are there and not hidden. */
 export function visibleToolbarItems(
   appearance: Pick<SettingsFile['appearance'], 'toolbarLeft' | 'toolbarRight' | 'toolbarHidden'>,
+  plugins: ReadonlyMap<ToolbarItem, unknown>,
 ): {
   left: ToolbarItem[]
   right: ToolbarItem[]
@@ -173,7 +185,7 @@ export function visibleToolbarItems(
 } {
   const hidden = new Set<ToolbarHideableItem>(appearance.toolbarHidden)
   const available = (item: ToolbarItem): boolean =>
-    (canCustomizeToolbarPin || item !== 'pin') && !hidden.has(item)
+    toolbarItemThere(item, plugins) && !hidden.has(item)
   return {
     left: appearance.toolbarLeft.filter(available),
     right: appearance.toolbarRight.filter(available),
@@ -184,8 +196,13 @@ export function visibleToolbarItems(
 export interface ToolbarRuntimeState {
   /** Optional buttons currently folded into the More button, in fold order. */
   folded: readonly ToolbarItem[]
-  /** Measured left-group reservation (including trailing gap) for collapsed top bars, or null. */
+  /**
+   * Measured room the corner's row takes in a head that starts after it (with a gap), or null. Such
+   * a head is there only with the sidebar hidden, so it is the closed-up row's, sidebar shown or not.
+   */
   cornerControlsWidth: number | null
+  /** How far the right group and a head's title move left when the sidebar hides (px). */
+  cornerTravel: number
   /** Last measured or configured sidebar width, used for the live preview in Settings. */
   sidebarWidth: number
 }
@@ -193,6 +210,7 @@ export interface ToolbarRuntimeState {
 export const useToolbarStore = create<ToolbarRuntimeState>()(() => ({
   folded: [],
   cornerControlsWidth: null,
+  cornerTravel: 0,
   sidebarWidth: clampSidebarWidth(readJson(SIDEBAR_WIDTH_STORAGE_KEY, 0)) ?? SIDEBAR_WIDTH_DEFAULT,
 }))
 
@@ -236,7 +254,7 @@ export function activityDotToneClass(tone: ActivityBucket): string {
   }
 }
 
-/** Opens Settings > Appearance scrolled to the Toolbar group (or a specific row inside it). */
+/** Opens Settings > Layout scrolled to the Toolbar group (or a specific row inside it). */
 export function customizeToolbar(item?: 'toggle' | ToolbarHideableItem): void {
-  openSettingsRow('appearance', null, toolbarRow(item ?? 'toggle'))
+  openSettingsRow('layout', null, toolbarRow(item ?? 'toggle'))
 }

@@ -2,10 +2,11 @@ import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } f
 import { LinkSquare02Icon, PlayIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
+import { Bar } from '@renderer/components/ui/bar'
 import { ProjectPathContext } from '@renderer/features/files/file-refs'
+import { useIsLocallyOpenablePath } from '@renderer/features/files/wsl-local'
 import { bytes as formatBytes, clock, duration } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
-import { hostOfPath } from '@renderer/lib/host-paths'
 import { isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { VIDEO_BOX } from './boxes'
@@ -13,7 +14,7 @@ import type { PlayedMedia } from './carried'
 import { playerFailure } from './failure'
 import { FRAME, FrameCaption, FrameRing, MEDIA_MAX_WIDTH } from './frame'
 import { createStableVideoSource, reconcileStableVideoSource } from './local-video-source'
-import { playOneAtATime } from './playback'
+import { playOneAtATime, playStopped } from './playback'
 
 /** The tallest a clip shows in the thread; the viewer shows it larger. */
 const MAX_HEIGHT = 480
@@ -43,6 +44,7 @@ export const LocalVideo = memo(function LocalVideo({
 }) {
   const { t } = useTranslation('session')
   const projectPath = useContext(ProjectPathContext)
+  const projectOpenable = useIsLocallyOpenablePath(projectPath)
   const frame = useRef<HTMLSpanElement>(null)
   const video = useRef<HTMLVideoElement>(null)
   const [failedSrc, setFailedSrc] = useState<string | null>(null)
@@ -79,11 +81,12 @@ export const LocalVideo = memo(function LocalVideo({
     [ratio],
   )
   const length = seconds !== null && Number.isFinite(seconds) ? seconds : null
-  // Another host's file has no app of this computer's to open it, nor carried bytes a file.
+  // Another host's file has no app of this computer's to open it (except local WSL 2 on Windows),
+  // nor carried bytes a file.
   const external =
     activeMedia.kind === 'file' &&
     !isWeb &&
-    (projectPath === null || hostOfPath(projectPath) === null) &&
+    (projectPath === null || projectOpenable) &&
     activeMedia.grant.url
   const size = formatBytes(activeMedia.kind === 'file' ? activeMedia.grant.size : activeMedia.size)
 
@@ -91,8 +94,11 @@ export const LocalVideo = memo(function LocalVideo({
     const player = video.current
     if (!player) return
     player.muted = true
-    void player.play().catch(() => {})
-  }, [])
+    setError(null)
+    player.play().catch((e: unknown) => {
+      if (!playStopped(e)) setError(t('media.playFailed', { message: errorMessage(e) }))
+    })
+  }, [t])
   const nextRate = useCallback(() => {
     setRate((current) => {
       const next = RATES[(RATES.indexOf(current as (typeof RATES)[number]) + 1) % RATES.length]!
@@ -170,12 +176,10 @@ export const LocalVideo = memo(function LocalVideo({
             </button>
             <span className="pointer-events-none absolute inset-x-3 bottom-2.5 flex items-center gap-2.5 text-caption text-(color:--media-foreground) tabular">
               <span>{clock(time)}</span>
-              <span aria-hidden className="h-0.75 flex-1 rounded-full bg-(--media-track)">
-                <span
-                  className="block h-full rounded-full bg-(--media-foreground)"
-                  style={{ width: length ? `${Math.min(100, (time / length) * 100)}%` : 0 }}
-                />
-              </span>
+              <Bar
+                className="flex-1 [--bar-fill:var(--media-foreground)] [--bar-height:--spacing(0.75)] [--bar-track:var(--media-track)]"
+                value={length ? (time / length) * 100 : 0}
+              />
               {length !== null && <span>{clock(length)}</span>}
               <button
                 type="button"

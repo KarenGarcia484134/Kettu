@@ -6,6 +6,7 @@ import {
   classifySheetPlan,
   closePublishFlowRecord,
   createPublishFlow,
+  createPublishSheetRequestGuard,
   markPublishFlowPublished,
   patchPublishFlow,
   patchPublishFlowEdits,
@@ -445,6 +446,116 @@ describe('multi-package .zip publish flows', () => {
     expect(cancelled.discardFolder).toBeNull()
   })
 
+  it('preserves staged=true, stagingRoot, and clean label when converting a staged folder into a new managed staging dir (#7693)', () => {
+    const originalRoot = '/tmp/kettu-publish-staging/uuid-original'
+    const convertedRoot = '/tmp/kettu-publish-staging/uuid-converted'
+
+    // 1. Root-level staged GitHub/zip plugin converted into a fresh PublishStaging directory.
+    const rootCreated = createPublishFlow<TestPlan>({}, 'flow-root', {
+      folder: originalRoot,
+      staged: true,
+      stagingRoot: originalRoot,
+      label: 'github.com/acme/claude-plugin@1a2b3c4',
+    })
+    const adopted = adoptConvertedPublishFlow(
+      rootCreated.flows,
+      'flow-root',
+      convertedRoot,
+      convertedRoot,
+      true,
+    )
+    expect(adopted.discardFolder).toBe(originalRoot)
+    expect(adopted.flows['flow-root']).toMatchObject({
+      folder: convertedRoot,
+      staged: true,
+      stagingRoot: convertedRoot,
+      label: 'github.com/acme/claude-plugin@1a2b3c4',
+      plan: null,
+    })
+    // Fix with Agent and display label never leak the temporary staging path.
+    expect(publishFlowFixProjectPath(adopted.flows['flow-root']!)).toBeNull()
+    expect(publishFlowSourceLabel(adopted.flows['flow-root']!, 'Publish')).toBe(
+      'github.com/acme/claude-plugin@1a2b3c4',
+    )
+
+    // Cancelling after conversion discards the NEW converted staging directory.
+    const cancelled = closePublishFlowRecord(adopted.flows, 'flow-root', 'cancel')
+    expect(cancelled.closed).toBe(true)
+    expect(cancelled.discardFolder).toBe(convertedRoot)
+
+    // 2. Multi-package .zip subpackage converted into a fresh PublishStaging directory.
+    const subCreated = createPublishFlow<TestPlan>({}, 'flow-sub-staged', {
+      folder: `${originalRoot}/plugins/claude-pack`,
+      staged: true,
+      stagingRoot: originalRoot,
+      label: 'bundle.zip/plugins/claude-pack',
+    })
+    const subAdopted = adoptConvertedPublishFlow(
+      subCreated.flows,
+      'flow-sub-staged',
+      convertedRoot,
+      convertedRoot,
+      true,
+    )
+    expect(subAdopted.discardFolder).toBe(originalRoot)
+    expect(subAdopted.flows['flow-sub-staged']).toMatchObject({
+      folder: convertedRoot,
+      staged: true,
+      stagingRoot: convertedRoot,
+      label: 'bundle.zip/plugins/claude-pack',
+      plan: null,
+    })
+    expect(
+      closePublishFlowRecord(subAdopted.flows, 'flow-sub-staged', 'cancel').discardFolder,
+    ).toBe(convertedRoot)
+
+    // 3. Flow closed while staged conversion was in flight discards the orphaned staged directory.
+    const orphanStaged = adoptConvertedPublishFlow(
+      {},
+      'closed-flow',
+      convertedRoot,
+      convertedRoot,
+      true,
+    )
+    expect(orphanStaged.discardFolder).toBe(convertedRoot)
+    const orphanLocal = adoptConvertedPublishFlow(
+      {},
+      'closed-flow',
+      '/Users/dev/plugin-kettu',
+      '~/plugin-kettu',
+      false,
+    )
+    expect(orphanLocal.discardFolder).toBeNull()
+
+    // 4. Non-staged local folder conversion keeps staged=false, updates label, and never discards.
+    const localCreated = createPublishFlow<TestPlan>({}, 'flow-local', {
+      folder: '/Users/dev/my-plugin',
+      staged: false,
+      label: '~/my-plugin',
+    })
+    const localAdopted = adoptConvertedPublishFlow(
+      localCreated.flows,
+      'flow-local',
+      '/Users/dev/my-plugin-kettu',
+      '~/my-plugin-kettu',
+      false,
+    )
+    expect(localAdopted.discardFolder).toBeNull()
+    expect(localAdopted.flows['flow-local']).toMatchObject({
+      folder: '/Users/dev/my-plugin-kettu',
+      staged: false,
+      stagingRoot: null,
+      label: '~/my-plugin-kettu',
+      plan: null,
+    })
+    expect(publishFlowFixProjectPath(localAdopted.flows['flow-local']!)).toBe(
+      '/Users/dev/my-plugin-kettu',
+    )
+    expect(
+      closePublishFlowRecord(localAdopted.flows, 'flow-local', 'cancel').discardFolder,
+    ).toBeNull()
+  })
+
   it('preserves stagingRoot when converting a subpackage inside a staged archive, and discards root when output is outside', () => {
     const stagedRoot = '/tmp/kettu-publish-staging/conv-1'
     const { flows } = createPublishFlow<TestPlan>({}, 'flow-sub', {
@@ -471,7 +582,7 @@ describe('multi-package .zip publish flows', () => {
     })
     expect(publishFlowFixProjectPath(insideResult.flows['flow-sub']!)).toBeNull()
 
-    // Conversion of a root-level staged dir writes `${stagedRoot}-kettu` outside stagedRoot.
+    // Non-staged fallback (e.g. legacy host writing outside stagedRoot without staged=true).
     const rootCreated = createPublishFlow<TestPlan>({}, 'flow-root', {
       folder: stagedRoot,
       staged: true,
@@ -492,5 +603,81 @@ describe('multi-package .zip publish flows', () => {
       label: '~/plugin-kettu',
       plan: null,
     })
+  })
+})
+
+describe('PublishSheet request sequence guard', () => {
+  it('drops superseded fetch responses and reports their staging dirs for discard', () => {
+    const guard = createPublishSheetRequestGuard()
+    const seqA = guard.begin()
+    const seqB = guard.begin()
+
+    const planB: TestPlan = {
+      ask: null,
+      problems: [],
+      candidates: [{ kind: 'skill', name: 'Skill B', subpath: 'skills/b' }],
+      github: { owner: 'acme', repo: 'repo-b' },
+    }
+    const planA: TestPlan = {
+      ask: { id: 'ask-a' },
+      problems: [],
+      stagedPath: '/tmp/kettu-publish-staging/repo-a',
+      sourceLabel: 'github.com/acme/repo-a@1111111',
+    }
+
+    // Newer request B arrives first and is adopted.
+    expect(guard.isCurrent(seqB)).toBe(true)
+    expect(guard.settle(seqB, planB)).toEqual({
+      kind: 'github-candidates',
+      source: 'acme/repo-b',
+      items: planB.candidates,
+    })
+
+    // Older request A arrives later: it must NOT open review, and its staging dir must be discarded.
+    expect(guard.isCurrent(seqA)).toBe(false)
+    expect(guard.settle(seqA, planA)).toEqual({
+      kind: 'stale',
+      discardFolder: '/tmp/kettu-publish-staging/repo-a',
+    })
+  })
+
+  it('discards in-flight staged responses on sheet close or tab invalidation, and stays stale across reopen', () => {
+    const guard = createPublishSheetRequestGuard()
+    const seq1 = guard.begin()
+    guard.invalidate()
+    expect(guard.isOpen()).toBe(true)
+    expect(guard.isCurrent(seq1)).toBe(false)
+    expect(
+      guard.settle(seq1, {
+        ask: { id: 'ask-1' },
+        problems: [],
+        stagedPath: '/tmp/kettu-publish-staging/tab-switch',
+      }),
+    ).toEqual({
+      kind: 'stale',
+      discardFolder: '/tmp/kettu-publish-staging/tab-switch',
+    })
+
+    const seq2 = guard.begin()
+    guard.close()
+    expect(guard.isOpen()).toBe(false)
+    expect(guard.isCurrent(seq2)).toBe(false)
+    expect(
+      guard.settle(seq2, {
+        ask: { id: 'ask-2' },
+        problems: [],
+        stagedPath: '/tmp/kettu-publish-staging/closed',
+      }),
+    ).toEqual({
+      kind: 'stale',
+      discardFolder: '/tmp/kettu-publish-staging/closed',
+    })
+
+    // Reopening (e.g. StrictMode remount) restores open state without reviving closed requests.
+    guard.reopen()
+    expect(guard.isOpen()).toBe(true)
+    expect(guard.isCurrent(seq2)).toBe(false)
+    const seq3 = guard.begin()
+    expect(guard.isCurrent(seq3)).toBe(true)
   })
 })

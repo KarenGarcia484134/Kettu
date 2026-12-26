@@ -2,9 +2,7 @@
 // quota, a sticky view-specific toolbar, and the active view below.
 
 import {
-  lazy,
   memo,
-  Suspense,
   useEffect,
   useId,
   useLayoutEffect,
@@ -22,6 +20,7 @@ import {
   ArrowRight01Icon,
   Cancel01Icon,
   ChartLineData01Icon,
+  Clock01Icon,
   CodeIcon,
   ComputerIcon,
   CpuIcon,
@@ -32,35 +31,51 @@ import {
   GridTableIcon,
   InformationCircleIcon,
   Layers01Icon,
-  RefreshIcon,
 } from '@hugeicons/core-free-icons'
+import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import type { AgentId } from '@shared/thread'
 import type { UsageScope, UsageSource } from '@shared/usage'
+import { countedSpan } from '@shared/plan-quota'
 import { Dropdown, Icon, type MenuItem } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
 import { useRefresh } from '@renderer/components/refresh'
+import { RefreshIcon as RefreshMark } from '@renderer/components/refresh-icon'
 import { Trans } from '@renderer/components/trans'
+import { Bar } from '@renderer/components/ui/bar'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { EmptyNote } from '@renderer/components/ui/empty'
 import { chosenHost } from '@renderer/features/account/model'
 import { notifyOverlayGeometryChange } from '@renderer/features/browser/overlay-cover'
 import { Notice } from '@renderer/features/routines/kit'
-import { useCornered } from '@renderer/features/shell/corner'
+import { openHostSettingsRow } from '@renderer/features/settings/host-sections'
+import { usePhoneWindow } from '@renderer/features/shell/narrow'
+import { PageHead } from '@renderer/features/shell/top-bar'
 import { useToolbarStore } from '@renderer/features/shell/toolbar-model'
 import { AwayContent, WindowHostAway } from '@renderer/features/shell/window-host-away'
+import { CardSlot } from '@renderer/features/slots/card-slot'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
-import { basename, bytes, longAgo, tokens, usd } from '@renderer/lib/format'
+import { basename, bytes, clockTime, longAgo, tokens, usd } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { useHostContext } from '@renderer/lib/host-features'
 import { currentLocale } from '@renderer/lib/i18n'
-import { isWeb } from '@renderer/lib/platform'
 import { useClock, useNow } from '@renderer/lib/use-now'
 import { useBackLayer } from '@renderer/stores/back-layers'
-import { hostScope, HostScopeContext, LOCAL_SCOPE, useHostScope } from '@renderer/stores/host-scope'
+import {
+  cachedHostScopeOf,
+  hostScope,
+  HostScopeContext,
+  LOCAL_SCOPE,
+  subscribeHostUsageStatus,
+  useHostScope,
+  type HostScope,
+} from '@renderer/stores/host-scope'
 import { useOtherHosts } from '@renderer/stores/hosts'
 import { useOverlayPresence } from '@renderer/stores/overlays'
 import { openReport } from '@renderer/stores/report'
@@ -71,6 +86,8 @@ import {
   setUsageUi,
   setUsageView,
   syncUsage,
+  syncUsageHosts,
+  triggerUsageFocusSync,
   usageDayTurned,
   usagePageShown,
   useUsageHost,
@@ -85,9 +102,13 @@ import {
 import { returnedTo, THIS_COMPUTER, useViewStore } from '@renderer/stores/view'
 import { useHostName, useNamesHosts } from '@renderer/stores/window-host'
 import { Activity } from './activity'
+import { useBarReading } from './bar-reading'
+import { Bars } from './bars'
 import { BreakdownCard } from './breakdown'
 import type { UsageExportFormat } from './export'
 import { FigureCards, type HourTotals } from './figures'
+import { pageOfPlaces } from './merge'
+import { MissingHosts } from './missing-hosts'
 import {
   addDays,
   clocksChange,
@@ -101,23 +122,32 @@ import {
   isSingleAgentFilter,
   matchesAgentFilter,
   metricKind,
-  oneDay,
   presets,
   RANGE_KINDS,
   TILE_SPARK_DAYS,
   trend,
+  wholeDays,
   type AgentFilter,
   type DayTotal,
   type Metric,
   type RangeKind,
   type TrendBar,
   type TrendUnit,
+  type WindowChoice,
 } from './model'
 import { QuosparrTab } from '@renderer/features/quosparr/quosparr-tab'
 import { QuotaSummaryTile, QuotaToolbar, QuotaView } from './plan-limits'
+import {
+  quotaPool,
+  quotaRangeName,
+  useFollowAccountPlaces,
+  useFollowQuotaWindow,
+  useQuotaAccount,
+  type QuotaAccount,
+} from './quota-windows'
 import { usePlanQuota, type PlanQuotaState } from './use-plan-quota'
 import { usageAgentName } from './series'
-import { useRangeText } from './text'
+import { dayText, momentText, useRangeText } from './text'
 import { TimeOfDay } from './time-of-day'
 import { TrendCard } from './trend'
 import './usage.css'
@@ -133,18 +163,11 @@ const NO_TOTALS: DayTotal[] = []
 const LOADING_AFTER_MS = 200
 
 // Lazy-load the custom date picker to avoid bloating initial Usage page evaluation.
-let dateRangePickerPromise: Promise<{
-  default: typeof import('@renderer/components/affect/date-range-picker').DateRangePicker
-}> | null = null
-
-function loadDateRangePicker() {
-  dateRangePickerPromise ??= import('@renderer/components/affect/date-range-picker').then((m) => ({
+const LazyDateRangePicker = lazyPart(() =>
+  import('@renderer/components/affect/date-range-picker').then((m) => ({
     default: m.DateRangePicker,
-  }))
-  return dateRangePickerPromise
-}
-
-const LazyDateRangePicker = lazy(loadDateRangePicker)
+  })),
+)
 
 function OverlayGeometryNotifier({ active }: { active: boolean }) {
   useLayoutEffect(() => {
@@ -266,7 +289,7 @@ function Page() {
   const awayHost = useUsageHostAway()
   const away = awayHost !== null
   const resetSeq = useViewStore((s) => s.sidebarResetSeq.usage)
-  const cornered = useCornered()
+  const phone = usePhoneWindow()
   const cornerControlsWidth = useToolbarStore((s) => s.cornerControlsWidth)
   const rangeText = useRangeText()
 
@@ -286,6 +309,15 @@ function Page() {
 
   const hasPage = page !== null
   const quota = usePlanQuota(page?.used ?? NO_USED, view)
+  const account = useQuotaAccount(quota, page?.used ?? NO_USED)
+  useFollowQuotaWindow(account)
+  useFollowAccountPlaces(account)
+  const places = useUsageStore((s) => s.accountChip?.places)
+  // The account's own figures; what the filters offer still comes from the whole page.
+  const shownPage = useMemo(
+    () => (page && places ? pageOfPlaces(page, places) : page),
+    [page, places],
+  )
   const waiting = useWaiting(page) && !away
 
   const allDays = useMemo(
@@ -303,7 +335,15 @@ function Page() {
 
   useEffect(() => {
     usagePageShown(true)
+    const onFocus = (): void => triggerUsageFocusSync()
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'visible') triggerUsageFocusSync()
+    }
+    window.addEventListener('focus', onFocus)
+    document.addEventListener('visibilitychange', onVisibility)
     return () => {
+      window.removeEventListener('focus', onFocus)
+      document.removeEventListener('visibilitychange', onVisibility)
       if (
         scrollTopRef.current !== null &&
         useUsageStore.getState().ui.scrollTop !== scrollTopRef.current
@@ -415,7 +455,7 @@ function Page() {
   const usageBare = (away && !page) || unavailable || empty
   const showToolbar = view === 'usage' ? !usageBare : quota.summary.kind !== 'none'
   const cornerStyle =
-    cornered && cornerControlsWidth != null
+    phone && cornerControlsWidth != null
       ? ({ '--corner-controls': `${cornerControlsWidth}px` } as CSSProperties)
       : undefined
 
@@ -443,8 +483,14 @@ function Page() {
         {page && importing && <ImportProgress alone={false} />}
         {page && <ExternalLogsBanner />}
         <AwayContent away={away}>
-          {page ? (
-            <Body page={page} allDays={allDays} waiting={waiting} />
+          {shownPage && <MissingHosts page={shownPage} />}
+          {shownPage?.unread ? null : shownPage ? (
+            <Body
+              page={shownPage}
+              allDays={allDays}
+              waiting={waiting}
+              account={places ? account : null}
+            />
           ) : (
             !error && <LoadingState />
           )}
@@ -453,114 +499,130 @@ function Page() {
     )
   }
 
+  const waitingMark = tab === 'usage' && view === 'usage' && waiting && (
+    <Spinner className="k-u__wait" />
+  )
+  const headTools = (
+    <div className="k-u__top-end">
+      <ComputerPicker />
+      {tab === 'usage' &&
+        (view === 'quota' ? (
+          <QuotaRefreshControl quota={quota} away={away} />
+        ) : (
+          <UsageSyncControl away={away} />
+        ))}
+    </div>
+  )
+
   return (
-    <div
-      ref={scroller}
-      className="k-u"
-      onScroll={(event) => {
-        if (tab === 'quosparr') return
-        const top = event.currentTarget.scrollTop
-        if (pendingRestore.current !== null && top < pendingRestore.current - 2) return
-        scrollTopRef.current = top
-      }}
-    >
-      <div aria-hidden className="k-u__drag app-region-drag" />
-
-      <header className="k-u__top" data-cornered={cornered || undefined} style={cornerStyle}>
-        <div className="k-u__top-lead">
-          <h1 className="ui-as-page-title">{t('page.title')}</h1>
-          {tabSwitch}
-          {tab === 'usage' && view === 'usage' && waiting && <Spinner className="k-u__wait" />}
-        </div>
-        <div className="k-u__top-end">
-          <ComputerPicker />
-          {tab === 'usage' &&
-            (view === 'quota' ? (
-              <QuotaRefreshControl quota={quota} away={away} />
-            ) : (
-              <UsageSyncControl away={away} />
-            ))}
-        </div>
-      </header>
-
-      {tab === 'quosparr' ? (
-        <div className="k-u__content">
-          {awayHost !== null && <WindowHostAway hostId={awayHost.id} read />}
-          <AwayContent away={away}>
-            <QuosparrTab away={away} />
-          </AwayContent>
-        </div>
-      ) : (
-        <>
-          <div className="k-u-tiles" role="tablist" aria-label={t('tabs.label')}>
-            <UsageSummaryTile
-              tile={tile}
-              loading={!tile && !unavailable && !empty && !error && !away}
-              selected={view === 'usage'}
-              id={usageTabId}
-              panelId={panelId}
-              buttonRef={usageTabRef}
-              onSelect={() => switchView('usage')}
-              onKeyDown={handleTabKeyDown}
-            />
-            <QuotaSummaryTile
-              quota={quota}
-              selected={view === 'quota'}
-              id={quotaTabId}
-              panelId={panelId}
-              buttonRef={quotaTabRef}
-              onSelect={() => switchView('quota')}
-              onKeyDown={handleTabKeyDown}
-            />
-          </div>
-
-          <div ref={sentinelRef} aria-hidden className="k-u__sentinel" />
-
-          {showToolbar && (
-            <div
-              className="k-u-bar"
-              data-stuck={stuck || undefined}
-              data-cornered={cornered || undefined}
-              style={cornerStyle}
-            >
-              {view === 'usage' ? (
-                <>
-                  <div
-                    className="k-u-bar__inner"
-                    inert={away || undefined}
-                    data-away={away || undefined}
-                  >
-                    <RangeChoice page={page} used={used} />
-                    <span aria-hidden className="k-u-vr" />
-                    <AgentFilterControl page={page} />
-                    <SourcePicker />
-                    <span className="k-u-bar__end">
-                      {page && rangeKind !== 'custom' && (
-                        <span className="k-u-bar__span k-num">
-                          {rangeText(page.range.from, page.range.to)}
-                        </span>
-                      )}
-                      <ExportMenu page={page} waiting={waiting} />
-                    </span>
-                  </div>
-                  <DrillFilterBar away={away} />
-                </>
-              ) : (
-                <QuotaToolbar quota={quota} away={away} />
-              )}
+    <div data-kettu-region="usage" className="flex h-full flex-col">
+      <PageHead page="usage" title={t('page.title')}>
+        {tabSwitch}
+        {waitingMark}
+        {headTools}
+      </PageHead>
+      <div
+        ref={scroller}
+        className="k-u"
+        onScroll={(event) => {
+          if (tab === 'quosparr') return
+          const top = event.currentTarget.scrollTop
+          if (pendingRestore.current !== null && top < pendingRestore.current - 2) return
+          scrollTopRef.current = top
+        }}
+      >
+        {phone && (
+          <header className="k-u__top" data-cornered style={cornerStyle}>
+            <div className="k-u__top-lead">
+              <h1 className="ui-as-page-title">{t('page.title')}</h1>
+              {tabSwitch}
+              {waitingMark}
             </div>
-          )}
+            {headTools}
+          </header>
+        )}
 
-          <div
-            role="tabpanel"
-            id={panelId}
-            aria-labelledby={view === 'usage' ? usageTabId : quotaTabId}
-            className="k-u__content"
-          >
-            {panelBody}
+        {tab === 'quosparr' ? (
+          <div className="k-u__content">
+            {awayHost !== null && <WindowHostAway hostId={awayHost.id} read />}
+            <AwayContent away={away}>
+              <QuosparrTab away={away} />
+            </AwayContent>
           </div>
-        </>
-      )}
+        ) : (
+          <>
+            <div className="k-u-tiles" role="tablist" aria-label={t('tabs.label')}>
+              <UsageSummaryTile
+                tile={tile}
+                loading={!tile && !unavailable && !empty && !error && !away}
+                selected={view === 'usage'}
+                id={usageTabId}
+                panelId={panelId}
+                buttonRef={usageTabRef}
+                onSelect={() => switchView('usage')}
+                onKeyDown={handleTabKeyDown}
+              />
+              <QuotaSummaryTile
+                quota={quota}
+                selected={view === 'quota'}
+                id={quotaTabId}
+                panelId={panelId}
+                buttonRef={quotaTabRef}
+                onSelect={() => switchView('quota')}
+                onKeyDown={handleTabKeyDown}
+              />
+            </div>
+
+            <div ref={sentinelRef} aria-hidden className="k-u__sentinel" />
+
+            {showToolbar && (
+              <div
+                className="k-u-bar"
+                data-stuck={stuck || undefined}
+                data-cornered={phone || undefined}
+                style={cornerStyle}
+              >
+                {view === 'usage' ? (
+                  <>
+                    <div
+                      className="k-u-bar__inner"
+                      inert={away || undefined}
+                      data-away={away || undefined}
+                    >
+                      <RangeChoice page={page} used={used} />
+                      {account && account.ranges.length > 0 && <WindowPicker account={account} />}
+                      <span aria-hidden className="k-u-vr" />
+                      <AgentFilterControl page={page} />
+                      <SourcePicker />
+                      <span className="k-u-bar__end">
+                        {page && rangeKind !== 'custom' && page.filters.range.kind !== 'window' && (
+                          <span className="k-u-bar__span k-num">
+                            {rangeText(page.range.from, page.range.to)}
+                          </span>
+                        )}
+                        <ExportMenu page={shownPage} waiting={waiting} />
+                      </span>
+                    </div>
+                    {account && <WindowNote account={account} now={quota.now} />}
+                    <DrillFilterBar away={away} />
+                  </>
+                ) : (
+                  <QuotaToolbar quota={quota} away={away} />
+                )}
+              </div>
+            )}
+
+            <div
+              role="tabpanel"
+              id={panelId}
+              aria-labelledby={view === 'usage' ? usageTabId : quotaTabId}
+              className="k-u__content"
+            >
+              {panelBody}
+            </div>
+          </>
+        )}
+      </div>
     </div>
   )
 }
@@ -572,7 +634,12 @@ function splitCompactCount(value: string): { num: string; unit: string | null } 
   return { num: match[1]!, unit: match[2]! }
 }
 
-/** Usage summary tile: today's tokens, last-30-days total and est. cost, and a 30-day sparkline. */
+const NO_TILE_DAYS: readonly number[] = Array.from({ length: TILE_SPARK_DAYS }, () => 0)
+
+/**
+ * Usage summary tile: today's tokens, last-30-days total and est. cost, and a 30-day sparkline. The
+ * day under the pointer takes the place of today and of the total.
+ */
 function UsageSummaryTile({
   tile,
   loading,
@@ -594,6 +661,8 @@ function UsageSummaryTile({
 }) {
   const { t } = useTranslation('usage')
   const tokenUnit = useTokenUnit()
+  const reading = useBarReading(TILE_SPARK_DAYS)
+  const read = tile && reading.at !== null ? tile.days[reading.at] : undefined
 
   let num: ReactNode
   let foot: ReactNode
@@ -603,7 +672,12 @@ function UsageSummaryTile({
     num = <span aria-hidden className="k-u-tile__sknum" />
     foot = <span aria-hidden className="k-u-tile__skfoot" />
     viz = (
-      <span aria-hidden className="k-u-spark" data-skeleton="">
+      <span
+        aria-hidden
+        className="k-u-spark"
+        data-skeleton=""
+        style={{ '--n': TILE_SPARK_DAYS, '--gap': '2px' } as CSSProperties}
+      >
         {Array.from({ length: TILE_SPARK_DAYS }, (_, i) => (
           <i key={i} style={{ height: `${24 + ((i * 19) % 52)}%` }} />
         ))}
@@ -613,9 +687,7 @@ function UsageSummaryTile({
     const todayCount = tile?.todayTokens ?? 0
     const last30Tokens = tile?.last30Tokens ?? 0
     const last30Cost = tile?.last30Cost ?? null
-    const bars = tile?.bars ?? Array.from<number>({ length: TILE_SPARK_DAYS }).fill(0)
-    const max = Math.max(0, ...bars)
-    const { num: digits, unit } = splitCompactCount(tokens(todayCount, tokenUnit))
+    const { num: digits, unit } = splitCompactCount(tokens(read?.tokens ?? todayCount, tokenUnit))
 
     num = (
       <>
@@ -623,10 +695,26 @@ function UsageSummaryTile({
           {digits}
           {unit && <small>{unit}</small>}
         </span>
-        <em>{t('tabs.todayTokens')}</em>
+        <em>{read && read.day !== tile?.today ? dayText(read.day) : t('tabs.todayTokens')}</em>
       </>
     )
-    if (last30Tokens === 0) {
+    if (read) {
+      foot =
+        read.tokens === 0 ? (
+          t('figures.none')
+        ) : (
+          <Trans
+            t={t}
+            i18nKey={read.cost ? 'tabs.dayCost' : 'tabs.day'}
+            values={{
+              count: read.requests,
+              requests: tokens(read.requests, tokenUnit),
+              cost: usd(read.cost ?? 0),
+            }}
+            components={{ b: <b /> }}
+          />
+        )
+    } else if (last30Tokens === 0) {
       foot = t('tabs.noRecentUsage')
     } else if (last30Cost !== null && last30Cost > 0) {
       foot = (
@@ -648,18 +736,7 @@ function UsageSummaryTile({
       )
     }
     viz = (
-      <span aria-hidden className="k-u-spark">
-        {bars.map((val, i) => {
-          const pct = max > 0 ? Math.max(6, (val / max) * 100) : 6
-          return (
-            <i
-              key={i}
-              style={{ height: `${pct.toFixed(1)}%` }}
-              data-today={i === bars.length - 1 ? '' : undefined}
-            />
-          )
-        })}
-      </span>
+      <Bars values={tile ? tile.days.map((day) => day.tokens) : NO_TILE_DAYS} reading={reading} />
     )
   }
 
@@ -680,16 +757,16 @@ function UsageSummaryTile({
         <span className="k-u-tile__head">
           <Icon icon={ChartLineData01Icon} size={15} />
           <b>{t('tabs.usage')}</b>
+          {!selected && (
+            <span className="k-u-tile__go">
+              <Icon icon={ArrowRight01Icon} size={14} />
+            </span>
+          )}
         </span>
         <span className="k-u-tile__num k-num">{num}</span>
         <span className="k-u-tile__foot">{foot}</span>
       </span>
       <span className="k-u-tile__viz">{viz}</span>
-      {!selected && (
-        <span aria-hidden className="k-u-tile__go">
-          <Icon icon={ArrowRight01Icon} size={14} />
-        </span>
-      )}
     </button>
   )
 }
@@ -713,13 +790,12 @@ function QuotaRefreshControl({ quota, away }: { quota: PlanQuotaState; away: boo
               className="k-u-ibtn k-u__sync"
               aria-label={state ? `${t('quota.refresh')}: ${state}` : t('quota.refresh')}
               aria-busy={quota.reading || undefined}
-              data-turning={quota.reading || undefined}
               disabled={quota.reading || away}
               onClick={() => void quota.refreshAll()}
             />
           }
         >
-          <Icon icon={RefreshIcon} size={15} />
+          <RefreshMark phase={quota.reading ? 'turning' : 'idle'} className="size-[15px]" />
         </TooltipTrigger>
         <TooltipContent className="max-w-80 flex-col items-start">
           <b>{t('quota.refresh')}</b>
@@ -730,12 +806,74 @@ function QuotaRefreshControl({ quota, away }: { quota: PlanQuotaState; away: boo
   )
 }
 
+/** Aggregates usage sync state across all online hosts when viewing "All computers". */
+function useAllHostsSyncSnapshot(enabled: boolean): {
+  fromComputerHosts: (string | null)[]
+  hasKettuOnlyOnlineHost: boolean
+  synced: number | null
+  reading: boolean
+} {
+  const hosts = useOtherHosts()
+  const onlineIds = useMemo(
+    () => hosts.filter((h) => h.connection.state === 'online').map((h) => h.id),
+    [hosts],
+  )
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    if (!enabled) return
+    const bump = () => setTick((n) => n + 1)
+    const unsubs: (() => void)[] = [
+      subscribeHostUsageStatus(null, bump),
+      LOCAL_SCOPE.useSettingsStore.subscribe(bump),
+    ]
+    for (const id of onlineIds) {
+      unsubs.push(
+        subscribeHostUsageStatus(id, bump),
+        hostScope(id).useSettingsStore.subscribe(bump),
+      )
+    }
+    return () => {
+      for (const unsub of unsubs) unsub()
+    }
+  }, [enabled, onlineIds])
+
+  if (!enabled) {
+    return { fromComputerHosts: [], hasKettuOnlyOnlineHost: false, synced: null, reading: false }
+  }
+  const scopes: { hostId: string | null; scope: HostScope }[] = [
+    { hostId: null, scope: LOCAL_SCOPE },
+  ]
+  for (const id of onlineIds) {
+    const scope = cachedHostScopeOf(id)
+    if (scope) scopes.push({ hostId: id, scope })
+  }
+  const fromComputerHosts: (string | null)[] = []
+  let hasKettuOnlyOnlineHost = false
+  let synced: number | null = null
+  let reading = false
+  for (const { hostId, scope } of scopes) {
+    const status = scope.useUsageStore.getState().status
+    const settingsOn = scope.useSettingsStore.getState().settings.usage.fromComputer
+    if (status?.fromComputer || settingsOn) fromComputerHosts.push(hostId)
+    else hasKettuOnlyOnlineHost = true
+    if (status?.scanning != null) reading = true
+    for (const log of status?.logs ?? []) {
+      if (log.syncedAt !== null && (synced === null || log.syncedAt > synced)) {
+        synced = log.syncedAt
+      }
+    }
+  }
+  return { fromComputerHosts, hasKettuOnlyOnlineHost, synced, reading }
+}
+
 /** Usage sync timestamp and sync/refresh button in the page header. */
 function UsageSyncControl({ away }: { away: boolean }) {
   const { t } = useTranslation('usage')
+  const usageHost = useUsageHost()
+  const allMode = usageHost.kind === 'all'
   const { hostId, useUsageStore: useStatusStore } = useHostScope()
-  const fromComputer = useStatusStore((s) => s.status?.fromComputer ?? false)
-  const synced = useStatusStore(
+  const singleFromComputer = useStatusStore((s) => s.status?.fromComputer ?? false)
+  const singleSynced = useStatusStore(
     (s) =>
       s.status?.logs.reduce<number | null>(
         (latest, log) =>
@@ -745,7 +883,13 @@ function UsageSyncControl({ away }: { away: boolean }) {
         null,
       ) ?? null,
   )
-  const reading = useStatusStore((s) => s.status?.scanning != null)
+  const singleReading = useStatusStore((s) => s.status?.scanning != null)
+  const allSnapshot = useAllHostsSyncSnapshot(allMode)
+
+  const fromComputer = allMode ? allSnapshot.fromComputerHosts.length > 0 : singleFromComputer
+  const synced = allMode ? allSnapshot.synced : singleSynced
+  const reading = allMode ? allSnapshot.reading : singleReading
+
   const now = useNow()
   const refresh = useRefresh({ busy: reading })
   const [failed, setFailed] = useState<string | null>(null)
@@ -774,19 +918,29 @@ function UsageSyncControl({ away }: { away: boolean }) {
               className="k-u-ibtn k-u__sync"
               aria-label={state ? `${t('page.sync')}: ${state}` : t('page.sync')}
               aria-busy={scanning || undefined}
-              data-turning={scanning || undefined}
               data-failed={(failed && !scanning) || undefined}
               disabled={scanning || away}
               onClick={() => {
                 setFailed(null)
                 void refresh
-                  .run(() => (fromComputer ? syncUsage(hostId) : loadUsagePage()))
+                  .run(async () => {
+                    if (allMode) {
+                      if (allSnapshot.fromComputerHosts.length > 0) {
+                        await syncUsageHosts(allSnapshot.fromComputerHosts)
+                        if (allSnapshot.hasKettuOnlyOnlineHost) await loadUsagePage()
+                      } else {
+                        await loadUsagePage()
+                      }
+                      return
+                    }
+                    await (singleFromComputer ? syncUsage(hostId) : loadUsagePage())
+                  })
                   .catch((e: unknown) => setFailed(errorMessage(e)))
               }}
             />
           }
         >
-          <Icon icon={RefreshIcon} size={15} />
+          <RefreshMark phase={scanning ? 'turning' : 'idle'} className="size-[15px]" />
         </TooltipTrigger>
         <TooltipContent className="max-w-80 flex-col items-start">
           <b>{t('page.sync')}</b>
@@ -1015,7 +1169,7 @@ function ComputerPicker() {
   const hosts = useOtherHosts()
   const filter = useUsageStore((s) => s.hostFilter)
   const hostName = useHostName()
-  if (!names || isWeb) return null
+  if (!names) return null
   const value =
     chosenHost(
       filter,
@@ -1041,7 +1195,7 @@ function ComputerPicker() {
 /** The logs and Kettu's record, or Kettu's record alone; always shown so users can enable logs in one click. */
 function SourcePicker() {
   const { t } = useTranslation('usage')
-  const { useUsageStore: useStatusStore, useSettingsStore } = useHostScope()
+  const { hostId, useUsageStore: useStatusStore, useSettingsStore } = useHostScope()
   const fromComputer = useStatusStore((s) => s.status?.fromComputer ?? false)
   const settingsFromComputer = useSettingsStore((s) => s.settings.usage.fromComputer)
   const logsOn = fromComputer || settingsFromComputer
@@ -1066,7 +1220,8 @@ function SourcePicker() {
       ]}
       onChange={(next) => {
         if (next === 'computer' && !logsOn) {
-          void useSettingsStore.getState().update({ usage: { fromComputer: true } })
+          openHostSettingsRow(hostId, 'storage', null, 'from-computer')
+          return
         }
         setUsageFilters({ scope: next })
       }}
@@ -1088,10 +1243,11 @@ function RangeChoice({ page, used }: { page: PageData | null; used: ReadonlySet<
   const first = page?.summary.first ?? null
   const custom = range.kind === 'custom' ? range : null
   const mountPicker = pickerActivated || calendarOpen || custom !== null
+  const days = page && wholeDays(page.range)
   const shown = custom
     ? { start: new Date(custom.from), end: new Date(custom.to) }
-    : page
-      ? { start: new Date(page.range.from), end: new Date(addDays(page.range.to, -1)) }
+    : days
+      ? { start: new Date(days.from), end: new Date(Math.min(addDays(days.to, -1), today)) }
       : { start: new Date(today), end: new Date(today) }
   const choices = useMemo(
     () =>
@@ -1106,9 +1262,9 @@ function RangeChoice({ page, used }: { page: PageData | null; used: ReadonlySet<
     <CalendarStubButton
       label={t('picker.label')}
       expanded={calendarOpen}
-      onPrefetch={() => void loadDateRangePicker()}
+      onPrefetch={() => void LazyDateRangePicker.preload().catch(() => {})}
       onOpen={() => {
-        void loadDateRangePicker()
+        void LazyDateRangePicker.preload().catch(() => {})
         setPickerActivated(true)
         setCalendarOpen(true)
       }}
@@ -1120,7 +1276,7 @@ function RangeChoice({ page, used }: { page: PageData | null; used: ReadonlySet<
         aria-label={t('page.range')}
         variant="tray"
         size="md"
-        value={(custom ? '' : range.kind) as RangeKind}
+        value={(custom || range.kind === 'window' ? '' : range.kind) as RangeKind}
         onChange={(kind) => setUsageFilters({ range: { kind } })}
         options={RANGE_KINDS.map((kind) => ({
           value: kind,
@@ -1133,7 +1289,7 @@ function RangeChoice({ page, used }: { page: PageData | null; used: ReadonlySet<
         }))}
       />
       {mountPicker ? (
-        <Suspense fallback={calendarFallback}>
+        <PartBoundary fallback={calendarFallback}>
           <LazyDateRangePicker
             className={custom ? 'k-u__cal k-u__cal--custom' : 'k-u__cal'}
             align="start"
@@ -1170,12 +1326,116 @@ function RangeChoice({ page, used }: { page: PageData | null; used: ReadonlySet<
             }
           />
           <OverlayGeometryNotifier active={calendarOpen} />
-        </Suspense>
+        </PartBoundary>
       ) : (
         calendarFallback
       )}
     </span>
   )
+}
+
+/** More windows than this, as an account with several model pools has, are listed in a menu. */
+const MAX_WINDOW_TABS = 2
+
+/** The plan windows under way of the account shown, beside the ranges of days. */
+function WindowPicker({ account }: { account: QuotaAccount }) {
+  const { t } = useTranslation('usage')
+  const range = useUsageStore((s) => s.filters.range)
+  const value = range.kind === 'window' ? range.window : ''
+  const choices = account.ranges.map(({ choice, limit }) => ({
+    value: choice.window,
+    label: quotaRangeName(limit, t),
+    choice,
+  }))
+  const choose = (window: string) => {
+    const chosen = choices.find((item) => item.value === window)
+    if (chosen) setUsageFilters({ range: chosen.choice })
+  }
+  if (choices.length > MAX_WINDOW_TABS) {
+    return (
+      <Picker<string>
+        icon={Clock01Icon}
+        label={t('window.label')}
+        value={value}
+        choices={choices.map(({ value, label }) => ({ value, label }))}
+        onChange={choose}
+      />
+    )
+  }
+  return (
+    <SegmentedControl<string>
+      aria-label={t('window.label')}
+      variant="tray"
+      size="md"
+      value={value}
+      onChange={choose}
+      options={choices.map(({ value, label }) => ({ value, label }))}
+    />
+  )
+}
+
+/** A quota reading older than this says when it was read, as its card does. */
+const STALE_READING = 60 * 60_000
+
+/**
+ * Under the toolbar, exactly when the chosen plan window runs and what its figures count; or that
+ * it is over and which range stands in until the next one starts.
+ */
+function WindowNote({ account, now }: { account: QuotaAccount; now: number }) {
+  const { t } = useTranslation('usage')
+  const range = useUsageStore((s) => s.filters.range)
+  const awaited = useUsageStore((s) => s.awaitedWindow)
+  const { card, ranges } = account
+  let notes: (string | null)[]
+  if (range.kind === 'window') {
+    const shown = ranges.find((item) => item.choice.window === range.window)
+    if (!shown) return null
+    notes = [windowSpanText(range, shown.estimated, t), countedText(range, t)]
+    const pool = quotaPool(card, shown.limit)
+    if (pool) notes.push(t('window.wholeAccount', { pool }))
+    if (card.readAt !== null && now - card.readAt > STALE_READING) {
+      notes.push(t('window.read', { ago: longAgo(card.readAt, now) }))
+    }
+  } else if (awaited && range.kind !== 'custom') {
+    const limit = card.rings.find((ring) => ring.limit.window === awaited.window)?.limit
+    const shown = t(`page.ranges.${range.kind}`)
+    const window = limit ? quotaRangeName(limit, t) : t('window.label')
+    // A window can restart before its time, as spending a reset credit does.
+    const endedAt = limit ? limit.resetsAt : awaited.resetsAt
+    notes = [
+      endedAt !== null && endedAt <= now
+        ? t('window.over', { window, time: momentText(endedAt), range: shown })
+        : t('window.notStarted', { window, range: shown }),
+    ]
+  } else {
+    return null
+  }
+  return (
+    <p role="status" className="k-u-bar__note k-num">
+      {notes.filter(Boolean).join(' · ')}
+    </p>
+  )
+}
+
+function windowSpanText(
+  { startsAt, resetsAt }: WindowChoice,
+  estimated: boolean,
+  t: TFunction<'usage'>,
+): string {
+  return t(estimated ? 'window.spanEstimated' : 'window.span', {
+    from: momentText(startsAt),
+    to: momentText(resetsAt),
+  })
+}
+
+/** That the quarter hour the window starts in counts whole; null when it starts with one. */
+function countedText(choice: WindowChoice, t: TFunction<'usage'>): string | null {
+  const { from } = countedSpan(choice)
+  if (from === choice.startsAt) return null
+  return t('window.counted', {
+    time: clockTime(from),
+    count: Math.ceil((choice.startsAt - from) / 60_000),
+  })
 }
 
 /** Export dropdown in the Usage toolbar: downloads complete CSV details or full JSON summary. */
@@ -1184,6 +1444,7 @@ function ExportMenu({ page, waiting }: { page: PageData | null; waiting: boolean
   const filters = useUsageStore((s) => s.filters)
   const hosts = useOtherHosts()
   const hostFilter = useUsageStore((s) => s.hostFilter)
+  const places = useUsageStore((s) => s.accountChip?.places)
   const hostName = useHostName()
   const stale =
     !page ||
@@ -1194,14 +1455,17 @@ function ExportMenu({ page, waiting }: { page: PageData | null; waiting: boolean
   const disabled = stale || waiting
 
   const hostLabel = useMemo(() => {
-    if (isWeb || hosts.length === 0) return hostName(null)
+    if (hosts.length === 0) return hostName(null)
     const chosen = chosenHost(
       hostFilter,
       hosts.map((host) => host.id),
     )
-    if (chosen === null) return t('page.allHosts')
-    return hostName(chosen === THIS_COMPUTER ? null : chosen)
-  }, [hosts, hostFilter, hostName, t])
+    if (chosen !== null) return hostName(chosen === THIS_COMPUTER ? null : chosen)
+    // An account's figures come from its own computers alone.
+    const own = [...new Set(places?.map((place) => place.hostId))]
+    if (own.length === 0) return t('page.allHosts')
+    return new Intl.ListFormat(currentLocale(), { type: 'conjunction' }).format(own.map(hostName))
+  }, [hosts, hostFilter, places, hostName, t])
 
   const runExport = (format: UsageExportFormat) => {
     if (disabled || !page) return
@@ -1214,6 +1478,7 @@ function ExportMenu({ page, waiting }: { page: PageData | null; waiting: boolean
           unknownModel: t('breakdown.unknownModel'),
           noProject: t('breakdown.noProject'),
           agentName: usageAgentName,
+          hostName,
         },
       }),
     )
@@ -1280,10 +1545,14 @@ function DrillFilterBar({ away }: { away: boolean }) {
   const { t } = useTranslation('usage')
   const model = useUsageStore((s) => s.filters.model)
   const project = useUsageStore((s) => s.filters.project)
+  const plugin = useUsageStore(
+    (s) => s.page?.summary.projects.find((row) => row.plugin && row.project === project)?.plugin,
+  )
   if (model === null && project === null) return null
 
   const modelLabel = model === '' ? t('breakdown.unknownModel') : (model ?? '')
-  const projectLabel = project === '' ? t('breakdown.noProject') : project ? basename(project) : ''
+  const projectLabel =
+    project === '' ? t('breakdown.noProject') : (plugin ?? (project ? basename(project) : ''))
 
   return (
     <div
@@ -1313,7 +1582,7 @@ function DrillFilterBar({ away }: { away: boolean }) {
         <button
           type="button"
           className="k-u-chip"
-          title={project || undefined}
+          title={plugin ?? (project || undefined)}
           aria-label={t('drill.remove', { kind: t('drill.project'), name: projectLabel })}
           onClick={() => setUsageFilters({ project: null })}
         >
@@ -1340,7 +1609,7 @@ function DrillFilterBar({ away }: { away: boolean }) {
 function ExternalLogsBanner() {
   const { t } = useTranslation('usage')
   const onHost = useHostContext()
-  const { useUsageStore: useStatusStore, useSettingsStore } = useHostScope()
+  const { hostId, useUsageStore: useStatusStore, useSettingsStore } = useHostScope()
   const host = useUsageHost()
   const hosts = useOtherHosts()
   const hostName = useHostName()
@@ -1395,12 +1664,9 @@ function ExternalLogsBanner() {
           <Button
             size="sm"
             variant="secondary"
-            onClick={() => {
-              void useSettingsStore.getState().update({ usage: { fromComputer: true } })
-              setUsageFilters({ scope: 'computer' })
-            }}
+            onClick={() => openHostSettingsRow(hostId, 'storage', null, 'from-computer')}
           >
-            {t('empty.fromComputer', onHost)}
+            {t('empty.openSettings')}
           </Button>
           <Button
             size="sm"
@@ -1488,16 +1754,7 @@ function ImportProgress({ alone }: { alone: boolean }) {
       <b className="k-num">
         {t('page.importing', { done: bytes(scanning.doneBytes), total: bytes(scanning.bytes) })}
       </b>
-      <span
-        className="k-u-import__bar"
-        role="progressbar"
-        aria-label={t('page.syncing')}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(share * 100)}
-      >
-        <i style={{ transform: `scaleX(${share})` }} />
-      </span>
+      <Bar className="k-u-import__bar" value={share * 100} label={t('page.syncing')} />
       {alone && (
         <p>
           {agents === null
@@ -1543,29 +1800,26 @@ function LoadingState() {
 function FirstRun() {
   const { t } = useTranslation('usage')
   const onHost = useHostContext()
-  const { useSettingsStore } = useHostScope()
+  const { hostId, useSettingsStore } = useHostScope()
   const fromComputer = useSettingsStore((s) => s.settings.usage.fromComputer)
   return (
-    <div className="ui-as-empty" data-tall>
-      <span className="ui-as-empty__icon">
-        <Icon icon={ChartLineData01Icon} size={18} />
-      </span>
-      <b className="ui-as-empty__title">{t('empty.title')}</b>
-      <p className="ui-as-empty__text">
-        {fromComputer ? t('empty.waiting') : t('empty.description', onHost)}
-      </p>
+    <EmptyNote
+      tall
+      icon={<Icon icon={ChartLineData01Icon} size={18} />}
+      title={t('empty.title')}
+      text={fromComputer ? t('empty.waiting') : t('empty.description', onHost)}
+    >
       {!fromComputer && (
         <Button
           size="md"
-          onClick={() => void useSettingsStore.getState().update({ usage: { fromComputer: true } })}
+          onClick={() => openHostSettingsRow(hostId, 'storage', null, 'from-computer')}
         >
-          {t('empty.fromComputer', onHost)}
+          {t('empty.openSettings')}
         </Button>
       )}
-    </div>
+    </EmptyNote>
   )
 }
-
 
 /**
  * Whether the figures shown were read for another range or source than the one chosen, once the
@@ -1611,10 +1865,13 @@ function Body({
   page,
   allDays,
   waiting,
+  account,
 }: {
   page: PageData
   allDays: DayTotal[]
   waiting: boolean
+  /** The account the figures were opened for from its card. */
+  account: QuotaAccount | null
 }) {
   const agent = useUsageStore((s) => s.filters.agent)
   const metric = useUsageStore((s) => s.filters.metric)
@@ -1634,30 +1891,36 @@ function Body({
   const hours = useMemo<HourTotals | null>(
     () =>
       page.hours && {
+        unit: page.hours.unit,
         totals: dayTotals(page.hours.summary, page.hours.starts, agent),
         starts: page.hours.starts,
         zoned: clocksChange(page.hours.starts),
       },
     [page.hours, agent],
   )
-  const facts = useMemo(() => figures(days, range), [days, range])
+  // A plan window starts and ends within a day, so its figures come from its own periods.
+  const windowed = page.filters.range.kind === 'window'
+  const counted = windowed && hours ? hours.totals : days
+  const facts = useMemo(() => figures(counted, range), [counted, range])
   const begun = useClock((now) => (hours ? hoursSoFar(hours.starts, now).to : 0))
   const main = useMemo(
     () => periods(hours, days, range, page.firstDay, metric, scope),
     [hours, days, range, page.firstDay, metric, scope],
   )
   const hourAverage = useMemo(() => {
-    if (!oneDay(range)) return null
+    if (hours?.unit !== 'hour') return null
     const spanDays = Math.max(1, Math.round((page.clock.to - page.clock.from) / DAY_MS))
     return hourValues(summary.clock, agent, metric, scope).map((value) => value / spanDays)
-  }, [range, page.clock, summary.clock, agent, metric, scope])
+  }, [hours?.unit, page.clock, summary.clock, agent, metric, scope])
   const rangeText = useRangeText()
+  const shownDays = wholeDays(range)
 
   return (
     <div className="k-u__body" aria-busy={waiting || undefined} data-busy={waiting || undefined}>
+      {account && account.sharedWith.length > 0 && <SharedNote account={account} />}
       <MemoFigureCards
         page={page}
-        days={days}
+        days={counted}
         hours={hours}
         begun={begun}
         agent={agent}
@@ -1704,14 +1967,29 @@ function Body({
         agent={agent}
         metric={metric}
         scope={scope}
-        rangeLabel={rangeText(range.from, range.to)}
+        rangeLabel={rangeText(shownDays.from, shownDays.to)}
       />
+      <CardSlot slot="usage.card" card="k-u-card" />
       <Footnote page={page} agent={agent} unpriced={facts.parts.unpricedTokens} />
     </div>
   )
 }
 
-/** The range's periods in a metric: by hour for one day, else by day, week or month. */
+/** Over the figures of an account whose agent others use too, that they are for all of them. */
+function SharedNote({ account }: { account: QuotaAccount }) {
+  const { t, i18n } = useTranslation('usage')
+  const list = new Intl.ListFormat(i18n.language, { type: 'conjunction' })
+  return (
+    <p role="note" className="k-u-note k-u-span-12">
+      <Icon icon={InformationCircleIcon} size={13} />
+      <span>
+        {t('figures.shared', { accounts: list.format([account.card.name, ...account.sharedWith]) })}
+      </span>
+    </p>
+  )
+}
+
+/** The range's periods in a metric: as `hours` cuts it when it does, else by day, week or month. */
 function periods(
   hours: HourTotals | null,
   days: readonly DayTotal[],
@@ -1721,7 +1999,7 @@ function periods(
   scope: UsageScope,
 ): { unit: TrendUnit; bars: TrendBar[] } {
   return hours
-    ? { unit: 'hour', bars: hourBars(hours.totals, hours.starts, metric, scope) }
+    ? { unit: hours.unit, bars: hourBars(hours.totals, hours.starts, metric, scope) }
     : trend(days, range, firstDay, metric, scope)
 }
 

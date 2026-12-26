@@ -2,13 +2,24 @@
 // assets/) and format 1 single-file themes. Every file is verified before anything is written.
 
 import { parse as parseJsonc, type ParseError } from 'jsonc-parser'
+import { isReadmeFile, LISTING_FILE, LISTING_FILE_BYTES } from './listing-manifest'
+import {
+  checkComponent,
+  componentNotes,
+  componentFile,
+  COMPONENTS_DIR,
+  THEME_COMPONENT_MAX_BYTES,
+  type ThemeComponentNote,
+  type ThemeComponentProblem,
+  type ThemeComponentSource,
+} from './theme-components/files'
+import { validateThemeCss } from './theme-css'
 import {
   lineAtOffset,
   safeThemePackagePath,
   SVG_FILTER_FRAGMENT_ID,
-  validateThemeCss,
   type ThemeAssetKind,
-} from './theme-css'
+} from './theme-paths'
 import { THEME_VALUE_TOKENS, type ThemeTokenSpec } from './theme-tokens'
 import {
   parseColor,
@@ -19,6 +30,9 @@ import {
   type Theme,
   type ThemeFileError,
 } from './themes'
+
+/** The most bytes a theme package's `README.md` or `README.<lang>.md` may have. */
+export const THEME_README_MAX_BYTES = 128 * 1024
 
 export interface ThemePackageFile {
   /** Package-relative POSIX path: `theme.json`, `theme.css`, or `assets/...`. */
@@ -33,6 +47,11 @@ export interface CheckedThemePackage {
   manifestText: string
   cssText: string | null
   assets: Map<string, ThemeAssetKind>
+  components: ThemeComponentSource[]
+  /** Components that do not read; Kettu draws those parts itself. */
+  componentProblems: ThemeComponentProblem[]
+  /** What to put right in components that are drawn all the same. */
+  componentNotes: ThemeComponentNote[]
   files: ThemePackageFile[]
 }
 
@@ -41,6 +60,8 @@ export type ThemePackageResult =
 
 export interface ValidateThemePackageOptions {
   valueTokens?: Readonly<Record<string, ThemeTokenSpec>>
+  /** This Kettu's version: a theme that asks for a newer one is refused. */
+  appVersion?: string
 }
 
 export interface SvgAssetInspection {
@@ -55,14 +76,14 @@ export interface ValidateSvgAssetOptions {
   availableAssets?: ReadonlyMap<string, ThemeAssetKind>
 }
 
-const UTF8 = new TextDecoder('utf-8', { fatal: true })
+const UTF8 = /* @__PURE__ */ new TextDecoder('utf-8', { fatal: true })
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.avif'])
 const VIDEO_EXTENSIONS = new Set(['.mp4', '.webm'])
 const FONT_EXTENSIONS = new Set(['.woff2', '.ttf', '.otf'])
 const DISALLOWED_FONT_EXTENSIONS = new Set(['.woff', '.eot', '.ttc', '.dfont'])
 const AUDIO_EXTENSIONS = new Set(['.wav', '.mp3', '.ogg', '.m4a', '.flac'])
 
-// Strict static SVG allowlist: container, paint, geometry, and filter primitives only.
+// Strict static SVG allowlist: container, paint, geometry, text, and filter primitives only.
 // Excludes <script>, <foreignObject>, <a>, <image>, SMIL animations, HTML embeds, and handlers.
 const ALLOWED_SVG_FILTER_PRIMITIVES = new Set([
   'feimage',
@@ -113,6 +134,9 @@ const ALLOWED_SVG_TAGS = new Set([
   'line',
   'polyline',
   'polygon',
+  'text',
+  'tspan',
+  'textpath',
   'title',
   'desc',
   'style',
@@ -125,6 +149,7 @@ const SVG_FRAGMENT_ONLY_HREF_TAGS = new Set([
   'radialgradient',
   'pattern',
   'filter',
+  'textpath',
 ])
 
 const FORBIDDEN_SVG_ATTRS = new Set([
@@ -824,6 +849,14 @@ function validateAssetContent(
   return validateCodeThemeAsset(file, data)
 }
 
+/** Whether `version`, such as `0.1.97` or `0.2.0-beta.1`, comes before `wanted`. */
+function isOlder(version: string, wanted: string): boolean {
+  const has = version.split(/[.-]/).slice(0, 3).map(Number)
+  const needs = wanted.split('.').map(Number)
+  const at = needs.findIndex((part, index) => part !== has[index])
+  return at >= 0 && has[at]! < needs[at]!
+}
+
 /**
  * Checks a complete theme package before anything is written to disk. Reports the first failure
  * with its file and 1-based line number.
@@ -846,6 +879,12 @@ export function validateThemePackage(
   let totalBytes = 0
   let manifestFile: ThemePackageFile | null = null
   let cssFile: ThemePackageFile | null = null
+  const componentFiles: {
+    id: ThemeComponentSource['id']
+    kind: 'html' | 'css'
+    file: ThemePackageFile
+  }[] = []
+  const unknownFiles: string[] = []
   const assetEntries: { file: ThemePackageFile; kind: ThemeAssetKind; ext: string }[] = []
 
   for (const entry of ordered) {
@@ -880,6 +919,14 @@ export function validateThemePackage(
       cssFile = entry
       continue
     }
+    if (isReadmeFile(entry.path) || entry.path === LISTING_FILE) {
+      // The listing's text, never loaded by the theme itself.
+      const max = entry.path === LISTING_FILE ? LISTING_FILE_BYTES : THEME_README_MAX_BYTES
+      if (entry.data.byteLength > max) {
+        return { ok: false, error: { code: 'file-too-large', file: entry.path, line: 1 } }
+      }
+      continue
+    }
     if (entry.path.startsWith('assets/')) {
       const classified = classifyThemeAsset(entry.path)
       if (!classified.ok) {
@@ -888,7 +935,18 @@ export function validateThemePackage(
       assetEntries.push({ file: entry, kind: classified.kind, ext: classified.ext })
       continue
     }
-    return { ok: false, error: { code: 'disallowed-file', file: entry.path, line: 1 } }
+    if (entry.path.startsWith(COMPONENTS_DIR)) {
+      const component = componentFile(entry.path)
+      if (component) {
+        if (entry.data.byteLength > THEME_COMPONENT_MAX_BYTES) {
+          return { ok: false, error: { code: 'file-too-large', file: entry.path, line: 1 } }
+        }
+        componentFiles.push({ ...component, file: entry })
+        continue
+      }
+    }
+    // A newer Kettu may know what this file is, so the theme works without it here.
+    unknownFiles.push(entry.path)
   }
 
   if (!manifestFile) {
@@ -906,9 +964,18 @@ export function validateThemePackage(
 
   const format: 1 | 2 = parsed.theme.format ?? 1
   if (format === 1) {
-    const extra = cssFile?.path ?? assetEntries[0]?.file.path
+    const extra =
+      cssFile?.path ?? assetEntries[0]?.file.path ?? componentFiles[0]?.file.path ?? unknownFiles[0]
     if (extra) {
       return { ok: false, error: { code: 'disallowed-file', file: extra, line: 1 } }
+    }
+  }
+
+  const wanted = parsed.theme.minKettuVersion
+  if (wanted && options.appVersion && isOlder(options.appVersion, wanted)) {
+    return {
+      ok: false,
+      error: { code: 'newer-kettu', version: wanted, file: 'theme.json', line: 1 },
     }
   }
 
@@ -964,16 +1031,40 @@ export function validateThemePackage(
     if (!checkedCss.ok) return { ok: false, error: checkedCss.error }
   }
 
+  const components: ThemeComponentSource[] = []
+  const componentProblems: ThemeComponentProblem[] = []
+  const notes: ThemeComponentNote[] = []
+  for (const { id, kind, file } of componentFiles) {
+    let text: string
+    try {
+      text = UTF8.decode(file.data)
+    } catch {
+      componentProblems.push({ file: file.path, line: 1, code: 'syntax', detail: 'UTF-8' })
+      continue
+    }
+    let component = components.find((entry) => entry.id === id)
+    if (!component) components.push((component = { id, html: '', css: '' }))
+    component[kind] = text
+  }
+  for (const component of components) {
+    componentProblems.push(...checkComponent(component, assets))
+    notes.push(...componentNotes(component, assets, svgFilterIds))
+  }
+  const leftOut = new Set(unknownFiles)
+
   return {
     ok: true,
     pkg: {
       theme: parsed.theme,
-      ignored: parsed.ignored,
+      ignored: [...parsed.ignored, ...unknownFiles],
       format,
       manifestText,
       cssText,
       assets,
-      files: ordered,
+      components,
+      componentProblems,
+      componentNotes: notes,
+      files: ordered.filter((file) => !leftOut.has(file.path)),
     },
   }
 }

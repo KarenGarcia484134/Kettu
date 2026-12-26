@@ -1,17 +1,26 @@
-// Direct connections on the same network or a VPN: TCP on every interface, IPv4 and IPv6, each
-// connection a stream transport the remote host answers as any other. No TLS: the channel inside
+// Direct connections on the same network or a VPN: TCP on every interface, IPv4 and IPv6, or on the
+// interfaces and addresses the owner picked alone, each connection a stream transport the remote host answers as any other. No TLS: the channel inside
 // is the encryption. Browsers reach the same port: a connection that starts with an HTTP request
 // goes to the web server, which serves the web client and its channel as a WebSocket.
 // connectTransport is the other side, for a device or the desktop app.
 
 import { connect, createServer, isIPv4, isIPv6, type Server, type Socket } from 'node:net'
 import { networkInterfaces } from 'node:os'
-import type { DirectStatus } from '@shared/host-control'
+import { PORT_IN_USE_RETRY_DELAYS_MS } from '@shared/port-retry'
+import type { DirectStatus, DirectUnavailable } from '@shared/host-control'
+import { listenText, readListen, type DirectListen } from '@shared/remote/listen'
 import type { DirectAddress } from '@shared/remote/protocol'
 import type { Transport } from '@shared/remote/transport'
 import type { DirectSettings } from '@shared/settings'
 import type { LogFn } from '../agent-host/storage'
-import { directAddresses, findAddresses, type Interfaces } from './addresses'
+import {
+  directAddresses,
+  findAddresses,
+  isUnheardOwn,
+  onlyListening,
+  resolveListen,
+  type Interfaces,
+} from './addresses'
 import { CLOSE_GRACE_MS, HandshakeLimits, sourceOf } from './limits'
 import type { RemoteServer } from './server'
 import { streamTransport } from './stream-transport'
@@ -20,11 +29,13 @@ import { WebServer } from './web'
 /** How often the interfaces are read again, as when the computer joins another network. */
 export const CHECK_ADDRESSES_MS = 30_000
 
-/**
- * Short bounded retry delays when binding the direct port hits `EADDRINUSE` during an update
- * restart while the previous process finishes closing its listening socket.
- */
-export const PORT_IN_USE_RETRY_DELAYS_MS: readonly number[] = [500, 1000, 2000, 4000, 8000]
+/** How often while the owner picked where to listen, so an address that comes back is soon used. */
+export const CHECK_PICKED_MS = 5_000
+
+/** Stands for every address among the listeners, when the owner picked none. */
+const EVERYWHERE = '*'
+
+export { PORT_IN_USE_RETRY_DELAYS_MS }
 
 /** TCP keepalive, so the session of a device that left the network without a word ends. */
 const KEEPALIVE_MS = 30_000
@@ -45,20 +56,28 @@ export interface DirectListenerOptions {
   /** The status changed. */
   changed(): void
   log: LogFn
-  /** Where to listen: every interface unless a test names one. */
+  /** Where to listen when the settings name nothing: every interface unless a test names one. */
   host?: string
   interfaces?: () => Interfaces
   limits?: HandshakeLimits
   /** The folder of the web client's built files, for browsers; null in a build without one. */
   webRoot?: string | null
   firstBytesTimeoutMs?: number
+  /** How often all-interface checks and recoverable bind retries run; defaults to `CHECK_ADDRESSES_MS`. */
+  checkAddressesMs?: number
+  /** How often picked interfaces and addresses are looked for; defaults to `CHECK_PICKED_MS`. */
+  checkPickedMs?: number
   /** Backoff delays (ms) for retrying transient `EADDRINUSE` binds; defaults to `PORT_IN_USE_RETRY_DELAYS_MS`. */
   retryDelaysMs?: readonly number[]
 }
 
 /** The listener for direct connections, which follows its settings. */
 export class DirectListener {
-  private listener: Server | null = null
+  /** The open listeners by the address each is bound to, or `EVERYWHERE` for the only one. */
+  private readonly listeners = new Map<string, Server>()
+  private listen: DirectListen = null
+  /** What the owner picked that nothing listens on now. */
+  private unavailable: DirectUnavailable[] = []
   /** The port the settings ask for, which may differ from the bound one only in tests (0). */
   private port: number | null = null
   private boundPort = 0
@@ -96,24 +115,25 @@ export class DirectListener {
 
   /** Listens, stops or takes new addresses as the settings say; changes apply in order. */
   apply(settings: DirectSettings | undefined): Promise<void> {
-    this.retryGeneration++
+    const generation = ++this.retryGeneration
     this.clearRetryTimer()
     this.retryAttempt = 0
     this.lastSettings = settings
-    this.changes = this.changes.then(() => this.applyNow(settings, this.retryGeneration))
+    this.changes = this.changes.then(() => this.applyNow(settings, generation))
     return this.changes
   }
 
   /** Reads the interfaces again and tells devices when the addresses changed; retries failed binds. */
   checkAddresses(): void {
     if (this.stopped) return
-    if (
-      this.listener === null &&
-      this.lastSettings?.enabled === true &&
-      this.failure !== null &&
-      this.failure.reason !== 'not_permitted'
-    ) {
-      void this.apply(this.lastSettings)
+    if (this.listen === null && this.listeners.size === 0) {
+      if (this.canRecover()) {
+        this.changes = this.changes.then(() => this.bind(this.retryGeneration))
+      }
+      return
+    }
+    if (this.listen !== null && this.port !== null) {
+      this.changes = this.changes.then(() => this.bind(this.retryGeneration))
       return
     }
     this.refresh()
@@ -127,7 +147,7 @@ export class DirectListener {
     this.stopped = true
     this.retryGeneration++
     this.clearRetryTimer()
-    this.closeListener()
+    this.closeListeners()
     this.endUnclaimed()
   }
 
@@ -136,7 +156,7 @@ export class DirectListener {
     this.retryTimer = null
   }
 
-  private schedulePortRetry(settings: DirectSettings, generation: number): void {
+  private schedulePortRetry(generation: number): void {
     const delays = this.options.retryDelaysMs ?? PORT_IN_USE_RETRY_DELAYS_MS
     if (this.stopped || generation !== this.retryGeneration || this.retryAttempt >= delays.length) {
       return
@@ -146,7 +166,7 @@ export class DirectListener {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null
       if (this.stopped || generation !== this.retryGeneration) return
-      this.changes = this.changes.then(() => this.applyNow(settings, generation))
+      this.changes = this.changes.then(() => this.bind(generation))
     }, delay)
     this.retryTimer.unref?.()
   }
@@ -157,9 +177,10 @@ export class DirectListener {
     if (!settings || port === null || !Number.isSafeInteger(port) || port < 0 || port > 65535) {
       this.webEnabled = false
       this.clearRetryTimer()
-      this.closeListener()
+      this.closeListeners()
       this.endUnclaimed()
       this.port = null
+      this.listen = null
       this.failure = null
       this.own = []
       for (const socket of this.sockets) socket.destroy()
@@ -170,50 +191,119 @@ export class DirectListener {
     const webTurnedOff = this.webEnabled && !nextWeb
     this.webEnabled = nextWeb
     if (webTurnedOff) this.web.endAll()
-    if (this.listener && this.port === port) return this.refresh()
-    this.clearRetryTimer()
-    this.closeListener()
-    this.endUnclaimed()
+    const listen = readListen(settings.listen)
+    const samePlace = this.port === port && JSON.stringify(this.listen) === JSON.stringify(listen)
+    if (!samePlace || this.listeners.size === 0) {
+      this.clearRetryTimer()
+      this.closeListeners()
+      this.endUnclaimed()
+      this.boundPort = 0
+      this.failure = null
+      this.unavailable = []
+    }
     this.port = port
-    this.failure = null
-    let listener: Server
-    try {
-      listener = await this.listen(port)
-    } catch (error) {
-      if (this.stopped || generation !== this.retryGeneration) return
-      const code = (error as NodeJS.ErrnoException).code
-      this.options.log('warn', `Direct connections cannot listen on port ${port}: ${code}`)
-      const reason =
-        code === 'EADDRINUSE'
-          ? 'port_in_use'
-          : code === 'EACCES' || code === 'EPERM'
-            ? 'not_permitted'
-            : 'other'
-      this.failure = { state: 'failed', port, reason }
-      this.refresh()
-      if (reason === 'port_in_use') {
-        this.schedulePortRetry(settings, generation)
+    this.listen = listen
+    await this.bind(generation)
+  }
+
+  /**
+   * Opens a listener at each address there should be one at and has none, and closes the others.
+   * What the owner picked and the computer does not have now is left out and said so: it never
+   * widens to every address.
+   */
+  private async bind(generation: number): Promise<void> {
+    const stale = (): boolean => this.stopped || generation !== this.retryGeneration
+    const port = this.port
+    if (stale() || port === null) return
+    const picked = this.listen === null ? null : resolveListen(this.listen, this.readInterfaces())
+    const wanted = picked ? picked.hosts : [EVERYWHERE]
+    for (const [host, listener] of this.listeners) {
+      if (wanted.includes(host)) continue
+      listener.close()
+      this.listeners.delete(host)
+    }
+    const unavailable: DirectUnavailable[] = (picked?.missing ?? []).map((target) => ({
+      target: listenText(target),
+      reason: 'address_missing',
+    }))
+    for (const host of wanted) {
+      if (this.listeners.has(host)) continue
+      let listener: Server
+      try {
+        listener = await this.open(
+          this.boundPort || port,
+          host === EVERYWHERE ? this.options.host : host,
+        )
+      } catch (error) {
+        if (stale()) return
+        const code = (error as NodeJS.ErrnoException).code
+        const reason = failureOf(code)
+        // Picked addresses are tried again and again, so each problem is logged once.
+        if (!this.unavailable.some((had) => had.target === host && had.reason === reason)) {
+          const at = host === EVERYWHERE ? `port ${port}` : `port ${port} at a picked address`
+          this.options.log('warn', `Direct connections cannot listen on ${at}: ${code}`)
+        }
+        unavailable.push({ target: host, reason })
+        continue
+      }
+      if (stale()) {
+        listener.close()
+        return
+      }
+      const address = listener.address()
+      this.boundPort = typeof address === 'object' && address ? address.port : port
+      this.listeners.set(host, listener)
+    }
+    this.unavailable = unavailable
+    if (this.listeners.size > 0) {
+      this.failure = null
+    } else {
+      const problem = unavailable.find((entry) => entry.reason !== 'address_missing')
+      this.failure = { state: 'failed', port, reason: problem?.reason ?? 'address_missing' }
+    }
+    this.watch()
+    this.refresh()
+    if (!unavailable.some((entry) => entry.reason === 'port_in_use')) this.retryAttempt = 0
+    else if (!this.retryTimer) this.schedulePortRetry(generation)
+  }
+
+  private canRecover(): boolean {
+    return (
+      !this.stopped &&
+      this.port !== null &&
+      this.lastSettings?.enabled === true &&
+      this.failure !== null &&
+      this.failure.reason !== 'not_permitted'
+    )
+  }
+
+  /** Reads the interfaces again from time to time, sooner while the owner picked where to listen. */
+  private watch(): void {
+    if (this.stopped) return
+    const shouldWatch = this.listen !== null || this.listeners.size > 0 || this.canRecover()
+    if (!shouldWatch) {
+      if (this.timer) {
+        clearInterval(this.timer)
+        this.timer = null
       }
       return
     }
-    if (this.stopped || generation !== this.retryGeneration) {
-      listener.close()
-      return
-    }
-    const address = listener.address()
-    this.listener = listener
-    this.boundPort = typeof address === 'object' && address ? address.port : port
-    this.retryAttempt = 0
-    this.timer = setInterval(() => this.checkAddresses(), CHECK_ADDRESSES_MS)
-    this.refresh()
+    if (this.timer) return
+    this.timer = setInterval(
+      () => this.checkAddresses(),
+      this.listen === null
+        ? (this.options.checkAddressesMs ?? CHECK_ADDRESSES_MS)
+        : (this.options.checkPickedMs ?? CHECK_PICKED_MS),
+    )
+    this.timer.unref?.()
   }
 
-  private listen(port: number): Promise<Server> {
+  private open(port: number, host: string | undefined): Promise<Server> {
     const listener = createServer(SOCKET_OPTIONS, (socket) => this.take(socket))
     return new Promise((resolve, reject) => {
       listener.once('error', reject)
       // Without a host Node.js listens on :: when IPv6 is there, taking IPv4 too, else 0.0.0.0.
-      listener.listen({ port, host: this.options.host }, () => {
+      listener.listen({ port, host, ipv6Only: host?.includes(':') === true }, () => {
         listener.off('error', reject)
         listener.on('error', (error) => {
           this.options.log('warn', `Direct connections: ${error.message}`)
@@ -223,12 +313,12 @@ export class DirectListener {
     })
   }
 
-  private closeListener(): void {
+  private closeListeners(): void {
     if (this.timer) clearInterval(this.timer)
     this.timer = null
     // Stops taking connections at once; its callback would wait for the open ones, which go on.
-    this.listener?.close()
-    this.listener = null
+    for (const listener of this.listeners.values()) listener.close()
+    this.listeners.clear()
   }
 
   /** Ends the connections no channel has: those that sent nothing yet and the HTTP ones. */
@@ -303,21 +393,42 @@ export class DirectListener {
     this.options.server.accept(
       directTransport(socket, settle),
       address && isLanRemoteAddress(address) ? 'lan-direct' : 'direct',
+      address ? { address } : {},
     )
   }
 
   private refresh(): void {
-    const listening = this.listener !== null
-    const addresses = listening
-      ? directAddresses(this.own, findAddresses(this.readInterfaces(), this.boundPort))
-      : []
-    const status: DirectStatus = listening
-      ? { state: 'listening', port: this.boundPort, addresses }
-      : (this.failure ?? { state: 'off' })
+    const { status, addresses } = this.report()
     if (JSON.stringify(status) === JSON.stringify(this.current)) return
     this.current = status
     this.options.server.setAddresses(addresses)
     this.options.changed()
+  }
+
+  private report(): { status: DirectStatus; addresses: DirectAddress[] } {
+    const unavailable =
+      this.listen !== null && this.unavailable.length > 0 ? { unavailable: this.unavailable } : {}
+    if (this.listeners.size === 0) {
+      return {
+        status: this.failure ? { ...this.failure, ...unavailable } : { state: 'off' },
+        addresses: [],
+      }
+    }
+    const port = this.boundPort
+    const interfaces = this.readInterfaces()
+    if (this.listen === null) {
+      const addresses = directAddresses(this.own, findAddresses(interfaces, port))
+      return { status: { state: 'listening', port, addresses }, addresses }
+    }
+    const on = new Set(this.listeners.keys())
+    const addresses = directAddresses(
+      this.own,
+      findAddresses(onlyListening(interfaces, on), port),
+    ).filter((address) => !isUnheardOwn(address, interfaces, on, port))
+    return {
+      status: { state: 'listening', port, addresses, on: [...on], ...unavailable },
+      addresses,
+    }
   }
 
   private readInterfaces(): Interfaces {
@@ -328,6 +439,14 @@ export class DirectListener {
       return {}
     }
   }
+}
+
+function failureOf(code: string | undefined): DirectUnavailable['reason'] {
+  if (code === 'EADDRINUSE') return 'port_in_use'
+  if (code === 'EACCES' || code === 'EPERM') return 'not_permitted'
+  // Gone since the interfaces were read, or an IPv6 address the system is still checking.
+  if (code === 'EADDRNOTAVAIL') return 'address_missing'
+  return 'other'
 }
 
 /** True when a socket remote address belongs to loopback, link-local, or private LAN space. */

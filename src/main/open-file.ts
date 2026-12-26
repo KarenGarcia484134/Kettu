@@ -8,7 +8,9 @@ import path from 'node:path'
 import { shell } from 'electron'
 import type { Platform } from '@shared/platform'
 import { normalizeWindowsUrlPathname } from '@shared/windows-path'
+import { normalizeWslUncPath, stripWindowsExtendedPrefix } from '@shared/wsl-path'
 import type { Env } from '../agent-host/find-command'
+import { statOutsidePath } from '../agent-host/outside-path'
 import { isInside, samePath } from '../agent-host/paths'
 import { isBlockedExecutablePath, isLocalAbsolutePath } from './executable-path'
 import { t } from './i18n'
@@ -23,6 +25,8 @@ export interface OpenLocalFileOptions {
   env?: Env
   /** Optional root directory that the resolved realpath must lie strictly inside. */
   withinRoot?: unknown
+  /** Lowercased registered local WSL 2 distribution names allowed on Windows. */
+  allowedWslDistros?: ReadonlySet<string>
   stat?(file: string): Promise<Pick<Stats, 'isFile' | 'isDirectory' | 'mode'>>
   realpath?(file: string): Promise<string>
   openPath?(file: string): Promise<string>
@@ -32,6 +36,8 @@ export interface ShowLocalItemOptions {
   platform?: Platform
   /** Optional root directory that the resolved realpath must lie within (equal or strictly inside). */
   withinRoot?: unknown
+  /** Lowercased registered local WSL 2 distribution names allowed on Windows. */
+  allowedWslDistros?: ReadonlySet<string>
   realpath?(file: string): Promise<string>
   showItemInFolder?(file: string): void
 }
@@ -50,7 +56,11 @@ function messageOf(error: unknown): string {
 }
 
 /** Validates an untrusted path argument and ensures it is a local absolute path. */
-function validateLocalPath(value: unknown, platform: Platform): string {
+function validateLocalPath(
+  value: unknown,
+  platform: Platform,
+  allowedWslDistros?: ReadonlySet<string>,
+): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > OPEN_FILE_MAX_CHARS) {
     throw new Error(`A path must be a string of 1 to ${OPEN_FILE_MAX_CHARS} characters`)
   }
@@ -60,10 +70,22 @@ function validateLocalPath(value: unknown, platform: Platform): string {
     throw new Error(`A path must be a string of 1 to ${OPEN_FILE_MAX_CHARS} characters`)
   }
   if (normalized.includes('\0')) throw new Error('A path must not contain a NUL character')
-  if (!isLocalAbsolutePath(normalized, platform)) {
+  if (!isLocalAbsolutePath(normalized, platform, { allowedWslDistros })) {
     throw new Error('A path must be a local absolute path')
   }
   return normalized
+}
+
+function normalizeResolvedLocalPath(
+  resolved: string,
+  platform: Platform,
+  allowedWslDistros?: ReadonlySet<string>,
+): string {
+  if (platform !== 'win32') return resolved
+  if (allowedWslDistros && allowedWslDistros.size > 0) {
+    return normalizeWslUncPath(resolved, allowedWslDistros)
+  }
+  return stripWindowsExtendedPrefix(resolved)
 }
 
 /**
@@ -80,13 +102,17 @@ export async function openLocalFile(
   const realpathFn = options.realpath ?? realpath
   const openPathFn = options.openPath ?? ((file: string) => shell.openPath(file))
 
-  const checked = validateLocalPath(target, platform)
+  const checked = validateLocalPath(target, platform, options.allowedWslDistros)
   const pathApi = pathApiFor(platform)
   const name = pathApi.basename(checked) || checked
 
   let resolved: string
   try {
-    resolved = await realpathFn(checked)
+    resolved = normalizeResolvedLocalPath(
+      await realpathFn(checked),
+      platform,
+      options.allowedWslDistros,
+    )
   } catch (error) {
     if (isMissingError(error)) {
       throw new Error(t('shell.notFound', { name }), { cause: error })
@@ -94,19 +120,34 @@ export async function openLocalFile(
     throw new Error(t('shell.openFailed', { name, reason: messageOf(error) }), { cause: error })
   }
 
-  if (!isLocalAbsolutePath(resolved, platform)) {
+  if (
+    !isLocalAbsolutePath(resolved, platform, {
+      allowedWslDistros: options.allowedWslDistros,
+      allowLegacyWslPrefix: true,
+    })
+  ) {
     throw new Error(t('shell.notFile', { name }))
   }
 
   if (options.withinRoot !== undefined) {
-    const checkedRoot = validateLocalPath(options.withinRoot, platform)
+    const checkedRoot = validateLocalPath(options.withinRoot, platform, options.allowedWslDistros)
     let canonicalRoot: string
     try {
-      canonicalRoot = await realpathFn(checkedRoot)
+      canonicalRoot = normalizeResolvedLocalPath(
+        await realpathFn(checkedRoot),
+        platform,
+        options.allowedWslDistros,
+      )
     } catch (error) {
       throw new Error(t('shell.openFailed', { name, reason: messageOf(error) }), { cause: error })
     }
-    if (!isInside(resolved, canonicalRoot, platform)) {
+    if (
+      !isLocalAbsolutePath(canonicalRoot, platform, {
+        allowedWslDistros: options.allowedWslDistros,
+        allowLegacyWslPrefix: true,
+      }) ||
+      !isInside(resolved, canonicalRoot, platform)
+    ) {
       throw new Error(t('shell.notFile', { name }))
     }
   }
@@ -160,7 +201,7 @@ export async function showLocalItem(
   const realpathFn = options.realpath ?? realpath
   const showFn = options.showItemInFolder ?? ((file: string) => shell.showItemInFolder(file))
 
-  const checked = validateLocalPath(target, platform)
+  const checked = validateLocalPath(target, platform, options.allowedWslDistros)
   if (options.withinRoot === undefined) {
     showFn(checked)
     return
@@ -168,13 +209,21 @@ export async function showLocalItem(
 
   const pathApi = pathApiFor(platform)
   const name = pathApi.basename(checked) || checked
-  const checkedRoot = validateLocalPath(options.withinRoot, platform)
+  const checkedRoot = validateLocalPath(options.withinRoot, platform, options.allowedWslDistros)
 
   let canonicalRoot: string
   let resolved: string
   try {
-    canonicalRoot = await realpathFn(checkedRoot)
-    resolved = await realpathFn(checked)
+    canonicalRoot = normalizeResolvedLocalPath(
+      await realpathFn(checkedRoot),
+      platform,
+      options.allowedWslDistros,
+    )
+    resolved = normalizeResolvedLocalPath(
+      await realpathFn(checked),
+      platform,
+      options.allowedWslDistros,
+    )
   } catch (error) {
     if (isMissingError(error)) {
       throw new Error(t('shell.notFound', { name }), { cause: error })
@@ -183,10 +232,33 @@ export async function showLocalItem(
   }
 
   if (
-    !isLocalAbsolutePath(resolved, platform) ||
+    !isLocalAbsolutePath(canonicalRoot, platform, {
+      allowedWslDistros: options.allowedWslDistros,
+      allowLegacyWslPrefix: true,
+    }) ||
+    !isLocalAbsolutePath(resolved, platform, {
+      allowedWslDistros: options.allowedWslDistros,
+      allowLegacyWslPrefix: true,
+    }) ||
     (!samePath(resolved, canonicalRoot, platform) && !isInside(resolved, canonicalRoot, platform))
   ) {
     throw new Error(t('shell.notFile', { name }))
   }
   showFn(resolved)
+}
+
+/**
+ * Selects a file or folder outside any project in the system file manager. The path comes from a
+ * reply, so it is checked again here. `showItemInFolder` selects the item in its parent folder on
+ * every platform, for folders, app bundles, executables and shortcuts alike; `openPath` would run
+ * or enter them.
+ */
+export async function locateOutsideItem(target: unknown): Promise<void> {
+  if (typeof target !== 'string') throw new Error('A path must be a string')
+  const found = await statOutsidePath(target, process.platform as Platform)
+  if (found === null) {
+    const name = pathApiFor(process.platform as Platform).basename(target) || target
+    throw new Error(t('shell.gone', { name }))
+  }
+  shell.showItemInFolder(found.path)
 }

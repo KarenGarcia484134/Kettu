@@ -138,7 +138,11 @@
     "islandShort": "灵动岛",
     "retryShort": "重试",
     "sizeBars": "条形",
-    "openSetting": "打开{{name}}设置"
+    "openSetting": "打开{{name}}设置",
+    "plugin": "插件",
+    "pluginFailed": "没有响应",
+    "pluginGone": "已关闭或移除",
+    "fromPlugin": "来自 {{plugin}}"
   },
   "catalog": {
     "new-session": {
@@ -222,6 +226,8 @@
     "tokens": "Token 用量",
     "usage": "用量",
     "unlimited": "无限制",
+    "resource_pack": "资源包",
+    "org_resource_pack": "组织资源包",
     "scoped": "{{window}} · {{scope}}"
   },
   "windowCompact": {
@@ -242,6 +248,8 @@
     "tokens": "Token",
     "usage": "用量",
     "unlimited": "无限",
+    "resource_pack": "资源包",
+    "org_resource_pack": "组织包",
     "scoped": "{{window}}·{{scope}}"
   },
   "duration": {
@@ -259,6 +267,8 @@
     "restart": "重启"
   },
   "settings": "设置…",
+  "restart": "重启 Kettu",
+  "restartShort": "重启",
   "quit": "退出 Kettu",
   "quitShort": "退出"
 }

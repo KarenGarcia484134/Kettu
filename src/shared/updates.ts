@@ -128,10 +128,14 @@ export function isBetaSettlementStatus(value: unknown): value is BetaSettlementS
   return value === 'pending' || value === 'settled'
 }
 
-/** Whether voting is currently open for a beta build (active beta still in the `testing` gate). */
+/**
+ * Whether voting is currently open for a beta build (active beta in `testing` or `blocked`
+ * status, so testers can continue approving or updating votes while a release is temporarily
+ * blocked and allow majority consensus to recover the gate).
+ */
 export function isBetaVotingOpen(status: BetaVerificationStatus | null | undefined): boolean {
   if (!status || !status.isActiveBeta) return false
-  return status.gateStatus === 'testing'
+  return status.gateStatus === 'testing' || status.gateStatus === 'blocked'
 }
 
 /** Whether a vote submission failure indicates that voting for this beta version has closed. */
@@ -192,7 +196,7 @@ export type UpdateState =
   | { kind: 'idle'; checkedAt: number | null } // up to date, or not checked yet
   | { kind: 'checking'; manual: boolean }
   | { kind: 'available'; version: string; mode: 'install' | 'link' } // found, not downloading
-  | { kind: 'moving'; version: string } // Update on a read-only volume, moving the app first
+  | { kind: 'moving'; version: string } // Update with readOnly set, moving the app first
   // manual: Update. replaces: the downloaded version a newer one replaces, whose notice stays up.
   | {
       kind: 'downloading'
@@ -260,6 +264,8 @@ export interface UpdateBusySummary {
   terminalDetails?: UpdateBusyTerminalDetail[]
   /** Linux systemd 服务以 KillMode=mixed 运行时为 true，提示重启将直接终止 cgroup 内残留后台进程。 */
   systemdCgroupKill?: boolean
+  /** 活跃会话或终端探测未完整完成（例如宿主查询超时或处于过渡态），不得视为已确认空闲。 */
+  probeIncomplete?: boolean
   /** Desktop editor files with unsaved changes. */
   unsavedFiles: number
 }
@@ -338,10 +344,19 @@ export interface UpdateOutcome {
 export interface UpdateStatus {
   state: UpdateState
   mode: 'install' | 'link' // how this build updates, even while updates are off
-  readOnly: boolean // on a read-only volume, which only macOS Install mode tests
+  // Where the app is, updates are not installed, so Update moves it to Applications first: a
+  // read-only volume, or one other than the system's. Only macOS Install mode tests it.
+  readOnly: boolean
+  offSystemVolume?: true // readOnly is for a volume other than the system's
   current: string // the running version
   updatedFrom: string | null // set for the first launch after an update
   dismissed: string | null // the version whose notice was dismissed
+  /** The version the user skipped on this computer, null for none; absent only from older hosts. */
+  skipped?: string | null
+  /** Skipped too late: macOS has prepared the update and installs it at the next quit. */
+  skippedInstallsOnQuit?: true
+  /** Discarded too late: macOS already prepared this version and installs it at the next quit. */
+  discardedInstallsOnQuit?: string
   /** Set while the restart into the update waits for working sessions or running terminal commands to finish. */
   restartWhenIdle: { sessions: number; terminals?: number } | null
   /**
@@ -366,6 +381,56 @@ export interface UpdateStatus {
   progress?: number | null
 }
 
+/**
+ * Whether `version` is the one the user skipped on this computer. Only that very version is, by
+ * semver precedence, so a newer one, or another one of the other channel, is offered as usual.
+ */
+export function isUpdateSkipped(
+  status: Pick<UpdateStatus, 'skipped'> | null | undefined,
+  version: string | null | undefined,
+): boolean {
+  return Boolean(
+    status?.skipped && version && compareReleaseVersions(status.skipped, version) === 0,
+  )
+}
+
+/** Whether nothing should remind of `version`: its notice was dismissed, or it was skipped. */
+export function isUpdateSilenced(status: UpdateStatus, version: string): boolean {
+  return status.dismissed === version || isUpdateSkipped(status, version)
+}
+
+/** The version found or downloaded, when it is the one the user skipped. */
+export function skippedVersionOnOffer(status: UpdateStatus | null | undefined): string | null {
+  const state = status?.state
+  if (state?.kind !== 'available' && state?.kind !== 'ready') return null
+  return isUpdateSkipped(status, state.version) ? state.version : null
+}
+
+/**
+ * The skipped version Settings names: the one on offer, or the one kept while no check has found
+ * any. Null once another version is on offer.
+ */
+export function shownSkippedVersion(status: UpdateStatus | null | undefined): string | null {
+  return status?.state.kind === 'idle' ? (status.skipped ?? null) : skippedVersionOnOffer(status)
+}
+
+/** The version this computer can skip now; null when there is none or its Kettu is too old. */
+export function skippableVersion(status: UpdateStatus | null | undefined): string | null {
+  if (!status || status.skipped === undefined || status.restartWhenIdle) return null
+  if (status.phase && !['available', 'ready', 'failed', 'cancelled'].includes(status.phase)) {
+    return null
+  }
+  const { state } = status
+  if (state.kind !== 'available' && state.kind !== 'ready') return null
+  return isUpdateSkipped(status, state.version) ? null : state.version
+}
+
+/** A version a client asks to skip, normalized; null when it is none or not newer than `current`. */
+export function skipTarget(value: unknown, current: string): string | null {
+  const version = normalizeReleaseVersion(value)
+  return version && compareReleaseVersions(version, current) > 0 ? version : null
+}
+
 export const LOCAL_UPDATE_INITIATOR: UpdateInitiator = {
   kind: 'local',
   deviceId: null,
@@ -379,14 +444,20 @@ export function isUpdateConfirmationAction(value: unknown): value is UpdateConfi
 /**
  * Timing choices allowed when running work blocks an immediate restart. `whenIdle` is offered
  * when at least one working session or foreground busy terminal can finish on its own, no unsaved
- * desktop files would be lost, and no detached/background terminal processes would be killed.
+ * desktop files would be lost, no detached/background terminal processes would be killed, and
+ * busy-work probes completed reliably. Moving the app to update (`moving`) cannot wait.
  */
-export function updateConfirmationChoices(busy: UpdateBusySummary): UpdateConfirmationAction[] {
+export function updateConfirmationChoices(
+  busy: UpdateBusySummary,
+  moving = false,
+): UpdateConfirmationAction[] {
   const backgroundTerminals = busy.backgroundTerminals ?? 0
   const foregroundTerminals = Math.max(0, busy.terminals - backgroundTerminals)
   const canWait =
+    !moving &&
     busy.unsavedFiles === 0 &&
     backgroundTerminals === 0 &&
+    !busy.probeIncomplete &&
     (busy.waitableSessions > 0 || foregroundTerminals > 0)
   return canWait ? ['now', 'whenIdle', 'cancel'] : ['now', 'cancel']
 }
@@ -397,6 +468,243 @@ export function updateConfirmationChoices(busy: UpdateBusySummary): UpdateConfir
  */
 export function restartWaitsFor(session: BusySession): boolean {
   return session.turnStartedAt !== null || (session.background?.subagents.length ?? 0) > 0
+}
+
+/**
+ * Whether this client device is allowed to answer a remote host's pending confirmation prompt.
+ * When both `selfDeviceId` and `confirmation.initiator.deviceId` are known, they must match so
+ * another paired device never renders action buttons that HostAdmin will reject as `forbidden`.
+ */
+export function canAnswerUpdateConfirmation(
+  confirmation: UpdateConfirmationRequest | null | undefined,
+  selfDeviceId?: string | null,
+): boolean {
+  if (!confirmation || confirmation.initiator.kind !== 'remote') return false
+  if (selfDeviceId && confirmation.initiator.deviceId) {
+    return confirmation.initiator.deviceId === selfDeviceId
+  }
+  return true
+}
+
+/** Whether a remote host's live state satisfies the user's requested confirmation action. */
+export function isConfirmationOutcomeSatisfied(
+  action: UpdateConfirmationAction,
+  status: UpdateStatus | null | undefined,
+  hasActiveRestartOrCompleted: boolean,
+): boolean {
+  if (action === 'now') {
+    return (
+      hasActiveRestartOrCompleted ||
+      status?.phase === 'restarting' ||
+      status?.phase === 'awaiting_host_confirmation' ||
+      (status?.phase === 'accepted' && !status.confirmation)
+    )
+  }
+  if (action === 'whenIdle') {
+    return (
+      hasActiveRestartOrCompleted ||
+      status?.phase === 'waiting_for_idle' ||
+      (status?.restartWhenIdle ?? null) !== null ||
+      status?.phase === 'restarting' ||
+      status?.phase === 'awaiting_host_confirmation'
+    )
+  }
+  return (
+    !hasActiveRestartOrCompleted &&
+    status !== undefined &&
+    status !== null &&
+    !status.confirmation &&
+    status.phase !== 'waiting_for_idle' &&
+    status.restartWhenIdle === null &&
+    status.phase !== 'restarting' &&
+    status.phase !== 'awaiting_host_confirmation'
+  )
+}
+
+export type UpdateDialogWaitUnavailableReason =
+  | 'host_unsupported'
+  | 'unsaved_files'
+  | 'background_terminals'
+  | 'probe_incomplete'
+  | 'other_initiator'
+
+export type UpdateRestartErrorCode =
+  | 'confirmation_required'
+  | 'confirmation_other_initiator'
+  | 'when_idle_unsupported'
+  | 'when_idle_disallowed'
+  | 'unsaved_files_confirmation_required'
+  | 'confirmation_timeout'
+  | 'confirmation_not_applied'
+  | 'restart_failed'
+
+/** Typed error emitted when a remote/web update restart or timing confirmation cannot complete. */
+export class UpdateRestartError extends Error {
+  constructor(
+    readonly code: UpdateRestartErrorCode,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'UpdateRestartError'
+  }
+}
+
+export function isUpdateRestartError(
+  error: unknown,
+  code?: UpdateRestartErrorCode,
+): error is UpdateRestartError {
+  if (!(error instanceof UpdateRestartError)) return false
+  return code === undefined || error.code === code
+}
+
+export interface UpdateDialogTimingInput {
+  isWeb: boolean
+  work: {
+    sessions: readonly BusySession[]
+    terminals: readonly BusyTerminal[]
+    systemdCgroupKill?: boolean
+  } | null
+  status: Pick<UpdateStatus, 'phase' | 'confirmation' | 'restartWhenIdle'> | null
+  /** Whether the connected remote host advertises `HostInfo.remoteUpdateFlow`. */
+  hostSupportsConfirm: boolean | null
+  /** This web client's paired device id, when known. */
+  selfDeviceId?: string | null
+}
+
+export interface UpdateDialogTimingState {
+  waiting: boolean
+  busy: boolean
+  waitable: boolean
+  notWaited: boolean
+  hasCgroupKillWarning: boolean
+  ownsConfirmation: boolean
+  blockedByOtherInitiator: boolean
+  otherInitiatorName: string | null
+  unsavedFiles: number
+  probeIncomplete: boolean
+  waitUnavailableReason: UpdateDialogWaitUnavailableReason | null
+  useConfirmedRestart: boolean
+}
+
+/**
+ * Derives UpdateDialog timing actions and pre-action notices for both Desktop and Web clients.
+ * Desktop preserves local quit-flow behavior; Web aligns choices with host capabilities and any
+ * active host timing confirmation (`awaiting_confirmation`).
+ */
+export function deriveUpdateDialogTiming(input: UpdateDialogTimingInput): UpdateDialogTimingState {
+  const { isWeb, work, status, hostSupportsConfirm, selfDeviceId } = input
+  const sessions = work?.sessions ?? []
+  const terminals = work?.terminals ?? []
+  const waiting = (status?.restartWhenIdle ?? null) !== null
+  const workHasBackgroundTerminals = terminals.some((terminal) => terminal.background)
+  const workBusy = sessions.length + terminals.length > 0
+  const workWaitable = !workHasBackgroundTerminals && sessions.some(restartWaitsFor)
+
+  if (!isWeb) {
+    const notWaited = terminals.length > 0 || sessions.some((session) => !restartWaitsFor(session))
+    return {
+      waiting,
+      busy: workBusy,
+      waitable: workWaitable,
+      notWaited,
+      hasCgroupKillWarning: Boolean(work?.systemdCgroupKill && workHasBackgroundTerminals),
+      ownsConfirmation: false,
+      blockedByOtherInitiator: false,
+      otherInitiatorName: null,
+      unsavedFiles: 0,
+      probeIncomplete: false,
+      waitUnavailableReason: null,
+      useConfirmedRestart: workBusy || waiting,
+    }
+  }
+
+  const confirmation =
+    status?.phase === 'awaiting_confirmation' ? (status.confirmation ?? null) : null
+  const ownsConfirmation = Boolean(
+    confirmation && canAnswerUpdateConfirmation(confirmation, selfDeviceId),
+  )
+  const blockedByOtherInitiator = Boolean(confirmation && !ownsConfirmation)
+  const otherInitiatorName =
+    blockedByOtherInitiator && confirmation?.initiator.kind === 'remote'
+      ? confirmation.initiator.deviceName?.trim() || null
+      : null
+
+  const confirmationBusy = confirmation?.busy ?? null
+  const unsavedFiles = ownsConfirmation ? (confirmationBusy?.unsavedFiles ?? 0) : 0
+  const probeIncomplete = ownsConfirmation && confirmationBusy?.probeIncomplete === true
+  const confBackgroundTerminals = ownsConfirmation
+    ? (confirmationBusy?.backgroundTerminals ?? 0)
+    : 0
+  const hasBackgroundTerminals = workHasBackgroundTerminals || confBackgroundTerminals > 0
+  const hasCgroupKillWarning = Boolean(
+    (work?.systemdCgroupKill || (ownsConfirmation && confirmationBusy?.systemdCgroupKill)) &&
+    hasBackgroundTerminals,
+  )
+  const confirmationHasBusy = Boolean(
+    ownsConfirmation &&
+    confirmationBusy &&
+    (confirmationBusy.sessions > 0 ||
+      confirmationBusy.terminals > 0 ||
+      confirmationBusy.unsavedFiles > 0 ||
+      confirmationBusy.probeIncomplete === true),
+  )
+  const busy = workBusy || confirmationHasBusy
+
+  let waitable = false
+  let waitUnavailableReason: UpdateDialogWaitUnavailableReason | null = null
+
+  if (!waiting) {
+    if (ownsConfirmation && confirmation) {
+      if (confirmation.choices.includes('whenIdle')) {
+        waitable = true
+      } else if (unsavedFiles > 0) {
+        waitUnavailableReason = 'unsaved_files'
+      } else if (probeIncomplete) {
+        waitUnavailableReason = 'probe_incomplete'
+      } else if (confBackgroundTerminals > 0 && !workHasBackgroundTerminals) {
+        waitUnavailableReason = 'background_terminals'
+      }
+    } else if (blockedByOtherInitiator) {
+      waitUnavailableReason = 'other_initiator'
+      if (hostSupportsConfirm !== false) {
+        waitable = workWaitable
+      }
+    } else if (workWaitable) {
+      if (hostSupportsConfirm === false) {
+        waitable = false
+        waitUnavailableReason = 'host_unsupported'
+      } else {
+        waitable = true
+      }
+    }
+  }
+
+  const nonWaitableSessions = sessions.some((session) => !restartWaitsFor(session))
+  const confNonWaitableSessions = Boolean(
+    ownsConfirmation &&
+    confirmationBusy &&
+    confirmationBusy.sessions > confirmationBusy.waitableSessions,
+  )
+  const notWaited =
+    terminals.length > 0 ||
+    nonWaitableSessions ||
+    confNonWaitableSessions ||
+    Boolean(ownsConfirmation && (confirmationBusy?.terminals ?? 0) > 0)
+
+  return {
+    waiting,
+    busy,
+    waitable,
+    notWaited,
+    hasCgroupKillWarning,
+    ownsConfirmation,
+    blockedByOtherInitiator,
+    otherInitiatorName,
+    unsavedFiles,
+    probeIncomplete,
+    waitUnavailableReason,
+    useConfirmedRestart: busy || waiting || ownsConfirmation,
+  }
 }
 
 export interface ReleaseNotes {
@@ -443,6 +751,8 @@ export interface ReleaseNotesRange {
   releases: ReleaseNotes[]
   /** 是否因离线、限流或网络异常回退为部分/单版本结果。 */
   partial?: boolean
+  /** Versions of the range known to be left out of `releases`, newest first. */
+  missing?: string[]
   /** 区间内是否存在超过最大条数上限而截断的更早版本。 */
   truncated?: boolean
 }
@@ -558,13 +868,192 @@ export function releaseIssueUrl(number: number | string): string {
   return `https://github.com/KettuAI/Kettu/issues/${number}`
 }
 
-/** Where the in-app release notes modal was opened from, controlling header badges and footer CTAs. */
-export type ReleaseNotesContext = 'updated' | 'pending' | 'about'
+/** Where the in-app release notes modal was opened from, controlling header badges, error copy, and footer CTAs. */
+export type ReleaseNotesContext = 'updated' | 'pending' | 'available' | 'about'
+
+/** Error body state for a failed release-notes load in the in-app release notes modal. */
+export type ReleaseNotesErrorBodyKind = 'installed' | 'pending' | 'available'
+
+/** Semantic eyebrow classification for the in-app release notes modal header. */
+export type ReleaseNotesEyebrowState = 'pending' | 'updated' | 'available' | 'about'
+
+function releaseVersionKey(version: string): string {
+  return normalizeReleaseVersion(version) ?? version.replace(/^v/i, '')
+}
+
+/** Whether two release version strings refer to the same normalized release version. */
+export function isSameReleaseVersion(a: string, b: string): boolean {
+  return releaseVersionKey(a) === releaseVersionKey(b)
+}
+
+/**
+ * Classifies the release-notes modal header eyebrow state so undownloaded available updates,
+ * non-restartable pending targets, and versions differing from `currentVersion` are never
+ * labeled as the currently installed version.
+ */
+export function resolveReleaseNotesEyebrowState(input: {
+  context: ReleaseNotesContext
+  canRestart: boolean
+  version?: string | null
+  fromVersion?: string | null
+  currentVersion?: string | null
+}): ReleaseNotesEyebrowState {
+  if (input.context === 'pending' && input.canRestart) return 'pending'
+  if (input.context === 'available' || input.context === 'pending') return 'available'
+
+  const normalizedVersion = input.version ? releaseVersionKey(input.version) : null
+  if (normalizedVersion && input.currentVersion) {
+    if (!isSameReleaseVersion(normalizedVersion, input.currentVersion)) {
+      return 'available'
+    }
+  }
+  if (input.context === 'updated') return 'updated'
+  if (input.fromVersion) {
+    if (!normalizedVersion) return 'available'
+    const normalizedFrom = releaseVersionKey(input.fromVersion)
+    if (compareReleaseVersions(normalizedFrom, normalizedVersion) < 0) {
+      return 'available'
+    }
+  }
+  return 'about'
+}
+
+/**
+ * Resolves which error body copy applies when loading release notes fails.
+ * Only claims the version is installed when viewing the installed version itself; undownloaded
+ * available updates and non-restartable pending updates fall back to `'available'`.
+ */
+export function resolveReleaseNotesErrorBodyKind(input: {
+  context: ReleaseNotesContext
+  canRestart: boolean
+  version?: string | null
+  fromVersion?: string | null
+  currentVersion?: string | null
+}): ReleaseNotesErrorBodyKind {
+  const state = resolveReleaseNotesEyebrowState(input)
+  if (state === 'pending') return 'pending'
+  if (state === 'available') return 'available'
+  return 'installed'
+}
+
+const READY_RELEASE_NOTES_PHASES = new Set([
+  'ready',
+  'ready_self_hold',
+  'awaiting_confirmation',
+  'waiting_idle',
+  'awaiting_host',
+  'restarting',
+])
+
+/**
+ * Builds the release notes modal target for the local computer row in Settings > Updates.
+ */
+export function resolveSelfFleetReleaseNotesTarget(input: {
+  currentVersion: string
+  targetVersion: string | null | undefined
+  phase: string
+  localState?: UpdateState | null
+}): { version: string; fromVersion: string | null; context: ReleaseNotesContext } {
+  const { currentVersion, targetVersion, phase, localState } = input
+  if (!targetVersion || isSameReleaseVersion(targetVersion, currentVersion)) {
+    return { version: currentVersion, fromVersion: null, context: 'about' }
+  }
+  const isReady =
+    READY_RELEASE_NOTES_PHASES.has(phase) ||
+    (localState?.kind === 'ready' && isSameReleaseVersion(localState.version, targetVersion))
+  return {
+    version: targetVersion,
+    fromVersion: currentVersion,
+    context: isReady ? 'pending' : 'available',
+  }
+}
+
+/**
+ * Builds the release notes modal target from the local updater status (e.g. account menu).
+ */
+export function resolveUpdateStatusReleaseNotesTarget(
+  status: Pick<UpdateStatus, 'current' | 'updatedFrom' | 'state'> | null,
+): { version: string; fromVersion: string | null; context: ReleaseNotesContext } | null {
+  if (!status) return null
+  const { current, state } = status
+  if ('version' in state) {
+    const version = state.version
+    const isInstalled = Boolean(current && isSameReleaseVersion(current, version))
+    const fromVersion = current && !isInstalled ? current : null
+    if (isInstalled) {
+      return { version, fromVersion: null, context: 'about' }
+    }
+    return {
+      version,
+      fromVersion,
+      context: state.kind === 'ready' ? 'pending' : 'available',
+    }
+  }
+  if (!current) return null
+  return {
+    version: current,
+    fromVersion: status.updatedFrom ?? null,
+    context: status.updatedFrom ? 'updated' : 'about',
+  }
+}
+
+/**
+ * Builds the release notes modal target for a fleet-wide highest target version (e.g. sidebar card).
+ */
+export function resolveFleetTargetReleaseNotesTarget(input: {
+  targetVersion: string
+  currentVersion: string | null
+  localState?: UpdateState | null
+}): { version: string; fromVersion: string | null; context: ReleaseNotesContext } {
+  const { targetVersion, currentVersion, localState } = input
+  const isLocalInstalled = Boolean(
+    currentVersion && isSameReleaseVersion(currentVersion, targetVersion),
+  )
+  const isLocalReady =
+    localState?.kind === 'ready' && isSameReleaseVersion(localState.version, targetVersion)
+  return {
+    version: targetVersion,
+    fromVersion: currentVersion && !isLocalInstalled ? currentVersion : null,
+    context: isLocalInstalled ? 'about' : isLocalReady ? 'pending' : 'available',
+  }
+}
+
+/**
+ * Builds the release notes modal target from an app update notice (update card or review popover).
+ */
+export function resolveAppNoticeReleaseNotesTarget(input: {
+  notice:
+    | { kind: 'ready' | 'available' | 'moving' | 'link' | 'downloading'; version: string }
+    | { kind: 'updated'; version: string; from: string }
+  currentVersion: string | null
+}): { version: string; fromVersion: string | null; context: ReleaseNotesContext } {
+  const { notice, currentVersion } = input
+  if (notice.kind === 'updated') {
+    return {
+      version: notice.version,
+      fromVersion: notice.from,
+      context: 'updated',
+    }
+  }
+  const isInstalled = Boolean(
+    currentVersion && isSameReleaseVersion(currentVersion, notice.version),
+  )
+  const fromVersion = currentVersion && !isInstalled ? currentVersion : null
+  if (isInstalled) {
+    return { version: notice.version, fromVersion: null, context: 'about' }
+  }
+  return {
+    version: notice.version,
+    fromVersion,
+    context: notice.kind === 'ready' ? 'pending' : 'available',
+  }
+}
 
 /**
  * Returns whether closing the in-app release notes modal should mark the post-update sidebar
  * notice as read and dismiss it. Only `'updated'` sessions for the currently running updated
- * version auto-dismiss the notice; Settings > About and pending-update previews stay untouched.
+ * version auto-dismiss the notice; Settings > About, available-update, and pending-update previews
+ * stay untouched.
  */
 export function shouldDismissUpdatedNoticeOnReleaseNotesClose(
   target: { version: string; context: ReleaseNotesContext } | null,
@@ -572,10 +1061,7 @@ export function shouldDismissUpdatedNoticeOnReleaseNotesClose(
 ): boolean {
   if (!target || target.context !== 'updated') return false
   if (!status?.updatedFrom) return false
-  const targetVersion = normalizeReleaseVersion(target.version) ?? target.version.replace(/^v/i, '')
-  const currentVersion =
-    normalizeReleaseVersion(status.current) ?? status.current.replace(/^v/i, '')
-  return targetVersion === currentVersion
+  return isSameReleaseVersion(target.version, status.current)
 }
 
 export interface UpdateModalsState<TTarget = { version: string; context: ReleaseNotesContext }> {

@@ -5,7 +5,13 @@
 
 import type { Platform } from '../platform'
 import { parseDirectAddress } from './address'
-import { DEVICE_ID, isDeviceModel, normalizeDeviceName } from './device'
+import {
+  DEVICE_ID,
+  isDeviceModel,
+  normalizeDeviceName,
+  type PairedDevice,
+  type PortDevice,
+} from './device'
 import { parseHostRelay, type HostRelay } from './relay'
 
 /**
@@ -57,6 +63,13 @@ export const BROWSER_FEATURE = 'browser'
 export const IMAGE_REFS_FEATURE = 'image-refs'
 
 /**
+ * The hello's feature of a client that reads stored image refs (`{ kind: 'image', blob }`) inside
+ * live `session.patches` events, fetching bytes via `sessions.blob` on demand. Clients omitting it
+ * keep receiving inline base64 image data in live patches so older peers never drop images.
+ */
+export const PATCH_IMAGE_REFS_FEATURE = 'patch-image-refs'
+
+/**
  * The hello's feature of a client that draws tool calls folded: in the pages `sessions.open`,
  * `sessions.snapshot` and `sessions.page` give it, a long tool output or input stands as a digest
  * (`ToolContentDigest`, `ToolInputDigest`), and `sessions.entry` reads the entry whole.
@@ -75,6 +88,24 @@ export const TOOL_OUTPUT_APPEND_FEATURE = 'tool-output-append'
  * Legacy clients without this feature receive transparently expanded plain diffs from the host.
  */
 export const STRUCTURED_DIFF_FEATURE = 'structured-diff'
+
+/**
+ * The hello's feature of a client that draws the pages plugins put together from blocks (the view
+ * kind `page`). One without it gets such a view as a plain `detail`, which every client draws.
+ */
+export const PLUGIN_PAGES_FEATURE = 'plugin-pages'
+
+/**
+ * The hello's feature of a client that draws a plugin's own page in a closed frame (the view kind
+ * `custom`). One without it gets the view the plugin names for it instead.
+ */
+export const PLUGIN_FRAMES_FEATURE = 'plugin-frames'
+
+/**
+ * The hello's feature of a client that takes agents plugins added, whose ids start with `plugin~`.
+ * One without it is told of none, and takes their sessions for those of an agent that was removed.
+ */
+export const PLUGIN_AGENTS_FEATURE = 'plugin-agents'
 
 /**
  * The welcome's feature of a host that reads its load: `host.load.watch` and `host.load.unwatch`.
@@ -108,6 +139,24 @@ export const DEVICE_LIST_WATCH_FEATURE = 'device-list-watch'
  * ownership metadata for cross-host Bot work dispatches.
  */
 export const SESSION_SCOPE_FEATURE = 'session-scope'
+
+/**
+ * The welcome's feature of a host whose `sessions.create` enforces realpath containment of
+ * `projectPath` within `authorizedRoots` for remote Bot subdirectory dispatches.
+ */
+export const SESSION_AUTHORIZED_ROOT_FEATURE = 'session-authorized-root'
+
+/**
+ * The welcome's feature of a host whose `sessions.create` accepts `worktree: { path }` to start
+ * a new top-level session on an existing active worktree.
+ */
+export const SESSION_EXISTING_WORKTREE_FEATURE = 'session-existing-worktree'
+
+/**
+ * The welcome's feature of a host that keeps a session or task the user marked unread that way
+ * until they open it again, so one in view can be marked too.
+ */
+export const MANUAL_UNREAD_FEATURE = 'manual-unread'
 
 /**
  * 大响应流式分块传输能力：客户端在 hello 中声明后，超过 64 KiB 的纯 JSON RPC 回答
@@ -235,7 +284,14 @@ export interface Welcome {
   type: 'welcome'
   /** The version both sides speak from here on. */
   protocol: number
-  host: { name: string; platform: Platform; version: string; systemName?: string }
+  host: {
+    name: string
+    platform: Platform
+    version: string
+    systemName?: string
+    /** The device id the host connects to other hosts as, which tells it among their devices. */
+    deviceId?: string
+  }
   /** What the host offers beyond the base protocol. */
   features: string[]
   /** Who this device is on the host: the owner, for every paired device. */
@@ -582,7 +638,7 @@ export function parseWelcome(value: unknown): Welcome | null {
   if (type !== 'welcome' || !isVersion(protocol)) return null
   if (protocol < MIN_PROTOCOL_VERSION || protocol > PROTOCOL_VERSION) return null
   if (typeof host !== 'object' || host === null) return null
-  const { name, platform, version, systemName } = host as Record<string, unknown>
+  const { name, platform, version, systemName, deviceId } = host as Record<string, unknown>
   if (!isHostField(name) || !isClientField(platform) || !isClientField(version)) return null
   if (typeof device !== 'object' || device === null) return null
   const { id, name: deviceName } = device as Record<string, unknown>
@@ -596,6 +652,7 @@ export function parseWelcome(value: unknown): Welcome | null {
       platform: platform as Platform,
       version,
       ...(isHostField(systemName) ? { systemName } : {}),
+      ...(typeof deviceId === 'string' && DEVICE_ID.test(deviceId) ? { deviceId } : {}),
     },
     features: Array.isArray(features)
       ? features.filter((feature): feature is string => typeof feature === 'string')
@@ -629,4 +686,26 @@ export function negotiate(
   if (theirs.max < ours.min) return 'update_client'
   if (theirs.min > ours.max) return 'update_host'
   return Math.min(theirs.max, ours.max)
+}
+
+/** Builds a `PortDevice` capability record from a paired device and its `hello.features` list. */
+export function portDeviceFromHello(
+  device: Pick<PairedDevice, 'id' | 'name' | 'kind'>,
+  features: readonly string[] | undefined,
+): PortDevice {
+  const has = (feature: string): boolean => features?.includes(feature) === true
+  return {
+    id: device.id,
+    name: device.name,
+    ...(device.kind ? { kind: device.kind } : {}),
+    ...(has(BROWSER_FEATURE) ? { browser: true as const } : {}),
+    ...(has(IMAGE_REFS_FEATURE) ? { imageRefs: true as const } : {}),
+    ...(has(PATCH_IMAGE_REFS_FEATURE) ? { patchImageRefs: true as const } : {}),
+    ...(has(TOOL_DIGESTS_FEATURE) ? { toolDigests: true as const } : {}),
+    ...(has(TOOL_OUTPUT_APPEND_FEATURE) ? { toolOutputAppend: true as const } : {}),
+    ...(has(STRUCTURED_DIFF_FEATURE) ? { structuredDiff: true as const } : {}),
+    ...(has(PLUGIN_PAGES_FEATURE) ? { pluginPages: true as const } : {}),
+    ...(has(PLUGIN_FRAMES_FEATURE) ? { pluginFrames: true as const } : {}),
+    ...(has(PLUGIN_AGENTS_FEATURE) ? { pluginAgents: true as const } : {}),
+  }
 }

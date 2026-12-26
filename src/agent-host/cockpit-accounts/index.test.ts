@@ -94,6 +94,38 @@ it('reports a missing Cockpit Tools directory as unavailable', async () => {
   })
 })
 
+it('explains a disabled WebSocket service and still lets Codex switch via the CLI', async () => {
+  const settings = { ws_enabled: false }
+  await save('config.json', settings)
+  const automationSender = vi.fn().mockResolvedValue({ status: 'ok' })
+  const cliSwitchRunner = vi.fn<Exec>().mockResolvedValue({
+    code: 0,
+    failure: null,
+    message: '',
+    stdout: '',
+    stderr: '',
+  })
+  const cockpit = new CockpitAccounts({ homeDir, automationSender, cliSwitchRunner })
+  const warning =
+    'Cockpit Tools WebSocket service is disabled (enable ws_enabled in Cockpit Tools settings)'
+
+  expect(await cockpit.read({})).toMatchObject({
+    automationConnected: false,
+    warnings: [warning],
+  })
+  expect(await cockpit.switch({ platform: 'claude', accountId: 'a' })).toMatchObject({
+    ok: false,
+    warnings: [warning],
+  })
+  expect(await cockpit.switch({ platform: 'codex', accountId: 'a' })).toMatchObject({
+    ok: true,
+    warnings: [],
+  })
+  expect(automationSender).not.toHaveBeenCalled()
+  expect(cliSwitchRunner).toHaveBeenCalledOnce()
+  expect(await readFile(path.join(directory, 'config.json'), 'utf8')).toBe(JSON.stringify(settings))
+})
+
 it('uses the Quosparr Grok widget for one account and per-account quotas for multiple accounts', async () => {
   const quosparr = path.join(homeDir, '.quosparr')
   const resetsAt = NOW + HOUR

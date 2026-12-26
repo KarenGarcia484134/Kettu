@@ -2,11 +2,11 @@
 // layer holding that part's SVG, so its loops run on the compositor: CSS animations on SVG
 // children restyle the whole drawing every frame here.
 
-import { memo, useEffect, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
+import { memo, useMemo, useRef, type CSSProperties, type ReactNode } from 'react'
 import type { BotAvatarPreset } from '@shared/bots'
 import { TurnDots } from '@renderer/features/session/turn-dots'
-import { prefersReducedMotion } from '@renderer/stores/settings'
 import { BOT_FIGURES, type Figure, type FigureNode } from './bot-figures'
+import { replayMotions, restsIn, useRestTurns } from './rest-turns'
 import './bot-figure.css'
 
 export type FigureState = 'idle' | 'working' | 'needs' | 'paused' | 'done'
@@ -186,54 +186,6 @@ export function BotFigureMark({ state }: { state: FigureState }) {
   return null
 }
 
-/**
- * How often a figure that rests in a state replays that state's motions, in ms. A state can last
- * hours, and a loop would run a frame of style work the whole time; between beats none runs.
- */
-const BEAT: Partial<Record<FigureState, readonly [number, number]>> = {
-  idle: [12000, 18000],
-  paused: [12000, 18000],
-  needs: [4000, 6000],
-}
-
-function held(): boolean {
-  const root = document.documentElement
-  return (
-    root.hasAttribute('data-page-hidden') ||
-    root.hasAttribute('data-window-blurred') ||
-    prefersReducedMotion()
-  )
-}
-
-/** Restarts the figure's one-shot motions at random times within `range`. */
-function useBeat(figure: { current: HTMLSpanElement | null }, range?: readonly [number, number]) {
-  useEffect(() => {
-    const el = figure.current
-    if (!el || !range) return
-    let timer = 0
-    let frame = 0
-    const schedule = () => {
-      timer = window.setTimeout(beat, range[0] + Math.random() * (range[1] - range[0]))
-    }
-    // data-rest drops the motions for one rendered frame, so the next frame starts them again.
-    const beat = () => {
-      if (!held()) {
-        el.setAttribute('data-rest', '')
-        frame = requestAnimationFrame(() => {
-          frame = requestAnimationFrame(() => el.removeAttribute('data-rest'))
-        })
-      }
-      schedule()
-    }
-    schedule()
-    return () => {
-      clearTimeout(timer)
-      cancelAnimationFrame(frame)
-      el.removeAttribute('data-rest')
-    }
-  }, [figure, range])
-}
-
 export function BotFigure({
   preset,
   state,
@@ -247,24 +199,38 @@ export function BotFigure({
   small: boolean
   /** Draw the corner mark that names the state. */
   marks: boolean
-  /** Play each change once instead of looping, as where many avatars sit together. */
+  /** Stationary mode for tiny `<= 24px` avatars and resting picker thumbnails. */
   quiet: boolean
 }) {
   const ref = useRef<HTMLSpanElement>(null)
-  const beat = quiet ? undefined : BEAT[state]
-  useBeat(ref, beat)
+  const rests = restsIn(state)
+  useRestTurns(ref, rests && !quiet, replayMotions)
   return (
     <span
       ref={ref}
       className="kbf"
       data-fig={preset}
       data-state={state}
-      data-quiet={quiet || beat ? '' : undefined}
+      data-quiet={quiet || rests ? '' : undefined}
       data-marks={marks ? '' : undefined}
     >
       <span className="kbf__glow" />
       <Drawing preset={preset} small={small} />
       {marks && <BotFigureMark state={state} />}
+    </span>
+  )
+}
+
+/** The corner mark on a picture that is no animal. */
+export function BotPictureMark({ state }: { state: FigureState }) {
+  return (
+    <span
+      className="kbf"
+      data-state={state}
+      data-quiet={restsIn(state) ? '' : undefined}
+      data-marks=""
+    >
+      <BotFigureMark state={state} />
     </span>
   )
 }

@@ -3,6 +3,7 @@
 // passage carrying the lines of the blocks it lies in.
 
 import '@renderer/viewers/document/reader.css'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { BoundedMap } from '@renderer/lib/bounded-map'
 import 'katex/dist/katex.min.css'
 import './markdown-reader.css'
@@ -28,8 +29,8 @@ import {
 } from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
 import { EditorContent, useEditor, type Editor } from '@tiptap/react'
-import type { JSONContent } from '@tiptap/core'
-import { DOMSerializer, type DOMOutputSpec } from '@tiptap/pm/model'
+import { DOMSerializer, type DOMOutputSpec, type Node as PMNode } from '@tiptap/pm/model'
+import { NodeSelection } from '@tiptap/pm/state'
 import { useTranslation } from 'react-i18next'
 import { resolveMarkdownFileLink, type ResolvedMarkdownFileLink } from '@shared/markdown-file-link'
 import {
@@ -51,18 +52,22 @@ import {
   type HeadingScrollPosition,
   type MarkdownHeading,
 } from '@shared/markdown-toc'
-import { mediaKindOfName, type MediaGrant } from '@shared/media'
+import type { MediaGrant } from '@shared/media'
 import { firstLineSelectionRect } from '@shared/selection-anchor'
 import { MarkdownTocPanel } from '@renderer/components/markdown-toc'
 import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { createCodePlugin } from '@renderer/features/session/markdown/code-plugin'
 import { kettuCodeTheme } from '@renderer/features/session/markdown/code-themes'
+import { copyFormulas, formulaSource } from '@renderer/features/session/markdown/formula-copy'
 import {
   handleSessionLinkAuxClick,
   handleSessionLinkClick,
 } from '@renderer/features/session/open-link'
+import { subscribeProjectMediaInvalidation } from '@renderer/features/session/media/grants'
 import { host } from '@renderer/lib/host'
+import { onThemeStyleChange } from '@renderer/lib/theme-style'
 import { resetTocWidth, setTocWidth, useTocWidth } from '@renderer/stores/toc-width'
+import { blockElement, shownBlockElements } from '@renderer/viewers/document/block-elements'
 import {
   codeBlockHeads,
   codeHighlight,
@@ -77,22 +82,26 @@ import {
   hydrateRawMath,
   type CalloutKind,
 } from '@renderer/viewers/document/schema'
-import { previewImagePath, type PreviewFile } from './file-refs'
+import { previewImageReadTargets, type PreviewFile } from './file-refs'
 import { spanLines, type FilePassage } from './file-quote'
 import {
   collectReaderImages,
   hasHtmlImages,
+  hydrateRawMarkdownImages,
   isStandaloneHtmlImages,
+  prepareRawMarkdownNodes,
   replaceInlineHtmlImages,
   syncGrantedHtmlImages,
+  withGrantedReaderImages,
 } from './markdown-reader-html-images'
 import { buildSafeHtmlBlock, resolveMarkdownAnchor } from './markdown-reader-safe-html'
 import { MarkdownFindBar } from './markdown-find-bar'
 import { PassageActions, type PassageAgent, type PassageAt } from './passage-actions'
 
-const codec = new DocumentCodec()
+const codec = new DocumentCodec({ inlineImages: true, readOnlyTaskItems: true })
 
-const NO_GRANTS: ReadonlyMap<string, MediaGrant> = new Map()
+// Copy drawn `[data-latex]` formulas as raw `$...$` / `$$...$$` even before any reply loads math.tsx.
+document.addEventListener('copy', copyFormulas)
 
 /** Blocks kept as written that are never drawn as what they say. */
 const RAW_HIDDEN = new Set(['CommentBlock', 'ProcessingInstructionBlock', 'LinkReference'])
@@ -163,34 +172,43 @@ function drawDiagram(code: string, into: HTMLElement): void {
 const theme = (): 'light' | 'dark' =>
   document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light'
 
-/**
- * `content` with each image's address swapped for the one the project's file was granted, and
- * none for any other, so an image never loads from beside the page or from the network.
- */
-function withImages(content: JSONContent, granted: ReadonlyMap<string, MediaGrant>): JSONContent {
-  if (content.type === 'image') {
-    const src = typeof content.attrs?.src === 'string' ? content.attrs.src : ''
-    return { ...content, attrs: { ...content.attrs, src: granted.get(src)?.url ?? null } }
-  }
-  if (!content.content) return content
-  return { ...content, content: content.content.map((child) => withImages(child, granted)) }
-}
+let readerThemeStyleVersion = 0
+const diagramTheme = (): string => `${theme()}:${readerThemeStyleVersion}`
 
 /** The images of the file `preview` names, read from its project as the pane reads its files. */
 function useGrantedImages(sources: readonly string[], preview: PreviewFile | null) {
-  const [granted, setGranted] = useState<ReadonlyMap<string, MediaGrant>>(() => new Map())
+  const previewKey = preview
+    ? `${preview.projectPath}\0${preview.path}\0${preview.sessionId ?? ''}`
+    : ''
+  const [state, setState] = useState<{ key: string; map: ReadonlyMap<string, MediaGrant> }>(() => ({
+    key: previewKey,
+    map: new Map(),
+  }))
+  const [revision, setRevision] = useState(0)
   const key = sources.join('\0')
+  const projectPath = preview?.projectPath ?? null
+  useEffect(() => {
+    if (!projectPath) return
+    return subscribeProjectMediaInvalidation(projectPath, () => setRevision((n) => n + 1))
+  }, [projectPath])
   useEffect(() => {
     if (!preview || !key) return
     let current = true
-    for (const written of new Set(key.split('\0'))) {
-      const path = previewImagePath(written, preview)
-      if (path === null || mediaKindOfName(path) !== 'image') continue
-      host('files.read', { projectPath: preview.projectPath, path }).then(
+    for (const [path, writtenList] of previewImageReadTargets(key.split('\0'), preview)) {
+      host('files.read', {
+        projectPath: preview.projectPath,
+        path,
+        ...(preview.sessionId && { sessionId: preview.sessionId }),
+      }).then(
         (content) => {
           if (!current || content.kind !== 'media' || content.grant.kind !== 'image') return
           const grant = content.grant
-          setGranted((was) => new Map(was).set(written, grant))
+          setState((was) => {
+            const base = was.key === previewKey ? was.map : new Map<string, MediaGrant>()
+            const next = new Map(base)
+            for (const written of writtenList) next.set(written, grant)
+            return { key: previewKey, map: next }
+          })
         },
         () => {},
       )
@@ -198,9 +216,11 @@ function useGrantedImages(sources: readonly string[], preview: PreviewFile | nul
     return () => {
       current = false
     }
-  }, [key, preview])
-  return granted
+  }, [key, preview, previewKey, revision])
+  return state.key === previewKey ? state.map : EMPTY_GRANTS
 }
+
+const EMPTY_GRANTS: ReadonlyMap<string, MediaGrant> = new Map()
 
 /** Where each top-level block of `text` starts and ends, as the codec reads them. */
 function blockSpans(text: string) {
@@ -211,7 +231,12 @@ function blockSpans(text: string) {
 function passageOf(editor: Editor, text: string, spans: readonly (readonly [number, number])[]) {
   const { from, to, empty } = editor.state.selection
   if (empty) return null
-  const words = editor.state.doc.textBetween(from, to, '\n\n', ' ').trim()
+  // A formula is one leaf, quoted as its source; any other leaf, such as a picture, is a space.
+  const leaf = ({ type, attrs }: PMNode): string =>
+    type.name === 'inlineMath' || type.name === 'blockMath'
+      ? formulaSource(String(attrs.latex ?? ''), type.name === 'blockMath')
+      : ' '
+  const words = editor.state.doc.textBetween(from, to, '\n\n', leaf).trim()
   if (!words) return null
   const doc = editor.state.doc
   const first = doc.resolve(Math.min(from, doc.content.size)).index(0)
@@ -286,7 +311,7 @@ export default function MarkdownReader({
   /** Callback to collapse or expand the Table of Contents panel. */
   onTocOpenChange?: (open: boolean) => void
 }) {
-  const { t } = useTranslation(['files', 'common'])
+  const { t } = useTranslation(['files', 'common', 'session'])
   const reduce = useReducedMotionConfig()
   const shell = useRef<HTMLDivElement>(null)
   const box = useRef<HTMLDivElement>(null)
@@ -312,15 +337,42 @@ export default function MarkdownReader({
     return map
   }, [spans])
   const granted = useGrantedImages(
-    useMemo(() => collectReaderImages(read.content), [read]),
+    useMemo(
+      () =>
+        collectReaderImages(read.content, [], {
+          parseRawNodes: (source) => codec.nodesOf(source, read.definitions),
+        }),
+      [read],
+    ),
     preview,
   )
-  const content = useMemo(() => withImages(read.content, granted), [read, granted])
+  const tooLarge = t('session:media.tooLargeShort')
+  const [failedImages, setFailedImages] = useState<ReadonlySet<string>>(() => new Set())
+  const content = useMemo(
+    () => withGrantedReaderImages(read.content, granted, { tooLarge, failed: failedImages }),
+    [read, granted, tooLarge, failedImages],
+  )
+  // A picture written into the file that cannot be drawn gives way to its alt text. Those in raw
+  // HTML do so themselves.
+  useEffect(() => {
+    const root = page.current
+    if (!root) return
+    const onError = (event: Event) => {
+      const { target } = event
+      if (!(target instanceof HTMLImageElement) || target.closest('[data-raw]')) return
+      const src = target.getAttribute('src')
+      if (src?.startsWith('data:')) setFailedImages((was) => new Set(was).add(src))
+    }
+    root.addEventListener('error', onError, true)
+    return () => root.removeEventListener('error', onError, true)
+  }, [])
 
   const extensions = useMemo(
     () => [
       ...documentExtensions({
+        inlineImages: true,
         rawSelectable: false,
+        readOnlyTaskItems: true,
         heads: Object.fromEntries(
           CALLOUT_KINDS.map((kind) => [
             kind,
@@ -329,18 +381,22 @@ export default function MarkdownReader({
         ),
         drawRaw: (source, kind) => {
           // HTMLBlock 通过严格白名单净化渲染安全展示元素，本地图片继续走宿主 grant 链路。
-          if (kind === 'HTMLBlock') return buildSafeHtmlBlock(source, NO_GRANTS, { theme: theme() })
+          if (kind === 'HTMLBlock') {
+            return buildSafeHtmlBlock(source, EMPTY_GRANTS, { theme: theme(), tooLarge })
+          }
           if (RAW_HIDDEN.has(kind)) return null
           if (isStandaloneHtmlImages(source)) {
-            return buildSafeHtmlBlock(source, NO_GRANTS, { theme: theme() })
+            return buildSafeHtmlBlock(source, EMPTY_GRANTS, { theme: theme(), tooLarge })
           }
           try {
             const schema = codec.schema
-            const doc = schema.nodeFromJSON({ type: 'doc', content: codec.nodesOf(source) })
+            const prepared = prepareRawMarkdownNodes(codec.nodesOf(source, read.definitions))
+            const doc = schema.nodeFromJSON({ type: 'doc', content: prepared.nodes })
             const dom = document.createElement('div')
             dom.append(DOMSerializer.fromSchema(schema).serializeFragment(doc.content))
+            hydrateRawMarkdownImages(dom, prepared.images, EMPTY_GRANTS, tooLarge)
             hydrateRawMath(dom)
-            replaceInlineHtmlImages(dom, NO_GRANTS)
+            replaceInlineHtmlImages(dom, EMPTY_GRANTS, tooLarge)
             return dom
           } catch {
             return null
@@ -351,11 +407,13 @@ export default function MarkdownReader({
       codeBlockHeads({
         label: t('common:actions.copy'),
         copiedLabel: t('common:actions.copied'),
-        write: (code) => navigator.clipboard.writeText(code),
+        write: async (code) => {
+          if (!(await copyOrTell(code))) throw new Error('The browser refused the copy')
+        },
       }),
-      pictures(drawDiagram, theme),
+      pictures(drawDiagram, diagramTheme),
     ],
-    [t],
+    [t, tooLarge, read.definitions],
   )
   const editor = useEditor(
     {
@@ -379,14 +437,21 @@ export default function MarkdownReader({
     }
   }, [editor, content, granted])
 
-  // Diagrams and <picture> color-scheme sources follow the app theme when data-theme changes.
+  // Diagrams and <picture> color-scheme sources follow light/dark mode and custom theme styles.
   useEffect(() => {
     const observer = new MutationObserver(() => {
       if (!editor.isDestroyed) redrawPictures(editor.view)
       if (page.current) syncGrantedHtmlImages(page.current, grantedRef.current, theme())
     })
     observer.observe(document.documentElement, { attributeFilter: ['data-theme'] })
-    return () => observer.disconnect()
+    const unsubscribeThemeStyle = onThemeStyleChange(() => {
+      readerThemeStyleVersion += 1
+      if (!editor.isDestroyed) redrawPictures(editor.view)
+    })
+    return () => {
+      observer.disconnect()
+      unsubscribeThemeStyle()
+    }
   }, [editor])
 
   const measureBlockMetrics = useRef<() => PreviewBlockMetric[]>(() => [])
@@ -394,14 +459,15 @@ export default function MarkdownReader({
     measureBlockMetrics.current = () => {
       const scroller = box.current
       if (!scroller || editor.isDestroyed) return []
-      const children = editor.view.dom.children
-      const count = Math.min(children.length, lineRanges.length)
+      const elements = shownBlockElements(editor.view)
+      const count = Math.min(elements.length, lineRanges.length)
       if (count === 0) return []
       const scrollerRect = scroller.getBoundingClientRect()
       const scrollTop = scroller.scrollTop
       const metrics: PreviewBlockMetric[] = []
       for (let i = 0; i < count; i++) {
-        const el = children[i] as HTMLElement
+        const el = elements[i]
+        if (!el) continue
         const rect = el.getBoundingClientRect()
         const [startLine, endLine] = lineRanges[i]!
         metrics.push({
@@ -479,7 +545,9 @@ export default function MarkdownReader({
       const inside = !!root && !!range && root.contains(range.commonAncestorContainer)
       const passage = inside && !editor.isDestroyed ? passageOf(editor, text, spans) : null
       onSelect(passage)
-      if (!passage || !range || !root) return setSelected(null)
+      // A click on a formula selects it too, but only words dragged over offer the actions.
+      const clicked = !editor.isDestroyed && editor.state.selection instanceof NodeSelection
+      if (!passage || clicked || !range || !root) return setSelected(null)
       const rect = range.getBoundingClientRect()
       const firstLine = firstLineSelectionRect(range.getClientRects(), rect) ?? rect
       const origin = root.getBoundingClientRect()
@@ -544,10 +612,9 @@ export default function MarkdownReader({
   const resolveHeadingElement = useCallback(
     (heading: MarkdownHeading): HTMLElement | null => {
       if (editor.isDestroyed) return null
-      const childIdx = blockIndexByOffset.get(heading.from)
-      if (childIdx === undefined) return null
-      const el = editor.view.dom.children[childIdx]
-      return el instanceof HTMLElement ? el : null
+      const blockIndex = blockIndexByOffset.get(heading.from)
+      if (blockIndex === undefined) return null
+      return blockElement(editor.view, blockIndex)
     },
     [editor, blockIndexByOffset],
   )

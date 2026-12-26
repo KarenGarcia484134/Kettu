@@ -1,24 +1,11 @@
 import { Alert02Icon, ArrowRight01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { ContrastIssue, ThemeInstallResult } from '@shared/themes'
+import type { ContrastIssue } from '@shared/themes'
 import { Icon } from '@renderer/components/affect/app-shell'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@renderer/components/ui/alert-dialog'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { useThemesStore } from '@renderer/stores/themes'
 import { openMarketplace } from '@renderer/stores/view'
-import { CONFIRM } from './controls'
 import { RowText } from './rows'
-
-export type Conflict = Extract<ThemeInstallResult, { status: 'conflict' }>
 
 // The pairs a low-contrast tooltip lists, the lowest first; the rest are counted.
 const CONTRAST_SHOWN = 10
@@ -56,52 +43,14 @@ export function ThemeRow() {
             <Icon icon={Alert02Icon} size={14} />
           </span>
         )}
-        <span className="text-[12.5px] text-(--text-secondary)">{currentName}</span>
+        <span className="text-[calc(12.5px*var(--ui-scale))] text-(--text-secondary)">
+          {currentName}
+        </span>
         <span className="k-chevron">
           <Icon icon={ArrowRight01Icon} size={14} />
         </span>
       </span>
     </div>
-  )
-}
-
-/** Asks before a theme takes the place of the installed one with its id. */
-export function ReplaceDialog({
-  conflict,
-  open,
-  onOpenChange,
-  onReplace,
-}: {
-  conflict: Conflict | null
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  onReplace: (token: string) => void
-}) {
-  const { t } = useTranslation(['settings', 'common'])
-  return (
-    <AlertDialog surface="install" open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent className={CONFIRM}>
-        <AlertDialogHeader>
-          <AlertDialogTitle>
-            {t('appearance.theme.replaceTitle', { name: conflict?.installedName })}
-          </AlertDialogTitle>
-          <AlertDialogDescription>
-            {t('appearance.theme.replaceDescription', { name: conflict?.name })}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
-          <AlertDialogAction
-            onClick={() => {
-              onOpenChange(false)
-              if (conflict) onReplace(conflict.token)
-            }}
-          >
-            {t('appearance.theme.replace')}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
   )
 }
 

@@ -715,6 +715,27 @@ describe('an artifact write whose arguments stream', () => {
 })
 
 describe('system/session_title_changed', () => {
+  it('marks a title the user gave with /rename, and no other (#9025)', () => {
+    const changed = (title: string) => ({
+      type: 'system' as const,
+      subtype: 'session_title_changed',
+      title,
+      session_id: 'claude-1',
+    })
+    const { effects } = run([changed('Automatic title'), changed('My own title')], null, [
+      {
+        kind: 'user',
+        id: 'e:0',
+        content: [{ type: 'text', text: '/rename  My own title' }],
+        at: 1,
+      },
+    ])
+    expect(effects.filter((effect) => effect.kind === 'title')).toEqual([
+      { kind: 'title', title: 'Automatic title' },
+      { kind: 'title', title: 'My own title', byUser: true },
+    ])
+  })
+
   it('maps session_title_changed updates, cleans preambles and whitespace, and ignores empty or duplicate titles', () => {
     const mapper = new ClaudeMapper('claude-1', os.tmpdir())
     expect(
@@ -788,5 +809,860 @@ describe('system/session_title_changed', () => {
       { kind: 'title', title: 'Auth Gateway Timeout' },
       { kind: 'title', title: 'Renamed By Hook' },
     ])
+  })
+
+  it('classifies MultiEdit as edit with target locations and diffs (#8118)', () => {
+    const target = `${os.tmpdir()}/docs/guide.md`
+    const { entries } = run([
+      {
+        type: 'assistant',
+        message: {
+          id: 'msg-multi-edit',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'tu-multi-1',
+              name: 'MultiEdit',
+              input: {
+                file_path: target,
+                edits: [{ old_string: 'before', new_string: 'after' }],
+              },
+            },
+          ],
+        },
+      },
+    ])
+    expect(entries).toMatchObject([
+      {
+        kind: 'tool',
+        toolKind: 'edit',
+        locations: [{ path: target }],
+        content: [{ type: 'diff', path: target, oldText: 'before', newText: 'after' }],
+      },
+    ])
+  })
+})
+
+describe('hook lifecycle events (#7029)', () => {
+  const fullPsCommand =
+    'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\\Users\\alice\\.claude\\hooks\\check-workflow.ps1"'
+
+  it('ignores passing and cancelled hook_response events', () => {
+    const { entries } = run([
+      {
+        type: 'system',
+        subtype: 'hook_started',
+        hook_id: 'h-ok',
+        hook_event: 'PreToolUse',
+        hook_name: `PreToolUse:${fullPsCommand}`,
+      },
+      {
+        type: 'system',
+        subtype: 'hook_response',
+        hook_id: 'h-ok',
+        hook_event: 'PreToolUse',
+        hook_name: `PreToolUse:${fullPsCommand}`,
+        exit_code: 0,
+        outcome: 'success',
+        stdout: '{"continue":true}',
+        stderr: '',
+      },
+      {
+        type: 'system',
+        subtype: 'hook_response',
+        hook_id: 'h-cancel',
+        hook_event: 'PreToolUse',
+        hook_name: `PreToolUse:${fullPsCommand}`,
+        outcome: 'cancelled',
+      },
+    ])
+    expect(entries).toEqual([])
+  })
+
+  it('preserves full PowerShell command, exit code, stderr, and stdout on failed hook_response', () => {
+    const stderr =
+      '& : File C:\\Users\\alice\\.claude\\hooks\\check-workflow.ps1 cannot be loaded because running scripts is disabled on this system.'
+    const { entries } = run([
+      {
+        type: 'system',
+        subtype: 'hook_started',
+        hook_id: 'h-1',
+        hook_event: 'PreToolUse',
+        hook_name: `PreToolUse:${fullPsCommand}`,
+        source: 'user',
+      },
+      {
+        type: 'system',
+        subtype: 'hook_progress',
+        hook_id: 'h-1',
+        stderr,
+      },
+      {
+        type: 'system',
+        subtype: 'hook_response',
+        hook_id: 'h-1',
+        hook_event: 'PreToolUse',
+        hook_name: `PreToolUse:${fullPsCommand}`,
+        exit_code: 1,
+        outcome: 'error',
+        stdout: 'hook banner',
+        stderr: '',
+      },
+    ])
+
+    expect(entries).toHaveLength(1)
+    const entry = entries[0]!
+    expect(entry).toMatchObject({
+      kind: 'tool',
+      toolKind: 'other',
+      status: 'failed',
+      title: `Hook failed (PreToolUse): ${fullPsCommand}`,
+      rawInput: fullPsCommand,
+    })
+    if (entry.kind === 'tool') {
+      const markdown = entry.content[0]?.type === 'markdown' ? entry.content[0].markdown : ''
+      expect(markdown).toContain('Hook: PreToolUse')
+      expect(markdown).toContain('Source: user')
+      expect(markdown).toContain('Exit code: 1')
+      expect(markdown).toContain(stderr)
+      expect(markdown).toContain('hook banner')
+      expect(markdown.indexOf('stderr:')).toBeLessThan(markdown.indexOf('stdout:'))
+    }
+  })
+
+  it('deduplicates repeated identical hook failures in the same turn and starts fresh on the next turn', () => {
+    const stderr = 'The term "jq" is not recognized as the name of a cmdlet.'
+    let thread: ThreadState = threadFromSnapshot({
+      session: {
+        id: 's',
+        agentId: 'claude-code',
+        projectPath: os.tmpdir(),
+        acpSessionId: 'claude-1',
+        status: 'running',
+        title: null,
+        config: [],
+        commands: [],
+        usage: null,
+        error: null,
+        turnStartedAt: null,
+        turnStartUsed: null,
+        createdAt: 0,
+        updatedAt: 0,
+        parentId: null,
+        origin: 'user',
+        subagent: null,
+        routine: null,
+        queue: [],
+        queuePaused: false,
+      },
+      entries: [
+        {
+          kind: 'user',
+          id: 'e:0',
+          content: [{ type: 'text', text: 'delete workflow' }],
+          at: 1,
+        },
+      ],
+      seq: 1,
+    })
+    const mapper = new ClaudeMapper('claude-1', os.tmpdir())
+    const scope = newTurnScope()
+    let n = 0
+    const feed = (message: Record<string, unknown>) => {
+      for (const delivery of mapper.live(message as unknown as SdkMessage) ?? []) {
+        const out = delivery.map({
+          thread,
+          replaying: false,
+          cancelling: false,
+          scope,
+          now: 1_000,
+          nextId: () => `e:${++n}`,
+          sessionIdFor: () => null,
+        })
+        thread = applyPatches(thread, out.patches)
+      }
+    }
+
+    feed({
+      type: 'system',
+      subtype: 'hook_response',
+      hook_id: 'h-1',
+      hook_event: 'PreToolUse',
+      hook_name: `PreToolUse:${fullPsCommand}`,
+      exit_code: 1,
+      outcome: 'error',
+      stderr,
+    })
+    // Interleaved search tool call inside the same turn.
+    feed({
+      type: 'assistant',
+      message: {
+        id: 'msg-1',
+        content: [
+          { type: 'tool_use', id: 'tu-1', name: 'Glob', input: { pattern: '**/*workflow*' } },
+        ],
+      },
+    })
+    // Identical failure in the same turn coalesces into the existing entry with ×2.
+    feed({
+      type: 'system',
+      subtype: 'hook_response',
+      hook_id: 'h-2',
+      hook_event: 'PreToolUse',
+      hook_name: `PreToolUse:${fullPsCommand}`,
+      exit_code: 1,
+      outcome: 'error',
+      stderr,
+    })
+    // Distinct stderr creates a separate entry within the same turn.
+    feed({
+      type: 'system',
+      subtype: 'hook_response',
+      hook_id: 'h-distinct',
+      hook_event: 'PreToolUse',
+      hook_name: `PreToolUse:${fullPsCommand}`,
+      exit_code: 2,
+      outcome: 'error',
+      stderr: 'Blocked by workflow policy',
+    })
+    // Next turn starts when the host appends a new user message.
+    thread = applyPatches(thread, [
+      {
+        op: 'entry.add',
+        entry: {
+          kind: 'user',
+          id: 'u:2',
+          content: [{ type: 'text', text: 'try again' }],
+          at: 2,
+        },
+      },
+    ])
+    feed({
+      type: 'system',
+      subtype: 'hook_response',
+      hook_id: 'h-3',
+      hook_event: 'PreToolUse',
+      hook_name: `PreToolUse:${fullPsCommand}`,
+      exit_code: 1,
+      outcome: 'error',
+      stderr,
+    })
+
+    const hookEntries = threadEntries(thread).filter(
+      (entry): entry is Extract<ThreadEntry, { kind: 'tool' }> =>
+        entry.kind === 'tool' && entry.title.startsWith('Hook failed'),
+    )
+    expect(hookEntries).toHaveLength(3)
+    expect(hookEntries[0]!.title).toBe(`Hook failed (PreToolUse): ${fullPsCommand} (×2)`)
+    expect(
+      hookEntries[0]!.content[0]?.type === 'markdown' ? hookEntries[0]!.content[0].markdown : '',
+    ).toContain('Occurrences: 2 consecutive failures')
+    expect(
+      hookEntries[1]!.content[0]?.type === 'markdown' ? hookEntries[1]!.content[0].markdown : '',
+    ).toContain('Blocked by workflow policy')
+    expect(hookEntries[2]!.title).toBe(`Hook failed (PreToolUse): ${fullPsCommand}`)
+  })
+})
+
+describe("a subagent's responses (#7447)", () => {
+  const response = (id: string, model: string, cacheCreation?: Record<string, number>) => ({
+    type: 'assistant',
+    uuid: `u-${id}`,
+    session_id: 'claude-1',
+    parent_tool_use_id: 'toolu_1',
+    agent_id: 'agent-1',
+    message: {
+      id,
+      model,
+      content: [{ type: 'text', text: 'Looking' }],
+      usage: {
+        input_tokens: 10,
+        output_tokens: 2,
+        cache_read_input_tokens: 100,
+        ...(cacheCreation ? { cache_creation: cacheCreation } : {}),
+      },
+    },
+  })
+
+  it('tells when it last asked its model and how long what it cached lasts', () => {
+    const { thread, effects } = run([
+      response('msg_1', 'claude-haiku-5-5', { ephemeral_5m_input_tokens: 50 }),
+      response('msg_2', 'claude-haiku-5-5'),
+    ])
+    expect(thread.session.usage?.cache).toEqual({ lastRequestAt: 1_000, ttl: 300_000 })
+    expect(effects.filter((e) => e.kind === 'subagentRequest')).toHaveLength(2)
+  })
+
+  it("leaves the main thread's own requests to its stream", () => {
+    const { thread, effects } = run([
+      {
+        ...response('msg_1', 'claude-haiku-5-5', { ephemeral_5m_input_tokens: 50 }),
+        parent_tool_use_id: null,
+        agent_id: undefined,
+      },
+    ])
+    expect(thread.session.usage?.cache).toBeUndefined()
+    expect(effects.filter((e) => e.kind === 'subagentRequest')).toEqual([])
+  })
+})
+
+describe('missing or null message IDs from third-party models (#8539)', () => {
+  it('assigns valid non-null entry IDs when assistant message.id is null, empty, or omitted', () => {
+    const { thread, entries } = run([
+      {
+        type: 'assistant',
+        uuid: 'uuid-turn-1',
+        message: {
+          id: null,
+          model: 'custom-third-party-model',
+          content: [
+            { type: 'thinking', thinking: 'Checking the request' },
+            { type: 'text', text: 'First answer' },
+          ],
+        },
+      },
+      {
+        type: 'assistant',
+        uuid: null,
+        message: {
+          id: null,
+          model: 'custom-third-party-model',
+          content: [
+            { type: 'thinking', thinking: 'Second step' },
+            { type: 'text', text: 'Second answer' },
+          ],
+        },
+      },
+      {
+        type: 'assistant',
+        message: {
+          id: '',
+          model: 'custom-third-party-model',
+          content: [{ type: 'text', text: 'Third answer' }],
+        },
+      },
+    ])
+
+    expect(entries).toHaveLength(5)
+    for (const entry of entries) {
+      expect(typeof entry.id).toBe('string')
+      expect(entry.id.length).toBeGreaterThan(0)
+    }
+    expect(thread.order.every((id) => typeof id === 'string' && id.length > 0)).toBe(true)
+    expect(entries[0]).toMatchObject({
+      kind: 'thought',
+      id: 'm:uuid-turn-1',
+      markdown: 'Checking the request',
+    })
+    expect(entries[1]).toMatchObject({
+      kind: 'agent',
+      id: 'm:uuid-turn-1#agent',
+      markdown: 'First answer',
+    })
+    expect(entries[2]).toMatchObject({ kind: 'thought', id: 'e:1', markdown: 'Second step' })
+    expect(entries[3]).toMatchObject({ kind: 'agent', id: 'e:2', markdown: 'Second answer' })
+    expect(entries[4]).toMatchObject({ kind: 'agent', id: 'e:3', markdown: 'Third answer' })
+  })
+
+  it('streams and deduplicates anonymous messages without leaking a prior turn id', () => {
+    const { entries } = run([
+      {
+        type: 'stream_event',
+        event: { type: 'message_start', message: { id: 'msg-named-1', model: 'custom-model' } },
+      },
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: 'Turn 1 reply' },
+        },
+      },
+      { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+      { type: 'stream_event', event: { type: 'message_stop' } },
+      {
+        type: 'assistant',
+        uuid: 'u-named-1',
+        message: {
+          id: 'msg-named-1',
+          model: 'custom-model',
+          content: [{ type: 'text', text: 'Turn 1 reply' }],
+        },
+      },
+      // Turn 2 arrives from a third-party proxy with message.id = null.
+      {
+        type: 'stream_event',
+        event: { type: 'message_start', message: { id: null, model: 'custom-model' } },
+      },
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'thinking_delta', thinking: 'Working ' },
+        },
+      },
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'thinking_delta', thinking: 'through it' },
+        },
+      },
+      { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          index: 1,
+          delta: { type: 'text_delta', text: 'Turn 2 ' },
+        },
+      },
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          index: 1,
+          delta: { type: 'text_delta', text: 'reply' },
+        },
+      },
+      { type: 'stream_event', event: { type: 'content_block_stop', index: 1 } },
+      { type: 'stream_event', event: { type: 'message_stop' } },
+      {
+        type: 'assistant',
+        uuid: 'u-anon-2',
+        message: {
+          id: null,
+          model: 'custom-model',
+          content: [
+            { type: 'thinking', thinking: 'Working through it' },
+            { type: 'text', text: 'Turn 2 reply' },
+          ],
+        },
+      },
+    ])
+
+    expect(entries).toMatchObject([
+      { kind: 'agent', id: 'm:msg-named-1', markdown: 'Turn 1 reply', streaming: false },
+      { kind: 'thought', id: 'e:1', markdown: 'Working through it', streaming: false },
+      { kind: 'agent', id: 'e:2', markdown: 'Turn 2 reply', streaming: false },
+    ])
+  })
+
+  it('replays stored assistant messages with null or missing message.id using valid IDs', () => {
+    let thread: ThreadState = threadFromSnapshot({
+      session: {
+        id: 's',
+        agentId: 'claude-code',
+        projectPath: os.tmpdir(),
+        acpSessionId: 'claude-1',
+        status: 'ready',
+        title: null,
+        config: [],
+        commands: [],
+        usage: null,
+        error: null,
+        turnStartedAt: null,
+        turnStartUsed: null,
+        createdAt: 0,
+        updatedAt: 0,
+        parentId: null,
+        origin: 'user',
+        subagent: null,
+        routine: null,
+        queue: [],
+        queuePaused: false,
+      },
+      entries: [],
+      seq: 0,
+    })
+    const mapper = new ClaudeMapper('claude-1', os.tmpdir())
+    const scope = newTurnScope()
+    let n = 0
+    const stored: StoredMessage[] = [
+      {
+        type: 'assistant',
+        uuid: 'replay-u1',
+        session_id: 'claude-1',
+        parent_tool_use_id: null,
+        message: { id: null, content: [{ type: 'text', text: 'Replayed with uuid' }] },
+      },
+      {
+        type: 'assistant',
+        uuid: '',
+        session_id: 'claude-1',
+        parent_tool_use_id: null,
+        message: { id: null, content: [{ type: 'text', text: 'Replayed without ids' }] },
+      },
+    ]
+    for (const delivery of mapper.replay(stored)) {
+      const ctx: MapperContext = {
+        thread,
+        replaying: true,
+        cancelling: false,
+        scope,
+        now: 1_000,
+        nextId: () => `e:${++n}`,
+        sessionIdFor: () => null,
+      }
+      thread = applyPatches(thread, delivery.map(ctx).patches)
+    }
+
+    expect(threadEntries(thread)).toMatchObject([
+      { kind: 'agent', id: 'm:replay-u1', markdown: 'Replayed with uuid' },
+      { kind: 'agent', id: 'e:1', markdown: 'Replayed without ids' },
+    ])
+  })
+
+  it('does not resurrect dead scheduled tasks when replaying historical CronCreate tool calls', () => {
+    let thread: ThreadState = threadFromSnapshot({
+      session: {
+        id: 's',
+        agentId: 'claude-code',
+        projectPath: os.tmpdir(),
+        acpSessionId: 'claude-1',
+        status: 'ready',
+        title: null,
+        config: [],
+        commands: [],
+        usage: null,
+        error: null,
+        turnStartedAt: null,
+        turnStartUsed: null,
+        createdAt: 0,
+        updatedAt: 0,
+        parentId: null,
+        origin: 'user',
+        subagent: null,
+        routine: null,
+        queue: [],
+        queuePaused: false,
+      },
+      entries: [],
+      seq: 0,
+    })
+    const mapper = new ClaudeMapper('claude-1', os.tmpdir())
+    const scope = newTurnScope()
+    let n = 0
+    const effects: MapperEffect[] = []
+    const stored: StoredMessage[] = [
+      {
+        type: 'assistant',
+        uuid: 'u-a1',
+        session_id: 'claude-1',
+        parent_tool_use_id: null,
+        message: {
+          id: 'm-1',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'tu-old-cron',
+              name: 'CronCreate',
+              input: { cron: '0 18 * * *', prompt: 'Old reminder', recurring: false },
+            },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        uuid: 'u-u1',
+        session_id: 'claude-1',
+        parent_tool_use_id: null,
+        message: {
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'tu-old-cron',
+              content: 'Scheduled job old-1',
+            },
+          ],
+        },
+      },
+    ]
+    for (const delivery of mapper.replay(stored)) {
+      const ctx: MapperContext = {
+        thread,
+        replaying: true,
+        cancelling: false,
+        scope,
+        now: 1_000,
+        nextId: () => `e:${++n}`,
+        sessionIdFor: () => null,
+      }
+      const out = delivery.map(ctx)
+      thread = applyPatches(thread, out.patches)
+      effects.push(...out.effects)
+    }
+    expect(mapper.scheduled.count).toBe(0)
+    expect(effects.filter((e) => e.kind === 'scheduled' || e.kind === 'tasks')).toEqual([])
+  })
+})
+
+describe('thought closing on content_block_stop', () => {
+  function stepper() {
+    let thread: ThreadState = threadFromSnapshot({
+      session: {
+        id: 's',
+        agentId: 'claude-code',
+        projectPath: os.tmpdir(),
+        acpSessionId: 'claude-1',
+        status: 'running',
+        title: null,
+        config: [],
+        commands: [],
+        usage: null,
+        error: null,
+        turnStartedAt: null,
+        turnStartUsed: null,
+        createdAt: 0,
+        updatedAt: 0,
+        parentId: null,
+        origin: 'user',
+        subagent: null,
+        routine: null,
+        queue: [],
+        queuePaused: false,
+      },
+      entries: [],
+      seq: 0,
+    })
+    const mapper = new ClaudeMapper('claude-1', os.tmpdir())
+    const scope = newTurnScope()
+    let n = 0
+    const feed = (message: Record<string, unknown>, now: number) => {
+      for (const delivery of mapper.live(message as unknown as SdkMessage) ?? []) {
+        const out = delivery.map({
+          thread,
+          replaying: false,
+          cancelling: false,
+          scope,
+          now,
+          nextId: () => `e:${++n}`,
+          sessionIdFor: () => null,
+        })
+        thread = applyPatches(thread, out.patches)
+      }
+    }
+    return {
+      mapper,
+      scope,
+      feed,
+      entries: () => threadEntries(thread),
+      thread: () => thread,
+    }
+  }
+
+  it('closes a streamed thought at content_block_stop even when followed by a rowless tool', () => {
+    const s = stepper()
+    s.feed({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm1' } } }, 1_000)
+    s.feed(
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'thinking_delta', thinking: 'Planning the steps' },
+        },
+      },
+      1_000,
+    )
+    expect(s.entries()).toMatchObject([
+      { kind: 'thought', id: 'm:m1', markdown: 'Planning the steps', streaming: true },
+    ])
+    expect(s.scope.thoughts.get('m:m1')).toBe(1_000)
+
+    s.feed({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } }, 1_250)
+    expect(s.entries()).toMatchObject([
+      {
+        kind: 'thought',
+        id: 'm:m1',
+        markdown: 'Planning the steps',
+        streaming: false,
+        durationMs: 250,
+      },
+    ])
+    expect(s.scope.thoughts.size).toBe(0)
+
+    // A rowless Kettu tool call afterwards keeps the thought settled with its recorded duration.
+    s.feed(
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_start',
+          index: 1,
+          content_block: {
+            type: 'tool_use',
+            id: 'tu-plan',
+            name: 'mcp__kettu__set_plan',
+            input: {},
+          },
+        },
+      },
+      1_400,
+    )
+    s.feed(
+      {
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          content: [
+            { type: 'thinking', thinking: 'Planning the steps' },
+            {
+              type: 'tool_use',
+              id: 'tu-plan',
+              name: 'mcp__kettu__set_plan',
+              input: { steps: [] },
+            },
+          ],
+        },
+      },
+      1_500,
+    )
+    expect(s.entries()).toMatchObject([
+      {
+        kind: 'thought',
+        id: 'm:m1',
+        markdown: 'Planning the steps',
+        streaming: false,
+        durationMs: 250,
+      },
+    ])
+  })
+
+  it('resumes a consecutive thinking block, accumulates durationMs, and deduplicates the final assistant message', () => {
+    const s = stepper()
+    s.feed({ type: 'stream_event', event: { type: 'message_start', message: { id: 'm1' } } }, 1_000)
+    s.feed(
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'thinking_delta', thinking: 'First part. ' },
+        },
+      },
+      1_000,
+    )
+    s.feed({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } }, 1_200)
+    expect(s.entries()).toMatchObject([
+      { kind: 'thought', id: 'm:m1', markdown: 'First part. ', streaming: false, durationMs: 200 },
+    ])
+
+    // Second thinking block in the same message resumes after a 500 ms gap and streams for 300 ms.
+    s.feed(
+      {
+        type: 'stream_event',
+        event: {
+          type: 'content_block_delta',
+          index: 1,
+          delta: { type: 'thinking_delta', thinking: 'Second part.' },
+        },
+      },
+      1_700,
+    )
+    expect(s.entries()).toMatchObject([
+      { kind: 'thought', id: 'm:m1', markdown: 'First part. Second part.', streaming: true },
+    ])
+    expect(s.scope.thoughts.get('m:m1')).toBe(1_500)
+
+    s.feed({ type: 'stream_event', event: { type: 'content_block_stop', index: 1 } }, 2_000)
+    expect(s.entries()).toMatchObject([
+      {
+        kind: 'thought',
+        id: 'm:m1',
+        markdown: 'First part. Second part.',
+        streaming: false,
+        durationMs: 500,
+      },
+    ])
+    expect(s.scope.thoughts.size).toBe(0)
+
+    // Combined assistant message carrying both thinking blocks neither duplicates text nor reopens streaming.
+    s.feed(
+      {
+        type: 'assistant',
+        message: {
+          id: 'm1',
+          content: [
+            { type: 'thinking', thinking: 'First part. ' },
+            { type: 'thinking', thinking: 'Second part.' },
+          ],
+        },
+      },
+      2_100,
+    )
+    expect(s.entries()).toMatchObject([
+      {
+        kind: 'thought',
+        id: 'm:m1',
+        markdown: 'First part. Second part.',
+        streaming: false,
+        durationMs: 500,
+      },
+    ])
+  })
+
+  it('keeps replayed consecutive thinking blocks non-streaming without populating scope.thoughts', () => {
+    let thread: ThreadState = threadFromSnapshot({
+      session: {
+        id: 's',
+        agentId: 'claude-code',
+        projectPath: os.tmpdir(),
+        acpSessionId: 'claude-1',
+        status: 'ready',
+        title: null,
+        config: [],
+        commands: [],
+        usage: null,
+        error: null,
+        turnStartedAt: null,
+        turnStartUsed: null,
+        createdAt: 0,
+        updatedAt: 0,
+        parentId: null,
+        origin: 'user',
+        subagent: null,
+        routine: null,
+        queue: [],
+        queuePaused: false,
+      },
+      entries: [],
+      seq: 0,
+    })
+    const mapper = new ClaudeMapper('claude-1', os.tmpdir())
+    const scope = newTurnScope()
+    let n = 0
+    const stored: StoredMessage[] = [
+      {
+        type: 'assistant',
+        uuid: 'u-r1',
+        session_id: 'claude-1',
+        parent_tool_use_id: null,
+        message: {
+          id: 'm-replay',
+          content: [
+            { type: 'thinking', thinking: 'Step 1. ' },
+            { type: 'thinking', thinking: 'Step 2.' },
+          ],
+        },
+      },
+    ]
+    for (const delivery of mapper.replay(stored)) {
+      const out = delivery.map({
+        thread,
+        replaying: true,
+        cancelling: false,
+        scope,
+        now: 1_000,
+        nextId: () => `e:${++n}`,
+        sessionIdFor: () => null,
+      })
+      thread = applyPatches(thread, out.patches)
+    }
+    expect(threadEntries(thread)).toMatchObject([
+      { kind: 'thought', id: 'm:m-replay', markdown: 'Step 1. Step 2.', streaming: false },
+    ])
+    expect(scope.thoughts.size).toBe(0)
   })
 })

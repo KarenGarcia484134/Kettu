@@ -2,14 +2,22 @@
 // computer's version, change the SSH address, reconnect now, and uninstall it while removing it.
 
 import { useMemo, useState, type ReactNode } from 'react'
-import { ArrowLeft01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
+import { ArrowLeft01Icon, ArrowRight01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
-import { targetVersionOf } from '@shared/fleet-updates'
-import { compareVersions } from '@shared/market-publish'
+import {
+  canOfferSelfVersionToHost,
+  compareFleetVersions,
+  targetVersionOf,
+} from '@shared/fleet-updates'
+import { isPrereleaseVersion, type UpdateChannel } from '@shared/updates'
 import {
   hostDisplayName,
+  SSH_IDLE_TIMEOUT_PRESETS,
+  sshIdleTimeoutMinutes,
+  sshStartupMode,
+  type HostStartupMode,
   type HostStatus,
   type SshAddFailure,
   type SshAddress,
@@ -17,6 +25,7 @@ import {
   type SshConfigHosts,
   type SshManageFailure,
   type SshManageResult,
+  type SshRoute,
 } from '@shared/remote/hosts'
 import { Icon } from '@renderer/components/affect/app-shell'
 import {
@@ -29,19 +38,28 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
+import {
+  DialogLedger,
+  DialogNote,
+  DialogOption,
+  DialogOptionGroup,
+} from '@renderer/components/ui/dialog-parts'
 import { Button } from '@renderer/components/ui/button'
-import { Checkbox } from '@renderer/components/ui/checkbox'
 import { Dialog, DialogClose } from '@renderer/components/ui/dialog'
 import { errorMessage } from '@renderer/lib/host'
-import { cn } from '@renderer/lib/utils'
+import { isWeb } from '@renderer/lib/platform'
 import { BackgroundDots, TurnDots } from '@renderer/features/session/turn-dots'
 import { useFleetUpdatesStore } from '@renderer/stores/fleet-updates'
-import { dismissSshUpdate, updateSshHost, useHostsStore } from '@renderer/stores/hosts'
+import { dismissSshUpdate, useHostsStore } from '@renderer/stores/hosts'
+import { useSettingsStore } from '@renderer/stores/settings'
+import { useUpdatesStore } from '@renderer/stores/updates'
 import { Log } from './agent-parts'
-import { CONFIRM, DangerButton, FindField, SetButton } from './controls'
+import { DangerButton, FindField, Segmented, SetButton, SettingSelect } from './controls'
 import { MachineList, SshAddressFields } from './host-add-ssh'
-import { readHostWork, useHostWork, type HostWork } from './host-work'
+import { openFleetUpdatesSettings } from './host-sections'
+import { useHostWork } from './host-work'
 import { Notice, RowFrame, RowText } from './rows'
+import { UninstallWork } from './uninstall-work'
 import {
   SettingsDialogBody,
   SettingsDialogContent,
@@ -60,7 +78,8 @@ import {
 type Failed = Extract<SshManageResult, { ok: false }>
 
 /** What the action was, for the sentence of a failure that names none of its own. */
-type Action = 'update' | 'address' | 'reconnect' | 'uninstall'
+type Action =
+  'update' | 'address' | 'reconnect' | 'disconnect' | 'startup' | 'idleTimeout' | 'uninstall'
 
 /** A list longer than this gets a filter. */
 const FILTER_FROM = 8
@@ -141,22 +160,9 @@ function failureText(
 const outputOf = (failed: Failed): string[] | null =>
   failed.detail && WITH_OUTPUT.has(failed.reason) ? failed.detail.split('\n') : null
 
-export function WorkList({ items }: { items: string[] }) {
-  return (
-    <ul className="flex flex-col gap-1 rounded-code bg-subtle px-3 py-2.5 text-ui text-primary">
-      {items.map((item, i) => (
-        <li key={i} className="truncate" title={item}>
-          {item}
-        </li>
-      ))}
-    </ul>
-  )
-}
-
 /**
- * The Connection group's Kettu row: its version there, and Update to this computer's when it is
- * older, which names what the restart stops before it goes on; the update's step and how it
- * failed show here.
+ * The Connection group's Kettu row: status-only version display with a light link to
+ * Settings › Updates whenever the host is behind or has an active update.
  */
 export function KettuRow({
   host,
@@ -165,15 +171,35 @@ export function KettuRow({
   host: HostStatus & { ssh: SshAddress }
   version: string
 }) {
-  const { t } = useTranslation(['settings', 'common'])
+  const { t } = useTranslation('settings')
   const update = useHostsStore((s) => s.sshUpdates[host.id] ?? null)
   const legacyWaiting = useFleetUpdatesStore((s) => s.legacySshWaiting[host.id] ?? null)
   const remoteStatus = useFleetUpdatesStore((s) => s.remoteStatuses[host.id] ?? null)
   const restartSession = useFleetUpdatesStore((s) => s.restartSessions[host.id] ?? null)
   const localError = useFleetUpdatesStore((s) => s.localErrors[host.id] ?? null)
-  const [asking, setAsking] = useState(false)
-  const [confirming, setConfirming] = useState<HostWork | null>(null)
-  const older = compareVersions(host.version, version) < 0
+  const localStatus = useUpdatesStore((s) => s.status)
+  const localBetaStatus = useUpdatesStore((s) => s.beta?.status ?? null)
+  const localChannelSetting = useSettingsStore((s) => s.settings.updates.channel)
+  const localChannel: UpdateChannel =
+    localStatus?.channel === 'beta' || localStatus?.channel === 'stable'
+      ? localStatus.channel
+      : localChannelSetting === 'beta'
+        ? 'beta'
+        : 'stable'
+  const selfChannel: UpdateChannel =
+    localChannel === 'beta' ||
+    isPrereleaseVersion(version) ||
+    Boolean(
+      localBetaStatus?.isActiveBeta && compareFleetVersions(localBetaStatus.version, version) === 0,
+    )
+      ? 'beta'
+      : 'stable'
+  const older = canOfferSelfVersionToHost({
+    hostVersion: host.version,
+    remoteStatus,
+    selfVersion: version,
+    selfChannel,
+  })
   const updatingSsh = update?.state === 'updating'
   const waitingIdle =
     legacyWaiting !== null ||
@@ -194,22 +220,6 @@ export function KettuRow({
     restartSession?.targetVersion ??
     targetVersionOf(remoteStatus) ??
     version
-  const start = async (): Promise<void> => {
-    dismissSshUpdate(host.id)
-    if (host.connection.state === 'online') {
-      setAsking(true)
-      const work = await readHostWork(t, host.id)
-      setAsking(false)
-      if (
-        work.turns.length > 0 ||
-        work.terminals.length > 0 ||
-        work.backgroundProcesses.length > 0
-      ) {
-        return setConfirming(work)
-      }
-    }
-    void updateSshHost(host.id, version)
-  }
   const description = updating
     ? t('hosts.page.kettu.updating', { version: activeVersion })
     : waitingIdle
@@ -218,77 +228,44 @@ export function KettuRow({
         ? t('hosts.page.kettu.older', { version: host.version })
         : host.version
   return (
-    <>
-      <RowFrame
-        text={
-          <RowText
-            name={t('hosts.page.kettu.name')}
-            description={<span aria-live="polite">{description}</span>}
-          />
-        }
-      >
-        {updatingRemote && !updatingSsh ? (
-          <TurnDots phase="working" />
-        ) : (
-          (older || updating || waitingIdle) && (
-            <span className="inline-flex items-center gap-2">
-              {waitingIdle && <BackgroundDots />}
-              <SetButton
-                loading={asking || updatingSsh}
-                disabled={asking || updating}
-                onClick={() => void start()}
-              >
-                {t('hosts.page.kettu.update', { version: activeVersion })}
-              </SetButton>
-            </span>
-          )
-        )}
-      </RowFrame>
-      <AlertDialog open={confirming !== null} onOpenChange={(open) => !open && setConfirming(null)}>
-        <AlertDialogContent className={CONFIRM}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>
-              {t('hosts.page.kettu.confirmTitle', { name: hostDisplayName(host), version })}
-            </AlertDialogTitle>
-            <AlertDialogDescription>
-              {t('hosts.page.kettu.confirmBody', { name: hostDisplayName(host) })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {confirming && (
-            <>
-              <WorkList
-                items={[
-                  ...confirming.turns,
-                  ...confirming.terminals,
-                  ...confirming.backgroundProcesses,
-                ]}
-              />
-              {(confirming.backgroundProcesses.length > 0 || confirming.systemdCgroupKill) && (
-                <p className="rounded-code border border-(--danger-border) bg-(--danger-tint) px-3 py-2 text-xs text-primary">
-                  {confirming.systemdCgroupKill
-                    ? t('hosts.page.kettu.confirmCgroupWarning')
-                    : t('hosts.page.kettu.confirmBackgroundWarning')}
-                </p>
-              )}
-            </>
-          )}
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
-            <AlertDialogAction
-              variant={confirming?.backgroundProcesses.length ? 'destructive' : 'default'}
-              onClick={() => {
-                setConfirming(null)
-                void updateSshHost(host.id, version)
-              }}
+    <RowFrame
+      text={
+        <RowText
+          name={t('hosts.page.kettu.name')}
+          description={<span aria-live="polite">{description}</span>}
+        />
+      }
+    >
+      {updating ? (
+        <TurnDots phase="working" />
+      ) : waitingIdle ? (
+        <span className="inline-flex items-center gap-2">
+          <BackgroundDots />
+          {!isWeb && (
+            <button
+              type="button"
+              className="k-host-update-link"
+              onClick={() => openFleetUpdatesSettings({ hostId: host.id })}
             >
-              {confirming?.backgroundProcesses.length
-                ? t('hosts.page.kettu.confirmTerminate')
-                : t('hosts.page.kettu.confirm')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </>
+              <span>{t('hosts.goToUpdates')}</span>
+              <Icon icon={ArrowRight01Icon} size={12} />
+            </button>
+          )}
+        </span>
+      ) : (
+        older &&
+        !isWeb && (
+          <button
+            type="button"
+            className="k-host-update-link"
+            onClick={() => openFleetUpdatesSettings({ hostId: host.id })}
+          >
+            <span>{t('hosts.goToUpdates')}</span>
+            <Icon icon={ArrowRight01Icon} size={12} />
+          </button>
+        )
+      )}
+    </RowFrame>
   )
 }
 
@@ -317,32 +294,163 @@ export function KettuUpdateFailure({ host }: { host: HostStatus & { ssh: SshAddr
   )
 }
 
-/** Reconnect now, while the host is offline or reconnecting: it tries at once. */
-export function ReconnectNow({ host }: { host: HostStatus & { ssh: SshAddress } }) {
+/** Connect/reconnect or disconnect controls on the Route row of a host added over SSH. */
+export function SshConnectionActions({ host }: { host: HostStatus & { ssh: SshRoute } }) {
   const { t } = useTranslation('settings')
   const updating = useHostsStore((s) => s.sshUpdates[host.id]?.state === 'updating')
-  const [trying, setTrying] = useState(false)
-  const [failed, setFailed] = useState<Failed | null>(null)
+  const [busy, setBusy] = useState<'connect' | 'disconnect' | null>(null)
+  const [failed, setFailed] = useState<{
+    action: 'reconnect' | 'disconnect'
+    result: Failed
+  } | null>(null)
   const { state } = host.connection
-  if (state !== 'offline' && state !== 'connecting') return null
-  const reconnect = async (): Promise<void> => {
-    setTrying(true)
+  if (state === 'stopped') return null
+  const isOnlineOrConnecting = state === 'online' || state === 'connecting'
+  const retrying = state === 'offline' && host.connection.retrying === true
+  const standbyOrDisconnected =
+    state === 'offline' && (host.connection.sshPaused === 'idle' || host.connection.disconnected)
+
+  const connect = async (): Promise<void> => {
+    setBusy('connect')
     setFailed(null)
     const result = await window.kettu.hosts.reconnect(host.id).catch(thrown)
-    setTrying(false)
-    if (!result.ok) setFailed(result)
+    setBusy(null)
+    if (!result.ok) setFailed({ action: 'reconnect', result })
   }
+
+  const disconnect = async (): Promise<void> => {
+    setBusy('disconnect')
+    setFailed(null)
+    try {
+      const failure = await window.kettu.hosts.disconnect(host.id)
+      if (failure) setFailed({ action: 'disconnect', result: { ok: false, reason: failure } })
+    } catch (error) {
+      setFailed({ action: 'disconnect', result: thrown(error) })
+    } finally {
+      setBusy(null)
+    }
+  }
+
   return (
     <>
       {failed && (
         <span role="alert" className="k-error" data-wrap="">
-          {failureText(t, 'reconnect', failed, host, host.ssh)}
+          {failureText(t, failed.action, failed.result, host, host.ssh)}
         </span>
       )}
-      <SetButton loading={trying} disabled={trying || updating} onClick={() => void reconnect()}>
-        {t('hosts.page.ssh.reconnect')}
-      </SetButton>
+      {isOnlineOrConnecting ? (
+        <SetButton
+          variant="ghost"
+          loading={busy === 'disconnect'}
+          disabled={busy !== null || updating}
+          onClick={() => void disconnect()}
+        >
+          {t('hosts.page.ssh.disconnect')}
+        </SetButton>
+      ) : (
+        <SetButton
+          loading={busy === 'connect' || retrying}
+          disabled={busy !== null || retrying || updating}
+          onClick={() => void connect()}
+        >
+          {t(standbyOrDisconnected ? 'hosts.page.ssh.connect' : 'hosts.page.ssh.reconnect')}
+        </SetButton>
+      )}
     </>
+  )
+}
+
+/** Connection mode row on an SSH host page (`on_launch`, `on_demand`, `manual`). */
+export function SshStartupRow({ host }: { host: HostStatus & { ssh: SshRoute } }) {
+  const { t } = useTranslation('settings')
+  const [saving, setSaving] = useState(false)
+  const [failed, setFailed] = useState<Failed | null>(null)
+  const startup = sshStartupMode(host.ssh)
+  const change = async (next: HostStartupMode): Promise<void> => {
+    if (next === startup || saving) return
+    setSaving(true)
+    setFailed(null)
+    const result = await window.kettu.hosts.setSshStartup(host.id, next).catch(thrown)
+    setSaving(false)
+    if (!result.ok) setFailed(result)
+  }
+  return (
+    <RowFrame
+      text={
+        <RowText
+          name={t('hosts.page.ssh.startup.name')}
+          description={t(`hosts.page.ssh.startup.hint.${startup}`)}
+        />
+      }
+    >
+      {failed && (
+        <span role="alert" className="k-error" data-wrap="">
+          {failureText(t, 'startup', failed, host, host.ssh)}
+        </span>
+      )}
+      <Segmented<HostStartupMode>
+        label={t('hosts.page.ssh.startup.name')}
+        value={startup}
+        onChange={(next) => void change(next)}
+        options={[
+          { value: 'on_launch', label: t('hosts.page.ssh.startup.on_launch') },
+          { value: 'on_demand', label: t('hosts.page.ssh.startup.on_demand') },
+          { value: 'manual', label: t('hosts.page.ssh.startup.manual') },
+        ]}
+      />
+    </RowFrame>
+  )
+}
+
+/** Idle auto-disconnect timeout row shown for `on_demand` and `manual` SSH hosts. */
+export function SshIdleTimeoutRow({ host }: { host: HostStatus & { ssh: SshRoute } }) {
+  const { t } = useTranslation('settings')
+  const [saving, setSaving] = useState(false)
+  const [failed, setFailed] = useState<Failed | null>(null)
+  if (sshStartupMode(host.ssh) === 'on_launch') return null
+  const minutes = sshIdleTimeoutMinutes(host.ssh)
+  const presets: number[] = [...SSH_IDLE_TIMEOUT_PRESETS]
+  if (!presets.includes(minutes)) presets.push(minutes)
+  presets.sort((a, b) => a - b)
+
+  const change = async (raw: string): Promise<void> => {
+    const next = Number(raw)
+    if (!Number.isInteger(next) || next === minutes || saving) return
+    setSaving(true)
+    setFailed(null)
+    const result = await window.kettu.hosts.setSshIdleTimeout(host.id, next).catch(thrown)
+    setSaving(false)
+    if (!result.ok) setFailed(result)
+  }
+
+  return (
+    <RowFrame
+      text={
+        <RowText
+          name={t('hosts.page.ssh.idleTimeout.name')}
+          description={t('hosts.page.ssh.idleTimeout.description')}
+        />
+      }
+    >
+      {failed && (
+        <span role="alert" className="k-error" data-wrap="">
+          {failureText(t, 'idleTimeout', failed, host, host.ssh)}
+        </span>
+      )}
+      <SettingSelect
+        label={t('hosts.page.ssh.idleTimeout.name')}
+        value={String(minutes)}
+        disabled={saving}
+        onChange={(next) => void change(next)}
+        options={presets.map((preset) => ({
+          value: String(preset),
+          label:
+            preset === 0
+              ? t('hosts.page.ssh.idleTimeout.off')
+              : t('hosts.page.ssh.idleTimeout.minutes', { count: preset }),
+        }))}
+      />
+    </RowFrame>
   )
 }
 
@@ -619,7 +727,7 @@ export function RemoveSshHost({
   const [busy, setBusy] = useState<'remove' | 'uninstall' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [failed, setFailed] = useState<Failed | null>(null)
-  const work = useHostWork(host, open && uninstall)
+  const work = useHostWork(host.id, open && uninstall)
   const name = hostDisplayName(host)
   const reset = (): void => {
     setUninstall(false)
@@ -668,69 +776,74 @@ export function RemoveSshHost({
       >
         {t('hosts.page.remove.button')}
       </DangerButton>
-      <AlertDialog open={open} onOpenChange={(next) => busy === null && setOpen(next)}>
-        <AlertDialogContent className={CONFIRM}>
+      <AlertDialog
+        protected
+        surface="confirm"
+        open={open}
+        onOpenChange={(next) => busy === null && setOpen(next)}
+      >
+        <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{t('hosts.page.remove.title', { name })}</AlertDialogTitle>
+            <AlertDialogTitle>
+              {uninstall
+                ? t('hosts.page.uninstall.title', { name })
+                : t('hosts.page.remove.title', { name })}
+            </AlertDialogTitle>
             <AlertDialogDescription>
               {uninstall
                 ? t('hosts.page.uninstall.body', { name })
                 : t('hosts.page.remove.body', { name })}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <div className="flex flex-col gap-2">
-            <Option
+          {!uninstall && (
+            <DialogLedger
+              rows={[
+                {
+                  label: t('common:dialog.stays'),
+                  items: [
+                    t('hosts.page.remove.keepsHost', { name }),
+                    t('hosts.page.remove.keepsList', { name }),
+                  ],
+                },
+              ]}
+            />
+          )}
+          <DialogOptionGroup>
+            <DialogOption
               checked={uninstall}
               disabled={busy !== null}
-              onChange={(on) => {
+              onCheckedChange={(on) => {
                 setUninstall(on)
                 if (!on) setData(false)
                 setFailed(null)
               }}
-              title={t('hosts.page.uninstall.option', { name })}
+              label={t('hosts.page.uninstall.option', { name })}
               hint={t('hosts.page.uninstall.optionHint')}
             />
             {uninstall && (
-              <Option
-                nested
+              <DialogOption
                 checked={data}
                 disabled={busy !== null}
-                onChange={(on) => {
+                onCheckedChange={(on) => {
                   setData(on)
                   setFailed(null)
                 }}
-                title={t('hosts.page.uninstall.data')}
+                label={t('hosts.page.uninstall.data')}
                 hint={t('hosts.page.uninstall.dataHint', {
                   name,
                   folder: dataFolder(host.platform),
                 })}
               />
             )}
-          </div>
-          {uninstall &&
-            work &&
-            work.turns.length + work.terminals.length + work.backgroundProcesses.length > 0 && (
-              <div className="flex flex-col gap-1.5">
-                <p className="text-xs text-secondary">
-                  {work.terminals.length === 0 && work.backgroundProcesses.length === 0
-                    ? t('hosts.page.uninstall.turns', { name, count: work.turns.length })
-                    : t('hosts.page.uninstall.activeWork', { name })}
-                </p>
-                <WorkList items={[...work.turns, ...work.terminals, ...work.backgroundProcesses]} />
-                {(work.backgroundProcesses.length > 0 || work.systemdCgroupKill) && (
-                  <p className="rounded-code border border-(--danger-border) bg-(--danger-tint) px-3 py-2 text-xs text-primary">
-                    {work.systemdCgroupKill
-                      ? t('hosts.page.kettu.confirmCgroupWarning')
-                      : t('hosts.page.kettu.confirmBackgroundWarning')}
-                  </p>
-                )}
-              </div>
-            )}
+          </DialogOptionGroup>
+          {uninstall && <UninstallWork check={work} name={name} disabled={busy !== null} />}
           {failed && (
-            <div role="alert" className="flex flex-col gap-1.5">
-              <p className="text-xs text-danger" data-selectable="">
-                {failureText(t, 'uninstall', failed, host, host.ssh)}
-              </p>
+            <div className="flex flex-col gap-1.5">
+              <DialogNote tone="danger">
+                <span data-selectable="">
+                  {failureText(t, 'uninstall', failed, host, host.ssh)}
+                </span>
+              </DialogNote>
               {output && (
                 <pre
                   data-selectable=""
@@ -742,30 +855,31 @@ export function RemoveSshHost({
               )}
             </div>
           )}
-          {error && <p className="text-xs text-danger">{error}</p>}
+          {error && <DialogNote tone="danger">{error}</DialogNote>}
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={busy !== null}>
-              {t('common:actions.cancel')}
-            </AlertDialogCancel>
             {failed && (
               <Button
                 variant="outline"
-                size="dialog"
+                size="md"
+                className="sm:mr-auto"
                 disabled={busy !== null}
                 onClick={() => void removeHere()}
               >
                 {t('hosts.page.uninstall.removeOnly')}
               </Button>
             )}
+            <AlertDialogCancel disabled={busy !== null}>
+              {t('common:actions.cancel')}
+            </AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
-              disabled={busy !== null}
+              disabled={busy !== null || (uninstall && work.state === 'checking')}
               onClick={() => void (uninstall ? uninstallThere() : removeHere())}
             >
               {busy === 'uninstall'
                 ? t('hosts.page.uninstall.working')
                 : failed
-                  ? t('hosts.add.retry')
+                  ? t('hosts.page.uninstall.retry')
                   : uninstall
                     ? t('hosts.page.uninstall.confirm')
                     : t('hosts.page.remove.confirm')}
@@ -774,42 +888,5 @@ export function RemoveSshHost({
         </AlertDialogContent>
       </AlertDialog>
     </>
-  )
-}
-
-function Option({
-  nested,
-  checked,
-  disabled,
-  onChange,
-  title,
-  hint,
-}: {
-  /** Drawn under the option it depends on. */
-  nested?: boolean
-  checked: boolean
-  disabled: boolean
-  onChange: (on: boolean) => void
-  title: string
-  hint: string
-}) {
-  return (
-    <label
-      className={cn(
-        'flex items-start gap-2.5 rounded-code bg-subtle px-3 py-2.5 text-left',
-        nested && 'ml-6',
-      )}
-    >
-      <Checkbox
-        checked={checked}
-        disabled={disabled}
-        onCheckedChange={(value) => onChange(value === true)}
-        className="mt-0.5"
-      />
-      <span className="flex flex-col gap-px">
-        <span className="text-ui font-medium text-primary">{title}</span>
-        <span className="text-xs text-secondary">{hint}</span>
-      </span>
-    </label>
   )
 }

@@ -5,7 +5,7 @@
 // and a folder no server uses any longer is removed.
 
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   kettuId,
@@ -21,8 +21,11 @@ import {
 } from '@shared/market-publish'
 import type { CatalogServer, MarketServer } from '@shared/marketplace'
 import type { Platform } from '@shared/platform'
+import { hostFetch } from '../network'
+import { downloadFailure, downloadHostError } from '../download-failure'
 import { HostError } from '../errors'
 import { t } from '../i18n'
+import { recoverFolders, replacedName, replaceFolder } from '../replace-folder'
 import { JsonFile, type LogFn } from '../storage'
 import { safeFilePath, type DownloadedFile } from './community'
 import {
@@ -144,14 +147,15 @@ export async function fetchBundle(
   sha256: string,
   max: number,
 ): Promise<Buffer> {
+  const failed = (error: unknown, answer?: Response): HostError => {
+    const failure = downloadFailure(error, url, answer)
+    return downloadHostError(t('marketBundle.downloadFailed', { reason: failure.message }), failure)
+  }
   let response: Response
   try {
     response = await fetcher(url, { redirect: 'follow', signal: AbortSignal.timeout(120_000) })
   } catch (error) {
-    throw new HostError(
-      'unavailable',
-      t('marketBundle.downloadFailed', { reason: (error as Error).message }),
-    )
+    throw failed(error)
   }
   const final = URL.parse(response.url || url)
   if (final?.protocol !== 'https:') {
@@ -172,7 +176,9 @@ export async function fetchBundle(
   let total = 0
   const reader = response.body.getReader()
   for (;;) {
-    const { done, value } = await reader.read()
+    const { done, value } = await reader.read().catch((error: unknown) => {
+      throw failed(error, response)
+    })
     if (done) break
     total += value.byteLength
     if (total > max) {
@@ -203,6 +209,8 @@ async function writeFiles(dir: string, files: readonly BundleFile[], program: st
 }
 
 export interface BundlesDeps {
+  /** The settings could not be read, so what they do not name is not gone. */
+  settingsUnread?(): boolean
   userDataPath: string
   file: JsonFile<BundleRecords>
   log: LogFn
@@ -406,9 +414,8 @@ export class MarketBundlesService {
     this.staged.delete(token)
     clearTimeout(staged.timer)
     try {
-      await rm(final, { recursive: true, force: true })
       await mkdir(path.dirname(final), { recursive: true })
-      await rename(staged.dir, final)
+      await replaceFolder(staged.dir, final)
     } catch (error) {
       await rm(staged.dir, { recursive: true, force: true })
       throw error
@@ -475,6 +482,7 @@ export class MarketBundlesService {
   }
 
   private async sweepNow(): Promise<void> {
+    if (this.deps.settingsUnread?.()) return
     try {
       const records = await this.load()
       const servers = this.deps.servers()
@@ -512,11 +520,14 @@ export class MarketBundlesService {
           if (!staging.has(at)) await this.remove(at)
           continue
         }
+        await recoverFolders(at, (version) => keep.has(path.join(at, version)))
         const versions = await readdir(at, { withFileTypes: true }).catch(() => [])
         let left = 0
         for (const version of versions) {
           const dir = path.join(at, version.name)
-          if (keep.has(dir)) left++
+          // What could not go back yet stays with the version it is of.
+          const of = replacedName(version.name)
+          if (keep.has(of === null ? dir : path.join(at, of))) left++
           else await this.remove(dir)
         }
         if (left === 0) await this.remove(at)
@@ -538,7 +549,7 @@ export class MarketBundlesService {
   private async bytes(listing: MarketListing, bundle: BundleRef): Promise<Buffer> {
     if (bundle.from === 'url') {
       return fetchBundle(
-        this.deps.fetch ?? fetch,
+        this.deps.fetch ?? hostFetch,
         bundle.url,
         bundle.sha256,
         BUNDLE_LIMITS.download,

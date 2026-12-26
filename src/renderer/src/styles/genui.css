@@ -46,7 +46,6 @@
   font-weight: var(--weight-semibold);
   line-height: 1.35;
   color: var(--text-primary);
-  letter-spacing: -0.01em;
 }
 
 .ks-genui__subtitle {
@@ -531,7 +530,6 @@
   font-size: calc(20px * var(--type-scale-display));
   font-weight: var(--weight-semibold);
   line-height: 1.2;
-  letter-spacing: -0.02em;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
 }
@@ -614,34 +612,24 @@
 }
 
 .ks-genui-progress__track {
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  overflow: hidden;
+  --bar-height: 6px;
+  --bar-fill: var(--focus);
 }
 
-.ks-genui-progress__fill {
-  height: 100%;
-  border-radius: 999px;
-  background: var(--focus);
-  transition: width var(--duration-md) ease;
+.ks-genui-progress__track[data-tone='ok'] {
+  --bar-fill: var(--success);
 }
 
-.ks-genui-progress__fill--ok {
-  background: var(--success);
+.ks-genui-progress__track[data-tone='warn'] {
+  --bar-fill: var(--warning);
 }
 
-.ks-genui-progress__fill--warn {
-  background: var(--warning);
+.ks-genui-progress__track[data-tone='danger'] {
+  --bar-fill: var(--danger);
 }
 
-.ks-genui-progress__fill--danger {
-  background: var(--danger);
-}
-
-.ks-genui-progress__fill--fox {
-  background: var(--attention-dot);
+.ks-genui-progress__track[data-tone='fox'] {
+  --bar-fill: var(--attention-dot);
 }
 
 .ks-genui-kv {
@@ -1085,40 +1073,6 @@
   transition: none;
 }
 
-.ks-genui-segmented {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
-  gap: calc(2px * var(--spacing-scale));
-  padding: 3px;
-  border-radius: calc(var(--radius) * 1.5);
-  background: var(--bg-subtle);
-}
-
-.ks-genui-segmented__btn {
-  border: none;
-  border-radius: calc(var(--radius) * 7 / 6);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: calc(12.5px * var(--type-scale-small));
-  font-weight: var(--weight-medium);
-  padding: 6px 10px;
-  cursor: pointer;
-  transition:
-    background-color var(--duration-xs) ease,
-    color var(--duration-xs) ease,
-    box-shadow var(--duration-xs) ease;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ks-genui-segmented__btn[aria-pressed='true'] {
-  background: var(--bg-raised);
-  color: var(--text-primary);
-  box-shadow: var(--elevation-raised);
-}
-
 .ks-genui-radio-grid {
   display: grid;
   gap: var(--space-2);
@@ -1184,6 +1138,9 @@
 }
 
 .ks-genui-checks {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--bg-hover);
   display: flex;
   flex-direction: column;
   gap: calc(6px * var(--spacing-scale));
@@ -1197,10 +1154,6 @@
   border-radius: calc(var(--radius) * 4 / 3);
   cursor: pointer;
   font-size: calc(12.5px * var(--type-scale-small));
-}
-
-.ks-genui-check:hover {
-  background: var(--bg-hover);
 }
 
 .ks-genui-check input {

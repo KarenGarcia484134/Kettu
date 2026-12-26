@@ -1,10 +1,19 @@
 // Cross-session and cross-host dispatch types: bridge calls between the agent host and main,
 // remote targets and catalogs, remote session reads and manual delegation parameters.
 
-import type { AgentStatus, Project, SessionAttention, SessionSummary } from './agent-host'
+import type {
+  AgentStatus,
+  Project,
+  RunningWork,
+  SessionAttention,
+  SessionSummary,
+  StillRunning,
+} from './agent-host'
 import { supportsModelProviders } from './agent-providers'
 import { harnessOf, type AgentId, type HarnessId } from './agents'
-import type { BotWorkVisibility } from './bots'
+import type { BotToolSet } from './bot-tools'
+import type { BotGrantLevel, BotWorkVisibility } from './bots'
+import type { PermissionScope } from './routines'
 import type {
   ComputerScreenToolName,
   ComputerToolName,
@@ -14,14 +23,18 @@ import type {
 import { WORKTREE_DEFAULT_REPO_LIMIT, type ProjectWorktreeSettings } from './git'
 import type { Platform } from './platform'
 import type { PortErrorCode } from './port-rpc'
-import type { WorkflowPermissionMode } from './permission-modes'
+import type { HostReach } from './host-reach'
+import type { ModeRank, WorkflowPermissionMode } from './permission-modes'
 import type { FromSession, SessionStatus, UserContent } from './thread'
+import { MAX_OUTSIDE_LISTED } from './workflow'
 
 /** The session on another host that started this one, so the target allows no further hop. */
 export interface RemoteStarterRef {
   hostId: string
   hostName?: string
   sessionId: string
+  /** The skills and servers of the Bot whose session it is; older computers ignore them. */
+  tools?: BotToolSet
 }
 
 /**
@@ -44,6 +57,8 @@ export interface HostTargetProject {
   repositories?: string[]
   /** Default worktree repository hint for multi-repo projects. */
   defaultWorktreeRepositories?: HostTargetDefaultWorktreeRepos
+  /** True when Bots may work on this Git project's current branch, without a worktree. */
+  botsOnCurrentBranch?: true
 }
 
 function stripWinExtendedPrefix(value: string): string {
@@ -206,13 +221,22 @@ function uniqueGitRepositories(
  * worktree repository hints only when the project contains more than one non-missing Git repo.
  */
 export function toHostTargetProject(
-  project: Pick<Project, 'path' | 'name' | 'repositories' | 'worktreeRepositories'>,
+  project: Pick<
+    Project,
+    'path' | 'name' | 'repositories' | 'worktreeRepositories' | 'botsOnCurrentBranch'
+  >,
   platform: Platform,
   worktreeRepositoriesOverride?: 'all' | readonly string[],
 ): HostTargetProject {
   const gitRepos = uniqueGitRepositories(project, platform)
+  // Without a repository there is no worktree to go without, so the setting says nothing.
+  const currentBranch =
+    project.botsOnCurrentBranch === true &&
+    (project.repositories === undefined || gitRepos.length > 0)
+      ? { botsOnCurrentBranch: true as const }
+      : {}
   if (gitRepos.length <= 1) {
-    return { path: project.path, name: project.name }
+    return { path: project.path, name: project.name, ...currentBranch }
   }
   const labelByKey = new Map<string, string>()
   const labelSet = new Set<string>()
@@ -251,6 +275,7 @@ export function toHostTargetProject(
     multiRepo: true,
     repositories,
     defaultWorktreeRepositories,
+    ...currentBranch,
   }
 }
 
@@ -399,12 +424,11 @@ export interface HostTargetAgent {
 }
 
 /** The local host or a paired host as a dispatch target; paired hosts are open to each other. */
-export interface HostBridgeTarget {
+export interface HostBridgeTarget extends HostReach {
   /** Null for the local host. */
   hostId: string | null
   name: string
   platform: Platform
-  online: boolean
   self: boolean
   projects: HostTargetProject[]
   agents: HostTargetAgent[]
@@ -414,6 +438,12 @@ export interface HostBridgeTarget {
     workingSessions: number
   } | null
 }
+
+/** Which computer a call goes to, without what runs there, so none has to be asked to name one. */
+export type HostBridgeRef = Pick<
+  HostBridgeTarget,
+  'hostId' | 'name' | 'platform' | 'online' | 'stale' | 'paused' | 'self'
+>
 
 /** A remote host's agent with its cached options, for cross-host list_agents and start_session. */
 export interface RemoteAgentCatalogEntry {
@@ -451,10 +481,24 @@ export interface RemoteRoleEntry {
   effort?: string
 }
 
+/** One window of an agent's plan as last read, without anything that names the account or plan. */
+export interface AgentLimitWindow {
+  window: string
+  /** Null when only the window's reset is known. */
+  remainingPercent: number | null
+  resetsAt: number | null
+  readAt: number | null
+}
+
+/** The cached windows of each agent that has any. */
+export type AgentLimitWindows = Partial<Record<AgentId, AgentLimitWindow[]>>
+
 /** A remote host's agents and roles, from `sessions.toolCatalog`. */
 export interface RemoteAgentCatalog {
   agents: RemoteAgentCatalogEntry[]
   roles: RemoteRoleEntry[]
+  /** Only when asked for; still absent then from a host too old to share them. */
+  limits?: AgentLimitWindows
 }
 
 /** A mode or option with its display name. */
@@ -463,16 +507,170 @@ export interface RemoteToolOption {
   name: string
 }
 
+/** Effective Bot work permission ceiling enforced on a session alongside its native harness mode. */
+export interface RemoteSessionPermission {
+  level: BotGrantLevel
+  scopeLevel: PermissionScope['level']
+  requestedMode?: string | null
+}
+
+/** A paired computer's session; `pinnedAt` is absent when its older version does not say. */
+export type RemoteSessionSummary = Omit<SessionSummary, 'pinnedAt'> &
+  Partial<Pick<SessionSummary, 'pinnedAt'>>
+
 /** One session's details and full latest reply, from `sessions.toolInspect`. */
 export interface RemoteSessionInspect {
-  summary: SessionSummary
+  summary: RemoteSessionSummary
   lastReply: string | null
   mode: RemoteToolOption | null
+  /** Effective Bot work permission ceiling when enforced by Kettu; omitted/null otherwise. */
+  permission?: RemoteSessionPermission | null
   choices: {
     model: RemoteToolOption | null
     effort: RemoteToolOption | null
   }
   held: boolean
+  /** Whether someone else's text set off the session's last turn; absent before 0.1.97. */
+  outside?: boolean
+  /** Remote coordinator that created this session, when present; absent on older hosts. */
+  remoteStartedBy?: RemoteStarterRef | null
+  /** Live pending user requests and active background work for this session and its descendants. */
+  runningWork?: RunningWork[]
+}
+
+/**
+ * Count-only summary of pending user requests and active background work attached to a child
+ * session when its turn ends. Carries no untrusted titles, commands, or agent prose so it can be
+ * included safely in parent completion reports.
+ */
+export interface ReportPendingWork {
+  waitingRequests: number
+  descendantTurns?: number
+  commands?: number
+  tasks?: number
+  subagents?: number
+  monitors?: number
+  scheduled?: number
+  unnamed?: boolean
+}
+
+/**
+ * Aggregates live `RunningWork` entries (or fallback `SessionSummary` metadata) into a count-only
+ * `ReportPendingWork` snapshot for parent turn-end reports. Returns null when nothing remains.
+ */
+export function summarizeReportPendingWork(
+  targetId: string,
+  work?: readonly RunningWork[],
+  fallback?: { waitingRequests?: number; stillRunning?: StillRunning | null },
+): ReportPendingWork | null {
+  let waitingRequests = 0
+  let descendantTurns = 0
+  let commands = 0
+  let tasks = 0
+  let subagents = 0
+  let monitors = 0
+  let scheduled = 0
+  let unnamed = false
+
+  if (work !== undefined) {
+    let ownWaiting = 0
+    for (const item of work) {
+      const own = item.sessionId === targetId
+      if (!own && item.turn) descendantTurns++
+      if (item.waiting > 0) {
+        waitingRequests += item.waiting
+        if (own) ownWaiting += item.waiting
+      }
+      commands += item.commands.length
+      tasks += item.tasks.length
+      subagents += item.subagents.length
+      scheduled += item.scheduled
+      if (item.unnamed) unnamed = true
+    }
+    const extraOwnWaiting = Math.max(0, (fallback?.waitingRequests ?? 0) - ownWaiting)
+    waitingRequests += extraOwnWaiting
+  } else {
+    waitingRequests = Math.max(0, fallback?.waitingRequests ?? 0)
+    const still = fallback?.stillRunning
+    if (still) {
+      commands += still.commands
+      subagents += still.subagents
+      monitors += still.monitors ?? 0
+      tasks += still.workflows ?? 0
+      scheduled += still.scheduled ?? 0
+      if (still.unnamed) unnamed = true
+    }
+  }
+
+  if (
+    waitingRequests === 0 &&
+    descendantTurns === 0 &&
+    commands === 0 &&
+    tasks === 0 &&
+    subagents === 0 &&
+    monitors === 0 &&
+    scheduled === 0 &&
+    !unnamed
+  ) {
+    return null
+  }
+  return {
+    waitingRequests,
+    ...(descendantTurns > 0 ? { descendantTurns } : {}),
+    ...(commands > 0 ? { commands } : {}),
+    ...(tasks > 0 ? { tasks } : {}),
+    ...(subagents > 0 ? { subagents } : {}),
+    ...(monitors > 0 ? { monitors } : {}),
+    ...(scheduled > 0 ? { scheduled } : {}),
+    ...(unnamed ? { unnamed: true } : {}),
+  }
+}
+
+/** How long a computer takes at most to record or compare the files of a paired one's step. */
+export const STEP_PATHS_TIMEOUT_MS = 60_000
+
+/** The files a step's session changed outside its `allowed_paths`, from `sessions.checkStepPaths`. */
+export interface RemoteStepPaths {
+  /** False when the files were not recorded before the step, as outside Git. */
+  recorded: boolean
+  /** Relative to the session's folder, with `/`; at most `MAX_OUTSIDE_LISTED`. */
+  files: string[]
+  /** How many more there are. */
+  more: number
+  /** Why the files could not be compared. */
+  error: string | null
+}
+
+const STEP_PATH_CHARS = 1024
+const STEP_PATHS_ERROR_CHARS = 2000
+
+/**
+ * Reads a paired computer's answer, whose text is shown and goes into a prompt: bounded, one line a
+ * file. Null when it is no such answer.
+ */
+export function parseRemoteStepPaths(value: unknown): RemoteStepPaths | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { recorded, files, more, error } = value as Record<string, unknown>
+  if (typeof recorded !== 'boolean' || !Array.isArray(files)) return null
+  if (error !== null && typeof error !== 'string') return null
+  if (typeof more !== 'number' || !Number.isSafeInteger(more) || more < 0) return null
+  const listed: string[] = []
+  for (const file of files.slice(0, MAX_OUTSIDE_LISTED)) {
+    if (typeof file !== 'string' || !file) return null
+    listed.push(oneLine(file, STEP_PATH_CHARS))
+  }
+  if (more > 0 && listed.length === 0) return null
+  return {
+    recorded,
+    files: listed,
+    more: more + files.length - listed.length,
+    error: error === null ? null : oneLine(error, STEP_PATHS_ERROR_CHARS),
+  }
+}
+
+function oneLine(text: string, chars: number): string {
+  const line = text.slice(0, chars).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '\uFFFD')
+  return text.length > chars ? `${line}...` : line
 }
 
 /** One formatted turn of history, from `sessions.toolHistory`. */
@@ -483,10 +681,33 @@ export interface RemoteHistoryTurn {
   text: string
 }
 
+/** A message to a session from another one's tool. */
+export interface ToolSendParams {
+  sessionId: string
+  text: string
+  from?: FromSession
+  now?: boolean
+  /** The same for a call repeated because its answer was lost, which runs once. */
+  requestId?: string
+}
+
 /** How a cross-session message was delivered, from `sessions.toolSend`. */
 export interface RemoteToolDelivery {
   delivered: 'sent' | 'queued' | 'steered' | 'interrupted'
   reason?: string
+}
+
+/** A session a stop reached on another computer than the one it stopped. */
+export interface RemoteStoppedSession {
+  id: string
+  title: string
+  hostId: string
+  hostName: string
+}
+
+/** One it could not stop there, which may still run. */
+export interface RemoteStopFailure extends RemoteStoppedSession {
+  reason: string
 }
 
 /** What `sessions.toolStop` stopped, cascade included. */
@@ -496,6 +717,9 @@ export interface RemoteToolStopResult {
   stoppedSubagents: { id: string; title: string }[]
   stoppedSessions: { id: string; title: string }[]
   stoppedTasks: string[]
+  /** What the stopped sessions had started on further computers; absent before 0.1.100. */
+  remoteStopped?: RemoteStoppedSession[]
+  remoteFailed?: RemoteStopFailure[]
   alreadyIdle: boolean
 }
 
@@ -509,6 +733,19 @@ export interface RemoteToolMarkReadResult {
 /** 跨机取消归档会话的返回结果（对应 `sessions.unarchive`）。 */
 export interface RemoteToolUnarchiveResult {
   unarchived: boolean
+}
+
+/** Result of `sessions.toolSwitchAgent`: updated session state after an in-place agent/model switch. */
+export interface RemoteToolSwitchAgentResult {
+  summary: SessionSummary
+  previousAgentId: AgentId
+  switched: boolean
+  mode: RemoteToolOption | null
+  choices: {
+    model: RemoteToolOption | null
+    effort: RemoteToolOption | null
+  }
+  delivery?: RemoteToolDelivery
 }
 
 /** Parameters of `sessions.dispatchRemote`, manual cross-host delegation run on the host. */
@@ -533,6 +770,8 @@ export interface RemoteDispatchParams {
   worktree?: boolean
   /** The client's interface language tag. */
   language?: string
+  /** The client's id of this delegation: a retry with it goes on with the session it started. */
+  requestId?: string
 }
 
 /** Result of `sessions.dispatchRemote`. */
@@ -555,16 +794,33 @@ export interface HostBridgeCreateSessionParams {
   remoteStartedBy?: RemoteStarterRef
   /** Optional cross-harness permission mode propagated to the remote session. */
   permissionMode?: WorkflowPermissionMode | null
+  /** Optional relative file/folder allowlist constraining auto-approved edits on the remote session. */
+  allowedPaths?: string[]
+  /** Optional authorized grant roots that must contain the resolved `projectPath` via realpath. */
+  authorizedRoots?: string[]
 }
 
 /** A cross-host bridge call from the agent host to main or the daemon. */
 export type HostBridgeCall =
-  | { kind: 'list_targets' }
-  | { kind: 'list_agents'; hostId: string; agentId?: AgentId }
+  /** `hostsOnly` names the paired hosts at once, without asking each for what runs there. */
+  | { kind: 'list_targets'; hostsOnly?: true }
+  /** Wakes an on-demand standby host and returns its refreshed target snapshot. */
+  | { kind: 'wake_host'; hostId: string }
+  | { kind: 'list_agents'; hostId: string; agentId?: AgentId; limits?: true }
+  /** Answers with its `KettuRole[]`, or null from a host too old to list them. */
+  | { kind: 'list_roles'; hostId: string }
   | { kind: 'list_sessions'; hostId: string; projectPath?: string }
   | { kind: 'inspect_session'; hostId: string; sessionId: string }
+  | { kind: 'record_step_paths'; hostId: string; sessionId: string }
+  | { kind: 'check_step_paths'; hostId: string; sessionId: string; allowedPaths: string[] }
   | { kind: 'read_history'; hostId: string; sessionId: string }
-  | { kind: 'create_session'; hostId: string; params: HostBridgeCreateSessionParams }
+  | {
+      kind: 'create_session'
+      hostId: string
+      params: HostBridgeCreateSessionParams
+      /** The same for a call repeated because its answer was lost, which runs once. */
+      requestId?: string
+    }
   | {
       kind: 'send_session'
       hostId: string
@@ -574,6 +830,8 @@ export type HostBridgeCall =
       now?: boolean
       /** True when attributing a Bot's follow-up to its own `bot_work` session via `sessions.toolSend`. */
       ownBotWork?: boolean
+      /** The same for a call repeated because its answer was lost, which runs once. */
+      requestId?: string
     }
   | { kind: 'stop_session'; hostId: string; sessionId: string; cascade: boolean }
   | { kind: 'archive_session'; hostId: string; sessionId: string; byAgent?: string }
@@ -586,6 +844,20 @@ export type HostBridgeCall =
       visibility: BotWorkVisibility
     }
   | { kind: 'mark_session_read'; hostId: string; sessionId: string }
+  | {
+      kind: 'switch_session_agent'
+      hostId: string
+      sessionId: string
+      agentId: AgentId
+      options?: Record<string, string | boolean>
+      mode?: string
+      maxRank?: ModeRank
+      summarize?: boolean
+      text?: string
+      from?: FromSession
+      /** True when a Bot writes a follow-up into one of the user's own sessions (enforces Bot clamping). */
+      botUserSession?: boolean
+    }
   | {
       kind: 'computer_call'
       hostId: string
@@ -622,6 +894,8 @@ export type HostBridgeAnswer =
       ok: false
       code: 'offline' | 'not_found' | 'conflict' | 'invalid' | 'failed'
       message: string
+      /** No answer came because macOS paused the app that holds the connections. */
+      paused?: true
       /** Original remote RPC / PortError code when the failure came from a peer host. */
       remoteCode?: PortErrorCode
       /** Optional structured error metadata forwarded from the remote RPC error. */

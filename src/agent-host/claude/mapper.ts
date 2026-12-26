@@ -3,17 +3,27 @@
 // session, which Kettu shows as a session of its own; everything else to the session it came on.
 
 import path from 'node:path'
-import type {
-  BackgroundTaskView,
-  PlanItem,
-  SlashCommand,
-  ToolEntry,
-  UserContent,
+import {
+  cutToolOutput,
+  type BackgroundTaskView,
+  type PlanItem,
+  type PromptCache,
+  type SlashCommand,
+  type ToolEntry,
+  type UserContent,
 } from '@shared/thread'
+import {
+  describeHook,
+  formatHookFailureMarkdown,
+  formatHookFailureTitle,
+} from '@shared/hook-failure'
 import { kettuGatewayCallOf } from '@shared/mcp-call'
 import { addSpeedSample, latestTime, timeRequest } from '@shared/output-speed'
+import { agentEntryBefore } from '../artifacts/entries'
 import { t } from '../i18n'
+import { ClaudeScheduledTracker } from './scheduled'
 import { isSleepToolName } from '../interruptible-wait'
+import { cacheTtlOfUsage } from '../prompt-cache'
 import {
   appendContent,
   attachmentCount,
@@ -25,6 +35,7 @@ import {
 } from '../replayed-content'
 import {
   addEntry,
+  closeThoughts,
   commandDescription,
   compactionEntryId,
   findActiveToolEntryId,
@@ -32,15 +43,18 @@ import {
   findToolEntryId,
   firstUserMessage,
   isPreambleSummaryTitle,
+  lastEntry,
   messageEntryId,
   rateLimitEffects,
   rawInputText,
+  renamedByMessage,
   repeatsFirstMessage,
   sessionMessageEntryId,
   titleWithoutAhead,
   toLf,
   toolEffects,
   sanitizeModelRetryError,
+  taskNotification,
   toolEntryId,
   withoutAhead,
   type MapperContext,
@@ -49,13 +63,16 @@ import {
   type SubagentState,
 } from '../session-updates'
 import type {
+  ApiUsage,
   AssistantMessage,
   ContentBlock,
+  ModelRefusalFallbackMessage,
   SdkMessage,
   SlashCommandInfo,
   StoredMessage,
   StreamEvent,
   SystemMessage,
+  ThinkingTokensMessage,
   ToolResultBlock,
   ToolUseBlock,
   ToolUseSummaryMessage,
@@ -64,6 +81,11 @@ import type {
 import { isClaudeRowlessCall, isClaudeRowWhenFailed } from '../plan-tool'
 import { SERVICE_NAME } from '../service-name'
 import { workflowToolStructured } from '../workflow/tools'
+import { backgroundKind, readsOutput } from './background-kind'
+import type { ResolvedContextWindow } from './compact-window'
+import { claudeModelName } from './model-rows'
+import { refusalDetails, refusalReasons } from './refusal'
+import { ThinkingTokens } from './thinking-tokens'
 import { PLAN_TOOLS, resultContent, startsBackgroundWork, SUBAGENT_TOOLS, toolView } from './tools'
 
 /** When a main-thread request went out and started its output, and its output tokens. */
@@ -157,17 +179,27 @@ function blocksOf(content: string | ContentBlock[] | undefined): ContentBlock[] 
   return Array.isArray(content) ? content : []
 }
 
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null
+}
+
 function isToolUse(block: ContentBlock): block is ToolUseBlock {
   return (
     (block.type === 'tool_use' ||
       block.type === 'server_tool_use' ||
       block.type === 'mcp_tool_use') &&
-    typeof (block as ToolUseBlock).id === 'string'
+    typeof (block as ToolUseBlock).id === 'string' &&
+    (block as ToolUseBlock).id !== '' &&
+    typeof (block as ToolUseBlock).name === 'string'
   )
 }
 
 function isToolResult(block: ContentBlock): block is ToolResultBlock {
-  return block.type === 'tool_result' && typeof (block as ToolResultBlock).tool_use_id === 'string'
+  return (
+    block.type === 'tool_result' &&
+    typeof (block as ToolResultBlock).tool_use_id === 'string' &&
+    (block as ToolResultBlock).tool_use_id !== ''
+  )
 }
 
 /** A user message's text as the thread shows it: a command as typed, meta text as nothing. */
@@ -192,36 +224,65 @@ const AGENT_ID = /agentId:\s*([\w-]+)/
 
 /** The ended background tasks the list keeps, besides every running one. */
 const ENDED_TASKS_KEPT = 20
+const ACTIVE_HOOKS_LIMIT = 200
+const FAILED_HOOKS_LIMIT = 100
 const TASK_TITLE_LIMIT = 300
 const TASK_SUMMARY_LIMIT = 1000
 const TASK_COMMAND_LIMIT = 2000
-
-/** 将 Claude Code 的任务类型映射到任务面板分类；原生子代理返回 null（走独立会话）。 */
-function backgroundKind(
-  taskType: unknown,
-  toolName?: string,
-  taskKind?: unknown,
-): BackgroundTaskView['kind'] | null {
-  const type = typeof taskType === 'string' ? taskType.toLowerCase() : ''
-  const explicitKind = typeof taskKind === 'string' ? taskKind.toLowerCase() : ''
-  if (type === 'local_agent' || type === 'subagent') return null
-  // 内置 Monitor 工具在线上发送 task_type: 'local_bash'，需结合工具名或 kind 映射为 monitor。
-  if (toolName === 'Monitor' || explicitKind === 'monitor' || type.includes('monitor')) {
-    return 'monitor'
-  }
-  if (type.includes('bash') || type.includes('shell')) return 'shell'
-  if (type.includes('workflow')) return 'workflow'
-  return 'other'
-}
 
 function clip(text: string, limit: number): string {
   return text.length > limit ? `${text.slice(0, limit - 1)}\u2026` : text
 }
 
+interface ActiveHook {
+  hookName: string | null
+  hookEvent: string | null
+  command: string | null
+  source: string | null
+  stdout: string
+  stderr: string
+  output: string
+}
+
+function hookString(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed !== '' ? trimmed : null
+}
+
+function appendHookStream(previous: string, incoming: unknown): string {
+  if (typeof incoming !== 'string' || incoming === '') return previous
+  const next = toLf(incoming)
+  if (!previous) return cutToolOutput(next)
+  if (next.startsWith(previous)) return cutToolOutput(next)
+  return cutToolOutput(previous + next)
+}
+
+function sameTurnEntry(
+  order: readonly string[],
+  byId: Readonly<Record<string, unknown>>,
+  entryId: string,
+): boolean {
+  const index = order.indexOf(entryId)
+  if (index < 0) return false
+  for (let i = index + 1; i < order.length; i++) {
+    const entry = byId[order[i]!] as { kind?: string } | undefined
+    if (entry?.kind === 'user') return false
+  }
+  return true
+}
+
+/** Active streaming state for one lane; handles providers that omit `message.id`. */
+interface StreamLane {
+  messageId: string | null
+  entryIds: Partial<Record<'agent' | 'thought', string>>
+  streamed: Set<'agent' | 'thought'>
+}
+
 /** One open session's mapping state, across its turns. */
 export class ClaudeMapper {
   /** The API message each lane streams now; the main thread's lane is ''. */
-  private readonly lanes = new Map<string, string>()
+  private readonly lanes = new Map<string, StreamLane>()
   /** `<message id>:<kind>` of each text or thought that came as stream deltas, until it ends. */
   private readonly streamed = new Set<string>()
   private readonly tools = new Map<string, Tool>()
@@ -231,6 +292,7 @@ export class ClaudeMapper {
   private readonly running = new Map<string, string>()
   private readonly tasks = new Map<string, Task>()
   private readonly taskInputs = new Map<string, Record<string, unknown>>()
+  readonly scheduled = new ClaudeScheduledTracker()
   /** The commands and monitors the agent left running and those that ended since, oldest first. */
   private readonly background = new Map<string, BackgroundTaskView>()
   /**
@@ -274,16 +336,28 @@ export class ClaudeMapper {
   private readonly writes = new Map<string, { call: string; tool: string; json: string }>()
   /** Artifact writes waiting for their results, by call, with what their arguments were. */
   private readonly pendingWrites = new Map<string, { tool: string; json: string }>()
+  /** In-flight hooks tracked from `hook_started` / `hook_progress` until `hook_response`. */
+  private readonly activeHooks = new Map<string, ActiveHook>()
+  /** Deduplicated failed hook entries within the current turn, keyed by failure signature. */
+  private readonly failedHooks = new Map<string, { entryId: string; count: number }>()
+  /** A refusal no other model took over, until the message that says what to do about it. */
+  private refusal: { entryId: string | null; reasons: string[] } | null = null
+  private readonly thinking: ThinkingTokens
 
   constructor(
     /** The session's own id, Claude Code's. */
     readonly sessionId: string,
     private readonly cwd: string,
-    /** The context window Claude Code runs a model in, as far as it is known. */
-    private readonly windowOf: (model: string) => number | null = () => null,
+    /** The context window and auto-compact threshold of a model, as far as they are known. */
+    private readonly windowOf: (model: string, main: boolean) => ResolvedContextWindow = () => ({
+      size: null,
+      autoCompactWindow: null,
+    }),
     /** The folder Claude Code keeps its Plan mode plans in, outside the project; null if unknown. */
     private readonly plans: string | null = null,
-  ) {}
+  ) {
+    this.thinking = new ThinkingTokens(sessionId, (id) => this.running.has(id))
+  }
 
   /** The session a message belongs to: a subagent's, or this one. */
   private route(message: { agent_id?: string; parent_tool_use_id?: string | null }): string {
@@ -294,6 +368,16 @@ export class ClaudeMapper {
 
   /** What one live message adds to the sessions it belongs to; null for one Kettu does not know. */
   live(message: SdkMessage): Delivery[] | null {
+    const ended = this.thinking.follow(message, this.route(message as StreamEvent))
+    const deliveries = this.mapped(message)
+    return ended.length > 0 ? [...ended, ...(deliveries ?? [])] : deliveries
+  }
+
+  private thinkingTokens(message: ThinkingTokensMessage): Delivery[] {
+    return this.thinking.estimate(message, this.route(message))
+  }
+
+  private mapped(message: SdkMessage): Delivery[] | null {
     switch (message.type) {
       case 'stream_event':
         return this.streamEvent(message as StreamEvent)
@@ -302,6 +386,12 @@ export class ClaudeMapper {
       case 'user': {
         const user = message as UserMessage
         if (!user.parent_tool_use_id && !user.agent_id) this.lastSentAt = Date.now()
+        if (user.refusal_retry === true) {
+          return [
+            this.notice(this.route(user), 'info', t('claude.refusal.retrying')),
+            ...this.user(user, false),
+          ]
+        }
         return this.user(user, false)
       }
       case 'system':
@@ -365,19 +455,28 @@ export class ClaudeMapper {
     const sessionId = this.route(message)
     switch (event.type) {
       case 'message_start': {
-        const id = event.message?.id
-        if (id) this.lanes.set(lane, id)
-        if (lane !== '' || !id) return []
+        if (!event.message) {
+          this.lanes.delete(lane)
+          return []
+        }
+        const id = nonEmptyString(event.message.id)
+        this.lanes.set(lane, { messageId: id, entryIds: {}, streamed: new Set() })
+        if (lane !== '') return []
         // The first content block arrives with message_start, so it times the first output.
         this.timing = { startedAt: Date.now(), sentAt: this.lastSentAt, tokens: 0 }
-        const usage = event.message?.usage
+        const usage = event.message.usage
+        const model =
+          event.message.model && event.message.model !== SYNTHETIC_MODEL
+            ? event.message.model
+            : null
+        const window = model ? this.windowOf(model, true) : null
         const sentAt = this.lastSentAt
-        return [{ sessionId, map: (ctx) => this.request(ctx, usage, sentAt) }]
+        return [{ sessionId, map: (ctx) => this.request(ctx, usage, sentAt, window) }]
       }
       case 'content_block_start': {
         const block = event.content_block
-        const messageId = this.lanes.get(lane)
-        if (!block || !messageId || !isToolUse(block)) return []
+        const state = this.lanes.get(lane)
+        if (!block || !state || !isToolUse(block)) return []
         const tool = block.name.startsWith(KETTU_PREFIX)
           ? block.name.slice(KETTU_PREFIX.length)
           : ''
@@ -387,18 +486,32 @@ export class ClaudeMapper {
         return [{ sessionId, map: (ctx) => this.toolUse(ctx, block, sessionId, false) }]
       }
       case 'content_block_delta': {
-        const messageId = this.lanes.get(lane)
+        const state = this.lanes.get(lane)
         const delta = event.delta
-        if (!messageId || !delta) return []
-        if (delta.type === 'text_delta' && delta.text) {
-          this.streamed.add(`${messageId}:agent`)
+        if (!state || !delta) return []
+        if (delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text !== '') {
           const value = delta.text
-          return [{ sessionId, map: (ctx) => this.chunk(ctx, 'agent', messageId, value) }]
+          if (state.messageId !== null) {
+            const messageId = state.messageId
+            this.streamed.add(`${messageId}:agent`)
+            return [{ sessionId, map: (ctx) => this.chunk(ctx, 'agent', messageId, value) }]
+          }
+          state.streamed.add('agent')
+          return [{ sessionId, map: (ctx) => this.anonymousChunk(ctx, 'agent', state, value) }]
         }
-        if (delta.type === 'thinking_delta' && delta.thinking) {
-          this.streamed.add(`${messageId}:thought`)
+        if (
+          delta.type === 'thinking_delta' &&
+          typeof delta.thinking === 'string' &&
+          delta.thinking !== ''
+        ) {
           const value = delta.thinking
-          return [{ sessionId, map: (ctx) => this.chunk(ctx, 'thought', messageId, value) }]
+          if (state.messageId !== null) {
+            const messageId = state.messageId
+            this.streamed.add(`${messageId}:thought`)
+            return [{ sessionId, map: (ctx) => this.chunk(ctx, 'thought', messageId, value) }]
+          }
+          state.streamed.add('thought')
+          return [{ sessionId, map: (ctx) => this.anonymousChunk(ctx, 'thought', state, value) }]
         }
         const write = this.writes.get(`${lane}:${event.index}`)
         if (delta.type === 'input_json_delta' && delta.partial_json && write) {
@@ -408,20 +521,22 @@ export class ClaudeMapper {
         return []
       }
       case 'content_block_stop': {
-        const messageId = this.lanes.get(lane)
-        if (!messageId) return []
+        const state = this.lanes.get(lane)
+        if (!state) return []
         const key = `${lane}:${event.index}`
         const write = this.writes.get(key)
-        const ended = { sessionId, map: (ctx: MapperContext) => this.written(ctx, messageId) }
+        const ended = { sessionId, map: (ctx: MapperContext) => this.written(ctx, state) }
         if (!write) return [ended]
         this.writes.delete(key)
         this.pendingWrites.set(write.call, { tool: write.tool, json: write.json })
         return [ended, this.artifactWrite(sessionId, write, 'done')]
       }
       case 'message_delta': {
-        const tokens = event.usage?.output_tokens
-        if (lane === '' && this.timing && typeof tokens === 'number') this.timing.tokens = tokens
-        return []
+        const { usage } = event
+        if (lane !== '' || !this.timing || !usage) return []
+        const tokens = usage.output_tokens
+        if (typeof tokens === 'number') this.timing.tokens = tokens
+        return [{ sessionId, map: (ctx) => this.requestCounts(ctx, usage) }]
       }
       case 'message_stop': {
         const timing = this.timing
@@ -453,12 +568,16 @@ export class ClaudeMapper {
   }
 
   /**
-   * Ends the message's reply once a block of it ends: blocks stream one at a time, so its text is
-   * whole even when the turn goes on with nothing that shows in the thread.
+   * Ends the message's reply or thought once a block of it ends: blocks stream one at a time, so
+   * its text is whole even when the turn goes on with nothing that shows in the thread.
    */
-  private written(ctx: MapperContext, messageId: string): MapperOutput {
+  private written(ctx: MapperContext, state: StreamLane): MapperOutput {
     const out = output()
-    const id = findMessageEntryId(ctx, 'agent', messageId)
+    closeThoughts(ctx, out)
+    const id =
+      state.messageId !== null
+        ? findMessageEntryId(ctx, 'agent', state.messageId)
+        : (state.entryIds.agent ?? null)
     const entry = id ? ctx.thread.byId[id] : undefined
     if (id && entry?.kind === 'agent' && entry.streaming) {
       out.patches.push({ op: 'entry.update', id, changes: { streaming: false } })
@@ -480,6 +599,7 @@ export class ClaudeMapper {
         }
       | undefined,
     sentAt: number | null = null,
+    window: ResolvedContextWindow | null = null,
   ): MapperOutput {
     const out = output()
     if (ctx.replaying) return out
@@ -491,12 +611,15 @@ export class ClaudeMapper {
     const used = counted === 0 && (previous?.used ?? 0) > 0 ? null : counted
     const counts = !ctx.cancelling
     if (used === null && !counts) return out
+    const size = window?.size ?? previous?.size ?? 0
+    const autoCompactWindow = effectiveAutoCompact(window, previous, size)
     out.patches.push({
       op: 'session.update',
       changes: {
         usage: {
           used: used ?? previous?.used ?? 0,
-          size: previous?.size ?? DEFAULT_CONTEXT_WINDOW,
+          size,
+          ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
           cost: previous?.cost ?? null,
           tokens: previous?.tokens ?? null,
           ...(counts
@@ -530,20 +653,27 @@ export class ClaudeMapper {
     return out
   }
 
-  private chunk(
+  private appendChunk(
     ctx: MapperContext,
     kind: 'agent' | 'thought',
-    messageId: string,
+    id: string,
     value: string,
   ): MapperOutput {
     const out = output()
-    const id = messageEntryId(ctx, kind, messageId)!
     const existing = ctx.thread.byId[id]
     if (existing?.kind === kind) {
       out.patches.push({ op: 'entry.appendText', id, text: toLf(value) })
-      // A later text block of a message carries on its reply.
-      if (existing.kind === 'agent' && !existing.streaming && !ctx.replaying) {
+      // A later text block of a message carries on its reply; a thinking block right after another
+      // carries on the thought and accumulates its duration.
+      if (
+        !existing.streaming &&
+        !ctx.replaying &&
+        (existing.kind === 'agent' || lastEntry(ctx.thread)?.id === id)
+      ) {
         out.patches.push({ op: 'entry.update', id, changes: { streaming: true } })
+        if (existing.kind === 'thought') {
+          ctx.scope.thoughts.set(id, ctx.now - (existing.durationMs ?? 0))
+        }
       }
       return out
     }
@@ -564,6 +694,26 @@ export class ClaudeMapper {
     return out
   }
 
+  private chunk(
+    ctx: MapperContext,
+    kind: 'agent' | 'thought',
+    messageId: string | null | undefined,
+    value: string,
+  ): MapperOutput {
+    const id = messageEntryId(ctx, kind, messageId) ?? ctx.nextId()
+    return this.appendChunk(ctx, kind, id, value)
+  }
+
+  private anonymousChunk(
+    ctx: MapperContext,
+    kind: 'agent' | 'thought',
+    state: StreamLane,
+    value: string,
+  ): MapperOutput {
+    const id = state.entryIds[kind] ?? (state.entryIds[kind] = ctx.nextId())
+    return this.appendChunk(ctx, kind, id, value)
+  }
+
   private assistant(message: AssistantMessage, replaying: boolean): Delivery[] {
     const sessionId = this.route(message)
     // Claude Code's own messages: a command's output shows as the reply, an error as the turn's.
@@ -571,18 +721,44 @@ export class ClaudeMapper {
       message.message.model === SYNTHETIC_MODEL &&
       (replaying || message.error || sessionId !== this.sessionId)
     ) {
-      return []
+      return replaying || sessionId !== this.sessionId ? [] : this.refused(message)
     }
-    const messageId = message.message.id
+    const lane = message.agent_id ?? message.parent_tool_use_id ?? ''
+    const rawMessageId = nonEmptyString(message.message.id)
+    const laneState = !replaying && rawMessageId === null ? this.lanes.get(lane) : undefined
+    const anonymousState = laneState?.messageId === null ? laneState : undefined
+    const messageId = rawMessageId ?? nonEmptyString(message.uuid)
     const deliveries: Delivery[] = []
+    let consumedText = false
+    let consumedThought = false
     for (const block of blocksOf(message.message.content)) {
       if (block.type === 'text') {
-        const value = (block as { text: string }).text
-        if (!value || (!replaying && this.streamed.delete(`${messageId}:agent`))) continue
+        const value = (block as { text?: unknown }).text
+        if (typeof value !== 'string' || value === '') continue
+        if (
+          !replaying &&
+          (consumedText ||
+            (rawMessageId !== null
+              ? this.streamed.delete(`${rawMessageId}:agent`)
+              : (anonymousState?.streamed.delete('agent') ?? false)))
+        ) {
+          consumedText = true
+          continue
+        }
         deliveries.push({ sessionId, map: (ctx) => this.chunk(ctx, 'agent', messageId, value) })
       } else if (block.type === 'thinking') {
-        const value = (block as { thinking: string }).thinking
-        if (!value || (!replaying && this.streamed.delete(`${messageId}:thought`))) continue
+        const value = (block as { thinking?: unknown }).thinking
+        if (typeof value !== 'string' || value === '') continue
+        if (
+          !replaying &&
+          (consumedThought ||
+            (rawMessageId !== null
+              ? this.streamed.delete(`${rawMessageId}:thought`)
+              : (anonymousState?.streamed.delete('thought') ?? false)))
+        ) {
+          consumedThought = true
+          continue
+        }
         deliveries.push({ sessionId, map: (ctx) => this.chunk(ctx, 'thought', messageId, value) })
       } else if (isToolUse(block)) {
         deliveries.push({ sessionId, map: (ctx) => this.toolUse(ctx, block, sessionId, true) })
@@ -594,13 +770,25 @@ export class ClaudeMapper {
     }
     const usage = message.message.usage
     if (!replaying && usage) {
-      // A subagent's own requests fill its own context, in the window of the model it runs on.
-      const model = sessionId === this.sessionId ? null : message.message.model
-      if (model) this.subagentModels.set(sessionId, model)
-      const window = model ? this.windowOf(model) : null
-      deliveries.push({ sessionId, map: (ctx) => this.contextUsed(ctx, usage, window) })
-      if (sessionId === this.sessionId) {
+      const isMain = sessionId === this.sessionId
+      const model =
+        message.message.model && message.message.model !== SYNTHETIC_MODEL
+          ? message.message.model
+          : null
+      if (!isMain && model) this.subagentModels.set(sessionId, model)
+      const window = model ? this.windowOf(model, isMain) : null
+      if (isMain) {
+        deliveries.push({ sessionId, map: (ctx) => this.contextUsed(ctx, usage, window) })
         deliveries.push({ sessionId, map: (ctx) => this.lastRequestInput(ctx, usage) })
+      } else {
+        deliveries.push({
+          sessionId,
+          map: (ctx) => {
+            const ttl = cacheTtlOfUsage(usage) ?? ctx.thread.session.usage?.cache?.ttl ?? null
+            const out = this.contextUsed(ctx, usage, window, { lastRequestAt: ctx.now, ttl })
+            return { ...out, effects: [...out.effects, { kind: 'subagentRequest' }] }
+          },
+        })
       }
     }
     return deliveries
@@ -613,15 +801,23 @@ export class ClaudeMapper {
   resized(): Delivery[] {
     const deliveries: Delivery[] = []
     for (const [sessionId, model] of this.subagentModels) {
-      const size = this.windowOf(model)
-      if (size === null) continue
+      const resolved = this.windowOf(model, false)
       deliveries.push({
         sessionId,
         map: (ctx) => {
           const out = output()
           const usage = ctx.thread.session.usage
-          if (usage && usage.size !== size) {
-            out.patches.push({ op: 'session.update', changes: { usage: { ...usage, size } } })
+          if (!usage) return out
+          const size = resolved.size ?? usage.size
+          const autoCompactWindow = effectiveAutoCompact(resolved, usage, size)
+          if (usage.size !== size || usage.autoCompactWindow !== autoCompactWindow) {
+            const nextUsage = { ...usage, size }
+            if (autoCompactWindow !== undefined) nextUsage.autoCompactWindow = autoCompactWindow
+            else delete nextUsage.autoCompactWindow
+            out.patches.push({
+              op: 'session.update',
+              changes: { usage: nextUsage },
+            })
           }
           return out
         },
@@ -639,7 +835,8 @@ export class ClaudeMapper {
     const out = output()
     const session = ctx.thread.session
     const sentAt = latestTime(timing.sentAt, session.turnStartedAt)
-    const sample = timeRequest(timing.tokens, sentAt, timing.startedAt, endedAt)
+    // message_start comes before any thinking, so nothing was written ahead of it.
+    const sample = timeRequest(timing.tokens, sentAt, timing.startedAt, endedAt, 0)
     const speed = sample && addSpeedSample(session.speed, sample, session.turnStartedAt)
     const last = session.lastRequest
     const lastRequest =
@@ -670,6 +867,29 @@ export class ClaudeMapper {
   }
 
   /**
+   * The latest request's input as its end counts it: a compatible gateway may start with an
+   * estimate. Counts it leaves out stay, and zero is a count. Only the request's own numbers
+   * change; the turn's totals come with its result.
+   */
+  private requestCounts(ctx: MapperContext, usage: ApiUsage): MapperOutput {
+    const out = output()
+    const last = ctx.thread.session.lastRequest
+    // One with its output has ended: this request was not noted as the latest.
+    if (ctx.replaying || !last || last.output !== null) return out
+    const input = usage.input_tokens ?? last.input
+    const cacheRead = usage.cache_read_input_tokens ?? last.cacheRead
+    const cacheWrite = usage.cache_creation_input_tokens ?? last.cacheWrite
+    if (last.input === input && last.cacheRead === cacheRead && last.cacheWrite === cacheWrite) {
+      return out
+    }
+    out.patches.push({
+      op: 'session.update',
+      changes: { lastRequest: { ...last, input, cacheRead, cacheWrite } },
+    })
+    return out
+  }
+
+  /**
    * The latest request's input as its response counts it: a provider that sends zeros when the
    * request starts reports the real counts only here.
    */
@@ -696,7 +916,8 @@ export class ClaudeMapper {
   private contextUsed(
     ctx: MapperContext,
     usage: NonNullable<AssistantMessage['message']['usage']>,
-    window: number | null = null,
+    window: ResolvedContextWindow | null = null,
+    cache: PromptCache | undefined = ctx.thread.session.usage?.cache,
   ): MapperOutput {
     const out = output()
     const previous = ctx.thread.session.usage
@@ -704,17 +925,26 @@ export class ClaudeMapper {
     // A provider that counts no request tokens sends zeros; that is no count, not an empty context.
     if (counted === 0 && ((previous?.used ?? 0) > 0 || previous?.pending)) return out
     const used = counted + (usage.output_tokens ?? 0)
-    const size = window ?? previous?.size ?? DEFAULT_CONTEXT_WINDOW
-    if (previous?.used === used && previous.size === size) return out
+    const size = window?.size ?? previous?.size ?? 0
+    const autoCompactWindow = effectiveAutoCompact(window, previous, size)
+    if (
+      previous?.used === used &&
+      previous.size === size &&
+      previous.autoCompactWindow === autoCompactWindow &&
+      previous.cache === cache
+    ) {
+      return out
+    }
     out.patches.push({
       op: 'session.update',
       changes: {
         usage: {
           used,
           size,
+          ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
           cost: previous?.cost ?? null,
           tokens: previous?.tokens ?? null,
-          ...(previous?.cache ? { cache: previous.cache } : {}),
+          ...(cache ? { cache } : {}),
         },
       },
     })
@@ -739,18 +969,19 @@ export class ClaudeMapper {
     sessionId: string,
     complete: boolean,
     asked = false,
+    preview = false,
   ): MapperOutput {
     const out = output()
     const { name } = block
-    this.tools.set(block.id, { name, input: block.input, sessionId })
+    if (!preview) this.tools.set(block.id, { name, input: block.input, sessionId })
     // The host wrote the plan or the report from the call itself; a call that waits for an answer keeps its row.
     if (isClaudeRowlessCall(name) && !asked) return out
     if (name === 'TodoWrite') {
-      if (complete) this.todoPlan(ctx, out, block.input)
+      if (complete && !preview) this.todoPlan(ctx, out, block.input)
       return out
     }
     if (PLAN_TOOLS.has(name)) {
-      if (complete) this.taskInputs.set(block.id, inputOf(block.input))
+      if (complete && !preview) this.taskInputs.set(block.id, inputOf(block.input))
       return out
     }
     // A subagent shows as a session of its own, unless the call needs an answer first.
@@ -771,7 +1002,7 @@ export class ClaudeMapper {
     const description = complete ? commandDescription(block.input) : undefined
     if (existing?.kind === 'tool') {
       if (!complete) return out
-      if (existing.status === 'pending' || existing.status === 'in_progress') {
+      if (!preview && (existing.status === 'pending' || existing.status === 'in_progress')) {
         this.noteBackgroundStart(ctx, out, block)
       }
       const changes = {
@@ -788,7 +1019,7 @@ export class ClaudeMapper {
       out.patches.push({ op: 'entry.update', id, changes })
       return out
     }
-    if (complete) this.noteBackgroundStart(ctx, out, block)
+    if (complete && !preview) this.noteBackgroundStart(ctx, out, block)
     const entry: ToolEntry = {
       kind: 'tool',
       id,
@@ -823,8 +1054,13 @@ export class ClaudeMapper {
   }
 
   /** The tool entry a permission request belongs to, added first if the thread has none. */
-  permissionTool(ctx: MapperContext, block: ToolUseBlock, sessionId: string): MapperOutput {
-    return this.toolUse(ctx, block, sessionId, true, true)
+  permissionTool(
+    ctx: MapperContext,
+    block: ToolUseBlock,
+    sessionId: string,
+    options?: { preview?: boolean },
+  ): MapperOutput {
+    return this.toolUse(ctx, block, sessionId, true, true, options?.preview === true)
   }
 
   /** Moves a tool call to `status`, as a permission or Claude Code's progress tells. */
@@ -839,6 +1075,10 @@ export class ClaudeMapper {
   }
 
   private user(message: UserMessage, replaying: boolean): Delivery[] {
+    if (!replaying) {
+      const lane = message.agent_id ?? message.parent_tool_use_id ?? ''
+      if (this.lanes.get(lane)?.messageId === null) this.lanes.delete(lane)
+    }
     const deliveries: Delivery[] = []
     const blocks = blocksOf(message.message.content)
     for (const block of blocks) {
@@ -858,11 +1098,22 @@ export class ClaudeMapper {
         }
       }
     }
+    if (!message.parent_tool_use_id && !message.agent_id) {
+      const resumed = blocks.flatMap((block) =>
+        block.type === 'text' ? (taskNotification((block as { text: string }).text) ?? []) : [],
+      )
+      if (resumed.length > 0) {
+        deliveries.push({
+          sessionId: this.sessionId,
+          map: () => ({ patches: [], effects: resumed }),
+        })
+      }
+    }
     // Live, the host added the user's own message when it sent it; others are Claude Code's.
     if (!replaying || message.parent_tool_use_id) return deliveries
     const content = blocks.filter((block) => !isToolResult(block))
-    if (content.length === 0 || !message.uuid) return deliveries
-    const uuid = message.uuid
+    const uuid = nonEmptyString(message.uuid)
+    if (content.length === 0 || !uuid) return deliveries
     deliveries.push({
       sessionId: this.sessionId,
       map: (ctx) => this.replayedUser(ctx, uuid, content),
@@ -893,6 +1144,7 @@ export class ClaudeMapper {
       return out
     }
     const existingId = findActiveToolEntryId(ctx, block.tool_use_id)
+    this.scheduled.applyBlock(ctx, out, block, tool, structured, existingId, this.background)
     if (!ctx.replaying && isSleepToolName(name)) {
       const waitId =
         existingId ?? findToolEntryId(ctx, block.tool_use_id) ?? `t:${block.tool_use_id}`
@@ -1095,7 +1347,7 @@ export class ClaudeMapper {
       })
       return out
     }
-    const id = messageEntryId(ctx, 'user', uuid)!
+    const id = messageEntryId(ctx, 'user', uuid) ?? ctx.nextId()
     let content: UserContent[] = []
     for (const block of blocks) {
       if (block.type === 'text') {
@@ -1201,15 +1453,33 @@ export class ClaudeMapper {
           },
         ]
       }
+      case 'thinking_tokens':
+        return this.thinkingTokens(message as ThinkingTokensMessage)
       case 'init':
         // A process that just started sends its first request now, not when the turn began.
         this.lastSentAt = Date.now()
+        this.refusal = null
         return []
+      case 'model_refusal_fallback':
+        return this.refusalFallback(message as ModelRefusalFallbackMessage)
+      case 'model_refusal_no_fallback': {
+        const refusal = { entryId: null as string | null, reasons: refusalReasons(message) }
+        this.refusal = refusal
+        return [this.refusalNotice(refusal, nonEmptyString(message.content))]
+      }
+      case 'informational': {
+        // The quieter levels are status lines Claude Code shows dimmed or not at all.
+        const text = nonEmptyString(message.content)?.trim()
+        return message.level === 'warning' && text ? [this.notice(parent, 'warning', text)] : null
+      }
       case 'session_state_changed':
-      case 'hook_started':
-      case 'hook_progress':
-      case 'hook_response':
         return []
+      case 'hook_started':
+        return this.hookStarted(message)
+      case 'hook_progress':
+        return this.hookProgress(message)
+      case 'hook_response':
+        return this.hookResponse(message)
       case 'status': {
         const status = message.status
         const mode = message.permissionMode
@@ -1303,6 +1573,252 @@ export class ClaudeMapper {
     }
   }
 
+  /**
+   * A notice from Claude Code, which its history does not repeat: `after` has a replay keep it,
+   * and keeps it out of the folded steps.
+   */
+  private notice(
+    sessionId: string,
+    severity: 'info' | 'warning',
+    title: string,
+    description?: string,
+    added?: (id: string) => void,
+  ): Delivery {
+    return {
+      sessionId,
+      map: (ctx) => {
+        const out = output()
+        const id = ctx.nextId()
+        addEntry(ctx, out, {
+          kind: 'notice',
+          id,
+          severity,
+          title,
+          ...(description ? { description } : {}),
+          after: agentEntryBefore(ctx.thread),
+        })
+        added?.(id)
+        return out
+      },
+    }
+  }
+
+  /** Safeguards refused the request and another model answers it, from here on or just once. */
+  private refusalFallback(message: ModelRefusalFallbackMessage): Delivery[] | null {
+    const from = nonEmptyString(message.original_model)
+    const to = nonEmptyString(message.fallback_model)
+    if (!from || !to || message.direction === 'revert') return null
+    const names = { from: claudeModelName(from), to: claudeModelName(to) }
+    const title =
+      message.scope === 'local'
+        ? t('claude.refusal.switchedOnce', names)
+        : t('claude.refusal.switched', names)
+    const details = refusalDetails(refusalReasons(message), nonEmptyString(message.content))
+    return [this.notice(this.sessionId, 'info', title, details)]
+  }
+
+  private refusalNotice(
+    refusal: { entryId: string | null; reasons: string[] },
+    text: string | null,
+  ): Delivery {
+    return this.notice(
+      this.sessionId,
+      'warning',
+      t('claude.refusal.declined'),
+      refusalDetails(refusal.reasons, text),
+      (id) => (refusal.entryId = id),
+    )
+  }
+
+  /** Claude Code's own message for a refusal that ended the turn: what happened and what to do. */
+  private refused(message: AssistantMessage): Delivery[] {
+    const refusal = this.refusal
+    this.refusal = null
+    if (message.message.stop_reason !== 'refusal') return []
+    const text = blocksOf(message.message.content)
+      .flatMap((block) =>
+        block.type === 'text' ? [String((block as { text?: unknown }).text)] : [],
+      )
+      .join('\n')
+      .replace(/^API Error: /, '')
+    // A Claude Code that sends no `model_refusal_no_fallback` has only this message.
+    if (!refusal) return [this.refusalNotice({ entryId: null, reasons: refusalReasons({}) }, text)]
+    return [
+      {
+        sessionId: this.sessionId,
+        map: (ctx) => {
+          const out = output()
+          const id = refusal.entryId
+          if (id === null || ctx.thread.byId[id]?.kind !== 'notice') return out
+          const description = refusalDetails(refusal.reasons, text)
+          out.patches.push({ op: 'entry.update', id, changes: { description } })
+          return out
+        },
+      },
+    ]
+  }
+
+  private trackHook(hookId: string, hook: ActiveHook): void {
+    this.activeHooks.delete(hookId)
+    this.activeHooks.set(hookId, hook)
+    while (this.activeHooks.size > ACTIVE_HOOKS_LIMIT) {
+      const oldest = this.activeHooks.keys().next().value
+      if (oldest === undefined) break
+      this.activeHooks.delete(oldest)
+    }
+  }
+
+  private hookStarted(message: SystemMessage): Delivery[] {
+    const hookId = hookString(message.hook_id)
+    if (!hookId) return []
+    const existing = this.activeHooks.get(hookId)
+    this.trackHook(hookId, {
+      hookName: hookString(message.hook_name) ?? existing?.hookName ?? null,
+      hookEvent: hookString(message.hook_event) ?? existing?.hookEvent ?? null,
+      command: hookString(message.command) ?? existing?.command ?? null,
+      source: hookString(message.source) ?? existing?.source ?? null,
+      stdout: existing?.stdout ?? '',
+      stderr: existing?.stderr ?? '',
+      output: existing?.output ?? '',
+    })
+    return []
+  }
+
+  private hookProgress(message: SystemMessage): Delivery[] {
+    const hookId = hookString(message.hook_id)
+    if (!hookId) return []
+    const existing = this.activeHooks.get(hookId)
+    this.trackHook(hookId, {
+      hookName: hookString(message.hook_name) ?? existing?.hookName ?? null,
+      hookEvent: hookString(message.hook_event) ?? existing?.hookEvent ?? null,
+      command: hookString(message.command) ?? existing?.command ?? null,
+      source: hookString(message.source) ?? existing?.source ?? null,
+      stdout: appendHookStream(existing?.stdout ?? '', message.stdout),
+      stderr: appendHookStream(existing?.stderr ?? '', message.stderr),
+      output: appendHookStream(existing?.output ?? '', message.output),
+    })
+    return []
+  }
+
+  private hookResponse(message: SystemMessage): Delivery[] {
+    const hookId = hookString(message.hook_id)
+    const tracked = hookId ? this.activeHooks.get(hookId) : undefined
+    if (hookId) this.activeHooks.delete(hookId)
+
+    const outcome = hookString(message.outcome)
+    const exitCode =
+      typeof message.exit_code === 'number' && Number.isFinite(message.exit_code)
+        ? message.exit_code
+        : null
+    const failed =
+      outcome === 'error' || (outcome !== 'cancelled' && exitCode !== null && exitCode !== 0)
+    if (!failed) return []
+
+    const hookName = hookString(message.hook_name) ?? tracked?.hookName ?? null
+    const hook = describeHook({
+      hookEvent: hookString(message.hook_event) ?? tracked?.hookEvent,
+      hookName,
+      command: hookString(message.command) ?? tracked?.command,
+    })
+    const { hookEvent, command } = hook
+    const source = hookString(message.source) ?? tracked?.source ?? null
+    const stderr = hookString(message.stderr) ?? (tracked?.stderr.trim() ? tracked.stderr : null)
+    const stdout = hookString(message.stdout) ?? (tracked?.stdout.trim() ? tracked.stdout : null)
+    const outputText =
+      hookString(message.output) ?? (tracked?.output.trim() ? tracked.output : null)
+    const error = hookString(message.error)
+
+    const targetSession = this.route(
+      message as { agent_id?: string; parent_tool_use_id?: string | null },
+    )
+    const dedupeKey = JSON.stringify([
+      targetSession,
+      hookEvent ?? '',
+      hookName ?? '',
+      command ?? '',
+      exitCode,
+      stderr?.trim() ?? '',
+      error?.trim() ?? '',
+    ])
+
+    return [
+      {
+        sessionId: targetSession,
+        map: (ctx) => {
+          const out = output()
+          const previous = this.failedHooks.get(dedupeKey)
+          if (
+            previous &&
+            ctx.thread.byId[previous.entryId]?.kind === 'tool' &&
+            sameTurnEntry(ctx.thread.order, ctx.thread.byId, previous.entryId)
+          ) {
+            previous.count += 1
+            const title = formatHookFailureTitle({
+              ...hook,
+              repeatCount: previous.count,
+            })
+            const markdown = formatHookFailureMarkdown({
+              ...hook,
+              hookName,
+              source,
+              exitCode,
+              stderr,
+              stdout,
+              output: outputText,
+              error,
+              outcome,
+              repeatCount: previous.count,
+            })
+            out.patches.push({
+              op: 'entry.update',
+              id: previous.entryId,
+              changes: {
+                title,
+                ...(markdown ? { content: [{ type: 'markdown', markdown }] } : {}),
+              },
+            })
+            return out
+          }
+
+          const id = ctx.nextId()
+          const title = formatHookFailureTitle(hook)
+          const markdown = formatHookFailureMarkdown({
+            ...hook,
+            hookName,
+            source,
+            exitCode,
+            stderr,
+            stdout,
+            output: outputText,
+            error,
+            outcome,
+          })
+          const entry: ToolEntry = {
+            kind: 'tool',
+            id,
+            title,
+            toolKind: 'other',
+            status: 'failed',
+            content: markdown ? [{ type: 'markdown', markdown }] : [],
+            locations: [],
+            permission: null,
+            permissionResult: null,
+            ...(command ? { rawInput: toLf(command) } : {}),
+          }
+          this.failedHooks.delete(dedupeKey)
+          this.failedHooks.set(dedupeKey, { entryId: id, count: 1 })
+          while (this.failedHooks.size > FAILED_HOOKS_LIMIT) {
+            const oldest = this.failedHooks.keys().next().value
+            if (oldest === undefined) break
+            this.failedHooks.delete(oldest)
+          }
+          addEntry(ctx, out, entry)
+          return out
+        },
+      },
+    ]
+  }
+
   /** Syncs a title update pushed by Claude Code (hooks, `/rename`, or CLI auto-titling). */
   private sessionTitleChanged(message: SystemMessage): Delivery[] {
     const raw =
@@ -1328,7 +1844,13 @@ export class ClaudeMapper {
           if (ctx.thread.session.title === title) return output()
           return {
             patches: [{ op: 'session.update', changes: { title, updatedAt: ctx.now } }],
-            effects: [{ kind: 'title', title }],
+            effects: [
+              {
+                kind: 'title',
+                title,
+                ...(renamedByMessage(title, ctx.thread) ? { byUser: true as const } : {}),
+              },
+            ],
           }
         },
       },
@@ -1489,7 +2011,7 @@ export class ClaudeMapper {
       // 若 background_tasks_changed 先于 task_started 到达且未带 tool_use_id，需在此补齐 monitor 类型、标题与命令。
       const next = {
         ...known,
-        ...(kind === 'monitor' && known.kind !== 'monitor' ? { kind } : {}),
+        ...(kind === 'monitor' && known.kind !== 'monitor' ? { kind, outputReadable: true } : {}),
         ...(title !== '' ? { title } : {}),
         ...(command !== undefined ? { command } : {}),
       }
@@ -1513,7 +2035,7 @@ export class ClaudeMapper {
       endedAt: null,
       summary: null,
       stopCapability: 'native',
-      outputReadable: true,
+      outputReadable: readsOutput(kind),
     }
     if (message.is_backgrounded === false) {
       this.foreground.set(taskId, view)
@@ -1575,7 +2097,7 @@ export class ClaudeMapper {
       const existing = this.background.get(id)
       if (existing) {
         if (existing.status === 'running' && kind === 'monitor' && existing.kind !== 'monitor') {
-          this.background.set(id, { ...existing, kind })
+          this.background.set(id, { ...existing, kind, outputReadable: true })
           changed = true
         }
         continue
@@ -1596,7 +2118,7 @@ export class ClaudeMapper {
           endedAt: null,
           summary: null,
           stopCapability: 'native',
-          outputReadable: true,
+          outputReadable: readsOutput(kind),
         },
       )
       changed = true
@@ -1691,7 +2213,7 @@ export class ClaudeMapper {
   }
 
   /** The list as the host shows it: every running task and the latest ones that ended. */
-  private backgroundDelivery(): Delivery[] {
+  backgroundDelivery(): Delivery[] {
     // Tasks that ended in the same millisecond drop the one that started first.
     const ended = [...this.background.values()]
       .map((task, index) => ({ task, index }))
@@ -1701,7 +2223,7 @@ export class ClaudeMapper {
       this.background.delete(task.id)
       this.inferredEnded.delete(task.id)
     }
-    const tasks = [...this.background.values()].map((task) => ({ ...task }))
+    const tasks = this.scheduled.mergeTasks(this.background)
     return [
       {
         sessionId: this.sessionId,
@@ -1731,7 +2253,8 @@ export class ClaudeMapper {
           },
         ]
       : []
-    if (this.background.size === 0) return work
+    const hadScheduled = this.scheduled.clear()
+    if (this.background.size === 0 && !hadScheduled) return work
     this.background.clear()
     return [...this.backgroundDelivery(), ...work]
   }
@@ -1789,10 +2312,18 @@ export class ClaudeMapper {
     messages: readonly StoredMessage[],
     prompter: { parentId: string; messageId: string } | null = null,
   ): Delivery[] {
+    return [...this.replayBatches(messages, prompter)].flat()
+  }
+
+  /** What `replay` gives, message by message. */
+  *replayBatches(
+    messages: readonly StoredMessage[],
+    prompter: { parentId: string; messageId: string } | null = null,
+  ): Generator<Delivery[]> {
     this.prompter = prompter
-    const deliveries: Delivery[] = []
     for (const message of messages) {
       if (message.parent_tool_use_id && !prompter) continue
+      const deliveries: Delivery[] = []
       const common = {
         parent_tool_use_id: null,
         uuid: message.uuid,
@@ -1805,8 +2336,8 @@ export class ClaudeMapper {
         const inner = message.message as UserMessage['message']
         deliveries.push(...this.user({ type: 'user', message: inner, ...common }, true))
       }
+      yield deliveries.filter((delivery) => delivery.sessionId === this.sessionId)
     }
-    return deliveries.filter((delivery) => delivery.sessionId === this.sessionId)
   }
 }
 
@@ -1874,8 +2405,15 @@ function planning(ctx: MapperContext): boolean {
   )
 }
 
-/** The context window Claude Code's models have unless it says otherwise. */
-export const DEFAULT_CONTEXT_WINDOW = 200_000
+function effectiveAutoCompact(
+  window: ResolvedContextWindow | null,
+  previous: { autoCompactWindow?: number } | null | undefined,
+  size: number,
+): number | undefined {
+  const candidate =
+    window !== null ? window.autoCompactWindow : (previous?.autoCompactWindow ?? null)
+  return candidate !== null && candidate > 0 && candidate < size ? candidate : undefined
+}
 
 /** Names the model a subagent's request ran on, on the subagent's own session. */
 function subagentModel(ctx: MapperContext, model: string): MapperOutput {

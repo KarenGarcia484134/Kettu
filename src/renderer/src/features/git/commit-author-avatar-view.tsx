@@ -5,9 +5,10 @@ import {
   markCommitAuthorAvatarFailed,
   pickAuthorPalette,
   useCommitAuthorAvatar,
+  type UseCommitAuthorAvatarOptions,
 } from './commit-author-avatar'
 
-export interface CommitAuthorAvatarProps {
+export interface CommitAuthorAvatarProps extends UseCommitAuthorAvatarOptions {
   name: string
   email: string
   size?: 18 | 20
@@ -23,9 +24,20 @@ export const CommitAuthorAvatar = memo(function CommitAuthorAvatar({
   name,
   email,
   size = 18,
+  projectPath,
+  commitOid,
+  onRemote,
+  isGitHubRepo,
+  active = true,
   className,
 }: CommitAuthorAvatarProps) {
-  const { url, imageSrc } = useCommitAuthorAvatar(email)
+  const { url, imageSrc } = useCommitAuthorAvatar(email, {
+    projectPath,
+    commitOid,
+    onRemote,
+    isGitHubRepo,
+    active,
+  })
   const initials = useMemo(() => extractAuthorInitials(name, email), [name, email])
   const palette = useMemo(() => pickAuthorPalette(name, email), [name, email])
   const handleError = useCallback(() => {
@@ -46,7 +58,9 @@ export const CommitAuthorAvatar = memo(function CommitAuthorAvatar({
       data-avatar-state={showImage ? 'image' : 'initials'}
       className={cn(
         'relative inline-flex shrink-0 items-center justify-center overflow-hidden rounded-full select-none after:pointer-events-none after:absolute after:inset-0 after:rounded-full after:ring-1 after:ring-inset after:ring-border-subtle',
-        size === 20 ? 'size-5 text-[10px]' : 'size-4.5 text-[9px]',
+        size === 20
+          ? 'size-5 text-[calc(10px*var(--ui-scale))]'
+          : 'size-4.5 text-[calc(9px*var(--ui-scale))]',
         showImage && 'bg-subtle',
         className,
       )}
@@ -62,7 +76,7 @@ export const CommitAuthorAvatar = memo(function CommitAuthorAvatar({
           className="size-full object-cover"
         />
       ) : (
-        <span className="leading-none font-semibold tracking-tight">{initials}</span>
+        <span className="leading-none font-semibold">{initials}</span>
       )}
     </span>
   )

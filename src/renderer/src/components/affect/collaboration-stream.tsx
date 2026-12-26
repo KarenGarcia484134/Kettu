@@ -1,8 +1,9 @@
 // affectUI Pro - licensed under https://www.affectui.com/license, not under this project's open-source license. Don't copy it out of this project.
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FocusEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { createImeCompositionGuard, resolveCollaborationStreamFieldKey } from "@shared/ime-guard";
+import { swarmBoardMessageInvolvesMember } from "@shared/swarm";
 
 /*
  * Collaboration Stream – what agents actually say to each other, in a single self-contained file.
@@ -11,7 +12,7 @@ import { createImeCompositionGuard, resolveCollaborationStreamFieldKey } from "@
  *     State, and "Writing…" shimmers
  *   · a quote shows what a message answers, a gray field who it's for; a handoff or a question for you is tagged
  *   · files and tool results are chips – a click opens them in a preview window over the stream
- *   · click a message and the rest fades while a card opens under it with what's behind it; pick an agent on top and
+ *   · click a message and it opens in place, downwards, with a card of what's behind it, while the rest fades; pick an agent on top and
  *     only what it says and hears stays
  *   · with onSend, a composer sits under the stream: "@" names agents – typed, or picked from the @ button –, Reply answers a question for you
  *   · live runs: the stream follows the newest message unless you've scrolled up
@@ -47,8 +48,12 @@ export type StreamMessage = {
   from: string;
   /** Who it's for – one agent, several, "all" or "you" */
   to: string | string[];
+  /** Additional member ids reached by `to` (such as `#channel` subscribers) for member filtering */
+  audience?: string[];
   kind: StreamKind;
   text: string;
+  /** Its words on one line, for a quote and a screen reader, when `text` holds markup */
+  plain?: string;
   /** When, already formatted – e.g. "14:02" or "2m ago" */
   at?: string;
   /** The message it answers – shown as a quote, a click on it jumps there */
@@ -134,6 +139,8 @@ export type CollaborationStreamProps = {
   onSend?: (message: { text: string; to: string[]; replyTo?: string }) => void;
   /** The composer's placeholder */
   placeholder?: string;
+  /** Draws a message's text, short while it is closed and whole once it is open – left out, plain text */
+  renderText?: (message: StreamMessage, open: boolean) => ReactNode;
   /** Companies or products whose name gets its logo in the text, e.g. { Notion: <NotionLogo />, Stripe: <StripeLogo /> } */
   logos?: Record<string, ReactNode>;
   /** Your own mark – left out, a full pixel mark */
@@ -311,6 +318,7 @@ export function CollaborationStream({
   showAllAgentTabs = false,
   maxHeight = 520,
   logos,
+  renderText,
   onSend,
   placeholder = "Message the agents – @ to name one",
   youAvatar,
@@ -383,12 +391,32 @@ export function CollaborationStream({
     onFocusAgentChange?.(id);
   };
 
+  // The messages shown whole. One stays open when another opens: closing it would move the one just clicked
+  const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set(selected ? [selected] : []));
+  const toggle = (id: string) => {
+    const open = !opened.has(id);
+    const next = new Set(opened);
+    if (open) next.add(id);
+    else next.delete(id);
+    setOpened(next);
+    setSelected(open ? id : null);
+  };
+
+  // Who's in the stream, in the order they first speak – for the tabs on top
+  const order: string[] = [];
+  for (const m of messages) if (m.kind !== "spawn" && byId.has(m.from) && !order.includes(m.from)) order.push(m.from);
+  if (messages.some((m) => m.from === YOU || toList(m.to).includes(YOU) || Boolean(m.audience?.includes(YOU))) && !order.includes(YOU)) order.unshift(YOU);
+  if (showAllAgentTabs) {
+    for (const a of agents) if (!order.includes(a.id)) order.push(a.id);
+  }
+
   // A picked message stands alone – everything else fades back, its details open under it
   const byMsg = new Map(messages.map((m) => [m.id, m]));
   const picked = selected && byMsg.has(selected) ? selected : null;
-  const involves = (m: StreamMessage, id: string) => m.from === id || toList(m.to).includes(id) || (toList(m.to).includes("all") && m.from !== id);
-  const keeps = (m: StreamMessage) => (picked ? m.id === picked : focusAgent ? involves(m, focusAgent) : true);
-  const picking = !!picked || !!focusAgent;
+  const activeFocus = focusAgent && order.includes(focusAgent) ? focusAgent : null;
+  const involves = (m: StreamMessage, id: string) => swarmBoardMessageInvolvesMember(m, id);
+  const keeps = (m: StreamMessage) => (picked ? m.id === picked : activeFocus ? involves(m, activeFocus) : true);
+  const picking = !!picked || !!activeFocus;
 
   /* ---------- Following the newest message ---------- */
 
@@ -401,16 +429,19 @@ export function CollaborationStream({
     const added = messages.length - lastCount.current;
     lastCount.current = messages.length;
     if (!el) return;
-    if (atEnd) el.scrollTo({ top: el.scrollHeight, behavior: reduced() || added <= 0 ? "auto" : "smooth" });
+    // A message picked to read keeps its place, also at the end of the stream
+    if (atEnd && !picked) el.scrollTo({ top: el.scrollHeight, behavior: reduced() || added <= 0 ? "auto" : "smooth" });
     else if (added > 0) setMissed((n) => n + added);
   }, [messages.length, messages.at(-1)?.typing]); // eslint-disable-line react-hooks/exhaustive-deps
-  const onScroll = () => {
+  const readEnd = () => {
     const el = scrollRef.current;
     if (!el) return;
     const end = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
     setAtEnd(end);
     if (end) setMissed(0);
   };
+  // Opening a message grows the stream without a scroll, so whether it is at its end is read again
+  useLayoutEffect(readEnd, [opened]);
   const toEnd = () => {
     const el = scrollRef.current;
     el?.scrollTo({ top: el.scrollHeight, behavior: reduced() ? "auto" : "smooth" });
@@ -431,11 +462,11 @@ export function CollaborationStream({
       rowEls.current.get(m.id)?.focus();
       return;
     }
-    if (e.key === "Enter" || e.key === " ") {
+    // On a link or a button in the message the key is that one's
+    if ((e.key === "Enter" || e.key === " ") && e.target === e.currentTarget) {
       e.preventDefault();
-      const id = messages[i].id;
       setFocusAgent(null);
-      setSelected(selected === id ? null : id);
+      toggle(messages[i].id);
     }
     if (e.key === "Escape" && picking) {
       e.preventDefault();
@@ -611,13 +642,7 @@ export function CollaborationStream({
     }
   };
 
-  // Who's in the stream, in the order they first speak – for the tabs on top
-  const order: string[] = [];
-  for (const m of messages) if (m.kind !== "spawn" && byId.has(m.from) && !order.includes(m.from)) order.push(m.from);
-  if (messages.some((m) => toList(m.to).includes(YOU)) && !order.includes(YOU)) order.unshift(YOU);
-  if (showAllAgentTabs) {
-    for (const a of agents) if (!order.includes(a.id)) order.push(a.id);
-  }
+  const activeTabStop = tabStop && order.includes(tabStop) ? tabStop : null;
 
   return (
     <div ref={rootRef} className={["ui-crsc", className].filter(Boolean).join(" ")} data-picking={picking ? "" : undefined}>
@@ -639,8 +664,8 @@ export function CollaborationStream({
           <button
             type="button"
             className="ui-crsc__tab"
-            aria-pressed={!focusAgent}
-            tabIndex={tabStop === null ? 0 : -1}
+            aria-pressed={!activeFocus}
+            tabIndex={activeTabStop === null ? 0 : -1}
             onFocus={() => setTabStop(null)}
             onClick={() => (setFocusAgent(null), setSelected(null))}
           >
@@ -651,13 +676,13 @@ export function CollaborationStream({
               key={id}
               type="button"
               className="ui-crsc__tab"
-              aria-pressed={focusAgent === id}
-              tabIndex={tabStop === id ? 0 : -1}
+              aria-pressed={activeFocus === id}
+              tabIndex={activeTabStop === id ? 0 : -1}
               onFocus={() => setTabStop(id)}
               title={byId.get(id)?.model ? `${nameOf(id)} · ${byId.get(id)?.model}` : nameOf(id)}
               onClick={() => {
                 setSelected(null);
-                setFocusAgent(focusAgent === id ? null : id);
+                setFocusAgent(activeFocus === id ? null : id);
               }}
             >
               <Mark id={id} />
@@ -677,7 +702,7 @@ export function CollaborationStream({
 
       {/* The stream and its "new" pill – the pill sits at the stream's foot, never on the composer */}
       <div className="ui-crsc__panel">
-        <div ref={scrollRef} className="ui-crsc__scroll" style={onSend ? { height: maxHeight } : { maxHeight }} onScroll={onScroll}>
+        <div ref={scrollRef} className="ui-crsc__scroll" style={onSend ? { height: maxHeight } : { maxHeight }} onScroll={readEnd}>
           {messages.length === 0 ? (
             <p className="ui-crsc__empty">{live ? labels.emptyLive : labels.emptyIdle}</p>
           ) : (
@@ -698,27 +723,22 @@ export function CollaborationStream({
                   "data-kept": picking ? (keeps(m) ? "" : undefined) : undefined,
                   onFocus: (e: FocusEvent<HTMLDivElement>) => e.target === e.currentTarget && setActive(m.id),
                   onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => onRowKey(e, i),
-                  onClick: () => {
+                  onClick: (e: MouseEvent<HTMLDivElement>) => {
+                    // What a menu of the text opened outside the message is no press on it
+                    if (!e.currentTarget.contains(e.target as Node)) return;
                     setActive(m.id);
+                    // A link or a button in the text does its own, and selecting words opens and closes nothing
+                    const own = (e.target as Element).closest("a, button, summary, input");
+                    if (own && own !== e.currentTarget) return;
+                    if (window.getSelection()?.isCollapsed === false) return;
                     if (!keepFocusOnOutsideClick) setFocusAgent(null);
-                    const opening = selected !== m.id;
-                    setSelected(opening ? m.id : null);
-                    // Its details card opens below – once it has grown, the stream scrolls just enough to show all of it
-                    if (opening && m.details)
-                      window.setTimeout(
-                        () =>
-                          rowEls.current
-                            .get(m.id)
-                            ?.querySelector(".ui-crsc__more")
-                            ?.scrollIntoView({ block: "nearest", behavior: reduced() ? "auto" : "smooth" }),
-                        340,
-                      );
+                    toggle(m.id);
                   },
                 };
                 if (m.kind === "spawn")
                   return (
-                    <div key={m.id} {...common} className="ui-crsc__system" aria-label={`${nameOf(m.from)} started ${toText}: ${m.text}`}>
-                      <span className="ui-crsc__system-text" dir="auto" title={m.text}>
+                    <div key={m.id} {...common} className="ui-crsc__system" aria-label={`${nameOf(m.from)} started ${toText}: ${m.plain ?? m.text}`}>
+                      <span className="ui-crsc__system-text" dir="auto" title={m.plain ?? m.text}>
                         {labels.started(nameOf(m.from), toText)}
                       </span>
                     </div>
@@ -735,8 +755,9 @@ export function CollaborationStream({
                     data-same={same ? "" : undefined}
                     data-typing={m.typing ? "" : undefined}
                     data-selected={selected === m.id ? "" : undefined}
+                    data-open={opened.has(m.id) ? "" : undefined}
                     aria-current={selected === m.id ? "true" : undefined}
-                    aria-label={`${nameOf(m.from)} to ${toText}${m.at ? `, ${m.at}` : ""}: ${m.typing ? labels.writing : m.text}`}
+                    aria-label={`${nameOf(m.from)} to ${toText}${m.at ? `, ${m.at}` : ""}: ${m.typing ? labels.writing : (m.plain ?? m.text)}`}
                   >
                     <span className="ui-crsc__side">{!same && <Mark id={m.from} busy={m.typing} />}</span>
                     <div className="ui-crsc__body">
@@ -772,7 +793,7 @@ export function CollaborationStream({
                           type="button"
                           className="ui-crsc__quote"
                           tabIndex={-1}
-                          aria-label={`Replying to ${nameOf(quoted.from)}: ${quoted.text}`}
+                          aria-label={`Replying to ${nameOf(quoted.from)}: ${quoted.plain ?? quoted.text}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             jumpTo(quoted.id);
@@ -785,7 +806,7 @@ export function CollaborationStream({
                             {nameOf(quoted.from)}
                           </span>
                           <span className="ui-crsc__quote-text" dir="auto">
-                            {quoted.text}
+                            {quoted.plain ?? quoted.text}
                           </span>
                         </button>
                       )}
@@ -798,7 +819,7 @@ export function CollaborationStream({
                               ? labels.everyone
                               : to.slice(0, to.length > MAX_TO ? MAX_TO - 1 : MAX_TO).map((t) => (
                                   <span key={t} className="ui-crsc__quote-who">
-                                    <Mark id={t} />
+                                    {!t.startsWith("#") && <Mark id={t} />}
                                     {nameOf(t)}
                                   </span>
                                 ))}
@@ -820,9 +841,9 @@ export function CollaborationStream({
                         </span>
                       ) : (
                         m.text && (
-                          <p className="ui-crsc__text" dir="auto">
-                            {withLogos(m.text)}
-                          </p>
+                          <div className="ui-crsc__text" dir="auto">
+                            {renderText ? renderText(m, opened.has(m.id)) : withLogos(m.text)}
+                          </div>
                         )
                       )}
                       {!m.typing && m.attachments && m.attachments.length > 0 && (
@@ -940,7 +961,7 @@ export function CollaborationStream({
                   </button>
                 </span>
                 <span className="ui-crsc__quote-text" dir="auto">
-                  {reply.text}
+                  {reply.plain ?? reply.text}
                 </span>
               </div>
             )}
@@ -1115,9 +1136,9 @@ const css = /* css */ `
   container-type: inline-size;
   /* No card: it sits straight on the page */
   font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
-  font-size: 13px;
+  font-size: calc(13px * var(--ui-scale));
   font-weight: 400;
-  line-height: 20px;
+  line-height: calc(20px * var(--ui-scale));
   color: var(--ui-crsc-ink);
   text-align: left;
   -webkit-font-smoothing: antialiased;
@@ -1125,11 +1146,11 @@ const css = /* css */ `
 .ui-crsc *, .ui-crsc *::before, .ui-crsc *::after { box-sizing: border-box; }
 :where(.ui-crsc) button { margin: 0; padding: 0; border: 0; background: none; font: inherit; color: inherit; text-align: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .ui-crsc button:focus-visible { outline: 2px solid var(--ui-crsc-focus); outline-offset: 2px; }
-.ui-crsc p { margin: 0; }
-.ui-crsc svg { display: block; flex: none; }
+:where(.ui-crsc) p { margin: 0; }
+:where(.ui-crsc) svg { display: block; flex: none; }
 
 /* ----- A quiet "Live" next to the tabs ----- */
-.ui-crsc__live { display: inline-flex; flex: none; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; color: var(--ui-crsc-muted); }
+.ui-crsc__live { display: inline-flex; flex: none; align-items: center; gap: 6px; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-crsc-muted); }
 .ui-crsc__pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--ui-crsc-accent); animation: ui-crsc-pulse 1400ms ease-in-out infinite; }
 
 /* ----- The agents as tabs: just words, the picked one darker ----- */
@@ -1139,8 +1160,8 @@ const css = /* css */ `
 .ui-crsc__tabs[data-more="end"] { -webkit-mask: linear-gradient(to right, #000 calc(100% - 32px), transparent); mask: linear-gradient(to right, #000 calc(100% - 32px), transparent); }
 .ui-crsc__tabs[data-more="start"] { -webkit-mask: linear-gradient(to right, transparent, #000 32px); mask: linear-gradient(to right, transparent, #000 32px); }
 .ui-crsc__tabs[data-more="both"] { -webkit-mask: linear-gradient(to right, transparent, #000 32px, #000 calc(100% - 32px), transparent); mask: linear-gradient(to right, transparent, #000 32px, #000 calc(100% - 32px), transparent); }
-.ui-crsc__tab-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; }
-.ui-crsc__tab { display: inline-flex; flex: none; align-items: center; gap: 7px; height: 28px; padding: 0 8px; border-radius: calc(var(--aui-radius-sm, 5px) + 2px); font-size: 12.5px; line-height: 16px; color: var(--ui-crsc-muted); white-space: nowrap; transition: color 160ms ease, background-color 160ms ease; }
+.ui-crsc__tab-name { max-width: calc(160px * var(--ui-scale)); overflow: hidden; text-overflow: ellipsis; }
+.ui-crsc__tab { display: inline-flex; flex: none; align-items: center; gap: 7px; height: calc(28px * var(--ui-scale)); padding: 0 8px; border-radius: calc(var(--aui-radius-sm, 5px) + 2px); font-size: calc(12.5px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-crsc-muted); white-space: nowrap; transition: color 160ms ease, background-color 160ms ease; }
 .ui-crsc__tab:hover { color: var(--ui-crsc-text); }
 .ui-crsc__tab[aria-pressed="true"] { background: var(--ui-crsc-fill); color: var(--ui-crsc-ink); }
 .ui-crsc .ui-crsc__tab:focus-visible { outline-offset: -2px; }
@@ -1183,7 +1204,7 @@ const css = /* css */ `
 /* Controls inside a bubble or a field: the ring sits just inside, so it isn't cut */
 .ui-crsc .ui-crsc__quote:focus-visible { outline-offset: -2px; }
 .ui-crsc__window-body:focus-visible { outline: 2px solid var(--ui-crsc-focus); outline-offset: -2px; }
-.ui-crsc__side { display: grid; height: 38px; place-items: center; }
+.ui-crsc__side { display: grid; height: calc(38px * var(--ui-scale)); place-items: center; }
 /* The bubble: white with a hairline, so it reads as a message on any page */
 .ui-crsc__body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; justify-self: start; min-width: 0; max-width: min(100%, 560px); padding: 10px 12px 11px; border-radius: 12px; background: var(--ui-crsc-card); box-shadow: var(--aui-shadow-card, var(--ui-crsc-shadow)); transition: box-shadow 200ms ease; }
 .ui-crsc__msg:hover .ui-crsc__body, .ui-crsc__msg[data-selected] .ui-crsc__body { box-shadow: var(--ui-crsc-shadow-hover); }
@@ -1199,21 +1220,21 @@ const css = /* css */ `
 .ui-crsc__quote-who { margin-left: 8px; }
 .ui-crsc__quote-who { min-width: 0; }
 .ui-crsc__quote-more, .ui-crsc__for-more { flex: none; margin-left: 8px; color: var(--ui-crsc-muted); font-variant-numeric: tabular-nums; }
-.ui-crsc__quote-name { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; font-size: 11.5px; font-weight: 500; line-height: 16px; color: var(--ui-crsc-text); white-space: nowrap; }
+.ui-crsc__quote-name { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; font-size: calc(11.5px * var(--ui-scale)); font-weight: 500; line-height: calc(16px * var(--ui-scale)); color: var(--ui-crsc-text); white-space: nowrap; }
 .ui-crsc__quote-name .ui-crsc__mark { transform: scale(0.8); margin: 0 -1px 0 -3.5px; }
-.ui-crsc__quote-text { overflow: hidden; font-size: 12px; line-height: 17px; color: var(--ui-crsc-muted); white-space: nowrap; text-overflow: ellipsis; }
+.ui-crsc__quote-text { overflow: hidden; font-size: calc(12px * var(--ui-scale)); line-height: calc(17px * var(--ui-scale)); color: var(--ui-crsc-muted); white-space: nowrap; text-overflow: ellipsis; }
 .ui-crsc__head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .ui-crsc__from { flex: 0 1 auto; min-width: 0; overflow: hidden; font-weight: 500; color: var(--ui-crsc-ink); white-space: nowrap; text-overflow: ellipsis; transition: color 160ms ease; }
-.ui-crsc__tag { flex: none; align-self: center; height: 18px; padding: 0 6px; border-radius: var(--aui-radius-sm, 5px); background: var(--ui-crsc-fill); font-size: 11px; font-weight: 500; line-height: 18px; color: var(--ui-crsc-text); }
-.ui-crsc__needs { flex: none; align-self: center; height: 18px; padding: 0 6px; border-radius: var(--aui-radius-sm, 5px); background: var(--ui-crsc-wait-bg); font-size: 11px; font-weight: 500; line-height: 18px; color: var(--ui-crsc-wait-fg); }
-.ui-crsc__at { flex: none; margin-left: auto; padding-left: 12px; font-size: 12px; line-height: 16px; color: var(--ui-crsc-faint); font-variant-numeric: tabular-nums; }
+.ui-crsc__tag { flex: none; align-self: center; height: calc(18px * var(--ui-scale)); padding: 0 6px; border-radius: var(--aui-radius-sm, 5px); background: var(--ui-crsc-fill); font-size: calc(11px * var(--ui-scale)); font-weight: 500; line-height: calc(18px * var(--ui-scale)); color: var(--ui-crsc-text); }
+.ui-crsc__needs { flex: none; align-self: center; height: calc(18px * var(--ui-scale)); padding: 0 6px; border-radius: var(--aui-radius-sm, 5px); background: var(--ui-crsc-wait-bg); font-size: calc(11px * var(--ui-scale)); font-weight: 500; line-height: calc(18px * var(--ui-scale)); color: var(--ui-crsc-wait-fg); }
+.ui-crsc__at { flex: none; margin-left: auto; padding-left: 12px; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-crsc-faint); font-variant-numeric: tabular-nums; }
 .ui-crsc__text { display: -webkit-box; overflow: hidden; overflow-wrap: anywhere; color: var(--ui-crsc-text); -webkit-line-clamp: 3; -webkit-box-orient: vertical; transition: color 160ms ease; }
 /* Hover: nothing fills – the words just darken a little */
 .ui-crsc__msg:hover .ui-crsc__text, .ui-crsc__msg[data-selected] .ui-crsc__text { color: var(--ui-crsc-ink); }
-.ui-crsc__msg[data-selected] .ui-crsc__text { -webkit-line-clamp: unset; }
-.ui-crsc__files { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 1px; font-size: 12px; line-height: 18px; color: var(--ui-crsc-text); }
+.ui-crsc__msg[data-open] .ui-crsc__text { display: block; -webkit-line-clamp: unset; }
+.ui-crsc__files { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 1px; font-size: calc(12px * var(--ui-scale)); line-height: calc(18px * var(--ui-scale)); color: var(--ui-crsc-text); }
 /* Attachments: soft gray chips – a click opens them */
-.ui-crsc__file { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; height: 24px; padding: 0 8px 0 7px; border-radius: calc(var(--aui-radius-sm, 5px) + 2px); background: var(--ui-crsc-well); transition: background-color 140ms ease, color 140ms ease; }
+.ui-crsc__file { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: 100%; height: calc(24px * var(--ui-scale)); padding: 0 8px 0 7px; border-radius: calc(var(--aui-radius-sm, 5px) + 2px); background: var(--ui-crsc-well); transition: background-color 140ms ease, color 140ms ease; }
 .ui-crsc__file:hover { background: var(--ui-crsc-fill); color: var(--ui-crsc-ink); }
 .ui-crsc__file:active { transform: scale(0.98); }
 .ui-crsc__file > svg { flex: none; color: var(--ui-crsc-muted); }
@@ -1226,23 +1247,23 @@ const css = /* css */ `
 .ui-crsc__window-icon svg { width: 14px; height: 14px; }
 .ui-crsc__window-title { display: grid; flex: 1; min-width: 0; }
 .ui-crsc__window-name { display: -webkit-box; overflow: hidden; font-weight: 500; color: var(--ui-crsc-ink); overflow-wrap: anywhere; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-.ui-crsc__window-meta { display: flex; align-items: center; gap: 5px; overflow: hidden; font-size: 12px; line-height: 16px; color: var(--ui-crsc-muted); white-space: pre; }
+.ui-crsc__window-meta { display: flex; align-items: center; gap: 5px; overflow: hidden; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-crsc-muted); white-space: pre; }
 .ui-crsc__window-meta .ui-crsc__mark { transform: scale(0.8); margin: 0 -1px 0 -2px; }
-.ui-crsc__preview-close { display: grid; flex: none; place-items: center; width: 28px; height: 28px; border-radius: calc(var(--aui-radius-sm, 5px) + 3px); color: var(--ui-crsc-muted); transition: background-color 140ms ease, color 140ms ease; }
+.ui-crsc__preview-close { display: grid; flex: none; place-items: center; width: calc(28px * var(--ui-scale)); height: calc(28px * var(--ui-scale)); border-radius: calc(var(--aui-radius-sm, 5px) + 3px); color: var(--ui-crsc-muted); transition: background-color 140ms ease, color 140ms ease; }
 .ui-crsc__preview-close:hover { background: var(--ui-crsc-fill); color: var(--ui-crsc-ink); }
 .ui-crsc__preview-close svg { width: 16px; height: 16px; }
 .ui-crsc__window-body { min-height: 0; overflow: auto; padding: 12px 14px 14px; outline: none; overscroll-behavior: contain; }
 .ui-crsc__window-empty { margin: 0; padding: 20px 0; color: var(--ui-crsc-muted); text-align: center; }
 .ui-crsc__doc { margin: 0; font: inherit; color: var(--ui-crsc-text); white-space: pre-wrap; overflow-wrap: anywhere; }
 .ui-crsc__doc p { margin: 0; }
-.ui-crsc__doc-h { margin-bottom: 4px !important; font-size: 14px; font-weight: 600; color: var(--ui-crsc-ink); }
-.ui-crsc__doc[data-code] { font-family: var(--aui-font-mono, ui-monospace, "SF Mono", Menlo, monospace); font-size: 12px; line-height: 19px; }
-.ui-crsc__sheet { min-width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-.ui-crsc__sheet th { padding: 0 10px 6px 0; font-size: 11.5px; font-weight: 500; color: var(--ui-crsc-muted); text-align: left; white-space: nowrap; }
+.ui-crsc__doc-h { margin-bottom: 4px !important; font-size: calc(14px * var(--ui-scale)); font-weight: 600; color: var(--ui-crsc-ink); }
+.ui-crsc__doc[data-code] { font-family: var(--aui-font-mono, ui-monospace, "SF Mono", Menlo, monospace); font-size: calc(12px * var(--ui-scale)); line-height: calc(19px * var(--ui-scale)); }
+.ui-crsc__sheet { min-width: 100%; border-collapse: collapse; font-size: calc(12.5px * var(--ui-scale)); font-variant-numeric: tabular-nums; }
+.ui-crsc__sheet th { padding: 0 10px 6px 0; font-size: calc(11.5px * var(--ui-scale)); font-weight: 500; color: var(--ui-crsc-muted); text-align: left; white-space: nowrap; }
 .ui-crsc__sheet td { padding: 7px 10px 7px 0; white-space: nowrap; color: var(--ui-crsc-text); box-shadow: inset 0 0.5px 0 var(--ui-crsc-line); }
 .ui-crsc__sheet td:first-child { font-weight: 500; color: var(--ui-crsc-ink); }
-.ui-crsc__tree { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; font-family: var(--aui-font-mono, ui-monospace, "SF Mono", Menlo, monospace); font-size: 12px; }
-.ui-crsc__tree li { display: flex; align-items: center; gap: 8px; height: 26px; color: var(--ui-crsc-text); }
+.ui-crsc__tree { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; font-family: var(--aui-font-mono, ui-monospace, "SF Mono", Menlo, monospace); font-size: calc(12px * var(--ui-scale)); }
+.ui-crsc__tree li { display: flex; align-items: center; gap: 8px; height: calc(26px * var(--ui-scale)); color: var(--ui-crsc-text); }
 .ui-crsc__tree svg { flex: none; color: var(--ui-crsc-muted); }
 .ui-crsc__file-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
@@ -1260,16 +1281,16 @@ const css = /* css */ `
 .ui-crsc__more[data-open] .ui-crsc__card { opacity: 1; transform: none; }
 .ui-crsc__facts { display: flex; flex-wrap: wrap; gap: 6px 20px; margin: 0; }
 .ui-crsc__facts > div { display: grid; gap: 0; }
-.ui-crsc__facts dt { font-size: 10px; font-weight: 500; line-height: 16px; letter-spacing: 0.5px; text-transform: uppercase; color: var(--ui-crsc-muted); }
-.ui-crsc__facts dd { margin: 0; font-size: 12.5px; font-weight: 500; line-height: 18px; color: var(--ui-crsc-ink); font-variant-numeric: tabular-nums; }
+.ui-crsc__facts dt { font-size: calc(10px * var(--ui-scale)); font-weight: 500; line-height: calc(16px * var(--ui-scale)); letter-spacing: 0.5px; text-transform: uppercase; color: var(--ui-crsc-muted); }
+.ui-crsc__facts dd { margin: 0; font-size: calc(12.5px * var(--ui-scale)); font-weight: 500; line-height: calc(18px * var(--ui-scale)); color: var(--ui-crsc-ink); font-variant-numeric: tabular-nums; }
 .ui-crsc__items { display: grid; gap: 2px; margin: 0; padding: 8px 0 0; list-style: none; border-top: 0.5px solid var(--aui-border, rgba(0, 0, 0, 0.06)); }
 .ui-crsc__facts:only-child, .ui-crsc__items:first-child { border-top: 0; padding-top: 0; }
-.ui-crsc__item { display: flex; align-items: center; gap: 8px; min-width: 0; height: 26px; }
+.ui-crsc__item { display: flex; align-items: center; gap: 8px; min-width: 0; height: calc(26px * var(--ui-scale)); }
 .ui-crsc__tile { display: grid; flex: none; place-items: center; width: 20px; height: 20px; border-radius: 5px; background: var(--ui-crsc-card); box-shadow: var(--ui-crsc-shadow); }
 .ui-crsc__tile > svg { width: 12px; height: 12px; }
 .ui-crsc__tile-dot { width: 6px; height: 6px; border-radius: 2px; background: var(--ui-crsc-faint); }
-.ui-crsc__item-label { flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: 12.5px; color: var(--ui-crsc-ink); white-space: nowrap; text-overflow: ellipsis; }
-.ui-crsc__item-detail { flex: 1 1 auto; min-width: 0; overflow: hidden; font-size: 12px; color: var(--ui-crsc-muted); white-space: nowrap; text-overflow: ellipsis; }
+.ui-crsc__item-label { flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: calc(12.5px * var(--ui-scale)); color: var(--ui-crsc-ink); white-space: nowrap; text-overflow: ellipsis; }
+.ui-crsc__item-detail { flex: 1 1 auto; min-width: 0; overflow: hidden; font-size: calc(12px * var(--ui-scale)); color: var(--ui-crsc-muted); white-space: nowrap; text-overflow: ellipsis; }
 
 /* Being written: a lighter band runs through the gray word, as in Thinking State */
 .ui-crsc__shimmer { position: relative; justify-self: start; overflow: hidden; color: var(--ui-crsc-muted); }
@@ -1277,44 +1298,44 @@ const css = /* css */ `
 .ui-crsc__shimmer-glint > span { display: block; white-space: inherit; color: var(--ui-crsc-shine); animation: ui-crsc-sweep-back 1.6s linear infinite; }
 
 /* An agent starts another: one muted line */
-.ui-crsc__system { display: flex; align-items: center; min-width: 0; height: 30px; margin: 0 -8px; padding: 0 8px 0 34px; border-radius: calc(var(--aui-radius-sm, 5px) + 3px); outline: none; cursor: pointer; transition: opacity 240ms ease; }
-.ui-crsc__system-text { min-width: 0; overflow: hidden; font-size: 12px; line-height: 16px; color: var(--ui-crsc-faint); white-space: nowrap; text-overflow: ellipsis; }
+.ui-crsc__system { display: flex; align-items: center; min-width: 0; height: calc(30px * var(--ui-scale)); margin: 0 -8px; padding: 0 8px 0 34px; border-radius: calc(var(--aui-radius-sm, 5px) + 3px); outline: none; cursor: pointer; transition: opacity 240ms ease; }
+.ui-crsc__system-text { min-width: 0; overflow: hidden; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-crsc-faint); white-space: nowrap; text-overflow: ellipsis; }
 .ui-crsc__system-name { color: var(--ui-crsc-muted); }
 
 /* A question for you: a quiet Reply right next to its tag */
-.ui-crsc__reply { flex: none; align-self: center; height: 18px; padding: 0 6px; border-radius: var(--aui-radius-sm, 5px); font-size: 11px; font-weight: 500; line-height: 18px; color: var(--ui-crsc-text); transition: background-color 140ms ease, color 140ms ease; }
+.ui-crsc__reply { flex: none; align-self: center; height: calc(18px * var(--ui-scale)); padding: 0 6px; border-radius: var(--aui-radius-sm, 5px); font-size: calc(11px * var(--ui-scale)); font-weight: 500; line-height: calc(18px * var(--ui-scale)); color: var(--ui-crsc-text); transition: background-color 140ms ease, color 140ms ease; }
 .ui-crsc__reply:hover { background: var(--ui-crsc-fill); color: var(--ui-crsc-ink); }
 
 /* ----- The composer: Chat Composer's white writing area, without its gray layer ----- */
 .ui-crsc__composer { position: relative; padding-top: 6px; }
 .ui-crsc__write { position: relative; display: grid; gap: 8px; padding: 12px 10px 10px; border-radius: calc(var(--aui-radius-lg, 10px) + 6px); background: var(--ui-crsc-card); box-shadow: var(--aui-shadow-card, var(--ui-crsc-shadow)); cursor: text; transition: box-shadow 200ms ease; }
-.ui-crsc__field { display: block; width: 100%; min-height: 40px; max-height: 120px; margin: 0; padding: 0 4px; border: 0; background: transparent; font: inherit; color: var(--ui-crsc-strong); resize: none; outline: none; field-sizing: content; caret-color: var(--ui-crsc-accent); }
+.ui-crsc__field { display: block; width: 100%; min-height: calc(40px * var(--ui-scale)); max-height: 120px; margin: 0; padding: 0 4px; border: 0; background: transparent; font: inherit; color: var(--ui-crsc-strong); resize: none; outline: none; field-sizing: content; caret-color: var(--ui-crsc-accent); }
 .ui-crsc__field::placeholder { color: var(--ui-crsc-faint); }
 .ui-crsc__tools { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.ui-crsc__at-btn { display: grid; flex: none; place-items: center; width: 28px; height: 28px; border-radius: 999px; font-size: 14px; font-weight: 500; color: var(--ui-crsc-muted); transition: background-color 160ms ease, color 160ms ease; }
+.ui-crsc__at-btn { display: grid; flex: none; place-items: center; width: calc(28px * var(--ui-scale)); height: calc(28px * var(--ui-scale)); border-radius: 999px; font-size: calc(14px * var(--ui-scale)); font-weight: 500; color: var(--ui-crsc-muted); transition: background-color 160ms ease, color 160ms ease; }
 .ui-crsc__at-btn:hover { background: var(--ui-crsc-fill); color: var(--ui-crsc-ink); }
-.ui-crsc__for { display: flex; flex: 1; align-items: center; gap: 4px 8px; min-width: 0; overflow: hidden; font-size: 12px; line-height: 16px; color: var(--ui-crsc-muted); white-space: nowrap; }
+.ui-crsc__for { display: flex; flex: 1; align-items: center; gap: 4px 8px; min-width: 0; overflow: hidden; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-crsc-muted); white-space: nowrap; }
 .ui-crsc__for-who { display: inline-flex; align-items: center; gap: 5px; color: var(--ui-crsc-text); }
 .ui-crsc__for-who .ui-crsc__mark { transform: scale(0.8); margin: 0 -2px; }
-.ui-crsc__send { display: grid; flex: none; place-items: center; width: 28px; height: 28px; margin-left: auto; border-radius: 999px; background: var(--ui-crsc-solid); color: var(--ui-crsc-on-solid); transition: background-color 200ms ease, transform 160ms var(--ui-crsc-ease); }
+.ui-crsc__send { display: grid; flex: none; place-items: center; width: calc(28px * var(--ui-scale)); height: calc(28px * var(--ui-scale)); margin-left: auto; border-radius: 999px; background: var(--ui-crsc-solid); color: var(--ui-crsc-on-solid); transition: background-color 200ms ease, transform 160ms var(--ui-crsc-ease); }
 .ui-crsc__send svg { width: 16px; height: 16px; }
 .ui-crsc__send:disabled { background: var(--ui-crsc-fill); color: var(--ui-crsc-faint); cursor: default; }
 .ui-crsc__send:not(:disabled):active { transform: scale(0.94); }
 .ui-crsc__quote--draft { margin: 0; }
-.ui-crsc__unreply { display: grid; place-items: center; width: 18px; height: 18px; margin-left: auto; border-radius: var(--aui-radius-sm, 5px); font-size: 14px; line-height: 1; color: var(--ui-crsc-muted); }
+.ui-crsc__unreply { display: grid; place-items: center; width: calc(18px * var(--ui-scale)); height: calc(18px * var(--ui-scale)); margin-left: auto; border-radius: var(--aui-radius-sm, 5px); font-size: calc(14px * var(--ui-scale)); line-height: 1; color: var(--ui-crsc-muted); }
 .ui-crsc__unreply:hover { background: var(--ui-crsc-fill); color: var(--ui-crsc-ink); }
 /* The agents to name, in a small card right above the field */
-.ui-crsc__menu { position: absolute; bottom: calc(100% - 2px); left: 8px; z-index: 6; display: grid; gap: 1px; min-width: 220px; margin: 0; padding: 4px; list-style: none; border-radius: var(--aui-radius-lg, 10px); background: var(--ui-crsc-card); box-shadow: var(--aui-shadow-popover, var(--ui-crsc-pop)); animation: ui-crsc-fade 160ms ease both; }
-.ui-crsc__option { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: calc(var(--aui-radius-sm, 5px) + 1px); font-size: 12.5px; color: var(--ui-crsc-ink); cursor: pointer; }
+.ui-crsc__menu { position: absolute; bottom: calc(100% - 2px); left: 8px; z-index: 6; display: grid; gap: 1px; min-width: calc(220px * var(--ui-scale)); margin: 0; padding: 4px; list-style: none; border-radius: var(--aui-radius-lg, 10px); background: var(--ui-crsc-card); box-shadow: var(--aui-shadow-popover, var(--ui-crsc-pop)); animation: ui-crsc-fade 160ms ease both; }
+.ui-crsc__option { display: flex; align-items: center; gap: 8px; height: calc(30px * var(--ui-scale)); padding: 0 8px; border-radius: calc(var(--aui-radius-sm, 5px) + 1px); font-size: calc(12.5px * var(--ui-scale)); color: var(--ui-crsc-ink); cursor: pointer; }
 .ui-crsc__option[aria-selected="true"] { background: var(--ui-crsc-fill); }
-.ui-crsc__option-model { margin-left: auto; font-size: 11.5px; color: var(--ui-crsc-faint); }
+.ui-crsc__option-model { margin-left: auto; font-size: calc(11.5px * var(--ui-scale)); color: var(--ui-crsc-faint); }
 
 /* A new message comes up softly, like a step in Thinking State */
 .ui-crsc :is(.ui-crsc__msg, .ui-crsc__system)[data-fresh] { animation: ui-crsc-in 420ms var(--ui-crsc-ease) both; }
 
-.ui-crsc__empty { padding: 20px 0; font-size: 12px; line-height: 16px; color: var(--ui-crsc-muted); }
+.ui-crsc__empty { padding: 20px 0; font-size: calc(12px * var(--ui-scale)); line-height: calc(16px * var(--ui-scale)); color: var(--ui-crsc-muted); }
 /* Scrolled up while new messages came in: a small way down to them */
-.ui-crsc__new { position: absolute; bottom: 8px; left: 50%; z-index: 3; height: 26px; padding: 0 10px; border-radius: 13px; background: var(--ui-crsc-card); box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 6px 16px -6px rgba(0, 0, 0, 0.2); font-size: 12px; font-weight: 500; color: var(--ui-crsc-ink); transform: translateX(-50%); animation: ui-crsc-fade 260ms ease both; }
+.ui-crsc__new { position: absolute; bottom: 8px; left: 50%; z-index: 3; height: calc(26px * var(--ui-scale)); padding: 0 10px; border-radius: 13px; background: var(--ui-crsc-card); box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.08), 0 6px 16px -6px rgba(0, 0, 0, 0.2); font-size: calc(12px * var(--ui-scale)); font-weight: 500; color: var(--ui-crsc-ink); transform: translateX(-50%); animation: ui-crsc-fade 260ms ease both; }
 
 /* ----- Narrow ----- */
 @container (max-width: 480px) {
@@ -1323,12 +1344,12 @@ const css = /* css */ `
 }
 /* Touch: bigger targets for the tabs, the chips, Reply and the composer's buttons */
 @media (pointer: coarse) {
-  .ui-crsc__tab { height: 34px; }
-  .ui-crsc__file { height: 30px; padding-inline: 10px 11px; }
+  .ui-crsc__tab { height: calc(34px * var(--ui-scale)); }
+  .ui-crsc__file { height: calc(30px * var(--ui-scale)); padding-inline: 10px 11px; }
   .ui-crsc__reply { position: relative; }
   .ui-crsc__reply::after { content: ""; position: absolute; inset: -8px -4px; }
-  .ui-crsc :is(.ui-crsc__at-btn, .ui-crsc__send, .ui-crsc__preview-close) { width: 34px; height: 34px; }
-  .ui-crsc__option { height: 40px; }
+  .ui-crsc :is(.ui-crsc__at-btn, .ui-crsc__send, .ui-crsc__preview-close) { width: calc(34px * var(--ui-scale)); height: calc(34px * var(--ui-scale)); }
+  .ui-crsc__option { height: calc(40px * var(--ui-scale)); }
 }
 
 @keyframes ui-crsc-in { from { opacity: 0; transform: translateY(6px); filter: blur(3px); } to { opacity: 1; transform: none; filter: none; } }

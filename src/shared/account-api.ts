@@ -403,7 +403,7 @@ export interface AccountApiOptions {
 }
 
 export class AccountApi {
-  private readonly refreshTimeoutMs: number
+  readonly refreshTimeoutMs: number
 
   constructor(
     readonly base: string,
@@ -848,6 +848,11 @@ export function isRevokedRefreshError(error: unknown): error is AccountServiceEr
   if (!(error instanceof AccountServiceError)) return false
   if (error.status < 400 || error.status >= 500) return false
   return error.code === 'invalid_grant' || error.code === 'account_disabled'
+}
+
+/** Why the service ended the sign-in, from the refusal `isRevokedRefreshError` tells. */
+export function revokedReason(error: AccountServiceError): SignedOutReason {
+  return error.code === 'account_disabled' ? 'disabled' : signedOutReason(error.reason)
 }
 
 export interface RefreshRetryOptions {

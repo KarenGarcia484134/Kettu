@@ -1,17 +1,13 @@
 // The git service: repository status, pull requests and git events for the agent host.
 
 import { homedir } from 'node:os'
-import { posix, win32 } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import type { AutoFixContext } from '@shared/autofix'
 import {
-  GITHUB_ISSUE_URL,
-  GITHUB_LOGIN,
   GITHUB_PULL_REQUEST_URL,
-  GITHUB_STACK_URL,
-  githubIssueUrl,
-  githubReferenceOf,
   gitlabHostKey,
-  isRepositoryName,
+  pullRequestTargetOf,
+  sameGithubRepository,
   type BranchGraphPage,
   type BranchList,
   type ChangedFile,
@@ -23,15 +19,11 @@ import {
   type GitRemote,
   type GitStatus,
   type GitTools,
-  type IssueLookup,
   type LogCommit,
   type PullRequest,
-  type PullRequestStackLookup,
-  type PullRequestState,
+  type PullRequestTarget,
   type PushTarget,
-  type ReferenceErrorKind,
   type ReferenceLookup,
-  type RepositoryReferenceSearchResult,
   type StashEntry,
 } from '@shared/git'
 import type {
@@ -44,17 +36,29 @@ import type {
 import { HostError } from '../errors'
 import { t } from '../i18n'
 import { logText } from '../localized-error'
-import { readBranches, readRemoteBranches, readRemotes, remotesFromConfigEntries } from './branches'
-import { createCoalescer, type Coalescer } from './coalesce'
-import { readCommitContext } from './commit-context'
-import { readPullRequestContext, resolvePullRequestBaseRef } from './pull-request-context'
-import { readChanges, readCommitDetails, readFileDiff, readIncoming } from './details'
 import {
-  normalizeBranchGraphOptions,
-  readBranchGraph,
-  readBranchGraphRefs,
-  type BranchGraphRefsSnapshot,
-} from './graph'
+  readBranches,
+  readRemoteBranches,
+  readRemotes,
+  readTags,
+  remotesFromConfigEntries,
+} from './branches'
+import { createCoalescer, type Coalescer } from './coalesce'
+import { createCommitAuthorAvatarResolver } from './commit-avatars'
+import { readCommitContext } from './commit-context'
+import { commitWithPartialFiles } from './partial-commit'
+import { readPullRequestContext, resolvePullRequestBaseRef } from './pull-request-context'
+import { createPullRequestActions } from './pull-request-actions'
+import { NO_CHOICE } from '../text-encoding/decode'
+import {
+  readChanges,
+  readCommitDetails,
+  readDiffImages,
+  readFileDiff,
+  readIncoming,
+} from './details'
+import type { BranchGraphRefsSnapshot } from './graph'
+import { executeBranchGraphRead, GraphRequestTracker } from './graph-requests'
 import {
   canChangeRepository,
   canMutateGitHubReference,
@@ -73,36 +77,62 @@ import {
 import {
   fetchFailedRunLog,
   fetchPullRequestReviewContext,
-  listBranchPullRequests,
+  listPullRequestHeads,
   probeToolsDetailed,
-  searchRepositoryReferences,
-  viewAvatarUrl,
   viewCurrentPullRequest,
-  viewIssueByUrl,
   viewPullRequestByUrl,
-  viewPullRequestStackByUrl,
+  type GhOutcome,
 } from './gh'
-import { nextPollDelayMs } from './github'
+import { nextPollDelayMs, type PullRequestHead } from './github'
 import { createKnownGitlabHostsReader, viewCurrentMergeRequest } from './glab'
-import type { GlabFailureReason } from './gitlab'
+import {
+  ghRepository,
+  matchBranchPullRequests,
+  mergeRequestLookup,
+  pullRequestListings,
+  pullRequestLookups,
+  type PullRequestListing,
+} from './pull-request-target'
+import { isProjectOf, type GlabFailureReason } from './gitlab'
+import type { GithubRepo } from './parse'
+import { MERGE_RECHECK_MS } from './merge'
 import {
   assertRenameOldPathsSafe,
+  checkAmendTarget,
   commitFiles,
   createdPullRequest,
   createPullRequest,
   discardFiles,
+  initRepository,
   logOf,
   publishRepository,
+  pullRequestUrlIn,
   pull,
   push,
   resolveChangeTargets,
-  switchBranch,
 } from './operations'
+import { createBranchInWorktree, executeSwitchBranch } from './switch'
 import { readUnpushedTags } from './push-tags'
 import { readStashes, stashApply, stashDrop, stashPop, stashPush } from './stash'
-import { createReferenceWatcher, REFERENCE_REFRESH_MS } from './references'
+import { createCommitActions, resolveCommitOid } from './commit-actions'
+import { createReferenceStore, isLivePullRequest } from './reference-store'
+import {
+  RevertUndoStore,
+  revertDiffChange as revertWorkingTreeChange,
+  undoRevertDiffChange as undoWorkingTreeChangeRevert,
+} from './revert-change'
 import { checkStarred, starRepository } from './star'
-import { createRepositorySummaries, type RepositorySummaryGitPart } from './repositories'
+import { createRepositorySummaries } from './repositories'
+import {
+  committedBranch,
+  createEmitter,
+  hasObservedRefsChange,
+  lruGet,
+  lruSet,
+  sameJson,
+  sameStatus,
+  summaryPartFromStatus,
+} from './service-helpers'
 import {
   createRepoCache,
   emptyStatus,
@@ -111,6 +141,7 @@ import {
   type InferredUpstream,
   type RepoCache,
 } from './status'
+import { WatchedFolderGoneError, whenBack } from '../watch-until-gone'
 import { createGitDirWatchPool, type GitDirChange, type GitDirWatch, type WatchFn } from './watch'
 
 export interface GitServiceOptions {
@@ -120,26 +151,19 @@ export interface GitServiceOptions {
   debounceMs?: number
   editDebounceMs?: number
   now?: () => number
+  /** How long to wait before asking again whether a pull request can merge. */
+  mergeRecheckMs?: number
 }
 
 const PULL_REQUEST_MIN_INTERVAL_MS = 30_000
 /** gh 轮询连续失败时的基础与上限指数退避时长（毫秒）。 */
 const GH_POLL_FAILURE_BASE_MS = 60_000
 const GH_POLL_FAILURE_MAX_MS = 10 * 60_000
-/** knownPullRequest 同步只读查询触发后台补拉时的最大并发数，防止 500+ 会话列表瞬发 gh 风暴。 */
-const MAX_KNOWN_PR_BACKGROUND_LOADS = 2
 /** 纯文件编辑工具结束后的 git status 合并防抖窗口（毫秒）。 */
 const EDIT_TOOL_REFRESH_DEBOUNCE_MS = 1_500
 /** 项目无人 retain 后的空闲状态驱逐延迟（毫秒），释放已销毁 worktree 缓存与 Map 条目。 */
 const IDLE_PROJECT_EVICT_MS = 5 * 60_000
-const PULL_REQUEST_CACHE_MS = 5 * 60_000
-const PULL_REQUEST_CACHE_SIZE = 200
-const REFERENCE_SEARCH_CACHE_MS = 5 * 60_000
-const REFERENCE_SEARCH_FAILURE_CACHE_MS = 10_000
-const REFERENCE_SEARCH_CACHE_SIZE = 100
 export const TOOLS_TRANSIENT_CACHE_MS = 5_000
-const AVATAR_URL_CACHE_SIZE = 200
-const UNREADABLE_RETRY_MS = 10 * 60_000
 const BACKGROUND_FETCH_INTERVAL_MS = 5 * 60_000
 const AUTOFIX_POLL_MIN_MS = 10_000
 const AUTOFIX_POLL_MAX_MS = 20_000
@@ -293,6 +317,8 @@ interface ProjectState {
   reportedPullRequests: Set<string>
   /** The current branch's pull request; null while unknown. */
   pullRequest: { branch: string | null; value: PullRequest | null } | null
+  /** By branch, the URL of the pull request opened from Kettu, which a poll may not find yet. */
+  openedPullRequests: Map<string, string>
   announcedPullRequest: PullRequest | null
   branchPullRequests: ReadonlyMap<string, BranchPullRequest>
   poller: Coalescer<void>
@@ -311,91 +337,7 @@ interface ProjectState {
   logged: Map<string, string>
 }
 
-function createEmitter<A extends unknown[]>(onError: (error: unknown) => void) {
-  const listeners = new Set<(...args: A) => void>()
-  return {
-    on(listener: (...args: A) => void): () => void {
-      listeners.add(listener)
-      return () => {
-        listeners.delete(listener)
-      }
-    },
-    emit(...args: A): void {
-      for (const listener of [...listeners]) {
-        try {
-          listener(...args)
-        } catch (error) {
-          onError(error)
-        }
-      }
-    },
-  }
-}
-
-function sameStatus(a: GitStatus, b: GitStatus): boolean {
-  return JSON.stringify({ ...a, updatedAt: 0 }) === JSON.stringify({ ...b, updatedAt: 0 })
-}
-
-function sameJson(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b)
-}
-
-function lruGet<K, V>(cache: Map<K, V>, key: K): V | undefined {
-  if (!cache.has(key)) return undefined
-  const value = cache.get(key)!
-  cache.delete(key)
-  cache.set(key, value)
-  return value
-}
-
-function lruSet<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): void {
-  cache.delete(key)
-  cache.set(key, value)
-  while (cache.size > limit) {
-    const oldest = cache.keys().next().value
-    if (oldest === undefined) break
-    cache.delete(oldest)
-  }
-}
-
-function hasObservedRefsChange(previous: GitStatus | null, next: GitStatus): boolean {
-  if (previous === null) return false
-  return (
-    previous.head.oid !== next.head.oid ||
-    previous.head.branch !== next.head.branch ||
-    previous.head.detached !== next.head.detached ||
-    previous.upstream?.name !== next.upstream?.name ||
-    previous.upstream?.ahead !== next.upstream?.ahead ||
-    previous.upstream?.behind !== next.upstream?.behind ||
-    previous.lastFetchedAt !== next.lastFetchedAt ||
-    previous.remote?.name !== next.remote?.name ||
-    previous.remote?.url !== next.remote?.url ||
-    !sameJson(previous.operation, next.operation)
-  )
-}
-
-function summaryPartFromStatus(status: GitStatus, changedCount: number): RepositorySummaryGitPart {
-  const unborn = status.head.oid === null
-  const branch = unborn ? null : status.head.branch
-  return {
-    branch,
-    upstream: status.upstream ? status.upstream.name : null,
-    ahead: status.upstream ? status.upstream.ahead : 0,
-    behind: status.upstream ? status.upstream.behind : 0,
-    changed: changedCount,
-    github: status.remote?.github ?? null,
-    gitlab: status.remote?.gitlab ?? null,
-    ...(unborn ? { unborn: true as const } : {}),
-  }
-}
-
 const messageOf = logText
-
-type KnownPullRequest = { state: PullRequestState; failing: boolean }
-
-function isLivePullRequest(pr: PullRequest): boolean {
-  return pr.state === 'open' || pr.state === 'draft'
-}
 
 export function createGitService(
   deps: GitServiceDeps,
@@ -403,16 +345,19 @@ export function createGitService(
 ): GitServiceApi {
   let env = deps.env
   const now = options.now ?? Date.now
+  const recheckMs = options.mergeRecheckMs ?? MERGE_RECHECK_MS
   const editDebounceMs = options.editDebounceMs ?? EDIT_TOOL_REFRESH_DEBOUNCE_MS
   const runner = options.exec
     ? { exec: options.exec, killAll: () => Promise.resolve() }
-    : createExec(() => env)
+    : createExec(() => env, deps.ready ? { ready: deps.ready } : {})
   const exec = runner.exec
   const log = deps.log
   const reportListenerError = (error: unknown): void =>
     log('error', `A git service listener threw: ${messageOf(error)}`)
 
   const projects = new Map<string, ProjectState>()
+  const revertUndoStore = new RevertUndoStore(now)
+  const graphRequests = new GraphRequestTracker()
   /** Canonical state by normalized repository root (`--show-toplevel`), shared across subfolders. */
   const repoStates = new Map<string, ProjectState>()
   const rootVerifications = new Map<string, Promise<ProjectState>>()
@@ -445,67 +390,14 @@ export function createGitService(
     },
   )
   const pending = new Set<Promise<unknown>>()
-  const pullRequestCache = new Map<string, { at: number; value: PullRequest }>()
-  const pullRequestLoads = new Map<string, Promise<PullRequest>>()
   /** 按 GitHub owner/repo 聚合的分支 PR 列表短期缓存与单飞请求，避免多 worktree 重复调用 gh pr list。 */
-  const branchListCache = new Map<string, { at: number; value: Map<string, BranchPullRequest> }>()
-  const branchListLoads = new Map<
-    string,
-    Promise<Awaited<ReturnType<typeof listBranchPullRequests>>>
-  >()
-  const issueCache = new Map<string, { at: number; value: IssueLookup }>()
-  const issueLoads = new Map<string, Promise<IssueLookup>>()
-  const stackCache = new Map<string, { at: number; value: PullRequestStackLookup }>()
-  const stackLoads = new Map<string, Promise<PullRequestStackLookup>>()
-  const referenceSearchCache = new Map<
-    string,
-    { at: number; value: RepositoryReferenceSearchResult }
-  >()
-  const referenceSearchLoads = new Map<string, Promise<RepositoryReferenceSearchResult>>()
-  // Session rows' pull requests gh could not read, so a row does not ask again on every render.
-  const unreadablePullRequests = new Map<string, number>()
-  // Kept for the run: an avatar URL changes only when its user uploads a new picture.
-  const avatarUrls = new Map<string, string | null>()
-  const avatarUrlLoads = new Map<string, Promise<string | null>>()
-  const references = createReferenceWatcher({
+  const branchListCache = new Map<string, { at: number; value: PullRequestHead[] }>()
+  const branchListLoads = new Map<string, ReturnType<typeof listPullRequestHeads>>()
+  const commitAvatars = createCommitAuthorAvatarResolver({
+    exec,
+    ghReady: async () => (await getTools()).gh.state === 'ready',
     now,
-    cached(url) {
-      if (GITHUB_PULL_REQUEST_URL.test(url)) {
-        const entry = pullRequestCache.get(url)
-        return (
-          entry && {
-            at: entry.at,
-            live: isLivePullRequest(entry.value),
-            pending: entry.value.checks.state === 'pending',
-          }
-        )
-      }
-      if (GITHUB_STACK_URL.test(url)) {
-        const entry = stackCache.get(url)
-        if (!entry) return undefined
-        return {
-          at: entry.at,
-          live: entry.value.kind === 'stack' && entry.value.stack.state === 'open',
-        }
-      }
-      const entry = issueCache.get(url)
-      if (!entry) return undefined
-      const found = entry.value
-      return {
-        at: entry.at,
-        live:
-          found.kind === 'pull'
-            ? isLivePullRequest(found.pullRequest)
-            : found.issue.state === 'open',
-        pending: found.kind === 'pull' ? found.pullRequest.checks.state === 'pending' : false,
-      }
-    },
-    read: (url, fresh = false) =>
-      GITHUB_PULL_REQUEST_URL.test(url)
-        ? api.pullRequest(url, fresh)
-        : GITHUB_STACK_URL.test(url)
-          ? api.stack(url, fresh)
-          : api.issue(url, fresh),
+    log: deps.log,
   })
   let disposed = false
   let backgroundFetch: ReturnType<typeof setInterval> | null = null
@@ -523,6 +415,48 @@ export function createGitService(
   const autoFixPullRequestChanged = createEmitter<[PullRequest, string]>(reportListenerError)
   const sessionEvents = createEmitter<[string, GitEventDraft[]]>(reportListenerError)
   const toolsChanged = createEmitter<[GitTools]>(reportListenerError)
+
+  const references = createReferenceStore({
+    exec,
+    now,
+    isDisposed: () => disposed,
+    track,
+    getTools,
+    currentTools: () => currentTools,
+    markGhMissing() {
+      if (currentTools?.gh.state === 'ready') {
+        setTools({ ...currentTools, gh: { state: 'not-installed', version: null, account: null } })
+      }
+    },
+    markGhSignedOut() {
+      toolsTransient = true
+      toolsProbedAt = 0
+    },
+    invalidateTransientTools() {
+      if (toolsTransient) toolsProbedAt = 0
+    },
+    emitReferenceChanged: (url, value) => referenceChanged.emit(url, value),
+    syncWatchedPullRequestStates,
+    knownProjectPullRequests() {
+      const seen = new Set<ProjectState>()
+      const snapshots: {
+        lastPollAt: number
+        current: PullRequest | null
+        branchPullRequests: ReadonlyMap<string, BranchPullRequest>
+      }[] = []
+      for (const raw of projects.values()) {
+        const state = resolveState(raw)
+        if (seen.has(state)) continue
+        seen.add(state)
+        snapshots.push({
+          lastPollAt: state.lastPollAt,
+          current: state.pullRequest?.value ?? null,
+          branchPullRequests: state.branchPullRequests,
+        })
+      }
+      return snapshots
+    },
+  })
 
   interface AutoFixWatchEntry {
     projectPath: string
@@ -564,24 +498,26 @@ export function createGitService(
           nextPr.crossRepository !== true &&
           isLivePullRequest(nextPr) &&
           !currentLive &&
-          state.status?.head.branch === nextPr.head)
+          committedBranch(state.status) === nextPr.head)
       if (matchesCurrentPr) {
         applyCurrentPullRequest(
           state,
-          state.pullRequest?.branch ?? state.status?.head.branch ?? nextPr.head,
+          state.pullRequest?.branch ?? committedBranch(state.status) ?? nextPr.head,
           nextPr,
         )
       }
 
-      const branchEntry = state.branchPullRequests.get(nextPr.head)
-      if (branchEntry && branchEntry.url === nextPr.url) {
-        const failing = nextPr.state === 'open' && nextPr.checks.state === 'failing'
-        if (branchEntry.state !== nextPr.state || branchEntry.failing !== failing) {
-          const nextMap = new Map(state.branchPullRequests)
-          nextMap.set(nextPr.head, { ...branchEntry, state: nextPr.state, failing })
-          setBranchPullRequests(state, nextMap)
-        }
+      // A checked out fork's branch may have another name here than the pull request's head.
+      const failing = nextPr.state === 'open' && nextPr.checks.state === 'failing'
+      let changed = false
+      const nextMap = new Map(state.branchPullRequests)
+      for (const [branch, entry] of nextMap) {
+        if (entry.url !== nextPr.url) continue
+        if (entry.state === nextPr.state && entry.failing === failing) continue
+        nextMap.set(branch, { ...entry, state: nextPr.state, failing })
+        changed = true
       }
+      if (changed) setBranchPullRequests(state, nextMap)
     }
   }
 
@@ -609,7 +545,7 @@ export function createGitService(
       if (outcome.ok) {
         entry.failures = 0
         nextPr = outcome.value
-        recordPullRequest(nextPr)
+        references.recordPullRequest(nextPr)
         autoFixPullRequestChanged.emit(nextPr, entry.projectPath)
         if (nextPr.state !== 'open') {
           clearAutoFixTimer(entry)
@@ -754,6 +690,7 @@ export function createGitService(
       baseline: null,
       reportedPullRequests: new Set(),
       pullRequest: null,
+      openedPullRequests: new Map(),
       announcedPullRequest: null,
       branchPullRequests: EMPTY_BRANCH_PULL_REQUESTS,
       poller: createCoalescer(() => track(runPoll(created))),
@@ -939,6 +876,9 @@ export function createGitService(
       active.calls.clear()
     }
     for (const url of active.reportedPullRequests) canonical.reportedPullRequests.add(url)
+    for (const [branch, url] of active.openedPullRequests) {
+      canonical.openedPullRequests.set(branch, url)
+    }
     canonical.lastStatusDurationMs = Math.max(
       canonical.lastStatusDurationMs,
       active.lastStatusDurationMs,
@@ -1290,7 +1230,10 @@ export function createGitService(
       return
     }
     const gitDir = status.repo.gitDir
-    if (state.watcher?.alive && state.watcherGitDir === gitDir) return
+    if (state.watcher?.open && state.watcherGitDir === gitDir) {
+      if (!state.watcher.alive) void state.watcher.retry()
+      return
+    }
     if (state.watcherStarting) return
     closeWatcher(state)
     state.watcherStarting = true
@@ -1303,13 +1246,22 @@ export function createGitService(
         watch: options.watch,
         onDirty: (change) => applyWatcherDirty(state, change),
         onChange: () => scheduleWatcherRefresh(state),
-        onError: (error) =>
-          logChange(state, 'watch', 'warn', `Watching the git dir failed: ${error.message}`),
+        onError: (error) => {
+          logChange(state, 'watch', 'warn', `Watching the git dir failed: ${error.message}`)
+          if (!(error instanceof WatchedFolderGoneError)) return
+          // Git writes HEAD first, so with it there is a repository to read again.
+          whenBack(
+            join(gitDir, 'HEAD'),
+            () => !disposed && isLive(state) && state.watcher?.open !== true,
+            () => scheduleWatcherRefresh(state),
+          )
+        },
       })
       .then((watcher) => {
-        if (isLive(state)) {
+        if (isLive(state) && watcher.open) {
           state.watcher = watcher
           state.watcherGitDir = gitDir
+          if (watcher.alive) logChange(state, 'watch', 'warn', null)
         } else {
           watcher.close()
         }
@@ -1471,11 +1423,13 @@ export function createGitService(
     previous: GitStatus | null,
     next: GitStatus,
   ): void {
-    const branchChanged = previous !== null && previous.head.branch !== next.head.branch
+    const branchChanged = previous !== null && committedBranch(previous) !== committedBranch(next)
     const remoteHostChanged =
       previous !== null &&
       (!sameJson(previous.remote?.github ?? null, next.remote?.github ?? null) ||
-        !sameJson(previous.remote?.gitlab ?? null, next.remote?.gitlab ?? null))
+        !sameJson(previous.remote?.gitlab ?? null, next.remote?.gitlab ?? null) ||
+        (!branchChanged && !sameJson(pullRequestTargetOf(previous), pullRequestTargetOf(next))))
+    if (remoteHostChanged) state.openedPullRequests.clear()
     if (branchChanged || remoteHostChanged) resetPullRequest(state)
     const pushed =
       next.upstream != null &&
@@ -1495,18 +1449,51 @@ export function createGitService(
     return active.poller.request()
   }
 
-  /** 同源 GitHub 仓库的分支 PR 列表按 30s 缓存与单飞请求复用，消除多 worktree 并发 gh pr list。 */
-  async function loadSharedBranchPullRequests(
-    repoKey: string,
+  /** The entries of git's configuration that say which remotes there are and what tracks them. */
+  async function configEntries(state: ProjectState): Promise<readonly [string, string][]> {
+    if (state.cache.repo === null) return []
+    const { projectPath, cache } = state
+    try {
+      return (await readCachedConfig({ projectPath, exec, cache }, state.cache.repo)).entries
+    } catch {
+      return []
+    }
+  }
+
+  async function loadBranchPullRequests(
+    listings: readonly PullRequestListing[],
+    entries: readonly [string, string][],
     projectPath: string,
-  ): Promise<Awaited<ReturnType<typeof listBranchPullRequests>>> {
+  ): Promise<GhOutcome<Map<string, BranchPullRequest>>> {
+    const outcomes = await Promise.all(
+      listings.map(async (listing) => ({
+        listing,
+        outcome: await loadSharedPullRequestHeads(listing.repository, projectPath),
+      })),
+    )
+    const merged = new Map<string, BranchPullRequest>()
+    for (const { listing, outcome } of outcomes) {
+      if (!outcome.ok) return outcome
+      for (const [branch, entry] of matchBranchPullRequests(listing, outcome.value, entries)) {
+        if (!merged.has(branch)) merged.set(branch, entry)
+      }
+    }
+    return { ok: true, value: merged }
+  }
+
+  /** 同源 GitHub 仓库的分支 PR 列表按 30s 缓存与单飞请求复用，消除多 worktree 并发 gh pr list。 */
+  async function loadSharedPullRequestHeads(
+    repository: GithubRepo,
+    projectPath: string,
+  ): ReturnType<typeof listPullRequestHeads> {
+    const repoKey = ghRepository(repository).toLowerCase()
     const cached = branchListCache.get(repoKey)
     if (cached && now() - cached.at < PULL_REQUEST_MIN_INTERVAL_MS) {
       return { ok: true, value: cached.value }
     }
     const existing = branchListLoads.get(repoKey)
     if (existing) return existing
-    const load = listBranchPullRequests(exec, projectPath)
+    const load = listPullRequestHeads(exec, projectPath, repository)
       .then((outcome) => {
         if (outcome.ok) {
           branchListCache.set(repoKey, { at: now(), value: outcome.value })
@@ -1542,15 +1529,21 @@ export function createGitService(
     const tools = await getTools()
     if (tools.gh.state !== 'ready' || disposed) return
 
-    const branch = status.head.branch
-    const repoKey = `${github.owner.toLowerCase()}/${github.repo.toLowerCase()}`
-    const [view, list] = await Promise.all([
-      branch === null ? null : viewCurrentPullRequest(exec, state.projectPath),
-      loadSharedBranchPullRequests(repoKey, state.projectPath),
+    const branch = committedBranch(status)
+    const entries = await configEntries(state)
+    const [found, list] = await Promise.all([
+      branch === null
+        ? null
+        : viewCurrentPullRequest(exec, state.projectPath, pullRequestLookups(status, entries)),
+      loadBranchPullRequests(pullRequestListings(status, entries), entries, state.projectPath),
     ])
+    const view =
+      found?.ok && branch !== null
+        ? { ...found, value: await keepOpenedPullRequest(state, branch, found.value) }
+        : found
     if (disposed) return
 
-    const sameBranch = state.status?.head.branch === branch
+    const sameBranch = committedBranch(state.status) === branch
     if (branch === null) {
       applyCurrentPullRequest(state, null, null)
     } else if (view?.ok && sameBranch) {
@@ -1638,16 +1631,24 @@ export function createGitService(
       clearPullRequests(state)
       return
     }
-    const branch = status.head.branch
+    const branch = committedBranch(status)
     if (branch === null) {
       applyCurrentPullRequest(state, null, null)
       return
     }
     const hostKey = gitlabHostKey(gitlab)
-    const outcome = await viewCurrentMergeRequest(exec, state.projectPath, gitlab, branch, env)
+    const target = mergeRequestLookup(status, await configEntries(state))
+    const outcome = await viewCurrentMergeRequest(
+      exec,
+      state.projectPath,
+      gitlab,
+      target?.branch ?? branch,
+      env,
+      target?.crossProject,
+    )
     if (disposed) return
 
-    const sameBranch = state.status?.head.branch === branch
+    const sameBranch = committedBranch(state.status) === branch
     if (outcome.ok) {
       logChange(state, 'glab mr list', 'warn', null)
       updateGlabHostState(hostKey, 'ready')
@@ -1688,37 +1689,63 @@ export function createGitService(
     logChange(state, `gh ${what}`, 'warn', `gh ${what} failed: ${outcome.log}`)
   }
 
-  function recordPullRequest(nextPr: PullRequest, options?: { syncWatched?: boolean }): void {
-    const ts = now()
-    const previousPr = pullRequestCache.get(nextPr.url)?.value
-    pullRequestCache.set(nextPr.url, { at: ts, value: nextPr })
-    trimCache(pullRequestCache)
-    const prChanged = !previousPr || !sameJson(previousPr, nextPr)
-    if (prChanged) {
-      referenceChanged.emit(nextPr.url, { kind: 'pull', pullRequest: nextPr })
-    }
-    // Keep `/issues/<n>` aliases (used by markdown `#123` links) and their watchers in sync with PR updates.
-    if (nextPr.provider !== 'gitlab') {
-      const issueUrl = githubIssueUrl(nextPr.owner, nextPr.repo, nextPr.number)
-      const existingIssue = issueCache.get(issueUrl)
-      if (existingIssue || references.watchers(issueUrl).length > 0) {
-        const issueLookup: IssueLookup = { kind: 'pull', pullRequest: nextPr }
-        issueCache.set(issueUrl, { at: ts, value: issueLookup })
-        trimCache(issueCache)
-        if (!existingIssue || !sameJson(existingIssue.value, issueLookup)) {
-          referenceChanged.emit(issueUrl, issueLookup)
-        }
-      }
-    }
-    if (prChanged && options?.syncWatched !== false) {
-      syncWatchedPullRequestStates(nextPr)
-    }
-  }
-
   function invalidateBranchListFor(state: ProjectState): void {
     const github = state.status?.remote?.github
     if (!github) return
-    branchListCache.delete(`${github.owner.toLowerCase()}/${github.repo.toLowerCase()}`)
+    branchListCache.delete(ghRepository(github).toLowerCase())
+  }
+
+  /**
+   * What a poll found for `branch`, or the pull request opened from Kettu when the poll missed it:
+   * GitHub may not list one that was just created, and a poll may have started before it was.
+   */
+  async function keepOpenedPullRequest(
+    state: ProjectState,
+    branch: string,
+    found: PullRequest | null,
+  ): Promise<PullRequest | null> {
+    const url = state.openedPullRequests.get(branch)
+    if (url === undefined || found?.url === url || (found && isLivePullRequest(found))) return found
+    const opened = await viewPullRequestByUrl(exec, url, homedir())
+    if (opened.ok) return opened.value
+    const shown = state.pullRequest?.branch === branch ? state.pullRequest.value : null
+    return shown ?? references.cachedPullRequestForUrl(url) ?? found
+  }
+
+  function showOpenedPullRequest(projectPath: string, branch: string, pr: PullRequest): void {
+    const found = lookup(projectPath)
+    if (!found) return
+    const state = resolveState(found)
+    state.openedPullRequests.set(branch, pr.url)
+    invalidateBranchListFor(state)
+    if (committedBranch(state.status) === branch) applyCurrentPullRequest(state, branch, pr)
+  }
+
+  /**
+   * The open pull request that kept `gh pr create` from opening `head` into `base`, or null when
+   * the failure has another reason. GitHub is asked, so no wording of the failure is relied on.
+   */
+  async function blockingPullRequest(
+    cwd: string,
+    target: PullRequestTarget,
+    base: string,
+    failure: unknown,
+  ): Promise<PullRequest | null> {
+    const url = pullRequestUrlIn(messageOf(failure))
+    const { repository } = target
+    const outcome = url
+      ? await viewPullRequestByUrl(exec, url, cwd)
+      : await viewCurrentPullRequest(exec, cwd, [
+          { repository, head: { kind: 'branch', name: target.head } },
+        ])
+    const pr = outcome.ok ? outcome.value : null
+    return pr &&
+      isLivePullRequest(pr) &&
+      pr.base === base &&
+      pr.head === target.branch &&
+      sameGithubRepository(pr, repository)
+      ? pr
+      : null
   }
 
   function applyCurrentPullRequest(
@@ -1728,7 +1755,7 @@ export function createGitService(
   ): void {
     state.pullRequest = { branch, value }
     announcePullRequest(state, value)
-    if (value) recordPullRequest(value, { syncWatched: false })
+    if (value) references.recordPullRequest(value, { syncWatched: false })
   }
 
   function announcePullRequest(state: ProjectState, value: PullRequest | null): void {
@@ -1744,25 +1771,7 @@ export function createGitService(
   }
 
   function setBranchPullRequests(state: ProjectState, map: Map<string, BranchPullRequest>): void {
-    const changedWatched: string[] = []
-    for (const branchPr of map.values()) {
-      const ref = githubReferenceOf(branchPr.url)
-      const issueUrl = ref ? githubIssueUrl(ref.owner, ref.repo, ref.number) : null
-      const cachedPr =
-        pullRequestCache.get(branchPr.url)?.value ??
-        (issueUrl && issueCache.get(issueUrl)?.value.kind === 'pull'
-          ? (issueCache.get(issueUrl)!.value as { kind: 'pull'; pullRequest: PullRequest })
-              .pullRequest
-          : undefined)
-      if (!cachedPr) continue
-      const stale =
-        cachedPr.state !== branchPr.state ||
-        (isLivePullRequest(cachedPr) && (cachedPr.checks.state === 'failing') !== branchPr.failing)
-      if (!stale) continue
-      if (references.watchers(branchPr.url).length > 0) changedWatched.push(branchPr.url)
-      if (issueUrl && references.watchers(issueUrl).length > 0) changedWatched.push(issueUrl)
-    }
-    if (changedWatched.length > 0) references.refreshLive(changedWatched)
+    references.syncBranchPullRequests(map)
     if (sameJson([...state.branchPullRequests], [...map])) return
     state.branchPullRequests = map
     emitBranchPullRequests(state)
@@ -1774,204 +1783,6 @@ export function createGitService(
       state.branchPullRequests = EMPTY_BRANCH_PULL_REQUESTS
       emitBranchPullRequests(state)
     }
-  }
-
-  /** 按引用查询失败语义抛出结构化 HostError，并同步失效陈旧的 gh 工具探测状态。 */
-  function throwReferenceFailure(kind: ReferenceErrorKind, message: string, url: string): never {
-    if (kind === 'gh-missing') {
-      if (currentTools?.gh.state === 'ready') {
-        setTools({ ...currentTools, gh: { state: 'not-installed', version: null, account: null } })
-      }
-      throw new HostError('unavailable', t('git.ghMissing'), { reason: 'gh-missing' })
-    }
-    if (kind === 'gh-signed-out') {
-      toolsTransient = true
-      toolsProbedAt = 0
-      throw new HostError('auth_required', t('git.ghSignedOut'), { reason: 'gh-signed-out' })
-    }
-    if (kind === 'not-found') {
-      const ref = githubReferenceOf(url)
-      const text = ref ? t('git.referenceNotFound', { number: String(ref.number) }) : message
-      throw new HostError('not_found', text, { reason: 'not-found' })
-    }
-    if (kind === 'network') {
-      throw new HostError('unavailable', message, { reason: 'network' })
-    }
-    throw new HostError('git_error', message, { reason: 'unreadable' })
-  }
-
-  async function loadPullRequest(url: string, fresh = false): Promise<PullRequest> {
-    const tools = await getTools(fresh)
-    if (tools.gh.state === 'not-installed') {
-      throw new HostError('unavailable', t('git.ghMissing'), { reason: 'gh-missing' })
-    }
-    if (tools.gh.state === 'signed-out') {
-      throw new HostError('auth_required', t('git.ghSignedOut'), { reason: 'gh-signed-out' })
-    }
-    const outcome = await viewPullRequestByUrl(exec, url, homedir())
-    if (!outcome.ok) throwReferenceFailure(outcome.kind, outcome.message, url)
-    recordPullRequest(outcome.value)
-    return outcome.value
-  }
-
-  async function loadIssue(url: string, fresh = false): Promise<IssueLookup> {
-    const tools = await getTools(fresh)
-    if (tools.gh.state === 'not-installed') {
-      throw new HostError('unavailable', t('git.ghMissing'), { reason: 'gh-missing' })
-    }
-    if (tools.gh.state === 'signed-out') {
-      throw new HostError('auth_required', t('git.ghSignedOut'), { reason: 'gh-signed-out' })
-    }
-    const existing = issueCache.get(url)
-    const refreshPull = fresh || existing !== undefined
-    // Once GitHub identifies an issue number as a PR, re-reads can query the PR directly.
-    if (existing?.value.kind === 'pull') {
-      const pullRequest = await api.pullRequest(existing.value.pullRequest.url, refreshPull)
-      const value: IssueLookup = { kind: 'pull', pullRequest }
-      const previous = issueCache.get(url)?.value
-      issueCache.set(url, { at: now(), value })
-      trimCache(issueCache)
-      if (!previous || !sameJson(previous, value)) referenceChanged.emit(url, value)
-      return value
-    }
-    const outcome = await viewIssueByUrl(exec, url, homedir())
-    if (!outcome.ok) throwReferenceFailure(outcome.kind, outcome.message, url)
-    const value: IssueLookup =
-      'pullRequestUrl' in outcome.value
-        ? {
-            kind: 'pull',
-            pullRequest: await api.pullRequest(outcome.value.pullRequestUrl, refreshPull),
-          }
-        : { kind: 'issue', issue: outcome.value }
-    const previous = issueCache.get(url)?.value
-    issueCache.set(url, { at: now(), value })
-    trimCache(issueCache)
-    if (!previous || !sameJson(previous, value)) referenceChanged.emit(url, value)
-    return value
-  }
-
-  async function loadStack(url: string, fresh = false): Promise<PullRequestStackLookup> {
-    const tools = await getTools(fresh)
-    let value: PullRequestStackLookup
-    if (tools.gh.state === 'not-installed') {
-      value = { kind: 'unavailable', reason: 'gh-missing' }
-    } else if (tools.gh.state === 'signed-out') {
-      value = { kind: 'unavailable', reason: 'gh-signed-out' }
-    } else {
-      value = await viewPullRequestStackByUrl(exec, url, homedir())
-      if (toolsTransient && value.kind === 'unavailable' && value.reason === 'gh-signed-out') {
-        toolsProbedAt = 0
-      }
-    }
-    const previous = stackCache.get(url)?.value
-    stackCache.set(url, { at: now(), value })
-    trimCache(stackCache)
-    if (!previous || !sameJson(previous, value)) referenceChanged.emit(url, value)
-    return value
-  }
-
-  async function loadReferenceSearch(
-    key: string,
-    owner: string,
-    repo: string,
-    query: string,
-  ): Promise<RepositoryReferenceSearchResult> {
-    const tools = await getTools()
-    let value: RepositoryReferenceSearchResult
-    if (tools.gh.state === 'not-installed') {
-      value = { kind: 'unavailable', reason: 'gh-missing' }
-    } else if (tools.gh.state === 'signed-out') {
-      value = { kind: 'unavailable', reason: 'gh-signed-out' }
-    } else {
-      value = await searchRepositoryReferences(exec, owner, repo, query, homedir())
-      if (toolsTransient && value.kind === 'unavailable' && value.reason === 'gh-signed-out') {
-        toolsProbedAt = 0
-      }
-    }
-    referenceSearchCache.delete(key)
-    referenceSearchCache.set(key, { at: now(), value })
-    while (referenceSearchCache.size > REFERENCE_SEARCH_CACHE_SIZE) {
-      const oldest = referenceSearchCache.keys().next().value
-      if (oldest === undefined) break
-      referenceSearchCache.delete(oldest)
-    }
-    return value
-  }
-
-  function trimCache(cache: Map<string, unknown>): void {
-    while (cache.size > PULL_REQUEST_CACHE_SIZE) {
-      const oldest = cache.keys().next().value
-      if (oldest === undefined) break
-      cache.delete(oldest)
-    }
-  }
-
-  function knownPullRequest(url: string): KnownPullRequest | null {
-    const of = (pr: PullRequest): KnownPullRequest => ({
-      state: pr.state,
-      failing: isLivePullRequest(pr) && pr.checks.state === 'failing',
-    })
-    // 沿用“最新优先；时间戳相同时优先当前分支 PR -> 缓存 -> 分支列表”的优先级，避免中间数组与 Set 拷贝。
-    let best: { at: number; known: KnownPullRequest } | null = null
-    const consider = (at: number, known: KnownPullRequest): void => {
-      if (best === null || at > best.at) {
-        best = { at, known }
-      }
-    }
-    const seen = new Set<ProjectState>()
-    for (const raw of projects.values()) {
-      const state = resolveState(raw)
-      if (seen.has(state)) continue
-      seen.add(state)
-      const current = state.pullRequest?.value
-      if (current?.url === url) consider(state.lastPollAt, of(current))
-    }
-    const cached = pullRequestCache.get(url)
-    if (cached) consider(cached.at, of(cached.value))
-    for (const state of seen) {
-      for (const pr of state.branchPullRequests.values()) {
-        if (pr.url === url) {
-          consider(state.lastPollAt, { state: pr.state, failing: pr.failing })
-        }
-      }
-    }
-    const newest = best as { at: number; known: KnownPullRequest } | null
-    const stale =
-      newest !== null &&
-      (newest.known.state === 'open' || newest.known.state === 'draft') &&
-      now() - newest.at >= REFERENCE_REFRESH_MS
-    if (newest !== null && !stale) return newest.known
-    const missed = unreadablePullRequests.get(url)
-    if (
-      !disposed &&
-      GITHUB_PULL_REQUEST_URL.test(url) &&
-      currentTools?.gh.state !== 'not-installed' &&
-      currentTools?.gh.state !== 'signed-out' &&
-      pullRequestLoads.size < MAX_KNOWN_PR_BACKGROUND_LOADS &&
-      !pullRequestLoads.has(url) &&
-      (missed === undefined || now() - missed >= UNREADABLE_RETRY_MS)
-    ) {
-      api.pullRequest(url).then(
-        () => unreadablePullRequests.delete(url),
-        () => unreadablePullRequests.set(url, now()),
-      )
-    }
-    return newest?.known ?? null
-  }
-
-  async function loadAvatarUrl(login: string): Promise<string | null> {
-    const tools = await getTools()
-    if (tools.gh.state === 'not-installed') throw new Error(t('git.ghMissing'))
-    if (tools.gh.state === 'signed-out') throw new Error(t('git.ghSignedOut'))
-    const outcome = await viewAvatarUrl(exec, login, homedir())
-    if (!outcome.ok) throw new Error(outcome.message)
-    avatarUrls.set(login, outcome.value)
-    while (avatarUrls.size > AVATAR_URL_CACHE_SIZE) {
-      const oldest = avatarUrls.keys().next().value
-      if (oldest === undefined) break
-      avatarUrls.delete(oldest)
-    }
-    return outcome.value
   }
 
   // Fetch
@@ -2084,7 +1895,9 @@ export function createGitService(
   function checkBranch(status: GitStatus): string {
     if (!status.repo) throw new Error(t('git.notRepository'))
     if (status.operation) throw new Error(t('git.operationInProgress'))
-    if (status.head.detached || status.head.branch === null) throw new Error(t('git.noBranch'))
+    if (status.head.detached || status.head.oid === null || status.head.branch === null) {
+      throw new Error(t('git.noBranch'))
+    }
     return status.head.branch
   }
 
@@ -2105,18 +1918,25 @@ export function createGitService(
     status: GitStatus,
     targets: readonly ChangeTarget[],
     options?: { lineCounts?: boolean },
-  ): Promise<{ files: ChangedFile[]; stagedDeletedWithUntracked: Set<string> }> {
+  ): Promise<{
+    files: ChangedFile[]
+    stagedDeletedWithUntracked: Set<string>
+    stagedDeletedUntrackedCandidates: Map<string, string[]>
+  }> {
     const {
       files: changes,
       submodules,
       stagedDeletedWithUntracked,
+      stagedDeletedUntrackedCandidates,
     } = await readChanges(exec, status.projectPath, status.head.oid === null, {
       limit: null,
       lineCounts: options?.lineCounts ?? false,
+      repoRoot: status.repo?.root,
     })
     return {
       files: resolveChangeTargets(changes, submodules, targets),
       stagedDeletedWithUntracked,
+      stagedDeletedUntrackedCandidates,
     }
   }
 
@@ -2142,6 +1962,70 @@ export function createGitService(
     if (tools.gh.state === 'not-installed') throw new Error(t('git.ghMissing'))
     if (tools.gh.state === 'signed-out') throw new Error(t('git.ghSignedOut'))
   }
+
+  /** Shows `pr` as `branch`'s, unless another branch or pull request took its place meanwhile. */
+  function showMergeState(projectPath: string, branch: string, pr: PullRequest): void {
+    const found = lookup(projectPath)
+    if (!found || disposed) return
+    const state = resolveState(found)
+    const shown = state.pullRequest
+    if (
+      committedBranch(state.status) !== branch ||
+      shown?.branch !== branch ||
+      shown.value?.url !== pr.url
+    ) {
+      references.recordPullRequest(pr)
+      return
+    }
+    applyCurrentPullRequest(state, branch, pr)
+    syncWatchedPullRequestStates(pr)
+  }
+
+  /**
+   * Brings in the branch merged into, which tells a worktree's removal that its work is safe.
+   * Nothing is pruned: the merged branch keeps its upstream, which its card goes by.
+   */
+  async function fetchMergedBase(state: ProjectState, pr: PullRequest): Promise<void> {
+    const remote = state.status?.remote
+    const own = remote?.github ?? null
+    const same =
+      pr.provider === 'gitlab'
+        ? !!remote?.gitlab && isProjectOf(remote.gitlab, pr)
+        : own !== null && sameGithubRepository(own, pr)
+    if (!remote || !same || state.operation || state.fetching) return
+    await exec('git', ['fetch', '--no-tags', remote.name, `refs/heads/${pr.base}`], {
+      cwd: state.projectPath,
+      timeoutMs: FETCH_TIMEOUT_MS,
+    })
+    bumpRefsEpoch(state)
+    await invalidateRefresh(state)
+  }
+
+  const prActions = createPullRequestActions({
+    exec,
+    env,
+    recheckMs,
+    currentPullRequest: (projectPath) => api.currentPullRequest(projectPath),
+    statusOf: (projectPath) => {
+      const found = lookup(projectPath)
+      return found ? resolveState(found).status : null
+    },
+    knownStatusOf: async (projectPath) => {
+      const found = lookup(projectPath)
+      return found ? knownStatus(found) : null
+    },
+    requireGh,
+    showMergeState,
+    onMerged: (projectPath, pr) => {
+      const found = lookup(projectPath)
+      if (!found) return
+      const state = resolveState(found)
+      invalidateBranchListFor(state)
+      background(fetchMergedBase(state, pr))
+      if (isLive(state)) background(requestPoll(state, true))
+    },
+    track,
+  })
 
   async function knownStatus(state: ProjectState): Promise<GitStatus> {
     const active = resolveState(state)
@@ -2241,7 +2125,7 @@ export function createGitService(
     }
 
     // A pull request opened some other way shows up only once gh has been asked.
-    const branch = after.status.head.branch
+    const branch = committedBranch(after.status)
     if (branch !== null && knownNoPullRequest === branch && fresh.some((e) => e.event === 'push')) {
       await requestPoll(active, true)
       const settled = resolveState(active)
@@ -2298,17 +2182,7 @@ export function createGitService(
       if (state.retainers.size === 0) stopLive(state)
     },
 
-    watchReferences(subscriberId, urls, boardUrls = [], options) {
-      if (disposed) return
-      const filterUrls = (list: readonly string[]) =>
-        list.filter(
-          (url) =>
-            GITHUB_PULL_REQUEST_URL.test(url) ||
-            GITHUB_ISSUE_URL.test(url) ||
-            GITHUB_STACK_URL.test(url),
-        )
-      references.watch(subscriberId, filterUrls(urls), filterUrls(boardUrls), options)
-    },
+    watchReferences: references.watchReferences,
 
     async fetchAutoFixContext(projectPath, pr): Promise<AutoFixContext> {
       const cwd = (await resolveProject(projectPath)).projectPath
@@ -2389,14 +2263,12 @@ export function createGitService(
 
     onAutoFixPullRequest: autoFixPullRequestChanged.on,
 
-    cachedPullRequest(url) {
-      if (disposed || !GITHUB_PULL_REQUEST_URL.test(url)) return null
-      return pullRequestCache.get(url)?.value ?? null
-    },
+    cachedPullRequest: references.cachedPullRequest,
 
-    referenceWatchers: references.watchers,
+    referenceWatchers: references.referenceWatchers,
 
     releaseAll(subscriberId) {
+      graphRequests.cancelOwner(subscriberId)
       references.release(subscriberId)
       const prefix = `${subscriberId}\0`
       for (const state of uniqueStates()) {
@@ -2499,11 +2371,49 @@ export function createGitService(
       })
     },
 
-    switchBranch(projectPath, branch, create) {
-      return exclusive(projectPath, (status) => {
-        checkWorkingTree(status)
-        return switchBranch(exec, status.projectPath, branch, create)
+    switchBranch(projectPath, branch, create, options) {
+      return exclusive(projectPath, async (status) => {
+        const root = checkWorkingTree(status)
+        const unborn = status.head.oid === null
+        const hasUntracked = status.changes.untracked > 0
+        const hasChanges =
+          status.changes.staged + status.changes.unstaged + status.changes.untracked > 0
+        const outcome = await executeSwitchBranch(exec, root, {
+          branch,
+          create,
+          ...(options ?? {}),
+          hasChanges,
+          hasUntracked,
+          unborn,
+          readChanges: () => readChanges(exec, root, unborn).then((res) => res.files),
+        })
+        return outcome.log
       })
+    },
+
+    createBranchWorktree(projectPath, params) {
+      return locked(projectPath, async (status) => {
+        const root = checkWorkingTree(status)
+        const unborn = status.head.oid === null
+        const hasUntracked = status.changes.untracked > 0
+        const hasChanges =
+          status.changes.staged + status.changes.unstaged + status.changes.untracked > 0
+        const base =
+          params.from !== undefined
+            ? await resolveCommitOid(exec, root, params.from)
+            : !status.head.detached && status.head.branch
+              ? status.head.branch
+              : 'HEAD'
+        return createBranchInWorktree(exec, root, {
+          branch: params.branch,
+          bringChanges: params.bringChanges ?? false,
+          hasChanges,
+          hasUntracked,
+          unborn,
+          ...(params.stashMessage !== undefined ? { stashMessage: params.stashMessage } : {}),
+          createWorktree: (branch) => params.createWorktree(root, branch, base),
+        })
+      }).then(({ status, value }) => ({ status, ...value }))
     },
 
     publishBranch(projectPath, remote, tags) {
@@ -2525,20 +2435,98 @@ export function createGitService(
       })
     },
 
-    commitChanges(projectPath, message, paths) {
+    commitChanges(projectPath, message, paths, options) {
       return exclusive(projectPath, async (status) => {
         const root = checkWorkingTree(status)
         const { files } = await selectChanges(status, paths)
+        const partial = options?.partialFiles
+        if (partial && partial.length > 0) {
+          const pathApi = process.platform === 'win32' ? win32 : posix
+          return commitWithPartialFiles(exec, root, message, files, partial, {
+            ...(options?.choiceOf
+              ? { choiceOf: (rel) => options.choiceOf!(pathApi.join(root, rel)) }
+              : {}),
+          })
+        }
         return commitFiles(exec, root, message, files)
       })
     },
 
+    amendCommit(projectPath, message, paths, expectedHead, options) {
+      return exclusive(projectPath, async (status) => {
+        const root = checkWorkingTree(status)
+        await checkAmendTarget(exec, root, expectedHead)
+        const { files } = await selectChanges(status, paths)
+        const partial = options?.partialFiles
+        if (partial && partial.length > 0) {
+          const pathApi = process.platform === 'win32' ? win32 : posix
+          return commitWithPartialFiles(exec, root, message, files, partial, {
+            amend: true,
+            ...(options?.choiceOf
+              ? { choiceOf: (rel) => options.choiceOf!(pathApi.join(root, rel)) }
+              : {}),
+          })
+        }
+        return commitFiles(exec, root, message, files, { amend: true })
+      })
+    },
+
+    init: (projectPath) => exclusive(projectPath, (status) => initRepository(exec, status)),
+
     discardChanges(projectPath, targets) {
       return exclusive(projectPath, async (status) => {
         const root = checkWorkingTree(status)
-        const { files, stagedDeletedWithUntracked } = await selectChanges(status, targets)
-        return discardFiles(exec, root, files, { stagedDeletedWithUntracked })
+        const { files, stagedDeletedWithUntracked, stagedDeletedUntrackedCandidates } =
+          await selectChanges(status, targets)
+        return discardFiles(exec, root, files, {
+          stagedDeletedWithUntracked,
+          stagedDeletedUntrackedCandidates,
+        })
       })
+    },
+
+    revertDiffChange(projectPath, request, options) {
+      return locked(projectPath, async (status) => {
+        const root = checkWorkingTree(status)
+        const choice =
+          (await options?.choiceOf?.(
+            (process.platform === 'win32' ? win32 : posix).join(root, request.path),
+          )) ?? NO_CHOICE
+        return revertWorkingTreeChange(
+          exec,
+          root,
+          status.head.oid === null,
+          request,
+          revertUndoStore,
+          {
+            choice,
+            ...(options?.writer ? { writer: options.writer } : {}),
+            ...(options?.beforeCommit ? { beforeCommit: options.beforeCommit } : {}),
+          },
+        )
+      }).then(({ status, value }) => ({ status, ...value }))
+    },
+
+    undoRevertDiffChange(projectPath, request, options) {
+      return locked(projectPath, async (status) => {
+        const root = checkWorkingTree(status)
+        const choice =
+          (await options?.choiceOf?.(
+            (process.platform === 'win32' ? win32 : posix).join(root, request.path),
+          )) ?? NO_CHOICE
+        return undoWorkingTreeChangeRevert(
+          exec,
+          root,
+          status.head.oid === null,
+          request,
+          revertUndoStore,
+          {
+            choice,
+            ...(options?.writer ? { writer: options.writer } : {}),
+            ...(options?.beforeCommit ? { beforeCommit: options.beforeCommit } : {}),
+          },
+        )
+      }).then(({ status, value }) => ({ status, ...value }))
     },
 
     async stashes(projectPath) {
@@ -2579,26 +2567,53 @@ export function createGitService(
       })
     },
 
+    ...createCommitActions({
+      exec,
+      locked,
+      exclusive,
+      checkWorkingTree,
+      readRepo: async (projectPath) => {
+        const status = await knownStatus(await resolveProject(projectPath))
+        if (!status.repo) throw new Error(t('git.notRepository'))
+        return status.repo.root
+      },
+    }),
+
     async createPullRequest(projectPath, draft) {
       const { value } = await locked(projectPath, async (status) => {
         await requireGh()
-        checkBranch(status)
-        const base = status.remote?.github
+        const branch = checkBranch(status)
         const to = status.push
-        if (!base || to?.kind !== 'remote' || to.setUpstream || !to.github) {
+        const target = pullRequestTargetOf(status)
+        if (!target || to?.kind !== 'remote' || to.setUpstream) {
           throw new Error(t('git.notOnGithub'))
         }
-        const sameRepo = to.github.owner === base.owner && to.github.repo === base.repo
-        if (sameRepo && to.branch === draft.base) throw new Error(t('git.sameBranch'))
-        const created = await createPullRequest(exec, status.repo!.root, {
-          ...draft,
-          repo: `${base.owner}/${base.repo}`,
-          head: sameRepo ? to.branch : `${to.github.owner}:${to.branch}`,
-        })
-        return { url: created.url, head: to.branch }
+        if (!target.crossRepository && target.branch === draft.base) {
+          throw new Error(t('git.sameBranch'))
+        }
+        const cwd = status.repo!.root
+        try {
+          const { url } = await createPullRequest(exec, cwd, {
+            ...draft,
+            repo: ghRepository(target.repository),
+            head: target.head,
+          })
+          return { url, head: target.branch, branch, existing: null }
+        } catch (error) {
+          const existing = await blockingPullRequest(cwd, target, draft.base, error)
+          if (!existing) throw error
+          return { url: existing.url, head: target.branch, branch, existing }
+        }
       })
+      if (value.existing) {
+        references.recordPullRequest(value.existing)
+        showOpenedPullRequest(projectPath, value.branch, value.existing)
+        return { ...value.existing, existing: true }
+      }
       try {
-        return await api.pullRequest(value.url)
+        const pr = await api.pullRequest(value.url)
+        showOpenedPullRequest(projectPath, value.branch, pr)
+        return pr
       } catch (error) {
         // The pull request exists; only its details are missing until the next poll.
         const current = lookup(projectPath)
@@ -2607,9 +2622,22 @@ export function createGitService(
         } else {
           log('warn', `${projectPath}: gh pr view failed: ${messageOf(error)}`)
         }
-        return createdPullRequest(value.url, value.head, draft, now())
+        const pr = createdPullRequest(value.url, value.head, draft, now())
+        showOpenedPullRequest(projectPath, value.branch, pr)
+        return pr
       }
     },
+
+    mergeOptions: (projectPath, url) => prActions.mergeOptions(projectPath, url),
+    mergePullRequest: (projectPath, request) => prActions.mergePullRequest(projectPath, request),
+    checkFailures: (projectPath, url) => prActions.checkFailures(projectPath, url),
+    pullRequestFiles: (projectPath, url) => prActions.pullRequestFiles(projectPath, url),
+    pullRequestDiscussions: (projectPath, url) =>
+      prActions.pullRequestDiscussions(projectPath, url),
+    replyPullRequestDiscussion: (projectPath, request) =>
+      prActions.replyPullRequestDiscussion(projectPath, request),
+    resolvePullRequestDiscussion: (projectPath, request) =>
+      prActions.resolvePullRequestDiscussion(projectPath, request),
 
     async commit(projectPath, oid) {
       const state = await resolveProject(projectPath)
@@ -2650,7 +2678,11 @@ export function createGitService(
       }
       const loadKey = `${seq}\0${fingerprint}\0${refsEpoch}\0${worktreeEpoch}`
       return dedupeInFlight(active.changesLoads, loadKey, async () => {
-        const files = (await readChanges(exec, active.projectPath, status.head.oid === null)).files
+        const files = (
+          await readChanges(exec, active.projectPath, status.head.oid === null, {
+            repoRoot: status.repo?.root,
+          })
+        ).files
         if (
           active.seq === seq &&
           active.fingerprint === fingerprint &&
@@ -2670,13 +2702,20 @@ export function createGitService(
       })
     },
 
-    async commitContext(projectPath, paths) {
+    async commitContext(projectPath, paths, options) {
       const state = await resolveProject(projectPath)
       const status = await knownStatus(state)
       if (!status.repo) throw new Error(t('git.notRepository'))
+      const root = status.repo.root
       const { files } = await selectChanges(status, paths, { lineCounts: true })
-      await assertRenameOldPathsSafe(status.repo.root, files, 'commit')
-      return readCommitContext(exec, status.repo.root, files, status.head.oid === null)
+      await assertRenameOldPathsSafe(root, files, 'commit')
+      const pathApi = process.platform === 'win32' ? win32 : posix
+      return readCommitContext(exec, root, files, status.head.oid === null, {
+        ...(options?.partialFiles ? { partialFiles: options.partialFiles } : {}),
+        ...(options?.choiceOf
+          ? { choiceOf: (rel) => options.choiceOf!(pathApi.join(root, rel)) }
+          : {}),
+      })
     },
 
     async pullRequestContext(projectPath, base, options) {
@@ -2727,32 +2766,84 @@ export function createGitService(
       })
     },
 
-    async fileDiff(projectPath, path, oldPath, ref) {
+    async repositoryRoot(projectPath) {
+      return (await knownStatus(await resolveProject(projectPath))).repo?.root ?? null
+    },
+
+    async fileDiff(
+      projectPath,
+      path,
+      oldPath,
+      ref,
+      choiceOf,
+      baseRef = null,
+      toWorkingTree = false,
+    ) {
       const state = await resolveProject(projectPath)
       const status = await knownStatus(state)
       const active = resolveState(state)
       if (!status.repo) throw new Error(t('git.notRepository'))
       const unborn = status.head.oid === null
-      if (ref !== null) {
-        const immutable = HEX_40_RE.test(ref)
+      const choice =
+        (await choiceOf?.(
+          (process.platform === 'win32' ? win32 : posix).join(status.repo.root, path),
+        )) ?? NO_CHOICE
+      const chosen = `${choice.file ?? ''}\0${choice.project ?? ''}`
+      if (ref !== null && !toWorkingTree) {
+        const immutable = HEX_40_RE.test(ref) && (baseRef === null || HEX_40_RE.test(baseRef))
+        const baseKey = baseRef ? baseRef.toLowerCase() : ''
         const cacheKey = immutable
-          ? `${ref.toLowerCase()}\0${path}\0${oldPath ?? ''}`
-          : `ref:${active.refsEpoch}\0${ref}\0${path}\0${oldPath ?? ''}`
+          ? `${baseKey}\0${ref.toLowerCase()}\0${path}\0${oldPath ?? ''}\0${chosen}`
+          : `ref:${active.refsEpoch}\0${baseKey}\0${ref}\0${path}\0${oldPath ?? ''}\0${chosen}`
         if (immutable || active.watcher?.alive === true) {
           const cached = lruGet(active.fileDiffCache, cacheKey)
           if (cached) return cached
         }
         return dedupeInFlight(active.fileDiffLoads, cacheKey, async () => {
-          const diff = await readFileDiff(exec, status.repo!.root, path, oldPath, ref, unborn)
+          const diff = await readFileDiff(
+            exec,
+            status.repo!.root,
+            path,
+            oldPath,
+            ref,
+            unborn,
+            choice,
+            baseRef,
+          )
           if (immutable || active.watcher?.alive === true) {
             lruSet(active.fileDiffCache, cacheKey, diff, FILE_DIFF_CACHE_SIZE)
           }
           return diff
         })
       }
-      const loadKey = `wt:${active.seq}\0${active.worktreeEpoch}\0${path}\0${oldPath ?? ''}`
+      const loadKey = `wt:${active.seq}\0${active.worktreeEpoch}\0${ref ?? ''}\0${path}\0${oldPath ?? ''}\0${chosen}`
       return dedupeInFlight(active.fileDiffLoads, loadKey, () =>
-        readFileDiff(exec, status.repo!.root, path, oldPath, null, unborn),
+        readFileDiff(
+          exec,
+          status.repo!.root,
+          path,
+          oldPath,
+          ref,
+          unborn,
+          choice,
+          null,
+          toWorkingTree,
+        ),
+      )
+    },
+
+    async diffImages(projectPath, path, oldPath, ref, baseRef = null, toWorkingTree = false) {
+      const status = await knownStatus(await resolveProject(projectPath))
+      if (!status.repo) throw new Error(t('git.notRepository'))
+      return readDiffImages(
+        exec,
+        status.repo.root,
+        path,
+        oldPath,
+        ref,
+        status.head.oid === null,
+        baseRef,
+        toWorkingTree,
       )
     },
 
@@ -2790,12 +2881,20 @@ export function createGitService(
           const remotes = await readRemotes(exec, status.repo!.root, gitlabOptions)
           return { remotes, configSignature: active.cache.config?.signature ?? '' }
         }
-        const [branches, remoteBranches, remotesRead] = await Promise.all([
-          readBranches(exec, status.repo!.root),
+        const defaultBaseRef =
+          status.remote && status.defaultBranch
+            ? `refs/remotes/${status.remote.name}/${status.defaultBranch}`
+            : null
+        const [branches, remoteBranches, tags, remotesRead] = await Promise.all([
+          readBranches(exec, status.repo!.root, {
+            defaultBranch: status.defaultBranch,
+            defaultBaseRef,
+          }),
           readRemoteBranches(exec, status.repo!.root),
+          readTags(exec, status.repo!.root),
           readRemotesFromCache(),
         ])
-        const value: BranchList = { branches, remoteBranches, remotes: remotesRead.remotes }
+        const value: BranchList = { branches, remoteBranches, tags, remotes: remotesRead.remotes }
         if (active.refsEpoch === epoch) {
           active.branchesCache = {
             refsEpoch: epoch,
@@ -2812,134 +2911,44 @@ export function createGitService(
       const status = await knownStatus(state)
       const active = resolveState(state)
       if (!status.repo) throw new Error(t('git.notRepository'))
-      const normalized = normalizeBranchGraphOptions(options)
-      const pageKey = `${normalized.limit}:${normalized.skip}`
-      const epoch = active.refsEpoch
-      if (active.watcher?.alive === true && active.graphCache.refsEpoch === epoch) {
-        const cached = lruGet(active.graphCache.pages, pageKey)
-        if (cached) return cached
-      }
-      return dedupeInFlight(active.graphLoads, `${epoch}:${pageKey}`, async () => {
-        const repoRoot = status.repo!.root
-        const cachedRefs =
-          active.watcher?.alive === true && active.graphCache.refsEpoch === epoch
-            ? active.graphCache.refs
-            : null
-        const refs =
-          cachedRefs ??
-          (await dedupeInFlight(active.graphRefsLoads, String(epoch), async () => {
-            const snapshot = await readBranchGraphRefs(exec, repoRoot)
-            if (active.refsEpoch === epoch) {
-              if (active.graphCache.refsEpoch !== epoch) {
-                active.graphCache.pages.clear()
-                active.graphCache.refsEpoch = epoch
-              }
-              active.graphCache.refs = snapshot
-            }
-            return snapshot
-          }))
-        const page = await readBranchGraph(exec, repoRoot, normalized, refs)
-        if (active.refsEpoch === epoch) {
-          if (active.graphCache.refsEpoch !== epoch) {
-            active.graphCache.pages.clear()
-            active.graphCache.refs = null
-            active.graphCache.refsEpoch = epoch
-          }
-          if (active.graphCache.refs === null) active.graphCache.refs = refs
-          lruSet(active.graphCache.pages, pageKey, page, GRAPH_CACHE_SIZE)
-        }
-        return page
-      })
+      return executeBranchGraphRead(
+        graphRequests,
+        {
+          exec,
+          repoRoot: status.repo.root,
+          watcherAlive: active.watcher?.alive === true,
+          getRefsEpoch: () => active.refsEpoch,
+          graphCache: active.graphCache,
+          graphRefsLoads: active.graphRefsLoads,
+          graphLoads: active.graphLoads,
+          cacheSize: GRAPH_CACHE_SIZE,
+          lruGet,
+          lruSet,
+          dedupe: dedupeInFlight,
+        },
+        options,
+      )
     },
 
-    async pullRequest(url, fresh = false) {
-      if (disposed) throw new Error('The git service is disposed')
-      if (!GITHUB_PULL_REQUEST_URL.test(url)) throw new Error('Not a GitHub pull request URL')
-      const cached = pullRequestCache.get(url)
-      if (!fresh && cached && now() - cached.at < PULL_REQUEST_CACHE_MS) return cached.value
-      let load = pullRequestLoads.get(url)
-      if (!load) {
-        load = track(loadPullRequest(url, fresh)).finally(() => pullRequestLoads.delete(url))
-        pullRequestLoads.set(url, load)
-      }
-      return load
+    cancelGraph(ownerId, requestId) {
+      return graphRequests.cancel(ownerId, requestId)
     },
 
-    async issue(url, fresh = false) {
-      if (disposed) throw new Error('The git service is disposed')
-      if (!GITHUB_ISSUE_URL.test(url)) throw new Error('Not a GitHub issue URL')
-      const cached = issueCache.get(url)
-      if (!fresh && cached && now() - cached.at < PULL_REQUEST_CACHE_MS) return cached.value
-      let load = issueLoads.get(url)
-      if (!load) {
-        load = track(loadIssue(url, fresh)).finally(() => issueLoads.delete(url))
-        issueLoads.set(url, load)
-      }
-      return load
-    },
+    pullRequest: references.pullRequest,
+    issue: references.issue,
+    stack: references.stack,
+    searchReferences: references.searchReferences,
+    knownPullRequest: references.knownPullRequest,
+    avatarUrl: references.avatarUrl,
 
-    async stack(url, fresh = false) {
-      if (disposed) throw new Error('The git service is disposed')
-      if (githubReferenceOf(url)?.kind !== 'stack') {
-        throw new Error('Not a GitHub pull request stack URL')
-      }
-      const cached = stackCache.get(url)
-      if (cached && !fresh) {
-        // Repositories without Stacks or without access are cached longer so hover never spams gh.
-        const ttl =
-          cached.value.kind === 'unavailable' &&
-          (cached.value.reason === 'not-found' || cached.value.reason === 'forbidden')
-            ? UNREADABLE_RETRY_MS
-            : PULL_REQUEST_CACHE_MS
-        if (now() - cached.at < ttl) return cached.value
-      }
-      let load = stackLoads.get(url)
-      if (!load) {
-        load = track(loadStack(url, fresh)).finally(() => stackLoads.delete(url))
-        stackLoads.set(url, load)
-      }
-      return load
-    },
-
-    async searchReferences(owner, repo, query) {
-      if (disposed) throw new Error('The git service is disposed')
-      if (!GITHUB_LOGIN.test(owner) || !isRepositoryName(repo)) {
-        throw new Error('Not a GitHub repository')
-      }
-      const normalized = query.trim().slice(0, 100)
-      const key = `${owner.toLowerCase()}/${repo.toLowerCase()}\0${normalized.toLowerCase()}`
-      const cached = referenceSearchCache.get(key)
-      if (cached) {
-        const ttl =
-          cached.value.kind === 'ok'
-            ? REFERENCE_SEARCH_CACHE_MS
-            : cached.value.reason === 'gh-missing' || cached.value.reason === 'gh-signed-out'
-              ? REFERENCE_SEARCH_CACHE_MS
-              : REFERENCE_SEARCH_FAILURE_CACHE_MS
-        if (now() - cached.at < ttl) return cached.value
-      }
-      let load = referenceSearchLoads.get(key)
-      if (!load) {
-        load = track(loadReferenceSearch(key, owner, repo, normalized)).finally(() =>
-          referenceSearchLoads.delete(key),
-        )
-        referenceSearchLoads.set(key, load)
-      }
-      return load
-    },
-
-    knownPullRequest,
-
-    async avatarUrl(login) {
-      if (disposed) throw new Error('The git service is disposed')
-      if (!GITHUB_LOGIN.test(login)) throw new Error('Not a GitHub login')
-      if (avatarUrls.has(login)) return avatarUrls.get(login) ?? null
-      let load = avatarUrlLoads.get(login)
-      if (!load) {
-        load = track(loadAvatarUrl(login)).finally(() => avatarUrlLoads.delete(login))
-        avatarUrlLoads.set(login, load)
-      }
-      return load
+    async commitAuthorAvatars(projectPath, commits) {
+      if (disposed || commits.length === 0) return {}
+      const state = await resolveProject(projectPath)
+      const status = await knownStatus(state)
+      const github =
+        status.remote?.github ?? (status.push?.kind === 'remote' ? status.push.github : null)
+      if (!status.repo || !github) return {}
+      return track(commitAvatars.lookup(github, status.repo.root, commits))
     },
 
     async currentPullRequest(projectPath) {
@@ -2949,9 +2958,7 @@ export function createGitService(
       // Undefined while gh has not answered for the branch that is checked out.
       const known = (): PullRequest | null | undefined => {
         const known = state.pullRequest
-        return known && known.branch === (state.status?.head.branch ?? null)
-          ? known.value
-          : undefined
+        return known && known.branch === committedBranch(state.status) ? known.value : undefined
       }
       if (known() === undefined) await requestPoll(state, true)
       return known() ?? null
@@ -2979,25 +2986,11 @@ export function createGitService(
     async reloadTools() {
       toolsGeneration += 1
       knownGitlabHosts.invalidate()
+      commitAvatars.resetAuth()
       const generation = toolsGeneration
       const tools = await runToolsProbe(true, { resetGlabHosts: true })
       if (!disposed && generation === toolsGeneration) {
-        for (const [url, entry] of stackCache) {
-          if (
-            entry.value.kind === 'unavailable' &&
-            (entry.value.reason === 'gh-missing' || entry.value.reason === 'gh-signed-out')
-          ) {
-            stackCache.delete(url)
-          }
-        }
-        for (const [key, entry] of referenceSearchCache) {
-          if (
-            entry.value.kind === 'unavailable' &&
-            (entry.value.reason === 'gh-missing' || entry.value.reason === 'gh-signed-out')
-          ) {
-            referenceSearchCache.delete(key)
-          }
-        }
+        references.clearGhUnavailableCaches()
         for (const state of uniqueStates()) {
           if (!isLive(state)) continue
           if (state.status?.remote && !state.status.remote.github && !state.status.remote.gitlab) {
@@ -3126,6 +3119,8 @@ export function createGitService(
 
     async dispose() {
       disposed = true
+      graphRequests.abortAll()
+      revertUndoStore.clear()
       references.stop()
       for (const entry of autoFixWatches.values()) clearAutoFixTimer(entry)
       autoFixWatches.clear()

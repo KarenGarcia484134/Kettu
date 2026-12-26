@@ -1,4 +1,4 @@
-import { mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -9,6 +9,8 @@ import {
   agentForReport,
   buildReportFiles,
   settingsForReport,
+  settingsPatchForLog,
+  writeReport,
   type ReportParts,
 } from './report-bundle'
 import { createRedactor } from './redact'
@@ -387,6 +389,150 @@ describe('settingsForReport', () => {
     expect(shown).toContain('/usr/local/bin/claude')
   })
 
+  it('leaves out the address, name, id and pin of every own relay', async () => {
+    const pin = 'q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA'
+    const remote = {
+      ownRelays: [
+        {
+          id: 'relay-ann-lee-dev',
+          name: 'Ann home relay',
+          url: 'https://relay.ann-lee.dev',
+          pin,
+          enabled: true,
+        },
+        { id: 'default', name: null, url: 'https://203.0.113.7:7443', pin: null, enabled: false },
+      ],
+      ownRelay: { url: 'https://relay.ann-lee.dev', pin },
+      relayOrder: ['official', 'own:relay-ann-lee-dev', 'own:default', 'community'],
+      webhookRelayId: 'relay-ann-lee-dev',
+      relayPreference: 'own:https://relay.ann-lee.dev',
+    }
+    const base = await parts([])
+    base.settings = { ...settings, remote: { ...settings.remote, ...remote } }
+    const time = new Date(NOW - 60_000).toISOString()
+    const record = {
+      time,
+      source: 'action',
+      message: 'settings.update',
+      data: { patch: { remote } },
+    }
+    const log = path.join(base.logDir!, 'main.log')
+    await writeFile(log, JSON.stringify(record))
+    await utimes(log, new Date(NOW), new Date(NOW))
+
+    const files = await buildReportFiles(base)
+    const all = text(files)
+    for (const leaked of ['ann-lee', 'Ann home relay', '203.0.113.7', pin]) {
+      expect(all).not.toContain(leaked)
+    }
+    const shown = {
+      ownRelays: { count: 2 },
+      ownRelay: { url: '<set>', pin: '<set>' },
+      relayOrder: ['official', 'own:<set>', 'own:<set>', 'community'],
+      webhookRelayId: '<set>',
+      relayPreference: 'own:<set>',
+    }
+    expect(JSON.parse(files.get('settings.json') as string).remote).toMatchObject(shown)
+    expect(JSON.parse(files.get('logs/main.log') as string).data.patch.remote).toEqual(shown)
+    expect(settingsForReport({ remote: { relayPreference: 'official:hk-1' } })).toEqual({
+      remote: { relayPreference: 'official:hk-1' },
+    })
+  })
+
+  it('masks every own relay in all log text and keeps the records whole', async () => {
+    const pin = 'q83vEjRWeJCrze8SNFZ4kKvN7xI0VniQq83vEjRWeJA'
+    const base = await parts(['messages', 'verbose'])
+    base.settings = {
+      ...settings,
+      remote: {
+        ...settings.remote,
+        ownRelays: [
+          {
+            id: 'relay-ann-lee-dev',
+            name: 'Ann "home" relay',
+            url: 'https://relay.ann-lee.dev:7443',
+            pin,
+            enabled: true,
+          },
+          // A name that is an ordinary word, and one of a record's own.
+          { id: 'default', name: 'info', url: 'https://[fd00::7]', pin: null, enabled: false },
+          { id: 'nas', name: null, url: 'http://nas:8080', pin: null, enabled: false },
+        ],
+        ownRelay: { url: 'https://relay.ann-lee.dev:7443', pin },
+      },
+    }
+    const messages = [
+      'Added relay at https://relay.ann-lee.dev:7443',
+      'getaddrinfo ENOTFOUND RELAY.ann-lee.dev',
+      'wss://relay.ann-lee.dev:7443/v1/host closed',
+      `Failed to delete synced own-relay key "relay-ann-lee-dev", pin ${pin}`,
+      'Checked Ann "home" relay, then {"name":"Ann \\"home\\" relay"}',
+      'connect ECONNREFUSED fd00::7:443 and http://nas:8080',
+    ]
+    const at = NOW - 60_000
+    const main = path.join(base.logDir!, 'main.log')
+    const verbose = path.join(base.logDir!, 'verbose-main.log')
+    const records = [
+      ...messages.map((message) => line(1, message)),
+      JSON.stringify({
+        time: new Date(at).toISOString(),
+        level: 'info',
+        message: 'the default of nasty information',
+        data: { keys: { 'relay-ann-lee-dev': 'https://relay.ann-lee.dev:7443' } },
+      }),
+      '    at https://relay.ann-lee.dev:7443 (a line that is no record)',
+    ].join('\n')
+    for (const file of [main, verbose]) {
+      await writeFile(file, records)
+      await utimes(file, new Date(NOW), new Date(NOW))
+    }
+    base.host = {
+      ...host,
+      agents: [
+        {
+          ...host.agents[0]!,
+          traffic: [{ at, direction: 'out', message: { text: messages[0] } }],
+          stderr: messages[1],
+        },
+      ],
+      log: messages.map((message) => ({ at, level: 'info', message, data: { message } })),
+      mcpLogs: [{ instance: 'i1', server: 'files', text: messages.join('\n') }],
+    } as unknown as DiagnosticsBundle
+
+    const files = await buildReportFiles(base)
+    const all = text(files)
+    for (const leaked of ['ann-lee', 'Ann \\"home', 'Ann "home', 'fd00::7', '//nas', pin]) {
+      expect(all.toLowerCase(), leaked).not.toContain(leaked.toLowerCase())
+    }
+    const kept = (files.get('logs/main.log') as string).trimEnd().split('\n')
+    const parsed = kept.slice(0, -1).map((entry) => JSON.parse(entry))
+    expect(parsed[0]).toMatchObject({ level: 'info', message: 'Added relay at <relay>' })
+    expect(parsed.at(-1)).toMatchObject({
+      level: 'info',
+      message: 'the default of nasty information',
+      data: { keys: { '<relay>': '<relay>' } },
+    })
+    expect(JSON.parse(files.get('host-log.json') as string)[0]).toMatchObject({ at, level: 'info' })
+  })
+
+  it('writes a settings change to the log without the own relays it refers to', () => {
+    const remote = {
+      relayPreference: 'own:https://relay.ann-lee.dev',
+      relayOrder: ['own:relay-ann-lee-dev', 'official'],
+      webhookRelayId: 'relay-ann-lee-dev',
+      terminal: true,
+    }
+    expect(settingsPatchForLog({ appearance: { theme: 'dark' }, remote })).toEqual({
+      appearance: { theme: 'dark' },
+      remote: {
+        relayPreference: 'own:<set>',
+        relayOrder: ['own:<set>', 'official'],
+        webhookRelayId: '<set>',
+        terminal: true,
+      },
+    })
+  })
+
   it('redacts renamed default agent names in agentForReport while keeping unchanged harness names', () => {
     const baseAgent = host.agents[0]!
     const renamed = agentForReport({
@@ -492,4 +638,24 @@ describe('parseReportRequest', () => {
     ]
     for (const value of bad) expect(() => parseReportRequest(value)).toThrow(ReportRequestError)
   })
+})
+
+describe('writeReport permissions', () => {
+  it.skipIf(process.platform === 'win32')(
+    'creates the reports folder as 0700 and the zip as 0600 without changing its parent folder',
+    async () => {
+      const root = await folder()
+      const parent = path.join(root, 'parent')
+      await mkdir(parent, { mode: 0o755 })
+      await chmod(parent, 0o755)
+      const reportsDir = path.join(parent, 'reports')
+
+      const built = await writeReport(await parts([]), reportsDir)
+      expect(built.ok).toBe(true)
+      if (!built.ok) return
+      expect((await stat(parent)).mode & 0o777).toBe(0o755)
+      expect((await stat(reportsDir)).mode & 0o777).toBe(0o700)
+      expect((await stat(built.file)).mode & 0o777).toBe(0o600)
+    },
+  )
 })

@@ -8,7 +8,8 @@ import type { AgentConnection, PromptBlock, PromptResult, SessionTarget } from '
 import { Diagnostics } from '../diagnostics'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 
 interface Deferred<T> {
@@ -162,6 +163,7 @@ async function createRaceHarness(options?: { deferSteer?: boolean }) {
     } as unknown as Projects,
     scratch: { contains: () => false, create: async () => dir } as unknown as ScratchFolders,
     attachments: {
+      sent: { use: () => {}, sessionsRemoved: async () => {} },
       get: (id: string) => attachmentRecord(id),
       view: (id: string) => attachmentRecord(id),
       bytes: async (record: { id: string }) => {

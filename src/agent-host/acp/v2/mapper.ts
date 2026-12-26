@@ -3,6 +3,11 @@
 // from Kettu's shared thread model and UI.
 
 import * as acp from '@agentclientprotocol/sdk/experimental/v2/unstable'
+import {
+  formatRawToolFailureOutput,
+  parseHookFailureTitle,
+  rawOutputHookCommand,
+} from '@shared/hook-failure'
 import type { Platform } from '@shared/platform'
 import type {
   ConfigOption,
@@ -60,8 +65,15 @@ import {
   type MapperOutput,
   type SubagentState,
 } from '../../session-updates'
-import { CARRIED_DATA_LIMIT, cachedInInput, normalizeUsageCost } from '../mapper'
+import {
+  CARRIED_DATA_LIMIT,
+  cachedInInput,
+  isAcpCommandSkill,
+  markStackable,
+  normalizeUsageCost,
+} from '../mapper'
 import { parseAcpRetryUpdate } from '../agy-stream-retry'
+import { withoutRepeatedReply } from '../repeated-replies'
 import type { V2TerminalTracker } from './terminals'
 
 class Output implements MapperOutput {
@@ -114,6 +126,9 @@ export function mapV2ContentRef(block: acp.ContentBlock): ContentRef {
   if (acp.ContentBlock.isResource(block)) {
     const { resource } = block
     const kind = /^(audio|video)\//i.exec(resource.mimeType ?? '')?.[1]?.toLowerCase()
+    if ('blob' in resource && /^image\/(?!svg)/i.test(resource.mimeType ?? '')) {
+      return { kind: 'image', mimeType: resource.mimeType!, data: resource.blob }
+    }
     if ('blob' in resource && resource.mimeType && (kind === 'audio' || kind === 'video')) {
       return carriedRef(kind, resource.mimeType, resource.blob, uriName(resource.uri))
     }
@@ -244,11 +259,19 @@ function diffLocations(
   platform: Platform = process.platform as Platform,
 ): ToolEntry['locations'] {
   const locations: ToolEntry['locations'] = []
+  const seen = new Set<string>()
+  const push = (raw: unknown): void => {
+    if (typeof raw !== 'string' || raw === '') return
+    const normalized = normalizeLocalPath(raw, platform)
+    if (seen.has(normalized)) return
+    seen.add(normalized)
+    locations.push({ path: normalized })
+  }
   for (const change of diff.changes) {
-    const path = (change as Record<string, unknown>).path
-    if (typeof path === 'string' && path !== '') {
-      locations.push({ path: normalizeLocalPath(path, platform) })
+    if (acp.DiffChange.isMove(change)) {
+      push(change.oldPath)
     }
+    push((change as Record<string, unknown>).path)
   }
   return locations
 }
@@ -276,6 +299,8 @@ export interface V2MapOptions {
   sessionId?: string
   terminals?: V2TerminalTracker
   skills?: ReadonlySet<string>
+  /** The agent's commands that stack at the start of a message. */
+  stackable?: readonly string[]
   /** Message IDs submitted by this client in the live turn, whose echoed updates are skipped. */
   echoedUserMessages?: ReadonlySet<string>
 }
@@ -370,11 +395,15 @@ function mapMessageChunk(
 ): void {
   const existingId = findMessageEntryId(ctx, kind, chunk.messageId)
   const existing = existingId ? ctx.thread.byId[existingId] : undefined
-  const text = acp.ContentBlock.isText(chunk.content) ? chunk.content.text : null
-  const isText = text !== null
+  let text = acp.ContentBlock.isText(chunk.content) ? chunk.content.text : null
+  if (text !== null && kind === 'agent' && !ctx.replaying) {
+    const shown = existing?.kind === 'agent' ? existing : null
+    text = withoutRepeatedReply(text, shown, chunk.messageId, ctx.scope)
+    if (text === null) return
+  }
 
   if (existing && existing.kind === kind) {
-    if (isText) {
+    if (text !== null) {
       if (text !== '') {
         out.patches.push({ op: 'entry.appendText', id: existing.id, text })
       }
@@ -394,7 +423,7 @@ function mapMessageChunk(
     return
   }
 
-  if (kind === 'thought' && !isText) {
+  if (kind === 'thought' && text === null) {
     out.effects.push({
       kind: 'ignored',
       variant: 'agent_thought_chunk',
@@ -410,7 +439,7 @@ function mapMessageChunk(
       kind: 'agent',
       id,
       markdown: text ?? '',
-      attachments: isText ? [] : [mapV2ContentRef(chunk.content)],
+      attachments: text === null ? [mapV2ContentRef(chunk.content)] : [],
       streaming,
       ...(streaming ? { at: ctx.now } : {}),
     })
@@ -642,6 +671,33 @@ function mapToolCallUpdate(
   }
   if (question !== undefined) changes.question = question
 
+  const rawOutput = (update as { rawOutput?: unknown }).rawOutput
+  const effectiveTitle = changes.title ?? (existing?.kind === 'tool' ? existing.title : undefined)
+  const effectiveStatus =
+    changes.status ?? (existing?.kind === 'tool' ? existing.status : undefined)
+  const rawOutputCommand = rawOutputHookCommand(rawOutput)
+  if (
+    rawOutputCommand &&
+    !changes.rawInput &&
+    !(existing?.kind === 'tool' && existing.rawInput) &&
+    effectiveTitle &&
+    parseHookFailureTitle(effectiveTitle) !== null
+  ) {
+    changes.rawInput = toLf(rawOutputCommand)
+  }
+  const effectiveContent = changes.content ?? (existing?.kind === 'tool' ? existing.content : [])
+  if (effectiveStatus === 'failed' && effectiveContent.length === 0 && rawOutput != null) {
+    const hasRawCommand = Boolean(
+      changes.rawInput ?? (existing?.kind === 'tool' ? existing.rawInput : undefined),
+    )
+    const failureText = formatRawToolFailureOutput(rawOutput, {
+      includeCommand: !hasRawCommand,
+    })
+    if (failureText !== null) {
+      changes.content = [{ type: 'markdown', markdown: toLf(failureText) }]
+    }
+  }
+
   if (existing?.kind === 'tool') {
     if (Object.keys(changes).length > 0) {
       out.patches.push({ op: 'entry.update', id, changes: changes as EntryChanges })
@@ -830,16 +886,23 @@ export function mapV2Config(
 export function mapV2Commands(
   commands: readonly acp.AvailableCommand[] | null | undefined,
   skills?: ReadonlySet<string>,
+  stackable?: readonly string[],
 ): SlashCommand[] {
   const listed = new Map<string, SlashCommand>()
   for (const command of commands ?? []) {
     if (acp.AvailableCommand.isCommand(command)) {
-      if (listed.has(command.name)) continue
+      const isSkill = isAcpCommandSkill(command, skills)
+      const existing = listed.get(command.name)
+      if (existing) {
+        if (isSkill && existing.kind !== 'skill') {
+          listed.set(command.name, { ...existing, kind: 'skill' })
+        }
+        continue
+      }
       const hint =
         command.input && acp.AvailableCommandInput.isText(command.input)
           ? command.input.hint
           : undefined
-      const isSkill = skills?.has(command.name) === true
       listed.set(command.name, {
         name: command.name,
         description: command.description,
@@ -847,7 +910,13 @@ export function mapV2Commands(
         ...(isSkill ? { kind: 'skill' as const } : {}),
       })
     } else if (acp.AvailableCommand.isSkill(command)) {
-      if (listed.has(command.name)) continue
+      const existing = listed.get(command.name)
+      if (existing) {
+        if (existing.kind !== 'skill') {
+          listed.set(command.name, { ...existing, kind: 'skill' })
+        }
+        continue
+      }
       listed.set(command.name, {
         name: command.name,
         description: command.description,
@@ -855,7 +924,7 @@ export function mapV2Commands(
       })
     }
   }
-  return [...listed.values()]
+  return markStackable([...listed.values()], stackable)
 }
 
 export function mapV2AuthMethod(method: acp.AuthMethod): AuthMethodInfo {
@@ -1144,7 +1213,9 @@ export function mapV2SessionUpdate(
   if (acp.SessionUpdate.isAvailableCommandsUpdate(update)) {
     out.patches.push({
       op: 'session.update',
-      changes: { commands: mapV2Commands(update.availableCommands, options?.skills) },
+      changes: {
+        commands: mapV2Commands(update.availableCommands, options?.skills, options?.stackable),
+      },
     })
     return out
   }
@@ -1178,8 +1249,11 @@ export function mapV2SessionUpdate(
   if (acp.SessionUpdate.isUsageUpdate(update)) {
     const previous = ctx.thread.session.usage
     const rateLimit = update._meta?.['_claude/rateLimit']
-    const request = isRequest(ctx, update.used, rateLimit !== undefined)
-    const keepPending = Boolean(previous?.pending && update.used === 0 && !request)
+    // In ACP v2, `used` and `size` may be omitted (preserve previous) or null (reset to 0).
+    const used = update.used === undefined ? (previous?.used ?? 0) : (update.used ?? 0)
+    const size = update.size === undefined ? (previous?.size ?? 0) : (update.size ?? 0)
+    const request = isRequest(ctx, used, rateLimit !== undefined)
+    const keepPending = Boolean(previous?.pending && used === 0 && !request)
     const cache = keepPending
       ? undefined
       : request
@@ -1191,8 +1265,8 @@ export function mapV2SessionUpdate(
       op: 'session.update',
       changes: {
         usage: {
-          used: keepPending ? 0 : update.used,
-          size: update.size,
+          used: keepPending ? 0 : used,
+          size,
           cost,
           tokens: previous?.tokens ?? null,
           ...(cache ? { cache } : {}),

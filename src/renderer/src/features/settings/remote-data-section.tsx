@@ -13,8 +13,15 @@ import {
   SquareLock02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import {
+  createCustomForwardInputController,
+  createRemoteInboxDirEditorController,
+  type CustomForwardInputState,
+  type RemoteInboxDirEditorState,
+} from '@shared/remote-settings-inputs'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { toast } from '@renderer/components/ui/toast'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { HostFileBrowserDialog } from '@renderer/features/files/host-file-browser'
 import { errorMessage } from '@renderer/lib/host'
 import { useHostContext, useHostHas } from '@renderer/lib/host-features'
@@ -45,29 +52,11 @@ import { useApply } from './use-apply'
 
 const EMPTY_PORTS: never[] = []
 const EMPTY_TUNNELS: never[] = []
-
-/** Parses `port` or `host:port` (when LAN forwards are enabled) for custom port forwarding. */
-function parseCustomForwardTarget(
-  raw: string,
-  allowLan: boolean,
-): { remoteHost?: string; remotePort: number } | null {
-  const trimmed = raw.trim()
-  if (!trimmed) return null
-  if (/^\d+$/.test(trimmed)) {
-    const port = Number(trimmed)
-    return Number.isInteger(port) && port >= 1 && port <= 65535 ? { remotePort: port } : null
-  }
-  const idx = trimmed.lastIndexOf(':')
-  if (idx <= 0) return null
-  const host = trimmed
-    .slice(0, idx)
-    .replace(/^\[|\]$/g, '')
-    .trim()
-  const port = Number(trimmed.slice(idx + 1))
-  if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null
-  const isLoopback = host === '127.0.0.1' || host === '::1' || host === 'localhost'
-  if (!isLoopback && !allowLan) return null
-  return { remoteHost: host === 'localhost' ? '127.0.0.1' : host, remotePort: port }
+const INITIAL_CUSTOM_FORWARD_STATE: CustomForwardInputState = { value: '', submitting: false }
+const INITIAL_INBOX_DIR_EDITOR_STATE: RemoteInboxDirEditorState = {
+  editing: false,
+  draftDir: '',
+  saving: false,
 }
 
 /** Subscribes to and synthesizes port tunnel, discovered ports, and file inbox state for the active host scope. */
@@ -273,8 +262,24 @@ export function PortDiscoveryRow() {
     busy,
   } = useScopedRemoteData()
   const [refreshing, setRefreshing] = useState(false)
-  const [customTarget, setCustomTarget] = useState('')
+  const [customForwardState, setCustomForwardState] = useState<CustomForwardInputState>(
+    INITIAL_CUSTOM_FORWARD_STATE,
+  )
+  const [customForward] = useState(() => createCustomForwardInputController(setCustomForwardState))
   const [error, setError] = useState<string | null>(null)
+  const [prevScopeKey, setPrevScopeKey] = useState(scopeKey)
+  if (prevScopeKey !== scopeKey) {
+    setPrevScopeKey(scopeKey)
+    setCustomForwardState(INITIAL_CUSTOM_FORWARD_STATE)
+    setError(null)
+  }
+  useEffect(() => {
+    return () => {
+      customForward.invalidate()
+    }
+  }, [customForward, scopeKey])
+
+  const { value: customTarget, submitting: submittingCustom } = customForwardState
   const tunnelRefreshError =
     clientTunnelsError === null
       ? null
@@ -294,39 +299,45 @@ export function PortDiscoveryRow() {
     }
   }
 
+  const openAndToastTunnel = async (remotePort: number, remoteHost?: string): Promise<boolean> => {
+    const tunnel = await openScopedClientTunnel(scope, scopeKey, { remotePort, remoteHost })
+    if (!tunnel) return false
+    toast(
+      t('remote.tunnels.client.openedToast', {
+        local: `${tunnel.localHost}:${tunnel.localPort}`,
+        remote: `${tunnel.remoteHost}:${tunnel.remotePort}`,
+      }),
+    )
+    return true
+  }
+
   const handleOpenTunnel = async (remotePort: number, remoteHost?: string) => {
     setError(null)
     try {
-      const tunnel = await openScopedClientTunnel(scope, scopeKey, { remotePort, remoteHost })
-      if (tunnel) {
-        toast(
-          t('remote.tunnels.client.openedToast', {
-            local: `${tunnel.localHost}:${tunnel.localPort}`,
-            remote: `${tunnel.remoteHost}:${tunnel.remotePort}`,
-          }),
-        )
-      }
+      await openAndToastTunnel(remotePort, remoteHost)
     } catch (err) {
       setError(errorMessage(err))
     }
   }
 
   const handleCustomSubmit = () => {
-    const parsed = parseCustomForwardTarget(customTarget, allowLanForwards)
-    if (!parsed) {
-      setError(
-        allowLanForwards
-          ? t('remote.tunnels.client.invalidTargetLan')
-          : t('remote.tunnels.client.invalidTargetLoopback'),
-      )
-      return
-    }
-    setCustomTarget('')
-    void handleOpenTunnel(parsed.remotePort, parsed.remoteHost)
+    void customForward.submit({
+      allowLanForwards,
+      busy,
+      openTunnel: ({ remotePort, remoteHost }) => openAndToastTunnel(remotePort, remoteHost),
+      onClearError: () => setError(null),
+      onInvalidTarget: () =>
+        setError(
+          allowLanForwards
+            ? t('remote.tunnels.client.invalidTargetLan')
+            : t('remote.tunnels.client.invalidTargetLoopback'),
+        ),
+      onError: (err) => setError(errorMessage(err)),
+    })
   }
 
   const copyAddress = (url: string) => {
-    void navigator.clipboard.writeText(url).then(() => {
+    void copyOrTell(url, () => {
       toast(t('remote.tunnels.client.copied', { url }))
     })
   }
@@ -378,7 +389,7 @@ export function PortDiscoveryRow() {
                       ) : (
                         <button
                           type="button"
-                          className="rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-muted"
+                          className="rounded px-1.5 py-0.5 text-[calc(11px*var(--ui-scale))] font-medium text-primary hover:bg-muted"
                           disabled={busy}
                           onClick={() => void handleOpenTunnel(entry.port)}
                         >
@@ -405,12 +416,15 @@ export function PortDiscoveryRow() {
                       : t('remote.tunnels.client.customPlaceholder')
                   }
                   className="max-w-60 font-mono text-xs"
+                  onCompositionStart={() => customForward.onCompositionStart()}
+                  onCompositionEnd={() => customForward.onCompositionEnd()}
+                  onBlur={() => customForward.onBlur()}
                   onChange={(event) => {
-                    setCustomTarget(event.target.value)
+                    customForward.change(event.target.value)
                     setError(null)
                   }}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
+                    if (customForward.keyDown(event, { busy }) === 'submit') {
                       event.preventDefault()
                       handleCustomSubmit()
                     }
@@ -419,7 +433,8 @@ export function PortDiscoveryRow() {
                 <SetButton
                   variant="secondary"
                   size="sm"
-                  disabled={busy || !customTarget.trim()}
+                  loading={submittingCustom}
+                  disabled={(!submittingCustom && busy) || !customTarget.trim()}
                   onClick={handleCustomSubmit}
                 >
                   {t('remote.tunnels.client.open')}
@@ -508,22 +523,48 @@ export function InboxDirRow() {
   const onHost = useHostContext()
   const { scope, scopeKey, readOnly, isLocalHost, canOpenClientTunnels, snapshot, busy } =
     useScopedRemoteData()
-  const [apply, applyError] = useApply()
+  const [apply, applyError, clearApplyError] = useApply()
   const [error, setError] = useState<string | null>(null)
-  const [editing, setEditing] = useState(false)
-  const [draftDir, setDraftDir] = useState('')
+  const [editorState, setEditorState] = useState<RemoteInboxDirEditorState>(
+    INITIAL_INBOX_DIR_EDITOR_STATE,
+  )
+  const [inboxDirEditor] = useState(() => createRemoteInboxDirEditorController(setEditorState))
   const [browserOpen, setBrowserOpen] = useState(false)
+  const [prevScopeKey, setPrevScopeKey] = useState(scopeKey)
+  if (prevScopeKey !== scopeKey) {
+    setPrevScopeKey(scopeKey)
+    setEditorState(INITIAL_INBOX_DIR_EDITOR_STATE)
+    setError(null)
+  }
+  useEffect(() => {
+    return () => {
+      inboxDirEditor.invalidate()
+    }
+  }, [inboxDirEditor, scopeKey])
+
+  const { editing, draftDir, saving } = editorState
   const { inbox } = snapshot
   const displayDir = formatInboxDirDisplay(inbox.resolvedDir)
   const hostName = onHost.host || t('hosts.self.label')
 
-  const saveRemoteDir = async () => {
-    setError(null)
-    const trimmed = draftDir.trim()
-    await apply({ remote: { inbox: { dir: trimmed || null } } })
-    setEditing(false)
-    void refreshScopedRemoteData(scope, scopeKey)
+  const cancelEditing = () => {
+    if (inboxDirEditor.cancel()) {
+      setError(null)
+      clearApplyError()
+    }
   }
+
+  const saveRemoteDir = () =>
+    inboxDirEditor.save({
+      onBeforeSave: () => {
+        setError(null)
+        clearApplyError()
+      },
+      applyDir: (dir) => apply({ remote: { inbox: { dir } } }),
+      onSaved: () => {
+        void refreshScopedRemoteData(scope, scopeKey)
+      },
+    })
 
   return (
     <div className={readOnly ? 'ui-sg-row ks-disabled-row' : 'ui-sg-row'}>
@@ -536,20 +577,35 @@ export function InboxDirRow() {
               placeholder={inbox.defaultDir}
               aria-label={t('remote.inbox.dir.name')}
               className="min-w-56 flex-1 font-mono text-xs"
-              onChange={(event) => setDraftDir(event.target.value)}
+              readOnly={saving}
+              onCompositionStart={() => inboxDirEditor.onCompositionStart()}
+              onCompositionEnd={() => inboxDirEditor.onCompositionEnd()}
+              onBlur={() => inboxDirEditor.onBlur()}
+              onChange={(event) => {
+                setError(null)
+                clearApplyError()
+                inboxDirEditor.change(event.target.value)
+              }}
               onKeyDown={(event) => {
-                if (event.key === 'Enter') {
+                const action = inboxDirEditor.keyDown(event)
+                if (action === 'save') {
                   event.preventDefault()
                   void saveRemoteDir()
-                } else if (event.key === 'Escape') {
-                  setEditing(false)
+                } else if (action === 'cancel') {
+                  event.stopPropagation()
+                  cancelEditing()
                 }
               }}
             />
-            <SetButton variant="primary" size="sm" onClick={() => void saveRemoteDir()}>
+            <SetButton
+              variant="primary"
+              size="sm"
+              loading={saving}
+              onClick={() => void saveRemoteDir()}
+            >
               {t('remote.inbox.dir.save')}
             </SetButton>
-            <SetButton variant="ghost" size="sm" onClick={() => setEditing(false)}>
+            <SetButton variant="ghost" size="sm" disabled={saving} onClick={cancelEditing}>
               {t('remote.inbox.dir.cancel')}
             </SetButton>
           </span>
@@ -625,8 +681,9 @@ export function InboxDirRow() {
                 variant="secondary"
                 size="sm"
                 onClick={() => {
-                  setDraftDir(inbox.isCustomDir ? inbox.resolvedDir : '')
-                  setEditing(true)
+                  setError(null)
+                  clearApplyError()
+                  inboxDirEditor.startEdit(inbox.isCustomDir ? inbox.resolvedDir : '')
                 }}
               >
                 {t('remote.inbox.dir.change')}
@@ -656,6 +713,7 @@ export function InboxConfirmRow() {
       <span className="ui-sg-label">
         <b>{t('remote.inbox.confirm.name')}</b>
         <small>{t('remote.inbox.confirm.description')}</small>
+        {snapshot.inbox.canAsk === false && <small>{t('remote.inbox.confirm.noApp')}</small>}
       </span>
       <span className="ui-sg-control">
         <ControlError error={error} />

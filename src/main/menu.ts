@@ -1,6 +1,6 @@
 import { app, BrowserWindow, Menu, type MenuItemConstructorOptions } from 'electron'
 import type { AppCommand } from '@shared/ipc'
-import type { ZoomStep } from '@shared/settings'
+import type { ZoomLevel, ZoomStep } from '@shared/settings'
 import {
   menuRegistersAcceleratorOnMac,
   resolveShortcut,
@@ -10,8 +10,10 @@ import {
 } from '@shared/shortcuts'
 import { isDebugRun } from './debug-mode'
 import { sendCommand, sendEvent } from './events'
+import { buildGitMenuItem, takeGitMenuStateForInstall } from './git-menu'
 import { t } from './i18n'
-import { currentWindow, isDevToolsWindow, isHiddenOnClose } from './window'
+import { liveContents } from './live-contents'
+import { currentWindow, isDevToolsWindow, isHiddenOnClose, isScreenWindow } from './window'
 
 export interface MenuDeps {
   checkForUpdates(): void
@@ -19,7 +21,8 @@ export interface MenuDeps {
   browserFocused(): boolean
   /** Toggles DevTools for a focused built-in browser view; returns true when handled. */
   toggleBrowserDevTools?(): boolean
-  zoom(step: ZoomStep): void
+  /** Zooms every window a step and returns the zoom now set. */
+  zoom(step: ZoomStep): ZoomLevel
   /** 读取当前主窗口是否处于置顶状态，用于渲染窗口菜单勾选态。 */
   alwaysOnTop(): boolean
   /** 切换主窗口置顶状态。 */
@@ -29,6 +32,8 @@ export interface MenuDeps {
   enterThemeSafeMode?(): void
   /** Reloads the target main window without restarting background hosts. */
   reloadWindow?(window: BrowserWindow | null): void
+  /** Restarts Kettu through the main quit/restart flow. */
+  restart?(): void
   reportProblem(): void
 }
 
@@ -57,11 +62,9 @@ export function requestQuitByShortcut(options?: QuitByShortcutOptions): void {
   const byShortcut = options?.triggeredByAccelerator ?? true
   if (!byShortcut || !seen || armed) {
     if (armed) {
-      if (quitHintWindow && !quitHintWindow.isDestroyed()) {
-        sendEvent(quitHintWindow.webContents, 'app:command', { kind: 'quit-hint', countdown: null })
-      }
+      sendEvent(liveContents(quitHintWindow), 'app:command', { kind: 'quit-hint', countdown: null })
       if (seen && candidate !== quitHintWindow) {
-        sendEvent(candidate.webContents, 'app:command', { kind: 'quit-hint', countdown: null })
+        sendEvent(liveContents(candidate), 'app:command', { kind: 'quit-hint', countdown: null })
       }
     }
     quitHintExpiresAt = 0
@@ -71,7 +74,7 @@ export function requestQuitByShortcut(options?: QuitByShortcutOptions): void {
   }
   quitHintExpiresAt = now + QUIT_PRESS_MS
   quitHintWindow = candidate
-  sendEvent(candidate.webContents, 'app:command', {
+  sendEvent(liveContents(candidate), 'app:command', {
     kind: 'quit-hint',
     countdown: { expiresAt: quitHintExpiresAt, duration: QUIT_PRESS_MS },
   })
@@ -79,9 +82,12 @@ export function requestQuitByShortcut(options?: QuitByShortcutOptions): void {
 
 /** Sends a command to the current window only; without one there is nothing to act on. */
 function toCurrentWindow(command: AppCommand): void {
+  const focused = BrowserWindow.getFocusedWindow()
+  // The main window does not act on a shortcut pressed in front of another computer's screen.
+  if (focused && isScreenWindow(focused)) return
   const window = currentWindow()
   // A window closing hid acts on nothing, as one that was gone did not.
-  if (window && !isHiddenOnClose(window)) sendEvent(window.webContents, 'app:command', command)
+  if (window && !isHiddenOnClose(window)) sendEvent(liveContents(window), 'app:command', command)
 }
 
 /**
@@ -107,6 +113,8 @@ export function installMenu(deps: MenuDeps): void {
       ? { accelerator }
       : { accelerator, registerAccelerator: false }
   }
+  const zoomBy = (step: ZoomStep): void =>
+    toCurrentWindow({ kind: 'zoom-hint', zoom: deps.zoom(step) })
   const toggleDevToolsItem: MenuItemConstructorOptions = {
     label: t('menu.toggleDevTools'),
     accelerator: 'Alt+Cmd+I',
@@ -116,7 +124,7 @@ export function installMenu(deps: MenuDeps): void {
         win.close()
         return
       }
-      if (win instanceof BrowserWindow) win.webContents.toggleDevTools()
+      if (win instanceof BrowserWindow) liveContents(win)?.toggleDevTools()
     },
   }
   const reloadWindowItem: MenuItemConstructorOptions | null = deps.reloadWindow
@@ -164,6 +172,15 @@ export function installMenu(deps: MenuDeps): void {
         { role: 'hideOthers', label: t('menu.hideOthers') },
         { role: 'unhide', label: t('menu.showAll') },
         { type: 'separator' },
+        ...(deps.restart
+          ? [
+              {
+                id: 'app.restart',
+                label: t('menu.restart', { name }),
+                click: () => deps.restart?.(),
+              },
+            ]
+          : []),
         {
           label: t('menu.quit', { name }),
           accelerator: 'Cmd+Q',
@@ -195,7 +212,7 @@ export function installMenu(deps: MenuDeps): void {
           label: t('menu.close'),
           accelerator: 'Cmd+W',
           click: (_item, win) => {
-            if (win && isDevToolsWindow(win)) {
+            if (win && (isDevToolsWindow(win) || isScreenWindow(win))) {
               win.close()
               return
             }
@@ -237,22 +254,27 @@ export function installMenu(deps: MenuDeps): void {
           ...menuAccelerator('toggleSidebar'),
           click: () => toCurrentWindow({ kind: 'toggle-sidebar' }),
         },
+        {
+          label: t('menu.toggleSidePanel'),
+          ...menuAccelerator('toggleSidePanel'),
+          click: () => toCurrentWindow({ kind: 'toggle-side-panel' }),
+        },
         { type: 'separator' },
-        { label: t('menu.resetZoom'), accelerator: 'Cmd+0', click: () => deps.zoom(0) },
-        { label: t('menu.zoomIn'), accelerator: 'Cmd+=', click: () => deps.zoom(1) },
-        { label: t('menu.zoomOut'), accelerator: 'Cmd+-', click: () => deps.zoom(-1) },
+        { label: t('menu.resetZoom'), accelerator: 'Cmd+0', click: () => zoomBy(0) },
+        { label: t('menu.zoomIn'), accelerator: 'Cmd+=', click: () => zoomBy(1) },
+        { label: t('menu.zoomOut'), accelerator: 'Cmd+-', click: () => zoomBy(-1) },
         // Hidden twins, so each key zooms with Shift and without, as in Chrome.
         {
           label: t('menu.zoomIn'),
           accelerator: 'Cmd+Plus',
           visible: false,
-          click: () => deps.zoom(1),
+          click: () => zoomBy(1),
         },
         {
           label: t('menu.zoomOut'),
           accelerator: 'Cmd+_',
           visible: false,
-          click: () => deps.zoom(-1),
+          click: () => zoomBy(-1),
         },
         ...development,
         { type: 'separator' },
@@ -281,6 +303,11 @@ export function installMenu(deps: MenuDeps): void {
         },
       ],
     },
+    buildGitMenuItem(
+      takeGitMenuStateForInstall(() => installMenu(deps)),
+      shortcutOverrides,
+      (action) => toCurrentWindow({ kind: 'git', action }),
+    ),
     {
       // The items of Electron's windowMenu role on macOS; the role keeps the window list.
       role: 'windowMenu',

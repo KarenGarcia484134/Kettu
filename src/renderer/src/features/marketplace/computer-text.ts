@@ -4,10 +4,12 @@ import { useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { ComputerFacts, ComputerWhy } from '@shared/marketplace-computers'
 import { platformName } from '@shared/platform'
-import { routeName } from '@renderer/features/settings/host-text'
+import { connectionText, routeName } from '@renderer/features/settings/host-text'
 import { mediumAgo } from '@renderer/lib/format'
 import { currentLocale } from '@renderer/lib/i18n'
-import { useOtherHosts } from '@renderer/stores/hosts'
+import { useNow } from '@renderer/lib/use-now'
+import { isWeb } from '@renderer/lib/platform'
+import { useHostsStore, useOtherHosts } from '@renderer/stores/hosts'
 
 /** Turns a computer's reasons into one short line, in the language shown. */
 export function useWhyText(): (why: readonly ComputerWhy[]) => string | null {
@@ -55,19 +57,30 @@ export function useWhyText(): (why: readonly ComputerWhy[]) => string | null {
 }
 
 /**
- * What a card says under a computer's name when nothing stops it: which computer it is, the relay
- * it is reached through, or its system when the link is direct and says little about it.
+ * State line matching Settings' host picker:
+ * "This computer" for the local machine, "Online · <route>" for an online paired computer,
+ * or "Offline · <last seen>" / "Connecting…" when away.
  */
-export function useRouteText(): (facts: ComputerFacts) => string {
-  const { t } = useTranslation('marketplace')
+export function useComputerStateLine(): (facts: ComputerFacts) => string {
   const { t: ts } = useTranslation('settings')
   const others = useOtherHosts()
+  const relayNodes = useHostsStore((s) => s.status?.relayNodes ?? null)
+  const now = useNow()
   return useCallback(
     (facts) => {
-      if (facts.thisComputer) return t('computers.sub.thisComputer')
+      if (facts.thisComputer && !isWeb) return ts('hostPicker.selfUnnamed')
       const host = others.find((other) => other.id === facts.id)
-      return host && 'relay' in host.connection ? routeName(ts, host) : platformName(facts.platform)
+      if (!host) {
+        return facts.online
+          ? ts('hosts.state.online')
+          : facts.lastOnlineAt !== null
+            ? ts('hosts.state.offlineSince', { ago: mediumAgo(facts.lastOnlineAt, now) })
+            : ts('hosts.state.offline')
+      }
+      return host.connection.state === 'online'
+        ? `${connectionText(ts, host, now)} · ${routeName(ts, host, relayNodes)}`
+        : connectionText(ts, host, now)
     },
-    [others, t, ts],
+    [others, relayNodes, ts, now],
   )
 }

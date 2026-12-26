@@ -1,601 +1,118 @@
-// The viewer's Share button and popover: publish the version on screen to Kettu or the connected
-// Cloudflare account, choose who can open a Kettu page, copy the URL, update it or take it down.
-// Main holds the accounts and makes every request.
+// The viewer's Share button and the popover its panel opens in. The button says who can open the
+// page once others can. Main holds the accounts and makes every request.
 
-import { useEffect, useRef, useState } from 'react'
-import {
-  CloudIcon,
-  Copy01Icon,
-  Globe02Icon,
-  Key01Icon,
-  LinkSquare02Icon,
-  SquareLock02Icon,
-  Share08Icon,
-  Tick02Icon,
-} from '@hugeicons/core-free-icons'
+import { useEffect, useState } from 'react'
+import { Globe02Icon, LockPasswordIcon, Share08Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import {
-  CLOUDFLARE_FREE_WORKERS,
-  DEFAULT_SHARE_ACCESS,
-  SHARE_ACCESS,
-  type ShareAccess,
-  type SharingResult,
-  type SharingTarget,
-} from '@shared/sharing'
+import type { ShareAccess } from '@shared/sharing'
 import { Icon, Popover } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
-import { SegmentedControl } from '@renderer/components/affect/segmented-control'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@renderer/components/ui/alert-dialog'
-import { Spinner } from '@renderer/components/ui/spinner'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
-import { longAgo, storageBytes } from '@renderer/lib/format'
-import { useHostContext } from '@renderer/lib/host-features'
-import { SettingsStyles } from '@renderer/features/routines/kit'
-import { useCloudOffHere } from '@renderer/features/settings/use-cloud-off-here'
-import { useHostScope } from '@renderer/stores/host-scope'
-import { isWeb } from '@renderer/lib/platform'
-import { readJson, writeJson } from '@renderer/lib/storage'
-import { useNow } from '@renderer/lib/use-now'
-import { signIn, useAccountStore } from '@renderer/stores/account'
-import { canChange } from '@renderer/stores/sharing'
-import { openSettings } from '@renderer/stores/view'
-import './viewer.css'
 import { ArtifactHostScope } from './artifact-host-scope'
+import { SharePanel } from './share-panel'
+import { useShare, type ShareProps } from './use-share'
+import './viewer.css'
 
-/** The warning shown before the first publish, once per device. */
-const NOTICE_KEY = 'sharing.firstPublishSeen'
-
-type Failure = Extract<SharingResult, { failed: string }>
-
-/** An address as people read it: without `https://` and the trailing slash. */
-function shortAddress(url: string): string {
-  return url.replace(/^https?:\/\//, '').replace(/\/$/, '')
-}
-
-const ACCESS_ICONS = { private: SquareLock02Icon, code: Key01Icon, public: Globe02Icon } as const
-
-/** Who can open a Kettu page: the three levels, with a line on what the chosen one means. */
-function AccessChoice({
-  value,
-  disabled = false,
-  onChange,
-}: {
-  value: ShareAccess
-  disabled?: boolean
-  onChange(next: ShareAccess): void
-}) {
-  const { t } = useTranslation('artifacts')
-  return (
-    <div className="k-share__choose">
-      <span>{t('share.who')}</span>
-      <SegmentedControl<ShareAccess>
-        aria-label={t('share.who')}
-        variant="tray"
-        size="sm"
-        fullWidth
-        value={value}
-        disabled={disabled}
-        onChange={onChange}
-        options={SHARE_ACCESS.map((access) => ({
-          value: access,
-          label: t(`share.access.${access}`),
-        }))}
-      />
-      <p className="k-share__meta">{t(`share.accessHint.${value}`)}</p>
-    </div>
-  )
-}
-
-/** The used and total storage, as "1.2 MB of 2 GB cloud storage used". */
-function StorageLine() {
-  const { t } = useTranslation('artifacts')
-  const { sharing } = useHostScope()
-  const storage = sharing.useSharingStore((s) => s.status?.kettu.storage ?? null)
-  if (!storage) return null
-  return (
-    <p className="k-share__meta">
-      {t('share.storage', { used: storageBytes(storage.used), limit: storageBytes(storage.limit) })}
-    </p>
-  )
-}
-
-/** Signing in to Kettu, which only the desktop app does for its own host, with its cloud on. */
-function SignInButton() {
-  const { t } = useTranslation('artifacts')
-  const signingIn = useAccountStore((s) => s.status?.state === 'signing-in')
-  const { hostId } = useHostScope()
-  const cloudOff = useCloudOffHere()
-  // Another host signs in on its own computer.
-  if (isWeb || cloudOff || hostId !== null) return null
-  return (
-    <Button variant="secondary" size="sm" loading={signingIn} onClick={() => void signIn()}>
-      {t('share.signIn')}
-    </Button>
-  )
-}
-
-interface ShareButtonProps {
-  id: string
-  /** The artifact's title, which Unpublish asks about. */
-  title: string
-  /** The version the viewer shows, which Publish takes. */
-  shown: number
-  /** The latest version, which Update offers when it is newer than the published one. */
-  head: number
+interface ShareButtonProps extends ShareProps {
   /** Opened from elsewhere, as a card's menu does: the panel alone, where it is put. */
   open?: boolean
   onOpenChange?: (open: boolean) => void
+  /** Keep the Share trigger button visible even when `open` is controlled externally. */
+  showButton?: boolean
   /** Its icon alone, where the bar has no room for its word. */
   compact?: boolean
+  /** Told who else can open the page, null for nobody, where another control says it. */
+  onOthers?: (others: SharedWith) => void
 }
+
+/** Who besides the user can open a page, at the widest it may stand. */
+export type SharedWith = Exclude<ShareAccess, 'private'> | null
 
 /** Publishing happens on the artifact's host, with that host's accounts. */
 export function ShareButton(props: ShareButtonProps) {
   return (
     <ArtifactHostScope id={props.id}>
-      <ShareButtonBody {...props} />
+      {/* Another artifact in the same viewer starts afresh: nothing typed or said carries over. */}
+      <ShareButtonBody key={props.id} {...props} />
     </ArtifactHostScope>
   )
 }
 
 function ShareButtonBody({
-  id,
-  title,
-  shown,
-  head,
   open: asked,
   onOpenChange,
+  showButton,
   compact = false,
+  onOthers,
+  ...props
 }: ShareButtonProps) {
   const { t } = useTranslation('artifacts')
-  const onHost = useHostContext()
-  const { sharing } = useHostScope()
-  const status = sharing.useSharingStore((s) => s.status)
-  const account = status?.cloudflare ?? null
-  const kettu = status?.kettu.account ?? null
-  const loaded = status !== null
-  const published = status?.published.find((page) => page.id === id) ?? null
-  const autoOn = status?.auto.enabled === true
-  const skipped = status?.auto.blocked.find((entry) => entry.id === id)?.reason ?? null
-  const now = useNow()
   const [own, setOwn] = useState(false)
   const open = asked ?? own
   const setOpen = onOpenChange ?? setOwn
-  const [chosen, setChosen] = useState<SharingTarget>('kettu')
-  const cloudOff = useCloudOffHere()
-  // Without a Cloudflare account there is no choice: pages go to Kettu. Self-hosted, they go only
-  // to the own Cloudflare account.
-  const target: SharingTarget = cloudOff ? 'cloudflare' : account ? chosen : 'kettu'
-  const [access, setAccess] = useState<ShareAccess>(DEFAULT_SHARE_ACCESS)
-  const [codeCopied, setCodeCopied] = useState(false)
-  // The address field shows the address without its scheme, and the whole URL while focused.
-  const [urlFocused, setUrlFocused] = useState(false)
-  const urlField = useRef<HTMLInputElement>(null)
-  const [busy, setBusy] = useState(false)
-  const [failure, setFailure] = useState<Failure | null>(null)
-  const [confirming, setConfirming] = useState(false)
-  const [unpublishing, setUnpublishing] = useState(false)
-  const [unpublishFailure, setUnpublishFailure] = useState<Failure | null>(null)
-  const [copied, setCopied] = useState(false)
-  const [noticeSeen, setNoticeSeen] = useState(() => readJson<boolean>(NOTICE_KEY, false) === true)
-  const retry = useRef<(() => void) | null>(null)
-  const trigger = useRef<HTMLButtonElement>(null)
-  const signedIn = kettu !== null
-
-  // Selected once the whole URL is in the field, so a copy by hand takes all of it.
-  useEffect(() => {
-    if (urlFocused) urlField.current?.select()
-  }, [urlFocused])
-
-  // The addresses and the storage as the service has them now, each time the panel opens.
-  useEffect(() => {
-    if (open && signedIn && !cloudOff) void sharing.refresh()
-  }, [open, signedIn, cloudOff, sharing])
-
-  const run = (action: () => Promise<SharingResult>): void => {
-    retry.current = () => run(action)
-    setBusy(true)
-    setFailure(null)
-    void action().then((result) => {
-      setBusy(false)
-      if ('failed' in result) setFailure(result)
-    })
-  }
-
-  const publish = (): void => {
-    if (!noticeSeen) {
-      writeJson(NOTICE_KEY, true)
-      setNoticeSeen(true)
-    }
-    // Cloudflare has no levels: whoever has a Worker's address opens it.
-    run(() => sharing.publish(id, shown, target, target === 'kettu' ? access : 'public'))
-  }
-
-  const copy = (): void => {
-    if (!published) return
-    // The link, and the access code with it while the page has one.
-    const text = published.code
-      ? t('share.copyWithCode', { url: published.url, code: published.code })
-      : published.url
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-    })
-  }
-
-  const copyCode = (): void => {
-    if (!published?.code) return
-    void navigator.clipboard.writeText(published.code).then(() => {
-      setCodeCopied(true)
-      setTimeout(() => setCodeCopied(false), 2000)
-    })
-  }
-
-  // The publisher's own page that is not public opens through a one-time address, so neither its
-  // code nor a sign-in in the browser is needed; anything else opens the page's own address. The
-  // web client opens the plain address, as a window opened after a request may be blocked there.
-  const openPage = (event: React.MouseEvent<HTMLAnchorElement>): void => {
-    if (isWeb || !published || published.access === 'public' || !canManage) return
-    event.preventDefault()
-    const fallback = published.url
-    void sharing.openLink(id).then((result) => {
-      window.open('url' in result ? result.url : fallback, '_blank', 'noreferrer')
-    })
-  }
-
-  const toSettings = (): void => {
-    setOpen(false)
-    openSettings('sharing')
-  }
-
-  // The question takes the popover's place, so the popover closes as it opens.
-  const askUnpublish = (): void => {
-    setOpen(false)
-    setFailure(null)
-    setUnpublishFailure(null)
-    setConfirming(true)
-  }
-
-  const unpublish = (): void => {
-    setUnpublishing(true)
-    setUnpublishFailure(null)
-    void sharing.unpublish(id).then((result) => {
-      setUnpublishing(false)
-      if ('failed' in result) setUnpublishFailure(result)
-      else setConfirming(false)
-    })
-  }
-
-  // Self-hosted, a page on Kettu can only be unpublished on kettu.sh.
-  const canManage =
-    status !== null &&
-    published !== null &&
-    canChange(published, status) &&
-    !(cloudOff && published.target === 'kettu')
-  const reason = failure
-    ? t(`share.failures.${failure.failed}`, { count: CLOUDFLARE_FREE_WORKERS })
-    : null
-
+  const renderTrigger = showButton ?? asked === undefined
+  const share = useShare(props, open, () => setOpen(true))
   const close = (): void => {
     setOpen(false)
-    setFailure(null)
+    share.closed()
   }
-
-  let body: React.ReactNode
-  if (!loaded) {
-    body = (
-      <p className="k-share__wait">
-        <Spinner className="size-3.5" />
-        {t('share.loading')}
-      </p>
-    )
-  } else if (published) {
-    body = (
-      <>
-        <h2 className="k-share__title" data-access={published.access}>
-          <Icon icon={ACCESS_ICONS[published.access]} size={15} />
-          {t('share.publishedTitle')}
-        </h2>
-        <div className="k-share__url">
-          <input
-            ref={urlField}
-            readOnly
-            dir="ltr"
-            value={urlFocused ? published.url : shortAddress(published.url)}
-            aria-label={t('share.url')}
-            onFocus={() => setUrlFocused(true)}
-            onBlur={() => setUrlFocused(false)}
-            className="ui-sg-input k-av-input"
-          />
-          <Button
-            variant="secondary"
-            size="sm"
-            aria-label={
-              copied ? t('share.copied') : published.code ? t('share.copyBoth') : t('share.copy')
-            }
-            icon={<Icon icon={copied ? Tick02Icon : Copy01Icon} size={14} />}
-            onClick={copy}
-          >
-            {t('share.copyButton')}
-          </Button>
-        </div>
-        {published.target === 'kettu' && canManage && (
-          <AccessChoice
-            value={published.access}
-            disabled={busy}
-            onChange={(next) => run(() => sharing.setAccess(id, next))}
-          />
-        )}
-        {published.target === 'kettu' && !canManage && !cloudOff && (
-          <p className="k-share__meta">{t(`share.accessHint.${published.access}`)}</p>
-        )}
-        {published.code && (
-          <div className="k-share__code">
-            <span className="k-share__code-label">{t('share.codeLabel')}</span>
-            <span className="k-share__code-value" dir="ltr">
-              {published.code}
-            </span>
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label={codeCopied ? t('share.copied') : t('share.copyCode')}
-                    onClick={copyCode}
-                    className="ui-as-icon-btn"
-                  />
-                }
-              >
-                <Icon icon={codeCopied ? Tick02Icon : Copy01Icon} size={14} />
-              </TooltipTrigger>
-              <TooltipContent>{t('share.copyCode')}</TooltipContent>
-            </Tooltip>
-            {canManage && (
-              <Tooltip>
-                <TooltipTrigger
-                  render={
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="k-share__code-new"
-                      disabled={busy}
-                      onClick={() => run(() => sharing.newCode(id))}
-                    />
-                  }
-                >
-                  {t('share.newCode')}
-                </TooltipTrigger>
-                <TooltipContent>{t('share.newCodeHint')}</TooltipContent>
-              </Tooltip>
-            )}
-          </div>
-        )}
-        {published.codeLocked && canManage && (
-          <p className="k-share__meta k-share__warn">{t('share.codeLocked')}</p>
-        )}
-        <p className="k-share__meta">
-          {`${t('share.published', {
-            version: published.version,
-            ago: longAgo(published.publishedAt, now),
-          })} · ${t(`share.where.${published.target}`)}`}
-        </p>
-        {published.target === 'kettu' && canManage && <StorageLine />}
-        {published.target === 'kettu' && cloudOff && (
-          <p className="k-share__meta">{t('share.selfHosted.published')}</p>
-        )}
-        {published.target === 'kettu' && !kettu && !cloudOff && (
-          <div className="k-share__note">
-            <p>{t('share.signedOutPublished')}</p>
-            <SignInButton />
-          </div>
-        )}
-        {published.target === 'kettu' && kettu && published.otherAccount && !cloudOff && (
-          <p className="k-share__meta">
-            {published.accountEmail
-              ? t('share.otherKettu', { email: published.accountEmail })
-              : t('share.otherKettuUnnamed')}
-          </p>
-        )}
-        {published.target === 'cloudflare' && !account && (
-          <div className="k-share__note">
-            <p>{t('share.noAccountPublished')}</p>
-            <Button variant="secondary" size="sm" onClick={toSettings}>
-              {t('share.openSettings')}
-            </Button>
-          </div>
-        )}
-        {published.target === 'cloudflare' && published.otherAccount && account && (
-          <p className="k-share__meta">{t('share.otherAccount')}</p>
-        )}
-        {published.target === 'kettu' && canManage && autoOn && (
-          <p className="k-share__meta">{t('share.autoFollows')}</p>
-        )}
-        {canManage && head > published.version && !(autoOn && published.target === 'kettu') && (
-          <Button
-            variant="secondary"
-            size="sm"
-            loading={busy}
-            className="k-share__wide"
-            onClick={() => run(() => sharing.update(id, head))}
-          >
-            {t('share.update', { version: head })}
-          </Button>
-        )}
-        <div className="k-share__foot">
-          <a
-            href={published.url}
-            target="_blank"
-            rel="noreferrer"
-            className="k-av-link"
-            onClick={openPage}
-          >
-            <Icon icon={LinkSquare02Icon} size={14} />
-            {t('share.openLink')}
-          </a>
-          {canManage && (
-            <Button variant="ghost" size="sm" onClick={askUnpublish}>
-              {t('share.unpublishAsk')}
-            </Button>
-          )}
-        </div>
-      </>
-    )
-  } else {
-    const ready = target === 'cloudflare' ? account !== null : signedIn
-    body = (
-      <>
-        <p className="k-share__lead">{t('share.unpublished')}</p>
-        {account && !cloudOff && (
-          <div className="k-share__choose">
-            <span>{t('share.publishTo')}</span>
-            <SegmentedControl<SharingTarget>
-              aria-label={t('share.publishTo')}
-              variant="tray"
-              size="sm"
-              fullWidth
-              value={target}
-              onChange={(next) => {
-                setChosen(next)
-                setFailure(null)
-              }}
-              options={[
-                { value: 'kettu', label: t('share.targets.kettu') },
-                { value: 'cloudflare', label: t('share.targets.cloudflare') },
-              ]}
-            />
-          </div>
-        )}
-        {target === 'cloudflare' && account && (
-          <>
-            <div className="k-share__target">
-              <Icon icon={CloudIcon} size={15} />
-              {t('share.targets.cloudflare')}
-              <span dir="ltr">{`${account.subdomain}.workers.dev`}</span>
-            </div>
-            <p className="k-share__meta">{t('share.cloudflarePublic')}</p>
-          </>
-        )}
-        {target === 'kettu' && signedIn && (
-          <AccessChoice
-            value={access}
-            disabled={busy}
-            onChange={(next) => {
-              setAccess(next)
-              setFailure(null)
-            }}
-          />
-        )}
-        {target === 'kettu' && signedIn && <StorageLine />}
-        {target === 'kettu' && signedIn && skipped && (
-          <p className="k-share__meta k-share__warn">
-            {`${t('share.autoSkipped')} ${t(`share.failures.${skipped}`)}`}
-          </p>
-        )}
-        {target === 'kettu' && !signedIn && (
-          <div className="k-share__note">
-            <p>{t('share.needKettu', onHost)}</p>
-            <SignInButton />
-          </div>
-        )}
-        {target === 'cloudflare' && !account && (
-          <div className="k-share__note">
-            <p>{t('share.selfHosted.connect')}</p>
-            <Button variant="secondary" size="sm" onClick={toSettings}>
-              {t('share.selfHosted.openSettings')}
-            </Button>
-          </div>
-        )}
-        {ready && !noticeSeen && <p className="k-share__meta">{t('share.disclosure')}</p>}
-        {ready && (
-          <Button loading={busy} className="k-share__wide" onClick={publish}>
-            {busy ? t('share.publishing') : t('share.publish')}
-          </Button>
-        )}
-      </>
-    )
-  }
-
+  // Only who else can open it is worth a word; a private page reads as Share.
+  const others = (share.page || share.pending) && share.access !== 'private' ? share.access : null
+  useEffect(() => onOthers?.(others), [others, onOthers])
+  const word = others ? t(`share.access.${others}`) : t('share.button')
+  // With no room for the word, the icon says it, as on the artifact's card.
+  const mark =
+    others === 'public' ? Globe02Icon : others === 'code' ? LockPasswordIcon : Share08Icon
   return (
-    <>
-      <SettingsStyles />
-      <span className="ui-as-anchor k-share">
-        {asked === undefined && (
-          <>
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    ref={trigger}
-                    variant="secondary"
-                    size="sm"
-                    aria-label={t('share.open')}
-                    aria-expanded={open}
-                    icon={<Icon icon={Share08Icon} size={14} />}
-                    data-compact={compact || undefined}
-                    onClick={() => (open ? close() : setOpen(true))}
-                  />
-                }
-              >
-                {compact
-                  ? null
-                  : // Only who can open it is worth a word; a private page reads as Share.
-                    published && published.access !== 'private'
-                    ? t(`share.access.${published.access}`)
-                    : t('share.button')}
-              </TooltipTrigger>
-              <TooltipContent>{t('share.open')}</TooltipContent>
-            </Tooltip>
-          </>
-        )}
-        <Popover open={open} onClose={close} align="end" className="ui-as-menu k-share__pop">
-          {body}
-          {reason && (
-            <div role="alert" className="k-share__note">
-              <p className="k-av-error">{reason}</p>
-              {failure?.failed === 'network' && (
-                <Button variant="secondary" size="sm" onClick={() => retry.current?.()}>
-                  {t('share.tryAgain')}
-                </Button>
-              )}
-              {(failure?.failed === 'invalid_token' || failure?.failed === 'storage_full') && (
-                <Button variant="secondary" size="sm" onClick={toSettings}>
-                  {t('share.openSettings')}
-                </Button>
-              )}
-              {failure?.failed === 'signed_out' && <SignInButton />}
-            </div>
-          )}
-        </Popover>
-      </span>
-      <AlertDialog open={confirming} onOpenChange={(next) => !next && setConfirming(false)}>
-        <AlertDialogContent finalFocus={trigger}>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t('share.unpublishTitle', { title })}</AlertDialogTitle>
-            <AlertDialogDescription>{t('share.unpublishDescription')}</AlertDialogDescription>
-          </AlertDialogHeader>
-          {unpublishFailure && (
-            <p role="alert" className="text-xs text-danger">
-              {t(`share.failures.${unpublishFailure.failed}`, { count: CLOUDFLARE_FREE_WORKERS })}
-            </p>
-          )}
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('share.cancel')}</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" disabled={unpublishing} onClick={unpublish}>
-              {unpublishing && <Spinner data-icon="inline-start" />}
-              {t('share.unpublish')}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </>
+    <span className="ui-as-anchor k-share">
+      {renderTrigger && (
+        // A button of its own with and without the word: one that changed would glide to its width.
+        <Tooltip key={compact ? 'icon' : 'word'}>
+          <TooltipTrigger
+            render={
+              <Button
+                variant="secondary"
+                size="sm"
+                aria-label={others ? t('share.openShared', { access: word }) : t('share.button')}
+                aria-expanded={open}
+                icon={compact ? <Icon icon={mark} size={14} /> : undefined}
+                data-compact={compact || undefined}
+                onClick={() => (open ? close() : setOpen(true))}
+              />
+            }
+          >
+            {compact ? null : (
+              // As wide as its longest word, so the buttons beside it never move.
+              <span className="k-share-word">
+                <span>
+                  <Icon icon={Share08Icon} size={14} />
+                  {word}
+                </span>
+                {[t('share.button'), t('share.access.code'), t('share.access.public')].map(
+                  (other) => (
+                    <span key={other} aria-hidden>
+                      <Icon icon={Share08Icon} size={14} />
+                      {other}
+                    </span>
+                  ),
+                )}
+              </span>
+            )}
+          </TooltipTrigger>
+          <TooltipContent>
+            {others ? t('share.openShared', { access: word }) : t('share.button')}
+          </TooltipContent>
+        </Tooltip>
+      )}
+      <Popover open={open} onClose={close} align="end" className="ui-as-menu k-share__pop">
+        <SharePanel
+          share={share}
+          onSettings={() => {
+            close()
+            share.toSettings()
+          }}
+        />
+      </Popover>
+    </span>
   )
 }

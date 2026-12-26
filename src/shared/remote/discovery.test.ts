@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   accountComputers,
   attachClientKinds,
+  discoveryNow,
   groupCodeOf,
   groupPairCode,
   newPairGroup,
   pairCode,
   pairCommit,
+  parseApprover,
   parsePairGroup,
   parseDiscoveredHosts,
   parseDiscoveryEvent,
@@ -19,7 +21,7 @@ import {
   revealMatches,
 } from './discovery'
 import vectors from './pair-code-vectors.json'
-import { decodeRelayBytes } from './relay'
+import { decodeRelayBytes, encodeRelayBytes } from './relay'
 
 const filled = (byte: number): Uint8Array => new Uint8Array(32).fill(byte)
 const bytes = (value: string): Uint8Array => decodeRelayBytes(value)!
@@ -181,6 +183,45 @@ describe('the discovery messages', () => {
   })
 })
 
+describe('the time a request has left', () => {
+  const part = encodeRelayBytes(new Uint8Array(32).fill(7))
+  const event = {
+    requestId: 3,
+    request: {
+      state: 'confirm' as const,
+      device: { name: 'Laptop', model: '', kind: 'desktop', platform: 'macOS 26', known: false },
+      code: '123456',
+      startedAt: 1_000,
+      expiresAt: 121_000,
+      deviceConfirmed: true,
+      transcript: { hash: part, hostNonce: part, deviceNonce: part },
+    },
+  }
+
+  it('crosses with the event, and an older host that says nothing of it still reads', () => {
+    expect(parseDiscoveryEvent(event)).toEqual(event)
+    const newer = { ...event, request: { ...event.request, remainingMs: 9_000, approved: true } }
+    expect(parseDiscoveryEvent(newer)).toEqual(newer)
+    for (const remainingMs of [-1, 1.5, '9000', null]) {
+      const odd = { ...event, request: { ...event.request, remainingMs, approved: 'yes' } }
+      expect(parseDiscoveryEvent(odd)).toEqual(event)
+    }
+  })
+
+  it('is what is left when a kept request is handed on', () => {
+    expect(discoveryNow(event, 101_000)?.request).toMatchObject({ remainingMs: 20_000 })
+    expect(discoveryNow(event, 500_000)?.request).toMatchObject({ remainingMs: 0 })
+    expect(discoveryNow(null)).toBeNull()
+  })
+
+  it('names an approver only as a whole', () => {
+    expect(parseApprover({ id: 'a', name: 'Phone' })).toEqual({ id: 'a', name: 'Phone' })
+    for (const bad of [null, 'Phone', { id: '', name: 'Phone' }, { name: 'Phone' }, { id: 'a' }]) {
+      expect(parseApprover(bad)).toBeNull()
+    }
+  })
+})
+
 describe('the reverse grant', () => {
   const host = {
     relayId: 'eh7ddx5bksrgcytl7bkai36se4',
@@ -252,6 +293,46 @@ describe('accountComputers', () => {
       now,
     })
     expect(computers).toEqual([{ name: 'mini', platform: 'darwin', state: 'added' }])
+  })
+
+  it('marks an added host that turned this account away, and only that one', () => {
+    const known = (name: string, clientId: string) => ({
+      id: '0123456789abcdef0123456789abcdef',
+      name,
+      platform: 'win32' as const,
+      clientId,
+    })
+    const client = (name: string, id: string) => ({
+      id,
+      kind: 'desktop',
+      name,
+      os: 'Windows 11',
+      lastUsedAt: now - 30_000,
+      current: false,
+    })
+    const computers = accountComputers({
+      listed: [],
+      known: [
+        { ...known('desk', 'fam-desk'), account: 'acc-1', otherAccount: 'acc-1' },
+        { ...known('attic', 'fam-attic'), account: null, otherAccount: 'acc-1' },
+        { ...known('den', 'fam-den'), account: 'acc-1', otherAccount: 'acc-2' },
+        { ...known('mini', 'fam-mini'), account: 'acc-1' },
+      ],
+      clients: [client('attic', 'fam-attic')],
+      account: 'acc-1',
+      now,
+    })
+    expect(computers).toEqual([
+      { name: 'desk', platform: 'win32', state: 'added', otherAccount: true },
+      { name: 'attic', platform: 'win32', state: 'added', otherAccount: true },
+      { name: 'den', platform: 'win32', state: 'added' },
+      { name: 'mini', platform: 'win32', state: 'added' },
+    ])
+    expect(parseDiscoveredHosts({ state: 'ok', hosts: [], computers })).toEqual({
+      state: 'ok',
+      hosts: [],
+      computers,
+    })
   })
 
   it('matches a renamed older host without clientId using its recorded aliases', () => {

@@ -7,6 +7,7 @@
     "hide": "Hide {{name}}",
     "hideOthers": "Hide Others",
     "showAll": "Show All",
+    "restart": "Restart {{name}}",
     "quit": "Quit {{name}}",
     "file": "File",
     "openProject": "Open Project…",
@@ -27,6 +28,7 @@
     "stopSpeaking": "Stop Speaking",
     "view": "View",
     "toggleSidebar": "Toggle Sidebar",
+    "toggleSidePanel": "Show or Hide Side Panel",
     "resetZoom": "Reset Zoom",
     "zoomIn": "Zoom In",
     "zoomOut": "Zoom Out",
@@ -39,6 +41,23 @@
     "back": "Back",
     "forward": "Forward",
     "showAllHistory": "Show All History",
+    "git": "Git",
+    "gitCommit": "Commit…",
+    "gitCommitAndPush": "Commit and Push…",
+    "gitFetch": "Fetch",
+    "gitPull": "Pull",
+    "gitPullCount_one": "Pull {{count}} Commit",
+    "gitPullCount_other": "Pull {{count}} Commits",
+    "gitPush": "Push",
+    "gitPushCount_one": "Push {{count}} Commit",
+    "gitPushCount_other": "Push {{count}} Commits",
+    "gitPublishBranch": "Publish Branch",
+    "gitPublishRepo": "Publish Repository…",
+    "gitSwitchBranch": "Switch Branch…",
+    "gitNewBranch": "New Branch…",
+    "gitNextChange": "Next Change",
+    "gitPreviousChange": "Previous Change",
+    "gitInit": "Initialize Git",
     "window": "Window",
     "minimize": "Minimize",
     "zoom": "Zoom",
@@ -52,10 +71,12 @@
     "openProject": "Open Project",
     "chooseRepository": "Choose Repository Folder",
     "chooseAgentProgram": "Choose Agent Program",
+    "foundProgramChanged": "That program is no longer the one found on PATH. Check again, or choose the program.",
     "chooseShell": "Choose Shell",
     "saveReport": "Save Problem Report",
     "saveReportWarning": "Keep the report to yourself: anyone can download a file attached to a public GitHub issue.",
     "programs": "Programs",
+    "allFiles": "All Files",
     "addFiles": "Add Files or Photos",
     "addFolder": "Add Folder",
     "installTheme": "Install Theme",
@@ -67,11 +88,18 @@
     "exportConversation": "Export Conversation",
     "exportUsage": "Export Usage",
     "exportBot": "Export Bot",
+    "exportPlugin": "Export",
+    "exportRuns": "{{name}} would run as a program, so it was not saved",
     "chooseAgentFolder": "Choose Agent Folder",
     "chooseMcpbFile": "Choose MCP Bundle (.mcpb)",
     "chooseExtensionFile": "Choose Extension File (.zip, .json, .yaml, .mcpb)",
     "choosePublishZip": "Choose Archive (.zip)",
+    "chooseFolder": "Choose Folder",
+    "chooseFile": "Choose File",
+    "chooseMigrationFolder": "Choose External Tool Folder",
+    "chooseMigrationPackage": "Choose Migration Folder or Bot Export (.zip)",
     "chooseEditor": "Choose Editor",
+    "chooseApp": "Choose App",
     "chooseSshKey": "Choose SSH Key File",
     "chooseInboxDir": "Choose File Inbox Folder",
     "chooseScratchRoot": "Choose No-Project Session Folder"
@@ -116,16 +144,20 @@
     "quit": "Quit"
   },
   "notifications": {
+    "stillRunning_one": "Replied, {{count}} background task still running · {{body}}",
+    "stillRunning_other": "Replied, {{count}} background tasks still running · {{body}}",
     "testTitle": "Kettu",
     "testBody": "Notifications are on. This is how an agent that needs you will reach you.",
     "onHost": "{{host}} · {{title}}",
+    "fromPlugin": "{{plugin}} · {{title}}",
     "allowOnce": "Allow once",
     "open": "Open",
     "discoveryTitle": "A device asks to be added",
     "discoveryBody": "{{name}}, signed in to your Kettu account, asks to be added as a device of this computer.",
     "joinedTitle": "{{name}} joined {{host}}",
     "joinedBody": "It can now use this computer. Remove it if you did not add it.",
-    "remove": "Remove"
+    "remove": "Remove",
+    "remindAgain": "Snooze"
   },
   "attachments": {
     "hostDown": "The agent host isn't running. Try again once it has restarted."
@@ -148,6 +180,7 @@
     "open": "Open {{name}}",
     "newSession": "New session",
     "reloadWindow": "Reload window",
+    "restart": "Restart {{name}}",
     "quit": "Quit {{name}}",
     "remoteAccess": "Remote access",
     "checkForUpdates": "Check for updates…",
@@ -197,8 +230,22 @@
       "tooManyListings": "An account has a limit on its listings, and this one has reached it.",
       "conflict": "This listing was published at the same time. Try again.",
       "scriptNotAllowed": "A plugin with a script can only be published by Kettu’s own publisher for now.",
-      "kindClosed": "Claude Code and Codex plugins take no new versions. Convert it to a Kettu plugin instead."
+      "kindClosed": "Claude Code and Codex plugins take no new versions. Convert it to a Kettu plugin instead.",
+      "githubUnavailable": "GitHub didn’t answer. Try again in a moment.",
+      "githubApp": "Kettu’s GitHub App can’t read this repository yet. Install it there first.",
+      "githubNotLinked": "Connect GitHub to your Kettu account to publish a repository to others.",
+      "githubPermission": "Only someone who administers or maintains the repository can publish it to others. You can still publish it for only you.",
+      "githubRevoked": "Kettu’s GitHub App can no longer read this repository. Authorize it again to publish new versions.",
+      "githubRef": "GitHub has no such release, branch or commit in this repository.",
+      "sourceTaken": "This folder of the repository is already published as another listing.",
+      "sourceChanged": "This listing comes from another folder of a repository. Publish from that one, or give this one another name.",
+      "slugTaken": "You already have a listing with the same name, so you can’t claim this one.",
+      "alreadyYours": "This listing is yours already.",
+      "noPluginReports": "The Kettu Marketplace can’t take a report of a plugin from GitHub or a folder yet. Try again later."
     }
+  },
+  "nativePlugins": {
+    "recalled": "Kettu recalled this plugin: {{reason}}"
   },
   "agentHost": {
     "down": "The agent host is down",
@@ -220,6 +267,7 @@
     "ended": "The connection to the host ended"
   },
   "hostAdmin": {
+    "settingsUnread": "Kettu couldn’t read its settings on this computer, so changes can’t be saved. Restart Kettu there to try again.",
     "starting": "Kettu is starting",
     "deviceNeedsName": "A device needs a name",
     "notProgram": "“{{path}}” is not a program that can be run",
@@ -240,11 +288,13 @@
     "noPreviews": "This host does not capture previews",
     "noRender": "This host does not render pages",
     "noPrint": "This host does not print",
+    "pdfTooLarge": "The PDF is too large to send to this device",
     "noReports": "This host makes no reports",
     "noSubmit": "This host submits no reports",
     "noReverseHost": "This computer could not keep the other one as a host",
     "pairHostOnly": "Only the host computer can pair new devices",
     "discoveryHostOnly": "Only the host computer or a paired phone or desktop app can approve device connection requests",
+    "disconnectHostOnly": "Only the host computer can disconnect a device",
     "resetHostOnly": "Only the host computer can reset remote access",
     "ownRelayHostOnly": "Only the host computer can configure its own relay",
     "removeOtherDeviceHostOnly": "A paired device can only remove itself; remove other devices on the host computer"
@@ -252,9 +302,13 @@
   "remoteHost": {
     "notOn": "Remote access is not on",
     "resetFailed": "The remote host did not reset",
-    "noAdmin": "This host takes no such calls"
+    "noAdmin": "This host takes no such calls",
+    "messageNeedsUpdate": "Nothing was sent: Kettu on {{name}} is too old to keep who a message comes from and what it may do. Update Kettu on {{name}} to {{version}} or later, then try again.",
+    "moveNeedsUpdate": "Update Kettu on {{name}} to {{version}} or later before moving a Bot there. Nothing was changed.",
+    "resumeUnsure": "Kettu on {{name}} did not answer when it was asked to go on with this work, and it is too old to say whether it does. Look at the work's session first. Then resume the work, or stop it and run it again to start over. From {{version}} on, Kettu finds this out by itself."
   },
   "island": {
+    "openToAllow": "Open the request in Kettu to allow it",
     "notWaiting": "Not a request that waits",
     "answerPending": "An answer to it is already on its way",
     "notConnected": "Not connected",
@@ -270,11 +324,13 @@
     "hostSilent": "The agent host did not answer",
     "notFound": "Not found",
     "notRendered": "The page could not be rendered",
+    "pdfUnsupported": "This artifact cannot be exported as PDF",
     "exportFailed": "The export failed: {{reason}}",
     "hostExportFailed": "Export failed",
     "hostSentNoFiles": "The host sent no files",
     "printNotReady": "Printing is not ready",
-    "printClosed": "The print window closed"
+    "printClosed": "The print window closed",
+    "printTimedOut": "The page took too long to print"
   },
   "media": {
     "goneHere": "The file is no longer available here",
@@ -297,6 +353,7 @@
     "openFailed": "Could not open it in {{editor}}: {{reason}}"
   },
   "shell": {
+    "gone": "“{{name}}” is no longer there. It may have been moved or deleted.",
     "notFound": "Could not open “{{name}}”: the file no longer exists",
     "notFile": "Could not open “{{name}}”: only files can be opened with the default app",
     "executable": "Could not open “{{name}}”: executable files and scripts can’t be opened directly",
@@ -319,6 +376,7 @@
     "nothingToDownload": "There is no update to download",
     "nothingReady": "No update is ready to install",
     "readOnlyVolume": "The app is in an Applications folder on a read-only volume",
+    "moveByHand": "Kettu is in an Applications folder on another disk. Quit it, move it in Finder to Applications on this Mac’s startup disk, then update.",
     "stalled": "The download made no progress for {{seconds}} s",
     "noDiskImage": "This update has no installer for this Mac",
     "diskImageMismatch": "The downloaded installer does not match the release’s checksum",
@@ -368,7 +426,23 @@
       "systemRoot": "Cannot use the system root directory (/) as the no-project session folder. Choose a dedicated subfolder instead.",
       "driveRoot": "Cannot use a drive or network share root directory (such as C:\\) as the no-project session folder. Choose a dedicated subfolder instead.",
       "homeRoot": "Cannot use your home directory root as the no-project session folder. Choose a subfolder instead.",
-      "notDirectory": "The selected path is not a folder. Choose an existing or new folder path."
+      "notDirectory": "The selected path is not a folder. Choose an existing or new folder path.",
+      "registeredProject": "Cannot use a registered project folder (or a subfolder inside one) directly as the no-project session folder. Choose a separate folder or keep per-session scratch-* subfolders turned on.",
+      "projectAncestor": "Cannot use an ancestor of a registered project directly as the no-project session folder. Choose a separate folder or keep per-session scratch-* subfolders turned on."
+    },
+    "loginItem": {
+      "enableFailed": "Could not turn on Open at login ({{reason}}).",
+      "enableRejected": "Could not turn on Open at login. The system did not apply the change.",
+      "disableFailed": "Could not turn off Open at login ({{reason}}).",
+      "disableStillActive": "Could not turn off Open at login; Kettu is still set to start at login ({{reason}}).",
+      "disableStillActiveRejected": "Could not turn off Open at login; Kettu is still set to start at login.",
+      "reasons": {
+        "permissionDenied": "permission denied",
+        "readOnly": "read-only file system",
+        "noSpace": "no space left on device",
+        "isDirectory": "path is a directory",
+        "notDirectory": "parent path is not a folder"
+      }
     }
   },
   "signIns": {
@@ -378,11 +452,14 @@
   },
   "daemon": {
     "noTrash": "This computer has no trash that Kettu can use.",
-    "noAccount": "The daemon cannot use an account.",
+    "noAccount": "The daemon cannot use an account: KETTU_ACCOUNT_URL is not valid.",
     "notSignedIn": "The daemon is not signed in to a Kettu account."
   },
   "fileAccess": {
     "openTitle": "Allow Kettu to read this file",
     "openButton": "Allow"
+  },
+  "computer": {
+    "cannotIdentifyApp": "Could not read the app identifier for “{{name}}”, so it was not added. Enter its identifier manually instead."
   }
 }

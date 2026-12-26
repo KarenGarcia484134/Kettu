@@ -1,6 +1,7 @@
 // Shared data model for Tier 3 native desktop plugins: release manifest, install, and run state.
 
 import type { Platform } from './platform'
+import type { PluginRecallState } from './plugin-recalls'
 
 /** Official Tier 3 native plugin for the macOS Dynamic Island. */
 export const DYNAMIC_ISLAND_PLUGIN_ID = 'sh.kettu.dynamic-island' as const
@@ -8,14 +9,8 @@ export const DYNAMIC_ISLAND_PLUGIN_ID = 'sh.kettu.dynamic-island' as const
 /** Protocol conversion sidecar downloaded only when a provider needs conversion. */
 export const PROTOCOL_BRIDGE_PLUGIN_ID = 'sh.kettu.protocol-bridge' as const
 
-/** Official Tier 3 native plugin for cross-device Remote Desktop streaming and input. */
-export const REMOTE_DESKTOP_PLUGIN_ID = 'sh.kettu.remote-desktop' as const
-
 /** Built-in native plugin IDs recognized by the desktop app. */
-export type KnownNativePluginId =
-  | typeof DYNAMIC_ISLAND_PLUGIN_ID
-  | typeof PROTOCOL_BRIDGE_PLUGIN_ID
-  | typeof REMOTE_DESKTOP_PLUGIN_ID
+export type KnownNativePluginId = typeof DYNAMIC_ISLAND_PLUGIN_ID | typeof PROTOCOL_BRIDGE_PLUGIN_ID
 
 /** Reverse-domain identifier for a native plugin (for example `sh.kettu.dynamic-island`). */
 export type NativePluginId = KnownNativePluginId | (string & {})
@@ -257,6 +252,8 @@ export interface NativePluginRecord {
   permissions: NativePluginPermissionInfo
   where: NativePluginWhereDescriptor[]
   settings: NativePluginSettingDescriptor[]
+  /** The recall that names it, and whether it is off or not installed for it; null without one. */
+  recall?: PluginRecallState | null
 }
 
 /** Full snapshot pushed to the renderer via `nativePlugins.onChanged`. */

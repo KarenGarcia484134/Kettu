@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentStatus } from '@shared/agent-host'
 import { browserExtensionDismissId } from './browser-extension-updates'
-import { updateOffer } from './agent-update-offer'
+import { skippedAgentVersion, updateAgents, updateOffer } from './agent-update-offer'
 import {
   collectCancellableHarnessTargets,
   collectFleetProgramCommands,
@@ -12,18 +12,21 @@ import {
   FLEET_UPDATE_ROW,
   fleetClientDismissId,
   fleetHarnessDismissId,
+  fleetHarnessRowId,
   fleetHarnessKey,
+  fleetHarnessNowTargetOf,
   fleetNodeRowId,
   fleetTaskRowId,
   isLocalUpdateDismissed,
   MultiHostHarnessQueue,
   parseFleetHarnessKey,
+  resolveActiveWaitingHarnessTarget,
   resolveFleetUpdatesNavigation,
-  resolveHarnessListUpdateAction,
   shouldMountFleetSidebarSurface,
   type FleetHarnessBatchEntry,
   type FleetHarnessHostInput,
   type FleetHarnessTarget,
+  type MultiHostHarnessRunControl,
 } from './fleet-harness-updates'
 import { deriveFleetNode, deriveFleetSummary } from './fleet-updates'
 import type { HostInfo } from './remote/host-admin'
@@ -583,6 +586,173 @@ describe('MultiHostHarnessQueue', () => {
     await Promise.resolve()
     expect(runSpy).toHaveBeenCalledTimes(2)
   })
+
+  it('invalidates the active run token on stop and isolates superseded runs from newer ones', async () => {
+    const runs: Array<{
+      target: FleetHarnessTarget
+      control: MultiHostHarnessRunControl
+      resolve: () => void
+    }> = []
+    let busyCodex = 0
+    let busyPi = 1
+
+    const queue = new MultiHostHarnessQueue({
+      run: async (target, control) => {
+        await new Promise<void>((resolve) => {
+          runs.push({ target, control, resolve })
+        })
+      },
+      busy: (hostId, agentId) => {
+        if (hostId === 'host-a' && agentId === 'pi') return busyPi
+        if (hostId === 'host-a' && agentId === 'codex') return busyCodex
+        return 0
+      },
+      watch: () => () => {},
+      changed: () => {},
+    })
+
+    // Start codex (installing), queue claude-code behind it, and keep pi waiting on host-a,
+    // plus an independent codex update on host-b.
+    queue.request([
+      { hostId: 'host-a', agentId: 'codex' },
+      { hostId: 'host-a', agentId: 'claude-code' },
+      { hostId: 'host-a', agentId: 'pi' },
+      { hostId: 'host-b', agentId: 'codex' },
+    ])
+
+    expect(runs).toHaveLength(2)
+    const runHostA1 = runs[0]!
+    const runHostB = runs[1]!
+    expect(runHostA1.control.isActive()).toBe(true)
+    expect(runHostB.control.isActive()).toBe(true)
+    expect(queue.isInstalling('host-a', 'codex')).toBe(true)
+
+    const genBeforeStop = queue.cancellationVersion('host-a', 'codex')
+    const genOtherHost = queue.cancellationVersion('host-b', 'codex')
+
+    // Stop host-a codex while its run is still pending.
+    const removed = queue.stop('host-a', 'codex')
+    expect(removed).toEqual([
+      fleetHarnessKey('host-a', 'codex'),
+      fleetHarnessKey('host-a', 'claude-code'),
+    ])
+    expect(runHostA1.control.isActive()).toBe(false)
+    expect(runHostB.control.isActive()).toBe(true)
+    expect(queue.isInstalling('host-a', 'codex')).toBe(false)
+    expect(queue.state()).toEqual({
+      waiting: [fleetHarnessKey('host-a', 'pi')],
+      queued: [],
+      installing: [fleetHarnessKey('host-b', 'codex')],
+    })
+    expect(queue.cancellationVersion('host-a', 'codex')).toBeGreaterThan(genBeforeStop)
+    expect(queue.cancellationVersion('host-b', 'codex')).toBe(genOtherHost)
+
+    // Stale holdWaiting with the invalidated runId is ignored.
+    busyCodex = 1
+    queue.holdWaiting('host-a', 'codex', runHostA1.control.runId)
+    expect(queue.state().waiting).toEqual([fleetHarnessKey('host-a', 'pi')])
+
+    // Start a fresh codex run on host-a BEFORE runHostA1 resolves.
+    busyCodex = 0
+    queue.request([{ hostId: 'host-a', agentId: 'codex' }])
+    expect(runs).toHaveLength(3)
+    const runHostA2 = runs[2]!
+    expect(runHostA2.control.runId).toBeGreaterThan(runHostA1.control.runId)
+    expect(runHostA2.control.isActive()).toBe(true)
+
+    // Queue another item behind runHostA2, then let stale runHostA1 finish.
+    queue.request([{ hostId: 'host-a', agentId: 'claude-code' }])
+    runHostA1.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Stale runHostA1 MUST NOT clear runHostA2's installing slot or start claude-code early.
+    expect(runHostA2.control.isActive()).toBe(true)
+    expect(runs).toHaveLength(3)
+    expect(queue.state().installing).toEqual([
+      fleetHarnessKey('host-a', 'codex'),
+      fleetHarnessKey('host-b', 'codex'),
+    ])
+    expect(queue.state().queued).toEqual([fleetHarnessKey('host-a', 'claude-code')])
+
+    // Finishing runHostA2 advances cleanly to claude-code.
+    runHostA2.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(runs).toHaveLength(4)
+    expect(runs[3]!.target).toEqual({ hostId: 'host-a', agentId: 'claude-code' })
+    expect(runs[3]!.control.isActive()).toBe(true)
+
+    // Clean up remaining active runs.
+    busyPi = 0
+    queue.cancel()
+    expect(runHostB.control.isActive()).toBe(false)
+    expect(runs[3]!.control.isActive()).toBe(false)
+    expect(queue.state()).toEqual({ waiting: [], queued: [], installing: [] })
+  })
+
+  it('invalidates active runs on cancel(hostId), dropHost, and forget while draining remaining queued items', async () => {
+    const runs: Array<{
+      target: FleetHarnessTarget
+      control: MultiHostHarnessRunControl
+      resolve: () => void
+    }> = []
+
+    const queue = new MultiHostHarnessQueue({
+      run: async (target, control) => {
+        await new Promise<void>((resolve) => {
+          runs.push({ target, control, resolve })
+        })
+      },
+      busy: () => 0,
+      watch: () => () => {},
+      changed: () => {},
+    })
+
+    queue.request([
+      { hostId: 'host-a', agentId: 'codex' },
+      { hostId: 'host-a', agentId: 'claude-code' },
+      { hostId: 'host-b', agentId: 'codex' },
+      { hostId: 'host-c', agentId: 'codex' },
+    ])
+    expect(runs).toHaveLength(3)
+    const [runA, runB, runC] = runs
+
+    // Forgetting the active installing target on host-a cancels it and immediately drains claude-code.
+    queue.forget('host-a', 'codex')
+    expect(runA!.control.isActive()).toBe(false)
+    expect(runs).toHaveLength(4)
+    const runAClaude = runs[3]!
+    expect(runAClaude.target).toEqual({ hostId: 'host-a', agentId: 'claude-code' })
+    expect(runAClaude.control.isActive()).toBe(true)
+
+    // Host-scoped cancel clears host-a only without touching host-b or host-c.
+    queue.cancel('host-a')
+    expect(runAClaude.control.isActive()).toBe(false)
+    expect(runB!.control.isActive()).toBe(true)
+    expect(runC!.control.isActive()).toBe(true)
+
+    // dropHost invalidates host-b's active run and clears its installing slot.
+    const genB = queue.cancellationVersion('host-b', 'codex')
+    queue.dropHost('host-b')
+    expect(runB!.control.isActive()).toBe(false)
+    expect(queue.cancellationVersion('host-b', 'codex')).toBeGreaterThan(genB)
+    expect(queue.state().installing).toEqual([fleetHarnessKey('host-c', 'codex')])
+
+    // Resolving cancelled runs does not affect host-c.
+    runA!.resolve()
+    runAClaude.resolve()
+    runB!.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(runC!.control.isActive()).toBe(true)
+    expect(queue.state().installing).toEqual([fleetHarnessKey('host-c', 'codex')])
+
+    runC!.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(queue.state()).toEqual({ waiting: [], queued: [], installing: [] })
+  })
 })
 
 describe('deriveFleetCombinedView & self restart holding', () => {
@@ -966,8 +1136,10 @@ describe('deriveFleetCombinedView & self restart holding', () => {
       checkingAll: false,
       batchActive: true,
       extraRemoteBlocking: true,
+      extraRemoteBlockingHosts: ['Linux Box'],
     })
     expect(heldClients.shouldHoldSelfRestart).toBe(true)
+    expect(heldClients.selfRestartHoldHosts).toEqual(['Linux Box'])
     expect(heldClients.overallPhase).toBe('running')
 
     const settledClients = deriveFleetSummary([selfReadyNode], {
@@ -976,7 +1148,61 @@ describe('deriveFleetCombinedView & self restart holding', () => {
       extraRemoteBlocking: false,
     })
     expect(settledClients.shouldHoldSelfRestart).toBe(false)
+    expect(settledClients.selfRestartHoldHosts).toEqual([])
     expect(settledClients.overallPhase).toBe('self_ready')
+
+    // A batch-participating ready remote host holds local restart while surfacing attention
+    // instead of an infinite running spinner.
+    const remoteReadyInBatch = deriveFleetNode({
+      id: 'h-win',
+      name: 'Windows-B',
+      platform: 'win32',
+      isSelf: false,
+      currentVersion: '0.1.60',
+      connection: { state: 'online', relay: 'self' },
+      hasSsh: false,
+      hostInfo: null,
+      status: {
+        current: '0.1.60',
+        mode: 'install',
+        readOnly: false,
+        dismissed: null,
+        updatedFrom: null,
+        restartWhenIdle: null,
+        phase: 'ready',
+        state: { kind: 'ready', version: '0.1.61' },
+      },
+      sshUpdate: null,
+      restartSession: null,
+      completedFromVersion: null,
+      completedToVersion: null,
+      localError: null,
+      busySessions: 0,
+      fleetLatestVersion: '0.1.61',
+      inBatch: true,
+      batchSkipped: false,
+      now: 1_700_000_000_000,
+    })
+    const batchReadyClients = deriveFleetSummary([selfReadyNode, remoteReadyInBatch], {
+      checkingAll: false,
+      batchActive: true,
+    })
+    const emptyHarnesses = deriveFleetHarnessSummary({
+      hosts: [],
+      waiting: [],
+      queued: [],
+      installing: [],
+      batch: [],
+    })
+    const batchReadyView = deriveFleetCombinedView(batchReadyClients, emptyHarnesses, {
+      dismissedKey: null,
+      batchActive: true,
+    })
+    expect(batchReadyClients.shouldHoldSelfRestart).toBe(true)
+    expect(batchReadyClients.selfRestartHoldHosts).toEqual(['Windows-B'])
+    expect(batchReadyClients.overallPhase).toBe('attention')
+    expect(batchReadyView.overallPhase).toBe('attention')
+    expect(batchReadyView.shouldShowSidebar).toBe(true)
   })
 
   it('excludes non-participating available/ready Kettu clients from totalScope and progressPercent when retrying a single failed harness (#6131)', () => {
@@ -1137,8 +1363,8 @@ describe('deriveFleetCardGroups, popover sections, navigation target, and surfac
         dismissed: null,
         updatedFrom: null,
         restartWhenIdle: null,
-        phase: 'idle',
-        state: { kind: 'idle', checkedAt: null },
+        phase: 'available',
+        state: { kind: 'available', version: '0.1.67', mode: 'install' },
       },
       sshUpdate: null,
       restartSession: null,
@@ -1727,8 +1953,205 @@ describe('pendingConfirmKeys dismissibility (#6499)', () => {
   })
 })
 
-describe('resolveHarnessListUpdateAction (#6487)', () => {
-  it('routes user-installed cli.update actions to the fleet command-confirmation flow for local and remote scopes', () => {
+describe('a harness used through added agents only (#10057, #10128)', () => {
+  const codex = (id: string, overrides: Partial<AgentStatus> = {}, path = '/usr/bin/codex') =>
+    makeAgent(id as AgentId, {
+      harnessName: 'Codex',
+      cli: {
+        command: 'codex',
+        installed: { path, version: '0.30.0', variable: null, problem: null },
+        method: 'npm',
+        update: { version: '0.31.0', command: 'npm install -g @openai/codex@latest' },
+      },
+      ...overrides,
+    })
+  const unregistered = { registered: false }
+  const running = {
+    task: { kind: 'update', state: 'running', command: 'x', progress: [], error: null },
+  } as unknown as Partial<AgentStatus>
+  const ids = (statuses: AgentStatus[]) => updateAgents(statuses).map((s) => s.id)
+  const summaryOf = (
+    local: AgentStatus[],
+    extra: Partial<Parameters<typeof deriveFleetHarnessSummary>[0]> = {},
+  ) =>
+    deriveFleetHarnessSummary({
+      hosts: [makeHostInput({ hostId: null, hostName: 'Mac', statuses: local })],
+      waiting: [],
+      queued: [],
+      installing: [],
+      batch: [],
+      ...extra,
+    })
+
+  it('lists each program once, through the default agent or else the first that is on', () => {
+    expect(ids([codex('codex', unregistered), codex('codex~1')])).toEqual(['codex~1'])
+    expect(ids([codex('codex', { disabled: true }), codex('codex~1')])).toEqual(['codex~1'])
+    expect(ids([codex('codex~1'), codex('codex')])).toEqual(['codex'])
+    expect(ids([codex('codex~1', { disabled: true }), codex('codex~2'), codex('codex~3')])).toEqual(
+      ['codex~2'],
+    )
+    expect(ids([codex('codex', unregistered), codex('codex~1', { disabled: true })])).toEqual([])
+  })
+
+  it('leaves out an agent whose checks are off, but not another of its harness', () => {
+    const off = { updateChecksOff: true as const }
+    expect(ids([codex('codex', off), codex('codex~1')])).toEqual(['codex~1'])
+    expect(ids([codex('codex', off), codex('codex~1', off)])).toEqual([])
+  })
+
+  it('has one row when agents name different files, as an update is the harness its own', () => {
+    const summary = summaryOf([codex('codex~1'), codex('codex~2', {}, '/opt/codex')])
+    expect(summary.items.map((item) => item.agentId)).toEqual(['codex~1'])
+  })
+
+  it('offers the update to Update all, at the row every agent of the harness leads to', () => {
+    const summary = summaryOf([codex('codex', unregistered), codex('codex~1'), codex('codex~2')])
+    expect(summary.triggerableItems).toHaveLength(1)
+    const [item] = summary.triggerableItems
+    expect(item).toMatchObject({ agentId: 'codex~1', harnessId: 'codex', to: '0.31.0' })
+    const row = fleetHarnessRowId(null, item!.agentId)
+    expect(row).toBe(fleetHarnessRowId(null, 'codex'))
+    expect(row).toBe(fleetHarnessRowId(null, 'codex~2' as AgentId))
+  })
+
+  it('keeps one row, and its dismissal, when the default agent is turned on or off', () => {
+    const work = 'codex~1' as AgentId
+    expect(fleetHarnessDismissId(null, work, '0.31.0')).toBe(
+      fleetHarnessDismissId(null, 'codex', '0.31.0'),
+    )
+    const waiting = summaryOf([codex('codex'), codex(work)], {
+      waiting: [fleetHarnessKey(null, work)],
+    })
+    expect(waiting.items.map((item) => [item.agentId, item.phase])).toEqual([[work, 'waiting']])
+
+    const entry: FleetHarnessBatchEntry = {
+      key: fleetHarnessKey(null, 'codex'),
+      hostId: null,
+      hostName: 'Mac',
+      agentId: 'codex',
+      harnessId: 'codex',
+      name: 'Codex',
+      from: '0.30.0',
+      to: '0.31.0',
+      command: null,
+      ended: null,
+    }
+    const switched = summaryOf([codex('codex', unregistered), codex(work, running)], {
+      installing: [entry.key],
+      batch: [entry],
+    })
+    expect(switched.items.map((item) => [item.agentId, item.phase])).toEqual([[work, 'installing']])
+  })
+
+  it('goes by the agents of each computer', () => {
+    const summary = summaryOf([], {
+      hosts: [
+        makeHostInput({ hostId: null, hostName: 'Mac', statuses: [codex('codex')] }),
+        makeHostInput({
+          hostId: 'h1',
+          hostName: 'Ubuntu',
+          statuses: [codex('codex', unregistered), codex('codex~1'), codex('codex~2')],
+        }),
+        makeHostInput({
+          hostId: 'h2',
+          hostName: 'Windows',
+          statuses: [codex('codex', { disabled: true })],
+        }),
+      ],
+    })
+    expect(summary.items.map((item) => [item.hostId, item.agentId])).toEqual([
+      [null, 'codex'],
+      ['h1', 'codex~1'],
+    ])
+  })
+})
+
+describe('skipped harness versions (#9397)', () => {
+  const agy = (to: string, updateSkipped: boolean, overrides: Partial<AgentStatus> = {}) =>
+    makeAgent('antigravity', {
+      harnessName: 'Google Antigravity',
+      cli: {
+        command: 'agy',
+        installed: { path: '/usr/bin/agy', version: '1.6.1', variable: null, problem: null },
+        method: 'script',
+        update: { version: to, command: 'agy update' },
+      },
+      updateSkipped,
+      ...overrides,
+    })
+  const clients = deriveFleetSummary([], { checkingAll: false, batchActive: false })
+  const viewOf = (local: AgentStatus[], remote: AgentStatus[] = []) => {
+    const harnesses = deriveFleetHarnessSummary({
+      hosts: [
+        makeHostInput({ hostId: null, hostName: 'Mac', statuses: local }),
+        makeHostInput({ hostId: 'h1', hostName: 'Ubuntu', statuses: remote }),
+      ],
+      waiting: [],
+      queued: [],
+      installing: [],
+      batch: [],
+    })
+    const combined = deriveFleetCombinedView(clients, harnesses, {
+      dismissedKey: null,
+      batchActive: false,
+    })
+    const groups = deriveFleetCardGroups(clients, harnesses, {
+      cardState: 'available',
+      canUpdateAll: combined.totalTriggerable > 0,
+    })
+    return {
+      offered: groups.harnessItems.map((item) => [item.hostId, item.to]),
+      skipped: groups.skippedHarnessItems.map((item) => [item.hostId, item.to]),
+      triggerable: combined.totalTriggerable,
+      attention: combined.totalAttention + harnesses.counts.manual,
+      sidebar: combined.shouldShowSidebar,
+    }
+  }
+
+  it('lists a skipped version apart and counts it nowhere, until the skip is stopped', () => {
+    expect(skippedAgentVersion(agy('1.6.2', true))).toBe('1.6.2')
+    expect(viewOf([agy('1.6.2', true)])).toEqual({
+      offered: [],
+      skipped: [[null, '1.6.2']],
+      triggerable: 0,
+      attention: 0,
+      sidebar: false,
+    })
+    expect(skippedAgentVersion(agy('1.6.2', false))).toBeNull()
+    expect(viewOf([agy('1.6.2', false)])).toMatchObject({
+      offered: [[null, '1.6.2']],
+      skipped: [],
+      triggerable: 1,
+    })
+  })
+
+  it('goes by the skip of each computer', () => {
+    expect(viewOf([agy('1.6.2', true)], [agy('1.6.2', false)])).toMatchObject({
+      offered: [['h1', '1.6.2']],
+      skipped: [[null, '1.6.2']],
+      triggerable: 1,
+    })
+    expect(viewOf([agy('1.6.3', false)], [agy('1.6.2', true)])).toMatchObject({
+      offered: [[null, '1.6.3']],
+      skipped: [['h1', '1.6.2']],
+      triggerable: 1,
+    })
+  })
+
+  it('names a skipped version no command installs, and none with the checks off', () => {
+    const manual = agy('1.6.2', true)
+    manual.cli = { ...manual.cli!, update: null, newerVersion: '1.6.2' }
+    expect(skippedAgentVersion(manual)).toBe('1.6.2')
+    expect(viewOf([manual])).toMatchObject({ skipped: [[null, '1.6.2']], attention: 0 })
+
+    const off = agy('1.6.2', true, { updateChecksOff: true })
+    expect(skippedAgentVersion(off)).toBeNull()
+    expect(viewOf([off])).toMatchObject({ offered: [], skipped: [], triggerable: 0 })
+  })
+})
+
+describe('updates started from the Harness page (#6487)', () => {
+  it('shows the native update command of a program the user installed', () => {
     const antigravity = makeAgent('antigravity', {
       harnessId: 'antigravity',
       harnessName: 'Google Antigravity',
@@ -1743,15 +2166,6 @@ describe('resolveHarnessListUpdateAction (#6487)', () => {
         method: 'script',
         update: { version: '1.5.32', command: 'agy.exe update' },
       },
-    })
-
-    expect(resolveHarnessListUpdateAction(antigravity, null)).toEqual({
-      kind: 'cli',
-      target: { hostId: null, agentId: 'antigravity' },
-    })
-    expect(resolveHarnessListUpdateAction(antigravity, 'remote-linux')).toEqual({
-      kind: 'cli',
-      target: { hostId: 'remote-linux', agentId: 'antigravity' },
     })
 
     // Confirm command collection still surfaces the native CLI command instead of bypassing confirmation.
@@ -1776,21 +2190,6 @@ describe('resolveHarnessListUpdateAction (#6487)', () => {
         command: 'agy.exe update',
       },
     ])
-  })
-
-  it('keeps Kettu-managed package updates on the direct package route and returns null when up to date', () => {
-    const managed = makeAgent('codex', {
-      harnessId: 'codex',
-      harnessName: 'Codex',
-      update: { adapterVersion: '0.31.0', cliVersion: '0.31.0' },
-    })
-    expect(resolveHarnessListUpdateAction(managed, null)).toEqual({
-      kind: 'package',
-      harnessId: 'codex',
-    })
-
-    const upToDate = makeAgent('codex', { harnessId: 'codex', harnessName: 'Codex' })
-    expect(resolveHarnessListUpdateAction(upToDate, null)).toBeNull()
   })
 
   it('folds offline browser extension dismiss ID into activeDismissIds without flipping hasRemoteParticipation', () => {
@@ -1852,5 +2251,82 @@ describe('resolveHarnessListUpdateAction (#6487)', () => {
     expect(
       isLocalUpdateDismissed([browserExtensionDismissId('0.1.3')], combined.activeDismissIds),
     ).toBe(true)
+  })
+})
+
+describe('fleetHarnessNowTargetOf & resolveActiveWaitingHarnessTarget (#8067)', () => {
+  it('builds local and remote UpdateNowDialog targets and keeps active waiting targets stable', () => {
+    const localItem = {
+      key: fleetHarnessKey(null, 'codex'),
+      hostId: null,
+      hostName: 'Mac Studio',
+      isSelf: true,
+      agentId: 'codex' as AgentId,
+      name: 'Codex',
+      phase: 'waiting' as const,
+    }
+    const remoteItem = {
+      key: fleetHarnessKey('host-a', 'codex'),
+      hostId: 'host-a',
+      hostName: 'Linux A',
+      isSelf: false,
+      agentId: 'codex' as AgentId,
+      name: 'Codex',
+      phase: 'waiting' as const,
+    }
+
+    const localTarget = fleetHarnessNowTargetOf(localItem)
+    expect(localTarget).toEqual({
+      key: fleetHarnessKey(null, 'codex'),
+      hostId: null,
+      hostName: null,
+      agentId: 'codex',
+      name: 'Codex',
+    })
+
+    const remoteTarget = fleetHarnessNowTargetOf(remoteItem)
+    expect(remoteTarget).toEqual({
+      key: fleetHarnessKey('host-a', 'codex'),
+      hostId: 'host-a',
+      hostName: 'Linux A',
+      agentId: 'codex',
+      name: 'Codex',
+    })
+
+    // Unchanged waiting item preserves the exact reference so render effects do not loop.
+    expect(resolveActiveWaitingHarnessTarget([localItem, remoteItem], localTarget)).toBe(
+      localTarget,
+    )
+    expect(resolveActiveWaitingHarnessTarget([localItem, remoteItem], remoteTarget)).toBe(
+      remoteTarget,
+    )
+
+    // Updated host display name refreshes the confirmation target.
+    const renamed = resolveActiveWaitingHarnessTarget(
+      [{ ...remoteItem, hostName: 'Linux Build Box' }],
+      remoteTarget,
+    )
+    expect(renamed).toEqual({ ...remoteTarget, hostName: 'Linux Build Box' })
+    expect(renamed).not.toBe(remoteTarget)
+  })
+
+  it('auto-closes pending confirmation once the harness leaves waiting or disappears', () => {
+    const waitingRemote = {
+      key: fleetHarnessKey('host-a', 'codex'),
+      hostId: 'host-a',
+      hostName: 'Linux A',
+      isSelf: false,
+      agentId: 'codex' as AgentId,
+      name: 'Codex',
+      phase: 'waiting' as const,
+    }
+    const target = fleetHarnessNowTargetOf(waitingRemote)
+
+    expect(resolveActiveWaitingHarnessTarget([waitingRemote], null)).toBeNull()
+    for (const phase of ['installing', 'queued', 'available', 'updated', 'failed'] as const) {
+      expect(resolveActiveWaitingHarnessTarget([{ ...waitingRemote, phase }], target)).toBeNull()
+    }
+    // Remote host disconnected / item dropped from summary.
+    expect(resolveActiveWaitingHarnessTarget([], target)).toBeNull()
   })
 })

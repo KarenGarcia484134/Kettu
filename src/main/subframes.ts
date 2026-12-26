@@ -1,5 +1,6 @@
 import type { WebContents, WebFrameMain } from 'electron'
 import { createLogger } from './log'
+import { onPageGone } from './page-cleanup'
 
 const log = createLogger('window')
 
@@ -24,9 +25,15 @@ export interface SubframeOptions {
   isOpenedArtifact(origin: string): boolean
   /**
    * Whether `url` is an opaque-origin isolated frame (e.g. Tier-2 GenUI) opened by main for this
-   * page. Unlike artifact origins, these frames never allow nested subframes.
+   * page. Unlike artifact origins, these allow nested subframes only where `mayHoldFrames` says so.
    */
   isOpenedIsolatedFrame?(url: string): boolean
+  /**
+   * Whether a frame inside the isolated frame at `url` leaves the window its access. A plugin's
+   * page is kept from making one by its own script; if one ever came to be, it would be empty and
+   * without a connection, and the page must not be able to cost the window anything by it.
+   */
+  mayHoldFrames?(url: string): boolean
   /** Runs once each time the page loses its access. */
   onRevoked(): void
   /** Runs once each time a revoked page restores access after reloading cleanly. */
@@ -53,6 +60,8 @@ interface Guard {
   artifacts: Set<number>
   /** Frames of the main frame holding a sandboxed isolated frame (e.g. GenUI) opened by main. */
   isolated: Set<number>
+  /** Those of `isolated` in which a frame costs the window nothing. */
+  holders: Set<number>
   /**
    * Trusted URLs, artifact origins, and frame tree nodes observed in this document so a late
    * commit on a frame already unmounted/destroyed during teardown is not misclassified as an
@@ -149,6 +158,7 @@ export function watchSubframes(contents: WebContents, options: SubframeOptions):
     isolatedBroken: new Map(),
     artifacts: new Set(),
     isolated: new Set(),
+    holders: new Set(),
     knownTrustedUrls: new Set(),
     knownArtifactOrigins: new Set(),
     knownTrustedFrameIds: new Set(),
@@ -201,11 +211,14 @@ export function watchSubframes(contents: WebContents, options: SubframeOptions):
     guard.isolatedBroken.delete(id)
     guard.artifacts.delete(id)
     guard.isolated.delete(id)
+    guard.holders.delete(id)
     guard.knownTrustedFrameIds.delete(id)
     for (const [key, mappedId] of guard.frameByRouting) {
       if (mappedId === id) guard.frameByRouting.delete(key)
     }
   }
+
+  const mayNest = (id: number): boolean => guard.artifacts.has(id) || guard.holders.has(id)
 
   const settle = (): void => {
     if (guard.pending.size > 0) return
@@ -229,6 +242,7 @@ export function watchSubframes(contents: WebContents, options: SubframeOptions):
     guard.isolatedBroken.clear()
     guard.artifacts.clear()
     guard.isolated.clear()
+    guard.holders.clear()
     guard.knownTrustedUrls.clear()
     guard.knownArtifactOrigins.clear()
     guard.knownTrustedFrameIds.clear()
@@ -289,6 +303,7 @@ export function watchSubframes(contents: WebContents, options: SubframeOptions):
     guard.trustedPending.delete(id)
     guard.artifacts.delete(id)
     guard.isolated.delete(id)
+    guard.holders.delete(id)
     rememberKnownTrusted(target, id)
     if (!alreadyIsolated) {
       log.warn(
@@ -464,7 +479,7 @@ export function watchSubframes(contents: WebContents, options: SubframeOptions):
       }
       return hold(id)
     }
-    if (!guard.artifacts.has(branch.frameTreeNodeId)) revoke('it created a frame in a frame')
+    if (!mayNest(branch.frameTreeNodeId)) revoke('it created a frame in a frame')
   })
 
   contents.on('will-frame-navigate', (details) => {
@@ -526,7 +541,7 @@ export function watchSubframes(contents: WebContents, options: SubframeOptions):
     const id = branch.frameTreeNodeId
     rememberRouting(frame, id)
     if (branch !== frame) {
-      if (!guard.artifacts.has(id)) revoke(`it created a frame (${url || 'about:blank'})`)
+      if (!mayNest(id)) revoke(`it created a frame (${url || 'about:blank'})`)
       return
     }
     // By origin, not URL: a page that empties itself with about:blank stays on its own origin.
@@ -548,6 +563,7 @@ export function watchSubframes(contents: WebContents, options: SubframeOptions):
     if (origin === 'null' && frameUrl === url) {
       if (options.isOpenedIsolatedFrame?.(url) ?? false) {
         guard.isolated.add(id)
+        if (options.mayHoldFrames?.(url)) guard.holders.add(id)
         guard.isolatedBroken.delete(id)
         guard.trustedPending.delete(id)
         guard.knownTrustedUrls.add(url)
@@ -594,7 +610,7 @@ export function watchSubframes(contents: WebContents, options: SubframeOptions):
       options.onRestored?.()
     }
   })
-  contents.once('destroyed', forget)
+  onPageGone(contents, forget)
 }
 
 /** Whether the page in `contents` lost its access through a frame since its main frame loaded. */

@@ -25,14 +25,15 @@ import {
 } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
+import { useRequestAgent } from './request-worker'
 import { Trans } from '@renderer/components/trans'
 import { useShallow } from 'zustand/react/shallow'
+import type { SessionSummary } from '@shared/agent-host'
 import {
   DEFAULT_BOT_LIMITS,
-  botChats,
-  botRequestChatSession,
   canDeleteBotRequest,
   groupBotAttempts,
+  isBotRequestWaitingLimit,
   isWorkingSessionStatus,
   type BotRequest,
   type BotView,
@@ -60,7 +61,7 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { Empty, EmptyDescription, EmptyHeader } from '@renderer/components/ui/empty'
 import { toast } from '@renderer/components/ui/toast'
-import { CONFIRM, IconAction, SelectFace, SetButton } from '@renderer/features/settings/controls'
+import { IconAction, SelectFace, SetButton } from '@renderer/features/settings/controls'
 import { Group, ItemLine, PageHeader } from '@renderer/features/settings/rows'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { clockTime, monthDay } from '@renderer/lib/format'
@@ -69,7 +70,9 @@ import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { agentName } from '@renderer/stores/agents'
 import { openBotTask, setBotRecord } from '@renderer/stores/bot-panel'
+import { loadOlderBotRequests } from '@renderer/stores/bot-pages'
 import { requestsOfBot, useBotsStore } from '@renderer/stores/bots'
+import { useRoutinesStore } from '@renderer/stores/routines'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { BotAvatar } from './bot-avatar'
 import { BotSettingsStyles } from './bot-settings-styles'
@@ -84,6 +87,8 @@ import {
 } from './bot-tasks'
 import { ChannelMark } from './channel-mark'
 import { useChannelView } from './channel-view'
+import { LoadOlder } from './load-older'
+import { useBotRequestSource } from './use-bot-request-source'
 
 type T = TFunction<'bots'>
 
@@ -105,7 +110,6 @@ const RESULTS: readonly (BotRecordResult | 'all')[] = [
 /** Rows a day shows before the rest fold away. */
 const DAY_ROWS = 8
 /** Maximum rows shown inside the bulk delete list before it scrolls. */
-const DELETE_LIST_CAP = 8
 
 export function BotWorkRecord({
   bot,
@@ -118,7 +122,49 @@ export function BotWorkRecord({
 }) {
   const { t } = useTranslation('bots')
   const requests = useBotsStore(useShallow((s) => requestsOfBot(s.requestsById, bot.id)))
+  const hasOlder = useBotsStore((s) => Boolean(s.olderRequests[bot.id]))
+  const loadOlder = useCallback(() => loadOlderBotRequests(bot.id), [bot.id])
   const deleteRequests = useBotsStore((s) => s.deleteRequests)
+  const hasHandoff = useMemo(
+    () => requests.some((req) => req.source.kind === 'handoff'),
+    [requests],
+  )
+  const botsById = useBotsStore((s) => (hasHandoff ? s.byId : undefined))
+  const handoffRequestsById = useBotsStore((s) => (hasHandoff ? s.requestsById : undefined))
+  const sourceSessionIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const req of requests) {
+      if (req.source.sessionId) ids.add(req.source.sessionId)
+    }
+    return [...ids]
+  }, [requests])
+  const sourceSessionsById = useSessionsStore(
+    useShallow((s) => {
+      const map: Record<string, SessionSummary | undefined> = {}
+      for (const id of sourceSessionIds) {
+        const summary = s.byId[id]
+        if (summary) map[id] = summary
+      }
+      return map
+    }),
+  )
+  const sourceRoutineIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const req of requests) {
+      if (req.source.kind === 'routine' && req.source.routineId) ids.add(req.source.routineId)
+    }
+    return [...ids]
+  }, [requests])
+  const sourceRoutinesById = useRoutinesStore(
+    useShallow((s) => {
+      const map: Record<string, { name?: string | null } | undefined> = {}
+      for (const id of sourceRoutineIds) {
+        const routine = s.byId[id]
+        if (routine) map[id] = routine
+      }
+      return map
+    }),
+  )
   const [filter, setFilter] = useState<BotRecordFilter>({ query: '', source: 'all', result: 'all' })
   const [opened, setOpened] = useState<Record<number, true>>({})
   const [selectMode, setSelectMode] = useState(false)
@@ -126,7 +172,27 @@ export function BotWorkRecord({
   const [deleteTargets, setDeleteTargets] = useState<BotRequest[] | null>(null)
   const [deleting, setDeleting] = useState(false)
   const { earlier } = useMemo(() => groupBotAttempts(requests), [requests])
-  const days = useMemo(() => botWorkRecord(requests, filter), [requests, filter])
+  const days = useMemo(
+    () =>
+      botWorkRecord(requests, filter, {
+        bot,
+        botsById,
+        sessionsById: sourceSessionsById,
+        routinesById: sourceRoutinesById,
+        requestsById: handoffRequestsById,
+        t,
+      }),
+    [
+      bot,
+      botsById,
+      filter,
+      handoffRequestsById,
+      requests,
+      sourceRoutinesById,
+      sourceSessionsById,
+      t,
+    ],
+  )
   const max = bot.limits?.maxDaily ?? DEFAULT_BOT_LIMITS.maxDaily
   const filtered = filter.query.trim() !== '' || filter.source !== 'all' || filter.result !== 'all'
   const now = useNow()
@@ -435,6 +501,7 @@ export function BotWorkRecord({
               })}
             </div>
           )}
+          {hasOlder && !offline && <LoadOlder load={loadOlder} scroller=".kbs-scroll" />}
 
           {activeSelected.size > 0 && (
             <div className="k-ar-selbar" role="region" aria-label={t('record.selectionBar')}>
@@ -504,7 +571,10 @@ function FilterMenu<V extends string>({
       <DropdownMenuTrigger className="ui-ss-select k-select" aria-label={label}>
         <SelectFace value={label} />
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="min-w-[160px] max-w-[240px]">
+      <DropdownMenuContent
+        align="end"
+        className="min-w-[calc(160px*var(--ui-scale))] max-w-[calc(240px*var(--ui-scale))]"
+      >
         <DropdownMenuRadioGroup value={value} onValueChange={(next: V) => onChange(next)}>
           {options.map((option) => (
             <DropdownMenuRadioItem key={option.value} value={option.value}>
@@ -549,10 +619,11 @@ const RecordRow = memo(function RecordRow({
   onDelete: (request: BotRequest) => void
 }) {
   const { t } = useTranslation('bots')
+  const agentId = useRequestAgent(request)
   const minutes = Math.round(botWorkedMs(request) / 60_000)
   const where = [
     request.workspace ? t('tasks.space', { name: bot.name }) : request.projectName,
-    agentName(request.agentId, request.targetHostId),
+    agentName(agentId, request.targetHostId),
     minutes > 0 ? t('tasks.minutes', { count: minutes }) : null,
   ]
     .filter(Boolean)
@@ -648,44 +719,51 @@ function DeleteWorkRecordsDialog({
   }
 
   return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent className={cn('gap-3.5 px-5.5', CONFIRM)}>
+    <AlertDialog protected surface="confirm" open={open} onOpenChange={onOpenChange}>
+      <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>
             {several
               ? t('bots:record.deleteManyTitle', { count: shown.length })
               : t('bots:record.deleteOneTitle', { title: first?.title ?? '' })}
           </AlertDialogTitle>
-          <AlertDialogDescription className="text-small text-secondary">
+          <AlertDialogDescription>
             {several
               ? t('bots:record.deleteManyBody', { count: shown.length })
               : t('bots:record.deleteOneBody')}
           </AlertDialogDescription>
         </AlertDialogHeader>
         {several && (
-          <div
-            className="k-ar-dlg-list"
-            data-scrollable={shown.length > DELETE_LIST_CAP || undefined}
-          >
+          <ul className="flex max-h-56 flex-col divide-y divide-border-soft overflow-y-auto rounded-[8px] border border-border-soft bg-(--dialog-well) text-ui">
             {shown.map((item) => {
               const targetLabel = item.workspace
                 ? t('bots:tasks.space', { name: bot.name })
                 : item.projectName
               return (
-                <div key={item.id} className="k-ar-dlg-row">
-                  <SourceMark bot={bot} request={item} />
-                  <span className="k-ar-dlg-row__t" title={item.title}>
+                <li
+                  key={item.id}
+                  className="flex min-h-8 shrink-0 items-center gap-2.5 px-3 py-1.5"
+                >
+                  <span className="shrink-0 text-icon">
+                    <SourceMark bot={bot} request={item} />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-primary" title={item.title}>
                     {item.title}
                   </span>
-                  <span className="k-ar-dlg-row__subs" title={targetLabel}>
-                    {targetLabel}
-                  </span>
-                </div>
+                  {targetLabel && (
+                    <span
+                      className="max-w-36 shrink-0 truncate text-small text-tertiary"
+                      title={targetLabel}
+                    >
+                      {targetLabel}
+                    </span>
+                  )}
+                </li>
               )
             })}
-          </div>
+          </ul>
         )}
-        <AlertDialogFooter className="pt-1">
+        <AlertDialogFooter>
           <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
           <AlertDialogAction variant="destructive" onClick={handleConfirm}>
             {several
@@ -698,19 +776,9 @@ function DeleteWorkRecordsDialog({
   )
 }
 
-/** The Bot another job came from, when another Bot handed it over. */
-function useFromBot(request: BotRequest): BotView | undefined {
-  const fromBot = useSessionsStore((s) =>
-    request.source.kind === 'handoff' && request.source.sessionId
-      ? s.byId[request.source.sessionId]?.bot?.botId
-      : null,
-  )
-  return useBotsStore((s) => (fromBot ? s.byId[fromBot] : undefined))
-}
-
 function SourceMark({ bot, request }: { bot: BotView; request: BotRequest }) {
   const channel = useChannelView(bot.id, request.source.channelKey)
-  const from = useFromBot(request)
+  const { fromBot } = useBotRequestSource(bot, request, 'record')
   switch (botRecordSource(request)) {
     case 'channel':
       return <ChannelMark channel={channel} size={16} />
@@ -719,8 +787,8 @@ function SourceMark({ bot, request }: { bot: BotView; request: BotRequest }) {
     case 'webhook':
       return <Glyph icon={WebhookIcon} size={16} />
     case 'handoff':
-      return from ? (
-        <BotAvatar avatar={from.avatar} name={from.name} botId={from.id} size={16} />
+      return fromBot ? (
+        <BotAvatar avatar={fromBot.avatar} name={fromBot.name} botId={fromBot.id} size={16} />
       ) : (
         <Glyph icon={BubbleChatIcon} size={16} />
       )
@@ -730,28 +798,7 @@ function SourceMark({ bot, request }: { bot: BotView; request: BotRequest }) {
 }
 
 function SourceLabel({ bot, request }: { bot: BotView; request: BotRequest }): ReactNode {
-  const { t } = useTranslation('bots')
-  const from = useFromBot(request)
-  const source = request.source
-  switch (botRecordSource(request)) {
-    case 'channel':
-      return (
-        [source.channelTitle, source.senderLabel].filter(Boolean).join(' · ') ||
-        t('record.sources.channel')
-      )
-    case 'routine':
-      return t('record.sources.routine')
-    case 'webhook':
-      return t('record.sources.webhook')
-    case 'handoff':
-      return from ? t('tasks.from.handoff', { name: from.name }) : t('tasks.from.handoffAny')
-    default: {
-      const sessionId = botRequestChatSession(bot, request)
-      const chat = botChats(bot).find((item) => item.sessionId === sessionId)
-      if (!chat) return t('chats.main')
-      return chat.title || (chat.kind === 'main' ? t('chats.main') : t('chats.untitled'))
-    }
-  }
+  return useBotRequestSource(bot, request, 'record').label
 }
 
 function ResultPill({ request }: { request: BotRequest }) {
@@ -819,6 +866,9 @@ function ResultPill({ request }: { request: BotRequest }) {
     case 'waiting_host':
       return <Badge variant="warning">{t('tasks.groups.host')}</Badge>
     default:
+      if (isBotRequestWaitingLimit(request)) {
+        return <Badge variant="warning">{t('tasks.waitingLimit')}</Badge>
+      }
       return <Badge variant="info">{t('record.working')}</Badge>
   }
 }

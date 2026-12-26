@@ -4,7 +4,8 @@
 
 import { create } from 'zustand'
 import { artifactLink, parseArtifactLink } from '@shared/artifact-links'
-import { ARTIFACT_ID, type ArtifactSummary } from '@shared/artifacts'
+import { ARTIFACT_ID, compareArtifactsByModifiedAt, type ArtifactSummary } from '@shared/artifacts'
+import { ATTACHED_ARTIFACT_HEADERS } from '@shared/prompt-blocks'
 import { artifactKind, foldForMatch } from '@renderer/features/artifacts/model'
 import { artifactHost } from '@renderer/lib/host'
 import { useArtifactsStore } from '@renderer/stores/artifacts'
@@ -26,10 +27,9 @@ const useAttachedArtifactsStore = create<AttachedArtifactsStore>()(() => ({ byDr
 
 const NONE: readonly AttachedArtifact[] = []
 
-const ATTACHED_SINGLE_HEADER = 'Attached artifact (use `read_artifact` to inspect):'
-const ATTACHED_PLURAL_HEADER = 'Attached artifacts (use `read_artifact` to inspect):'
+const { one: ATTACHED_SINGLE_HEADER, many: ATTACHED_PLURAL_HEADER } = ATTACHED_ARTIFACT_HEADERS
 const ATTACHED_LINE =
-  /^- \[(.+)\]\((kettu:\/\/artifact\/art_[0-9A-HJKMNP-TV-Z]{26})\) \(`(art_[0-9A-HJKMNP-TV-Z]{26})`, (document|slides|sheet|web|canvas)\)$/
+  /^- \[(.+)\]\((kettu:\/\/artifact\/art_[0-9A-HJKMNP-TV-Z]{26})\) \(`(art_[0-9A-HJKMNP-TV-Z]{26})`, (document|slides|sheet|diagram|web|canvas)\)$/
 
 /** The drag data of an artifact dragged from a list into a composer: its id. */
 export const ARTIFACT_DRAG_TYPE = 'application/x-kettu-artifact'
@@ -162,6 +162,8 @@ export interface SelectableArtifactsOptions {
   attachedIds?: ReadonlySet<string>
   /** Free-text search query matching title, kind, or artifact id. */
   query?: string
+  /** Matches the query against titles alone. */
+  titleOnly?: boolean
   /** Resolves which remote host owns an artifact; defaults to `artifactHost`. */
   hostOfArtifact?: (id: string) => string | null
 }
@@ -191,6 +193,7 @@ export function selectableArtifacts(
     hostId,
     attachedIds,
     query = '',
+    titleOnly = false,
     hostOfArtifact = artifactHost,
   }: SelectableArtifactsOptions,
 ): SelectableArtifactsResult {
@@ -218,12 +221,13 @@ export function selectableArtifacts(
     ? available.filter(
         (artifact) =>
           foldForMatch(artifact.title).includes(wanted) ||
-          foldForMatch(artifact.id).includes(wanted) ||
-          foldForMatch(artifactKind(artifact)).includes(wanted),
+          (!titleOnly &&
+            (foldForMatch(artifact.id).includes(wanted) ||
+              foldForMatch(artifactKind(artifact)).includes(wanted))),
       )
     : available
 
-  const items = [...matched].sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+  const items = [...matched].sort(compareArtifactsByModifiedAt)
 
   return {
     items,
@@ -236,6 +240,12 @@ export function selectableArtifacts(
 function escapeLinkLabel(title: string): string {
   const singleLine = title.replace(/\s+/g, ' ').trim() || 'Untitled artifact'
   return singleLine.replace(/([[\]\\])/g, '\\$1')
+}
+
+/** An artifact named in text pasted elsewhere: its title as a link, its id and `place`, its project. */
+export function artifactReference(artifact: { id: string; title: string }, place: string): string {
+  const where = place.replace(/\s+/g, ' ').trim()
+  return `[${escapeLinkLabel(artifact.title)}](${artifactLink(artifact.id)}) (\`${artifact.id}\`, ${where})`
 }
 
 function unescapeLinkLabel(label: string): string {

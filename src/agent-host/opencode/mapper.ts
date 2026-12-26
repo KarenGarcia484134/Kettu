@@ -4,6 +4,7 @@
 // Kettu does not have and for what a dropped event stream missed.
 
 import path from 'node:path'
+import { crlfToLf } from '@shared/diff-hunks'
 import type {
   ContentRef,
   EntryChanges,
@@ -18,8 +19,10 @@ import { isPlaceholderSessionCost } from '@shared/turn-usage'
 import { addSpeedSample, latestTime, timeRequest } from '@shared/output-speed'
 import { callsOnlyRowless, listsOnlyRowless } from '../acp/kettu-calls'
 import { replayedBlock } from '../acp/mapper'
+import { patchFiles } from '../cline/mapper'
 import { diffHunks, fenced } from '../codex/mapper'
 import { t } from '../i18n'
+import { extractPatchInputPaths } from '../patch-paths'
 import {
   addEntry,
   commandDescription,
@@ -39,6 +42,8 @@ import {
   type MapperContext,
   type MapperOutput,
 } from '../session-updates'
+import { DEFAULT_EFFORT } from './options'
+import { reportsBackground } from './protocol'
 import type {
   AssistantPart,
   EventData,
@@ -62,6 +67,7 @@ const QUESTION = 'question'
 /** Code Mode's tool: a script that calls MCP tools as `tools.<server>.<tool>`. */
 const EXECUTE = 'execute'
 const TODO_TOOLS: ReadonlySet<string> = new Set(['todowrite', 'todo_write'])
+const EDIT_ACTIONS: ReadonlySet<string> = new Set(['edit', 'write', 'patch', 'apply_patch'])
 const DATA_URL = /^data:([^;,]+);base64,([\s\S]+)$/
 
 type ToolChanges = Partial<Omit<ToolEntry, 'kind' | 'id'>>
@@ -101,6 +107,75 @@ function absolute(cwd: string, file: string): string {
 function shown(cwd: string, file: string): string {
   const relative = path.relative(cwd, absolute(cwd, file))
   return relative === '' || relative.startsWith('..') || path.isAbsolute(relative) ? file : relative
+}
+
+function fileLocationsOf(input: Record<string, unknown>, cwd: string): ToolEntry['locations'] {
+  const out: ToolEntry['locations'] = []
+  const seen = new Set<string>()
+  for (const key of ['path', 'filePath', 'file_path'] as const) {
+    const candidate = str(input[key])
+    if (!candidate) continue
+    const resolved = absolute(cwd, candidate)
+    if (!seen.has(resolved)) {
+      seen.add(resolved)
+      out.push({ path: resolved })
+    }
+  }
+  return out
+}
+
+function actionToolKind(action: string): ToolEntry['toolKind'] {
+  if (EDIT_ACTIONS.has(action)) return 'edit'
+  if (action === 'delete') return 'delete'
+  if (action === 'move') return 'move'
+  return 'other'
+}
+
+function isConcreteResourcePath(resource: string): boolean {
+  const trimmed = resource.trim()
+  return (
+    trimmed !== '' && !trimmed.includes('*') && !trimmed.includes('?') && !trimmed.includes('\0')
+  )
+}
+
+function mergeConcreteResourceLocations(
+  existing: ToolEntry['locations'],
+  request: PermissionRequestInfo,
+  cwd: string,
+): ToolEntry['locations'] {
+  const actionKind = actionToolKind(request.action)
+  if (actionKind !== 'edit' && actionKind !== 'delete' && actionKind !== 'move') return existing
+  const seen = new Set(existing.map((loc) => loc.path))
+  const merged = [...existing]
+  for (const resource of request.resources) {
+    if (!isConcreteResourcePath(resource)) continue
+    const resolved = absolute(cwd, resource.trim())
+    if (!seen.has(resolved)) {
+      seen.add(resolved)
+      merged.push({ path: resolved })
+    }
+  }
+  return merged
+}
+
+function standaloneResourceLocations(
+  request: PermissionRequestInfo,
+  cwd: string,
+): ToolEntry['locations'] {
+  const actionKind = actionToolKind(request.action)
+  if (actionKind !== 'edit' && actionKind !== 'delete' && actionKind !== 'move') return []
+  if (request.resources.length === 0) return []
+  const out: ToolEntry['locations'] = []
+  const seen = new Set<string>()
+  for (const resource of request.resources) {
+    if (!isConcreteResourcePath(resource)) return []
+    const resolved = absolute(cwd, resource.trim())
+    if (!seen.has(resolved)) {
+      seen.add(resolved)
+      out.push({ path: resolved })
+    }
+  }
+  return out
 }
 
 /** The entry of the `ordinal`th reply an assistant message holds. */
@@ -146,11 +221,12 @@ function scriptTools(code: string): string[] {
 
 /** What the thread shows of a call before its result: its title, kind, files and input. */
 export function toolFacts(name: string, input: Record<string, unknown>, cwd: string): ToolFacts {
-  const file = str(input.path) ?? str(input.filePath)
+  const file = str(input.path) ?? str(input.filePath) ?? str(input.file_path)
+  const fileLocations = fileLocationsOf(input, cwd)
   const at = (kind: ToolEntry['toolKind'], title: string): ToolFacts => ({
     title,
     toolKind: kind,
-    locations: file ? [{ path: absolute(cwd, file) }] : [],
+    locations: fileLocations,
     content: [],
   })
   const search = (query: string | null, where: string | null): string =>
@@ -184,7 +260,13 @@ export function toolFacts(name: string, input: Record<string, unknown>, cwd: str
       )
       if (file && typeof input.content === 'string') {
         facts.content = [
-          { type: 'diff', path: absolute(cwd, file), oldText: null, newText: input.content },
+          {
+            type: 'diff',
+            path: absolute(cwd, file),
+            oldText: null,
+            newText: crlfToLf(input.content),
+            beforeUnknown: true,
+          },
         ]
       }
       return facts
@@ -203,8 +285,26 @@ export function toolFacts(name: string, input: Record<string, unknown>, cwd: str
       return facts
     }
     case 'patch':
-    case 'apply_patch':
-      return { title: t('codex.tool.editFiles'), toolKind: 'edit', locations: [], content: [] }
+    case 'apply_patch': {
+      const paths = extractPatchInputPaths(input, cwd)
+      const patchText =
+        str(input.patchText) ??
+        str(input.patch_text) ??
+        str(input.patch) ??
+        str(input.input) ??
+        str(input.diff) ??
+        ''
+      const files = patchText ? patchFiles(patchText, cwd) : []
+      return {
+        title:
+          paths.length === 1
+            ? t('dsh.tool.editFile', { path: shown(cwd, paths[0]!) })
+            : t('codex.tool.editFiles'),
+        toolKind: 'edit',
+        locations: paths.map((entry) => ({ path: entry })),
+        content: files.map((entry) => ({ type: 'diff', ...entry })),
+      }
+    }
     case 'glob':
     case 'grep':
       return {
@@ -360,6 +460,11 @@ export class SessionMapper {
   /** When the request that runs went out, and when its first token came. */
   private sentAt: number | null = null
   private firstOutputAt: number | null = null
+  /** Whether the step running now showed its reasoning. */
+  private reasoned = false
+  /** When the model last wrote in it, and whether it called a tool, whose run its end waits for. */
+  private wroteAt = 0
+  private ranTool = false
   /** A history Kettu did not write is being listed, in which a subagent's call is all it shows. */
   private listing = false
 
@@ -392,6 +497,8 @@ export class SessionMapper {
         this.sentAt =
           typeof started === 'number' && started > 0 && started <= ctx.now ? started : ctx.now
         this.firstOutputAt = null
+        this.reasoned = false
+        this.ranTool = false
         this.ranOn(ctx, out, data<'session.step.started'>().model)
         break
       }
@@ -406,6 +513,7 @@ export class SessionMapper {
         break
       case 'session.text.delta': {
         const { assistantMessageID, ordinal, delta } = data<'session.text.delta'>()
+        this.wroteAt = ctx.now
         this.appendText(ctx, out, assistantMessageID, ordinal, delta)
         break
       }
@@ -414,8 +522,12 @@ export class SessionMapper {
         this.text(ctx, out, assistantMessageID, ordinal, text, false)
         break
       }
+      case 'session.reasoning.started':
+        this.reasoned = true
+        break
       case 'session.reasoning.delta': {
         const { assistantMessageID, ordinal, delta } = data<'session.reasoning.delta'>()
+        this.wroteAt = ctx.now
         this.appendThought(ctx, out, assistantMessageID, ordinal, delta)
         break
       }
@@ -431,6 +543,8 @@ export class SessionMapper {
       }
       case 'session.tool.called': {
         const { id, input } = data<'session.tool.called'>()
+        this.ranTool = true
+        this.wroteAt = ctx.now
         this.toolCalled(ctx, out, id, record(input))
         break
       }
@@ -530,6 +644,11 @@ export class SessionMapper {
         case 'assistant':
           this.assistantMessage(ctx, out, message.id, message.content ?? [])
           break
+        case 'synthetic':
+          if (!own && reportsBackground(message.type, message.metadata)) {
+            out.effects.push({ kind: 'roundResumed', background: true })
+          }
+          break
         case 'compaction':
           this.compaction(
             ctx,
@@ -562,17 +681,42 @@ export class SessionMapper {
     const callId = request.source?.type === 'tool' ? request.source.id : request.id
     const call = this.calls.get(callId)
     if (call) call.held = false
-    if (findActiveToolEntryId(ctx, callId)) return { callId, output: out }
+    const existingId = findActiveToolEntryId(ctx, callId)
+    if (existingId) {
+      const existing = ctx.thread.byId[existingId]
+      if (
+        existing?.kind === 'tool' &&
+        existing.locations.length > 0 &&
+        (existing.toolKind === 'edit' ||
+          existing.toolKind === 'delete' ||
+          existing.toolKind === 'move')
+      ) {
+        const merged = mergeConcreteResourceLocations(existing.locations, request, this.cwd)
+        if (merged.length > existing.locations.length) {
+          this.row(ctx, out, callId, { locations: merged })
+        }
+      }
+      return { callId, output: out }
+    }
     if (call) {
+      const facts = toolFacts(call.name, call.input, this.cwd)
+      const locations =
+        facts.locations.length > 0 &&
+        (facts.toolKind === 'edit' || facts.toolKind === 'delete' || facts.toolKind === 'move')
+          ? mergeConcreteResourceLocations(facts.locations, request, this.cwd)
+          : facts.locations
       this.row(ctx, out, callId, {
-        ...toolFacts(call.name, call.input, this.cwd),
+        ...facts,
+        locations,
         status: 'in_progress',
       })
     } else {
+      const toolKind = actionToolKind(request.action)
       const what = request.resources.filter((resource) => resource !== '*').join(', ')
       this.row(ctx, out, callId, {
         title: what ? `${request.action}: ${what}` : request.action,
-        toolKind: 'other',
+        toolKind,
+        locations: standaloneResourceLocations(request, this.cwd),
         status: 'in_progress',
       })
     }
@@ -605,8 +749,12 @@ export class SessionMapper {
     const info = ctx.thread.session.subagent
     if (!info || !model) return
     const name = `${model.providerID}/${model.id}`
-    if (info.model === name) return
-    out.patches.push({ op: 'session.update', changes: { subagent: { ...info, model: name } } })
+    const effort = model.variant && model.variant !== DEFAULT_EFFORT ? model.variant : undefined
+    if (info.model === name && info.effort === effort) return
+    out.patches.push({
+      op: 'session.update',
+      changes: { subagent: { ...info, model: name, effort } },
+    })
   }
 
   private appendText(
@@ -649,7 +797,7 @@ export class SessionMapper {
       return
     }
     if (text === '') return
-    const id = messageEntryId(ctx, 'agent', key)!
+    const id = messageEntryId(ctx, 'agent', key) ?? ctx.nextId()
     addEntry(ctx, out, {
       kind: 'agent',
       id,
@@ -704,7 +852,7 @@ export class SessionMapper {
       return
     }
     if (text.trim() === '') return
-    const id = messageEntryId(ctx, 'thought', key, { preferSuffix: true })!
+    const id = messageEntryId(ctx, 'thought', key, { preferSuffix: true }) ?? ctx.nextId()
     const live = streaming && !ctx.replaying
     addEntry(ctx, out, { kind: 'thought', id, markdown: text, streaming: live })
     if (live) ctx.scope.thoughts.set(id, ctx.now)
@@ -787,9 +935,25 @@ export class SessionMapper {
             : []
     } else {
       const changed = changedFiles(metadata, this.cwd)
-      if (changed.length > 0) result = changed
-      else if (facts.content.length > 0) result = facts.content
-      else result = resultContent(call.name, content)
+      if (changed.length > 0) {
+        result = changed
+      } else if (facts.content.length > 0) {
+        const resultText = content
+          .flatMap((item) => (item.type === 'text' ? [item.text] : []))
+          .join('\n')
+          .trim()
+        const confirmedCreate = call.name === 'write' && /^Created file\b/i.test(resultText)
+        result = confirmedCreate
+          ? facts.content.map((item) => {
+              if (item.type !== 'diff') return item
+              const next = { ...item }
+              delete next.beforeUnknown
+              return next
+            })
+          : facts.content
+      } else {
+        result = resultContent(call.name, content)
+      }
     }
     const status: ToolEntry['status'] = failed
       ? ctx.cancelling && error?.type !== 'permission.rejected'
@@ -861,6 +1025,8 @@ export class SessionMapper {
     const step = tokenTotals(tokens)
     const firstOutputAt = this.firstOutputAt
     const sentAt = latestTime(this.sentAt, ctx.thread.session.turnStartedAt)
+    // The step ends once its tools did, but the request at the last call or text the model wrote.
+    const endedAt = this.ranTool ? this.wroteAt : ctx.now
     this.firstOutputAt = null
     this.sentAt = ctx.now
     if (!step || step.total === 0 || ctx.replaying) return
@@ -870,7 +1036,8 @@ export class SessionMapper {
       ? { lastRequestAt: ctx.now, ttl: previous?.cache?.ttl ?? null }
       : previous?.cache
     const generated = step.output + (step.thought ?? 0)
-    const sample = request ? timeRequest(generated, sentAt, firstOutputAt, ctx.now) : null
+    const hidden = this.reasoned ? 0 : step.thought
+    const sample = request ? timeRequest(generated, sentAt, firstOutputAt, endedAt, hidden) : null
     const session = ctx.thread.session
     const speed = sample && addSpeedSample(session.speed, sample, session.turnStartedAt)
     out.patches.push({
@@ -892,7 +1059,7 @@ export class SessionMapper {
                 cacheRead: step.cacheRead,
                 cacheWrite: step.cacheWrite,
                 output: generated,
-                ms: sentAt === null ? null : ctx.now - sentAt,
+                ms: sentAt === null || endedAt < sentAt ? null : endedAt - sentAt,
               },
             }
           : {}),
@@ -943,7 +1110,7 @@ export class SessionMapper {
     text: string,
     files: readonly MessageFile[],
   ): void {
-    const id = messageEntryId(ctx, 'user', messageId, { preferSuffix: true })!
+    const id = messageEntryId(ctx, 'user', messageId, { preferSuffix: true }) ?? ctx.nextId()
     if (ctx.thread.byId[id]) return
     let content: UserContent[] = []
     const said = withoutAhead(text)

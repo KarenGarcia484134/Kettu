@@ -3,13 +3,17 @@ import {
   isMemoryStep,
   isStepInfoNotice,
   toolContentItems,
+  type SshExecEntry,
   type ThreadEntry,
   type ThreadState,
 } from '@shared/thread'
+import { fenceBareJson } from '@shared/markdown-bare-json'
+import { linkSshExecs, NO_SSH_LINKS, sshExecChar, type SshExecLinks } from '@shared/ssh-exec-link'
 import type { Item } from '@shared/thread-items'
 import { isArtifactWrite } from './entries/artifact-writes'
 import { isQuietSwarmTool } from './entries/agy-tools'
-import { isCompletedImageGenerationTool } from './entries/row-pictures'
+import { drawnHeight } from './entries/drawn-rows'
+import { drawnTiles } from './entries/row-pictures'
 import { workflowCardOf } from './entries/workflow-tools'
 import { FOLDED_LINES, FOLD_OVER } from './markdown/code-meta'
 
@@ -17,6 +21,7 @@ export {
   buildItems,
   findItemForEntry,
   gapSplitIndex,
+  isSshRun,
   lastSent,
   replyKeys,
   stepItems,
@@ -28,6 +33,7 @@ export {
 
 interface SignatureSlot {
   value?: string
+  sshLinks?: SshExecLinks
 }
 
 const stateSlots = new WeakMap<ThreadState, SignatureSlot>()
@@ -86,20 +92,31 @@ export function shareSignatureSlot(previous: ThreadState, next: ThreadState): vo
 // groupable lookup, t other tool, w tool waiting for permission, r tool whose request was answered,
 // p compaction, n plan, which the thread leaves out for the top bar, v a message Kettu sent as a
 // card's answer, which the thread leaves out as the card shows it, x a finished write to an
-// artifact, which the thread leaves out as its artifact's card stands for it, e normal turn end,
+// artifact, which the thread leaves out as its artifact's card stands for it, or a call that only
+// waited for another's picture, which shows in that one's place, e normal turn end,
 // E abnormal turn end (cancelled, token limit, refusal), m an agent's direct write to project or
 // Bot memory, which folds as work, i an agent/extension info notice, which folds alongside turn
-// work, o anything else, which warnings, errors, Kettu notices, a new site's request, an agent's
+// work, k an SSH command that succeeded, K one that runs, failed or was stopped, both for the call
+// whose row shows it, its outcome being x, b the line that opens a round background work set off,
+// o anything else, which warnings, errors, Kettu notices, a new site's request, an agent's
 // question and a proposed write to global or Bot memory are: of their own, never folded into a run.
 export function signatureOf(state: ThreadState | null | undefined): string {
   if (!state) return ''
   const slot = stateSlots.get(state)
   if (slot?.value !== undefined) return slot.value
   let signature = ''
+  const sshLinks = state.order.some((id) => state.byId[id]?.kind === 'ssh_exec')
+    ? linkSshExecs(state.order, state.byId)
+    : NO_SSH_LINKS
   for (const id of state.order) {
     const entry = state.byId[id]
     if (!entry) {
       signature += 'o'
+      continue
+    }
+    const sshChar = sshExecChar(entry, state.byId, sshLinks)
+    if (sshChar) {
+      signature += sshChar
       continue
     }
     let ch = entryChars.get(entry)
@@ -109,9 +126,23 @@ export function signatureOf(state: ThreadState | null | undefined): string {
     }
     signature += ch
   }
-  if (slot) slot.value = signature
-  else stateSlots.set(state, { value: signature })
+  if (slot) {
+    slot.value = signature
+    slot.sshLinks = sshLinks
+  } else stateSlots.set(state, { value: signature, sshLinks })
   return signature
+}
+
+/** What came of the SSH command a tool call ran, which its row shows; null for any other call. */
+export function sshExecOfCall(
+  state: ThreadState | null | undefined,
+  callId: string,
+): SshExecEntry | null {
+  if (!state) return null
+  signatureOf(state)
+  const id = stateSlots.get(state)?.sshLinks?.execOf.get(callId)
+  const entry = id === undefined ? undefined : state.byId[id]
+  return entry?.kind === 'ssh_exec' ? entry : null
 }
 
 function charOf(entry: ThreadEntry | undefined): string {
@@ -124,25 +155,29 @@ function charOf(entry: ThreadEntry | undefined): string {
   if (entry.kind === 'compaction') return 'p'
   if (entry.kind === 'memory') return isMemoryStep(entry) ? 'm' : 'o'
   if (entry.kind === 'notice' && entry.dismissed) return 'd'
+  if (entry.kind === 'notice' && entry.backgroundEnded) return 'b'
   if (isStepInfoNotice(entry)) return 'i'
   // A question, a plan and an MCP server's request are the user's to answer, never folded work.
   if (
     entry.kind !== 'tool' ||
     entry.question !== undefined ||
     entry.planVersion !== undefined ||
-    entry.elicitation !== undefined
+    entry.elicitation !== undefined ||
+    entry.subtask !== undefined
   ) {
     return 'o'
   }
   if (entry.permission) return 'w'
+  if (entry.drawingOf !== undefined) return 'x'
   // A call of Kettu's workflow tools that ended is a card of its own, like a question.
   if (workflowCardOf(entry)) return 'o'
   // A write to an artifact that succeeded is its card; a failed one stays a step.
   if (entry.status === 'completed' && isArtifactWrite(entry)) return 'x'
-  // An answered request keeps its folded card, so it stands on its own as the request did; a
-  // routine's own answer is the routine's, and folds as work.
+  // An answered request keeps its folded card, so it stands on its own as the request did; one a
+  // routine or a side chat answered by itself was never asked, and folds as work.
   const result = entry.permissionResult
-  if (result && (typeof result !== 'object' || result.by !== 'routine')) return 'r'
+  const by = typeof result === 'object' ? result?.by : undefined
+  if (result && by !== 'routine' && by !== 'side') return 'r'
   if (
     entry.status === 'completed' &&
     (entry.toolKind === 'read' ||
@@ -156,23 +191,33 @@ function charOf(entry: ThreadEntry | undefined): string {
 }
 
 // An item's height before it renders, laid out at the default text size in a full column: a line
-// of prose is 23 px and holds about 100 Latin characters or 55 Chinese ones, a line of code 20 px.
+// of prose is 23 px and holds about 112 Latin characters or 62 Chinese ones, a line of code 20 px.
 const LINE_PX = 23
-const LINE_UNITS = 100
-const BLOCK_GAP_PX = 14
-const HEADING_PX = 40
-const CODE_LINE_PX = 20
+const LINE_UNITS = 112
+const BLOCK_GAP_PX = 12
+const HEADING_PX = 32
+const CODE_LINE_PX = 19.5
 // A code block's header and padding, and the row that shows a folded block's other lines.
-const CODE_FRAME_PX = 60
-const CODE_MORE_PX = 36
-const TABLE_ROW_PX = 37
-const TABLE_FOOT_PX = 36
+const CODE_FRAME_PX = 45
+const CODE_MORE_PX = 22
+// A table's head and what is around it, then each row: its padding and its lines.
+const TABLE_FRAME_PX = 57
+const TABLE_ROW_PX = 19
+const TABLE_LINE_PX = 20
+// What a table's cells hold side by side in Latin characters, less each column's padding.
+const TABLE_UNITS = 115
+const TABLE_COLUMN_UNITS = 4
+// A sent message's bubble with one line and the row under it, then each further line.
+const USER_PX = 66
+const USER_LINE_PX = 21.5
+const USER_LINE_UNITS = 80
+const USER_MAX_LINES = 12
 const DIAGRAM_PX = 220
 // A reply's actions, and its changes card: the head, a row per file up to three, then one more.
-const FOOTER_PX = 24
+const FOOTER_PX = 28
 // The line a reply's footer adds for a turn that did not end on its own.
 const ENDING_PX = 24
-const CHANGES_HEAD_PX = 62
+const CHANGES_HEAD_PX = 58
 const CHANGE_ROW_PX = 36
 const SHOWN_CHANGES = 3
 // An artifact's card by the write it records: a new artifact's page, an update, a deletion.
@@ -186,6 +231,37 @@ function lineUnits(line: string): number {
     units += (code >= 0x2e80 && code <= 0x9fff) || (code >= 0xff00 && code <= 0xffef) ? 1.8 : 1
   }
   return units
+}
+
+/** About the height a table renders at: its wide columns share what the narrow ones leave. */
+function tableHeight(rows: readonly string[]): number {
+  const cells = rows
+    .filter((_, i) => i !== 1)
+    .map((row) =>
+      row
+        .replace(/^\||\|$/g, '')
+        .split('|')
+        .map((cell) => lineUnits(cell.trim())),
+    )
+  const columns = Math.max(...cells.map((row) => row.length))
+  const widths = Array.from({ length: columns }, (_, c) =>
+    Math.max(1, ...cells.map((row) => row[c] ?? 0)),
+  )
+  let room = Math.max(columns * 8, TABLE_UNITS - columns * TABLE_COLUMN_UNITS)
+  let left = columns
+  const fits = new Map<number, number>()
+  for (const [c, width] of [...widths.entries()].sort((a, b) => a[1] - b[1])) {
+    const share = Math.min(width, room / left)
+    fits.set(c, share)
+    room -= share
+    left--
+  }
+  let height = TABLE_FRAME_PX
+  for (const row of cells.slice(1)) {
+    const lines = Math.max(1, ...row.map((units, c) => Math.ceil(units / fits.get(c)!)))
+    height += TABLE_ROW_PX + lines * TABLE_LINE_PX
+  }
+  return height
 }
 
 /**
@@ -214,8 +290,7 @@ export function markdownHeight(markdown: string): number {
     } else if (line.startsWith('|')) {
       let end = i
       while (end + 1 < lines.length && lines[end + 1]!.trim().startsWith('|')) end++
-      // Less the line under the header.
-      height += (end - i) * TABLE_ROW_PX + TABLE_FOOT_PX
+      height += tableHeight(lines.slice(i, end + 1).map((row) => row.trim()))
       blocks++
       i = end
     } else if (line.startsWith('#')) {
@@ -233,6 +308,7 @@ const EMPTY_PATHS: readonly string[] = []
 // By entry, which a change replaces, so diff paths and message heights scan each version once.
 const toolDiffPaths = new WeakMap<ThreadEntry, readonly string[]>()
 const agentHeights = new WeakMap<ThreadEntry, number>()
+const userHeights = new WeakMap<ThreadEntry, number>()
 
 function diffPathsOfTool(entry: ThreadEntry): readonly string[] {
   let cached = toolDiffPaths.get(entry)
@@ -252,6 +328,17 @@ function diffPathsOfTool(entry: ThreadEntry): readonly string[] {
   cached = paths ?? EMPTY_PATHS
   toolDiffPaths.set(entry, cached)
   return cached
+}
+
+function userHeight(entry: Extract<ThreadEntry, { kind: 'user' }>): number {
+  let lines = 0
+  for (const part of entry.content) {
+    if (part.type !== 'text') continue
+    for (const line of part.text.split('\n', USER_MAX_LINES)) {
+      lines += Math.max(1, Math.ceil(lineUnits(line) / USER_LINE_UNITS))
+    }
+  }
+  return USER_PX + (Math.min(Math.max(1, lines), USER_MAX_LINES) - 1) * USER_LINE_PX
 }
 
 /** The changed files a reply's changes card lists, short-circuiting past `maxCount`. */
@@ -289,7 +376,7 @@ function changedFiles(
  */
 export function estimateOf(item: Item, byId: Record<string, ThreadEntry> | undefined): number {
   if (item.type === 'run' || item.type === 'turn_steps') {
-    const base = item.type === 'run' ? 28 : 32
+    const base = item.type === 'run' ? 30 : 32
     if (!byId || item.ids.length === 0) return base
     const cache = estimateCacheFor(byId)
     const cacheKey = `${item.type}\0${item.key}`
@@ -298,8 +385,7 @@ export function estimateOf(item: Item, byId: Record<string, ThreadEntry> | undef
       hit.ids = item.ids
       return hit.height
     }
-    const hasGeneratedImages = item.ids.some((id) => isCompletedImageGenerationTool(byId[id]))
-    const height = hasGeneratedImages ? base + 172 : base
+    const height = base + drawnHeight(drawnTiles(item.ids.map((id) => byId[id])))
     cache.set(cacheKey, { ids: item.ids, height })
     return height
   }
@@ -328,22 +414,31 @@ export function estimateOf(item: Item, byId: Record<string, ThreadEntry> | undef
     return height
   }
   switch (item.char) {
-    // One line of bubble and the row under it: the time, Copy and the steered label.
+    // The bubble and the row under it: the time, Copy and the steered label.
     case 'u':
-    case 's':
-      return 69
+    case 's': {
+      const entry = byId?.[item.id]
+      if (entry?.kind !== 'user') return USER_PX
+      let height = userHeights.get(entry)
+      if (height === undefined) userHeights.set(entry, (height = userHeight(entry)))
+      return height
+    }
     case 'a': {
       const entry = byId?.[item.id]
       if (entry?.kind !== 'agent') return 20
       let height = agentHeights.get(entry)
-      if (height === undefined) agentHeights.set(entry, (height = markdownHeight(entry.markdown)))
+      if (height === undefined) {
+        const shown = (!entry.streaming && fenceBareJson(entry.markdown)) || entry.markdown
+        agentHeights.set(entry, (height = markdownHeight(shown)))
+      }
       return height
     }
     case 'g':
     case 't':
-    case 'w':
     case 'r':
       return 24
+    case 'w':
+      return 200
     // A compaction's divider.
     case 'p':
       return 28
@@ -352,6 +447,11 @@ export function estimateOf(item: Item, byId: Record<string, ThreadEntry> | undef
       const entry = byId?.[item.id]
       if (entry?.kind === 'artifact') return ARTIFACT_CARD_PX[entry.action]
       if (entry?.kind === 'decision') return entry.status === 'waiting' ? 210 : 44
+      if (entry?.kind === 'tool') {
+        if (entry.permission?.plan) return 420
+        if (entry.permission) return 200
+        if (entry.planVersion !== undefined) return 48
+      }
       return 20
     }
   }

@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { GlideList } from '@renderer/components/glide-list'
 import {
-  AiChat02Icon,
   Alert02Icon,
   ArrowLeft01Icon,
   ArrowRight01Icon,
@@ -22,11 +21,12 @@ import { prStateText } from '@renderer/features/git/pr-text'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { SWARM_ICON } from '@renderer/features/swarm/swarm-icon'
 import { cn } from '@renderer/lib/utils'
+import { useHeaderChip } from './header-chip'
 import { BranchNavigatorPopoverContent } from './branch-navigator'
 import { sessionLinkProps, useLinkSessionId } from './open-link'
 import { PlanChipPopoverContent, PlanRing } from './plan-chip'
 import { SessionFamilyPopoverContent } from './session-family-menu'
-import { summarizeFamilyTrigger, type SessionFamily } from './session-family-model'
+import { parentChipText, summarizeFamilyTrigger, type SessionFamily } from './session-family-model'
 import type {
   BranchNavigatorState,
   SessionPlanState,
@@ -34,6 +34,7 @@ import type {
 } from './session-header-hooks'
 import type { HeaderChipId } from './session-header-layout'
 import { SessionWorkspacePopoverContent } from './session-workspace-chip'
+import { SUBAGENTS_ICON } from './subagent/icon'
 import { BackgroundDots, TurnDots } from './turn-dots'
 import type { SessionViewersState } from './use-session-viewers'
 
@@ -75,6 +76,7 @@ export function SessionHeaderOverflow({
 }: SessionHeaderOverflowProps) {
   const { t } = useTranslation('session')
   const { t: tg } = useTranslation('git')
+  const chip = useHeaderChip()
   const [open, setOpen] = useState(false)
   const [subView, setSubView] = useState<OverflowSubView | null>(null)
   const resolvedSessionId = useLinkSessionId(summary.id)
@@ -100,7 +102,7 @@ export function SessionHeaderOverflow({
         <TooltipTrigger
           render={
             <PopoverTrigger
-              render={
+              render={chip(
                 <button
                   type="button"
                   aria-label={triggerLabel}
@@ -108,8 +110,9 @@ export function SessionHeaderOverflow({
                   className="ks-chip ks-chip--overflow app-region-no-drag"
                 >
                   <span className="tabular">+{hiddenIds.length}</span>
-                </button>
-              }
+                </button>,
+                { id: 'more', label: triggerLabel, count: `+${hiddenIds.length}` },
+              )}
             />
           }
         />
@@ -121,12 +124,12 @@ export function SessionHeaderOverflow({
         className={cn(
           'ks-overflow-pop app-region-no-drag gap-0 overflow-hidden p-0',
           subView === 'family' || subView === 'plan'
-            ? 'w-[368px] max-w-[min(400px,calc(100vw-24px))]'
+            ? 'w-[calc(368px*var(--ui-scale))] max-w-[min(400px*var(--ui-scale),calc(100vw-24px))]'
             : subView === 'branch'
-              ? 'w-[360px] max-w-[min(400px,calc(100vw-24px))]'
+              ? 'w-[calc(360px*var(--ui-scale))] max-w-[min(400px*var(--ui-scale),calc(100vw-24px))]'
               : subView === 'workspace'
-                ? 'w-84 max-w-[min(360px,calc(100vw-24px))]'
-                : 'w-[296px] max-w-[min(340px,calc(100vw-24px))]',
+                ? 'w-84 max-w-[min(360px*var(--ui-scale),calc(100vw-24px))]'
+                : 'w-[calc(296px*var(--ui-scale))] max-w-[min(340px*var(--ui-scale),calc(100vw-24px))]',
         )}
         data-testid="session-header-overflow-popover"
       >
@@ -168,9 +171,7 @@ export function SessionHeaderOverflow({
             {subView === 'branch' && branchState.supported && (
               <BranchNavigatorPopoverContent
                 summary={summary}
-                initialData={branchState.data}
-                blocked={branchState.blocked}
-                onUpdated={branchState.setData}
+                state={branchState}
                 onClose={closeAll}
               />
             )}
@@ -179,6 +180,7 @@ export function SessionHeaderOverflow({
                 sessionId={summary.id}
                 state={planState}
                 open={open}
+                flat
                 onClose={closeAll}
               />
             )}
@@ -293,28 +295,8 @@ export function SessionHeaderOverflow({
                     ) : familySummary.tone === 'background' ? (
                       <BackgroundDots />
                     ) : (
-                      <Icon icon={AiChat02Icon} size={14} />
+                      <Icon icon={SUBAGENTS_ICON} size={14} />
                     )
-                  const sub =
-                    familySummary.tone === 'waiting'
-                      ? t('sessionFamily.activity.waiting', { count: familySummary.primaryCount })
-                      : familySummary.tone === 'running'
-                        ? t('sessionFamily.activity.running', { count: familySummary.primaryCount })
-                        : familySummary.tone === 'background'
-                          ? t('sessionFamily.activity.active', {
-                              count: familySummary.primaryCount,
-                            })
-                          : familySummary.tone === 'error'
-                            ? t('sessionFamily.activity.error', {
-                                count: familySummary.primaryCount,
-                              })
-                            : familySummary.tone === 'subagents'
-                              ? t('sessionFamily.subagentCount', {
-                                  count: familySummary.primaryCount,
-                                })
-                              : t('sessionFamily.subSessionCount', {
-                                  count: familySummary.primaryCount,
-                                })
                   return (
                     <button
                       key={id}
@@ -326,10 +308,12 @@ export function SessionHeaderOverflow({
                       <span className="ks-overflow-row__icon">{icon}</span>
                       <span className="ks-overflow-row__main">
                         <span className="ks-overflow-row__label">{t('sessionFamily.title')}</span>
-                        <span className="ks-overflow-row__sub">{sub}</span>
+                        <span className="ks-overflow-row__sub">
+                          {parentChipText(t, familySummary)}
+                        </span>
                       </span>
                       <span className="ks-overflow-row__end tabular">
-                        <span>{familySummary.primaryCount}</span>
+                        {familySummary.running > 0 && <span>{familySummary.running}</span>}
                         <Icon icon={ArrowRight01Icon} size={12} />
                       </span>
                     </button>

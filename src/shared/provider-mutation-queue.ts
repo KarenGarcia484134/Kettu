@@ -8,7 +8,12 @@ import type {
   AgentProvidersConfig,
 } from './agent-providers'
 import { buildAgentProviderSelections } from './provider-agent-bind'
-import type { ModelProvider, ProviderModel, ProviderUpdatePatch } from './providers'
+import {
+  withProviderModels,
+  type ModelProvider,
+  type ProviderModel,
+  type ProviderUpdatePatch,
+} from './providers'
 
 export interface ItemReadToken {
   readonly consumer: string
@@ -167,6 +172,25 @@ export class HostMutationQueue<T> {
     this.options.onPendingChange?.(hostKey, itemId, buildPendingCounts(item.pending))
   }
 
+  private safeProjectAndNotify(hostKey: string, itemId: string, item: ItemState<T>): void {
+    try {
+      const projected = this.project(item)
+      if (projected !== undefined) {
+        this.options.onStateChange(hostKey, itemId, projected)
+      }
+    } catch {
+      // Projection and state listeners must not abort queue settlement or drop pending entries.
+    }
+  }
+
+  private safeEmitPending(hostKey: string, itemId: string, item: ItemState<T>): void {
+    try {
+      this.emitPending(hostKey, itemId, item)
+    } catch {
+      // Pending-count listeners must not abort queue settlement or drop pending entries.
+    }
+  }
+
   enqueue(hostKey: string, itemId: string, task: QueuedMutation<T>): Promise<T> {
     const host = this.getOrCreateHost(hostKey)
     const item = this.getOrCreateItem(host, itemId)
@@ -187,11 +211,8 @@ export class HostMutationQueue<T> {
       })
       item.mutationEpoch++
 
-      const projected = this.project(item)
-      if (projected !== undefined) {
-        this.options.onStateChange(hostKey, itemId, projected)
-      }
-      this.emitPending(hostKey, itemId, item)
+      this.safeProjectAndNotify(hostKey, itemId, item)
+      this.safeEmitPending(hostKey, itemId, item)
 
       if (!item.draining) {
         void this.drain(hostKey, itemId, item)
@@ -206,34 +227,37 @@ export class HostMutationQueue<T> {
         const head = item.pending[0]!
         const base = item.confirmed
         const startRemovedEpoch = item.removedEpoch
+        let succeeded = false
+        let confirmedNext!: T
+        let executeError: unknown
         try {
-          const confirmedNext = await head.execute(base)
-          item.pending.shift()
-          item.mutationEpoch++
+          confirmedNext = await head.execute(base)
+          succeeded = true
+        } catch (error) {
+          executeError = error
+        }
+        item.pending.shift()
+        item.mutationEpoch++
+        if (succeeded) {
           if (item.removedEpoch === startRemovedEpoch) {
             item.confirmed = confirmedNext
-            const projected = this.project(item)
-            if (projected !== undefined) {
-              this.options.onStateChange(hostKey, itemId, projected)
-            }
+            this.safeProjectAndNotify(hostKey, itemId, item)
           }
-          this.emitPending(hostKey, itemId, item)
+          this.safeEmitPending(hostKey, itemId, item)
           head.resolve(confirmedNext)
-        } catch (error) {
-          item.pending.shift()
-          item.mutationEpoch++
+        } else {
           if (item.removedEpoch === startRemovedEpoch) {
-            const projected = this.project(item)
-            if (projected !== undefined) {
-              this.options.onStateChange(hostKey, itemId, projected)
-            }
+            this.safeProjectAndNotify(hostKey, itemId, item)
           }
-          this.emitPending(hostKey, itemId, item)
-          head.reject(error)
+          this.safeEmitPending(hostKey, itemId, item)
+          head.reject(executeError)
         }
       }
     } finally {
       item.draining = false
+      if (item.pending.length > 0) {
+        void this.drain(hostKey, itemId, item)
+      }
     }
   }
 
@@ -407,10 +431,11 @@ export class HostMutationQueue<T> {
       if (this.isItemProtectedFromHostRead(host, consumerState, token, id)) {
         const item = host.items.get(id)
         const preserved = existing[id] ?? (item ? this.project(item) : undefined)
+        // A change sent before the host's first answer has nothing to keep, so the answer stands.
         if (preserved !== undefined) {
           merged[id] = preserved
+          continue
         }
-        continue
       }
       if (incoming[id] !== undefined) {
         const nextEntry = incoming[id]!
@@ -546,8 +571,9 @@ export function applyAgentProviderBindingPatch(
   patch: Omit<AgentProviderBindingUpdateInput, 'providerId'>,
 ): AgentProvidersConfig {
   const existing = config.bindings.find((binding) => binding.providerId === providerId)
+  if (!existing) return config
   const nextBinding: AgentProviderBinding = {
-    ...(existing ?? { providerId }),
+    ...existing,
     ...(patch.mainModel !== undefined ? { mainModel: patch.mainModel } : {}),
     ...(patch.fastModel !== undefined ? { fastModel: patch.fastModel } : {}),
     ...(patch.subagentModel !== undefined ? { subagentModel: patch.subagentModel } : {}),
@@ -557,7 +583,7 @@ export function applyAgentProviderBindingPatch(
       ? {
           terminal: {
             enabled: patch.terminal.enabled,
-            ...(existing?.terminal?.backedUp !== undefined
+            ...(existing.terminal?.backedUp !== undefined
               ? { backedUp: existing.terminal.backedUp }
               : {}),
           },
@@ -565,7 +591,7 @@ export function applyAgentProviderBindingPatch(
       : {}),
   }
 
-  const mapped = config.bindings.map((binding) => {
+  const bindings = config.bindings.map((binding) => {
     if (binding.providerId === providerId) return nextBinding
     if (patch.terminal?.enabled && binding.terminal?.enabled) {
       return {
@@ -576,10 +602,7 @@ export function applyAgentProviderBindingPatch(
     return binding
   })
 
-  return {
-    ...config,
-    bindings: existing ? mapped : [...mapped, nextBinding],
-  }
+  return { ...config, bindings }
 }
 
 /** Optimistically projects toggling an agent's official/native source flag. */
@@ -631,6 +654,14 @@ export function applyProviderModelsBatchInvert(
   )
 }
 
+/** Adds one model entry, unless the latest model list has its id already. */
+export function applyProviderModelAdd(
+  models: readonly ProviderModel[],
+  added: ProviderModel,
+): ProviderModel[] {
+  return models.some((model) => model.id === added.id) ? [...models] : [...models, added]
+}
+
 /** Upserts one model entry onto the latest model list. */
 export function applyProviderModelUpsert(
   models: readonly ProviderModel[],
@@ -656,7 +687,7 @@ export function applyProviderPatchOptimistic(
   patch: ProviderUpdatePatch,
 ): ModelProvider {
   return {
-    ...provider,
+    ...(patch.models !== undefined ? withProviderModels(provider, patch.models) : provider),
     ...(patch.name !== undefined ? { name: patch.name } : {}),
     ...(patch.icon !== undefined ? { icon: patch.icon } : {}),
     ...(patch.routeId !== undefined ? { routeId: patch.routeId } : {}),
@@ -669,6 +700,7 @@ export function applyProviderPatchOptimistic(
     ...(patch.currency !== undefined ? { currency: patch.currency } : {}),
     ...(patch.balanceSpec !== undefined ? { balanceSpec: patch.balanceSpec } : {}),
     ...(patch.budget !== undefined ? { budget: patch.budget } : {}),
-    ...(patch.models !== undefined ? { models: [...patch.models] } : {}),
+    ...(patch.disabled !== undefined ? { disabled: patch.disabled } : {}),
+    ...(patch.newModels !== undefined ? { newModels: patch.newModels ?? undefined } : {}),
   }
 }

@@ -2,8 +2,14 @@
 // Isolates local and paired remote hosts by `hostId` (`null` = this computer).
 
 import { create } from 'zustand'
-import type { SshAccessLease, SshPortForward, SshVaultSnapshot } from '@shared/ssh-vault'
-import { hostAt } from '@renderer/lib/host'
+import { useMemo } from 'react'
+import {
+  sshServerDisplayName,
+  type SshAccessLease,
+  type SshPortForward,
+  type SshVaultSnapshot,
+} from '@shared/ssh-vault'
+import { errorMessage, hostAt } from '@renderer/lib/host'
 import type { HostScope } from './host-scope'
 
 export interface HostSshState {
@@ -44,6 +50,18 @@ export function hostSshOf(store: SshVaultStore, hostId: string | null): HostSshS
 
 export function useHostSshState(hostId: string | null): HostSshState {
   return useSshVaultStore((s) => hostSshOf(s, hostId))
+}
+
+/** A server's display name by id on a host, falling back to the alias a record carries. */
+export function useSshServerName(hostId: string | null): (id: string, alias: string) => string {
+  const servers = useSshVaultStore((s) => hostSshOf(s, hostId).snapshot?.servers)
+  return useMemo(() => {
+    const byId = new Map((servers ?? []).map((server) => [server.id, server]))
+    return (id, alias) => {
+      const server = byId.get(id)
+      return server ? sshServerDisplayName(server) : alias
+    }
+  }, [servers])
 }
 
 function patchHost(hostId: string | null, patch: Partial<HostSshState>): void {
@@ -115,7 +133,7 @@ export async function refreshSshVault(scope: HostScope): Promise<void> {
     patchHost(scope.hostId, {
       loaded: true,
       loading: false,
-      error: error instanceof Error ? error.message : String(error),
+      error: errorMessage(error),
     })
   }
 }

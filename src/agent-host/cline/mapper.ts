@@ -8,6 +8,7 @@ import type { TokenTotals, ToolContent, ToolEntry, ToolKind } from '@shared/thre
 import { addSpeedSample, latestTime, timeRequest } from '@shared/output-speed'
 import { fenced } from '../codex/mapper'
 import { t } from '../i18n'
+import { extractPatchInputPaths } from '../patch-paths'
 import { isRowWhenFailed, isRowlessCall } from '../plan-tool'
 import {
   addEntry,
@@ -197,7 +198,11 @@ export function toolFacts(name: string, raw: unknown, cwd: string): ToolFacts {
       )
     }
     case 'editor': {
-      const file = str(input.path)
+      const file = str(input.path) ?? str(input.filePath) ?? str(input.file_path)
+      const editorFiles = [str(input.path), str(input.filePath), str(input.file_path)].filter(
+        (candidate, index, arr): candidate is string =>
+          candidate !== null && arr.indexOf(candidate) === index,
+      )
       const oldText = typeof input.old_text === 'string' ? input.old_text : null
       const newText = typeof input.new_text === 'string' ? input.new_text : ''
       const inserts = typeof input.insert_line === 'number' || str(input.insert_line) !== null
@@ -208,7 +213,7 @@ export function toolFacts(name: string, raw: unknown, cwd: string): ToolFacts {
         file
           ? t(creates ? 'dsh.tool.write' : 'dsh.tool.editFile', { path: shown(cwd, file) })
           : t('dsh.tool.edit'),
-        file ? [file] : [],
+        editorFiles,
       )
       if (file) {
         entry.content = [
@@ -217,14 +222,24 @@ export function toolFacts(name: string, raw: unknown, cwd: string): ToolFacts {
             path: absolute(cwd, file),
             oldText: creates ? null : (oldText ?? ''),
             newText,
+            ...(creates ? { beforeUnknown: true as const } : {}),
           },
         ]
       }
       return entry
     }
     case 'apply_patch': {
-      const files = patchFiles(typeof raw === 'string' ? raw : (str(input.input) ?? ''), cwd)
-      const paths = [...new Set(files.map((file) => file.path))]
+      const patchText =
+        typeof raw === 'string'
+          ? raw
+          : (str(input.input) ??
+            str(input.patchText) ??
+            str(input.patch_text) ??
+            str(input.patch) ??
+            str(input.diff) ??
+            '')
+      const files = patchText ? patchFiles(patchText, cwd) : []
+      const paths = extractPatchInputPaths(typeof raw === 'string' ? raw : input, cwd)
       const entry = facts(
         'edit',
         paths.length === 1
@@ -352,6 +367,8 @@ export class SessionMapper {
   /** When the request that is answering went out, and when its first output came. */
   private sentAt: number | null = null
   private firstOutputAt: number | null = null
+  /** Whether that request showed reasoning. */
+  private reasoned = false
 
   constructor(private readonly cwd: string) {}
 
@@ -430,9 +447,11 @@ export class SessionMapper {
       case 'iteration_start':
         this.sentAt = ctx.now
         this.firstOutputAt = null
+        this.reasoned = false
         return out
       case 'content_start':
         this.firstOutputAt ??= ctx.now
+        if (event.contentType === 'reasoning') this.reasoned = true
         if (event.contentType === 'text') this.text(ctx, out, event.text ?? '')
         else if (event.contentType === 'reasoning') this.thought(ctx, out, event.reasoning ?? '')
         else if (event.contentType === 'tool') this.toolStart(ctx, out, event)
@@ -710,7 +729,10 @@ export class SessionMapper {
     })
     const sentAt = latestTime(this.sentAt, session.turnStartedAt)
     const generated = usage.outputTokens + (usage.reasoningTokenCount ?? 0)
-    const sample = timeRequest(generated, sentAt, this.firstOutputAt, ctx.now)
+    // Shown reasoning may be a summary that comes after the reasoning itself, which Cline does not
+    // tell apart.
+    const hidden = this.reasoned ? null : (usage.reasoningTokenCount ?? null)
+    const sample = timeRequest(generated, sentAt, this.firstOutputAt, ctx.now, hidden)
     const speed = sample && addSpeedSample(session.speed, sample, session.turnStartedAt)
     const totals = tokenTotals(usage)
     const lastRequest = {

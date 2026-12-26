@@ -68,12 +68,12 @@
   },
   "figures": {
     "label": "数据概览",
+    "shared": "{{accounts}} 共用同一个智能体，用量分不开，下面的数字是它们的合计",
     "cost": "估算费用",
     "unpriced": "{{tokens}} token 来自没有价格的模型，未计入费用",
     "none": "无用量",
     "tokens": "Token",
     "cache": "来自缓存",
-    "mix": "Token 构成",
     "since": "自 {{date}} 起",
     "noneYesterday": "昨天这个时候还没有用量",
     "noneBefore_other": "之前 {{count}} 天没有用量",
@@ -100,14 +100,23 @@
     },
     "unpricedShort": "{{tokens}} 没有价格",
     "noPrice": "用到的模型都没有价格",
-    "saved": "按 API 价格<ok>节省 {{cost}}</ok>",
+    "saved": "节省 {{cost}}",
     "savedNone": "按 API 价格没有节省",
     "cacheNone": "没有从缓存读取",
     "cacheParts": "读取 <b>{{read}}</b> · 写入 <b>{{written}}</b>",
-    "bars": {
-      "day_other": "{{count}} 天",
-      "week_other": "{{count}} 周",
-      "month_other": "{{count}} 个月"
+    "savedAt": "按 API 价格计算",
+    "parts": {
+      "cacheRead": "读取",
+      "cacheWrite": "写入",
+      "input": "输入",
+      "output": "输出",
+      "reasoning": "推理"
+    },
+    "costBefore": {
+      "unpriced": "上一期的费用无法估算",
+      "unpricedShort": "上一期的费用无法估算",
+      "partly": "上一期有一部分费用无法估算",
+      "partlyShort": "上一期部分无法估算"
     }
   },
   "cache": {
@@ -186,6 +195,7 @@
     "failedNote": "读不到套餐用量",
     "neverRead": "读不到套餐用量。",
     "lastRead": "上次读取：{{ago}}",
+    "awaitsRun": "下次运行 {{name}} 后更新",
     "nextReset": "下次重置：{{window}}，{{time}}",
     "notStarted": "还没开始",
     "reached": "已用完",
@@ -196,9 +206,13 @@
     "extraUsage": "额外用量",
     "balance": "余额",
     "addOnCredits": "加购积分",
+    "orgResourcePack": "组织资源包",
+    "dedicatedCredits": "专属积分",
     "workspaceAiCredits": "Workspace AI 积分",
     "rechargeBalance": "充值余额",
     "bonusBalance": "赠送余额",
+    "bonusCredits": "赠送积分",
+    "paidOverage": "已开启超额付费 · 目前费用",
     "expiresOn": "{{date}} 到期",
     "expiredOn": "已于 {{date}} 过期",
     "units": {
@@ -230,7 +244,9 @@
     "todayTokens": "今天的 token",
     "last30": "近 30 天 <b>{{tokens}}</b>",
     "last30Cost": "近 30 天 <b>{{tokens}}</b> · 约 <b>{{cost}}</b>",
-    "noRecentUsage": "近 30 天没有用量"
+    "noRecentUsage": "近 30 天没有用量",
+    "day_other": "<b>{{requests}}</b> 次请求",
+    "dayCost_other": "<b>{{requests}}</b> 次请求 · 约 <b>{{cost}}</b>"
   },
   "quota": {
     "title": "套餐额度",
@@ -238,13 +254,15 @@
     "readingTime": "正在读取…",
     "allModels": "所有模型",
     "thisMonth": "本月",
-    "hoverHint": "悬停一行，看窗口的时间过去了多少",
+    "tickHint": "竖线：窗口的时间过去了多少",
     "viewAccountUsage": "看这个账号的用量",
     "usingCredits": "正在用积分",
     "usingExtraUsage": "正在用额外用量",
+    "usingResourcePack": "资源包兜底中",
     "creditsNote": "用完的窗口先用积分",
     "creditsOutWaiting": "积分也用完了，等窗口恢复",
     "failedLastReadKept": "上次读取 {{ago}}，上面是那时的数",
+    "noPlanUsage": "已连接的供应商都没有套餐用量可读。",
     "notYetLong": "还没有报告套餐用量。这个 Agent 下次发请求后就会读到。",
     "remainingOnly": "剩余 {{amount}}",
     "cardsLabel": "各账号的套餐额度",
@@ -258,7 +276,10 @@
       "outShort_other": "<b>{{count}}</b> 个会提前用完",
       "nextReset": "<b>{{time}}</b>后有重置",
       "ok": "都够用",
-      "tightest": "最紧的窗口 <b>{{percent}}%</b>"
+      "tightest": "最紧的窗口 <b>{{percent}}%</b>",
+      "outIn": "{{time}}后用完",
+      "more": "更多",
+      "moreWindows_other": "还有 {{count}} 个窗口"
     },
     "sort": {
       "label": "排序",
@@ -275,9 +296,21 @@
       "windowLeft": "窗口还剩",
       "atPace": "照现在的速度",
       "runsOutAt": "约 {{time}} 用完",
-      "projectedAtReset": "重置时约 {{percent}}%",
+      "projectedUsedAtReset": "重置时约用掉 {{percent}}%",
+      "projectedLeftAtReset": "重置时约剩 {{percent}}%",
       "status": "状态",
       "resets": "重置"
+    },
+    "failure": {
+      "networkHost": "网络或代理异常，无法连接 {{host}}",
+      "network": "网络或代理连接异常",
+      "proxyHint": "可在<link>设置 › 智能体</link>为该账号单独配置代理",
+      "verifyAccount": "需要验证账号",
+      "verifyAction": "前往验证",
+      "learnMore": "了解详情",
+      "auth": "登录已失效，请重新登录",
+      "openAgentSettings": "打开设置 › 智能体",
+      "detail": "读不到套餐用量：{{detail}}"
     },
     "empty": {
       "title": "还没有用订阅登录的 Agent",
@@ -287,6 +320,29 @@
     "footer": {
       "withUnreported_other": "{{name}} 不报告套餐额度；用 API key 或自定义服务商的 Agent 没有套餐，只在用量统计里。",
       "apiKeyOnly": "用 API key 或自定义服务商的 Agent 没有套餐额度，只在用量统计里。"
+    },
+    "sections": {
+      "native": "订阅账号"
+    },
+    "external": {
+      "kindNative": "原生订阅",
+      "kindPlugin": "插件",
+      "kindProvider": "模型服务商",
+      "mergedCount_other": "已合并 {{count}} 个同账号",
+      "includeInRing": "计入主圆环",
+      "includeInRingAria": "将 {{source}} 计入侧边栏主圆环与摘要",
+      "inRingAuto": "已计入主圆环",
+      "ringShort": "主圆环",
+      "manage": "管理",
+      "needsSetup": "请在插件或服务商设置中完成配置以读取套餐额度。",
+      "configure": "去配置",
+      "noCards": "已连接，但暂未返回账号额度数据。",
+      "pooled_other": "{{count}} 账号池",
+      "activeRoute": "当前路由",
+      "mergedBadge_other": "已合并 {{count}} 源",
+      "provenanceTitle": "该账号的额度数据来源",
+      "provenanceLatest": "最新",
+      "hiddenMergedNote_other": "{{sources}} 中的账号均已与现有卡片自动合并。"
     }
   },
   "activity": {
@@ -356,7 +412,8 @@
     "drillClear": "取消筛选",
     "filtered": "已筛选",
     "drillAction": "按 {{name}} 筛选用量",
-    "drillClearAction": "取消按 {{name}} 筛选"
+    "drillClearAction": "取消按 {{name}} 筛选",
+    "sharedTurns": "一轮可以用到多个模型，所以各模型的轮数相加会大于总轮数。"
   },
   "drill": {
     "label": "当前筛选",
@@ -365,6 +422,28 @@
     "remove": "取消{{kind}}筛选：{{name}}",
     "clearAgent": "清除智能体筛选",
     "clearAll": "清除筛选"
+  },
+  "window": {
+    "label": "额度窗口",
+    "names": {
+      "five_hour": "本 5 小时",
+      "daily": "本日",
+      "seven_day": "本周",
+      "monthly": "本月",
+      "annual": "本年",
+      "minutes": "本 {{count}} 分钟",
+      "hours": "本 {{count}} 小时",
+      "days": "本 {{count}} 天",
+      "other": "本期{{window}}"
+    },
+    "span": "{{from}} – {{to}} 重置",
+    "spanEstimated": "约 {{from}} – {{to}} 重置，开始时间没有报告，按日历推算",
+    "counted_other": "用量按 15 分钟一格保存，从 {{time}} 算起，可能多算窗口开始前最多 {{count}} 分钟",
+    "wholeAccount": "统计用到的所有模型，不只是 {{pool}}",
+    "read": "额度{{ago}}读取",
+    "notStarted": "{{window}}：新窗口还没开始，先显示{{range}}的用量，开始后自动切换",
+    "over": "{{window}}：已在 {{time}} 重置，还没读到新窗口，先显示{{range}}的用量，读到后自动切换",
+    "open": "看这个窗口的用量"
   },
   "export": {
     "button": "导出",
@@ -395,6 +474,7 @@
     "description_web": "从现在起，Kettu 会记下它运行的每一轮对话的 token。要算上安装前和在终端里的使用，可以从 {{host}} 上的智能体日志统计。",
     "fromComputer": "统计本机用量",
     "fromComputer_web": "统计 {{host}} 上的用量",
+    "openSettings": "前往设置开启",
     "waiting": "从现在起，Kettu 会记下它运行的每一轮对话的 token。"
   },
   "error": {
@@ -444,8 +524,8 @@
     "fromComputer": {
       "name": "统计本机用量",
       "name_web": "统计 {{host}} 上的用量",
-      "description": "同时统计 Claude Code、Codex、opencode、Pi、Google Antigravity、Grok 和 ZCode 在 Kettu 之外的日志。只读 token 数、模型和时间，不读内容。",
-      "description_web": "同时统计 Claude Code、Codex、opencode、Pi、Google Antigravity、Grok 和 ZCode 在 {{host}} 上、Kettu 之外的日志。只读 token 数、模型和时间，不读内容。",
+      "description": "同时统计本机各类智能体（Claude Code、Codex、opencode、Pi、Oh My Pi、Google Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、DeepSeek、Kimi Code、MiniMax、Grok、Qoder、Qoder CN、ZCode、Cline、Qwen Code、Kilo Code、goose、Hermes Agent、Mistral Vibe、Devin）在 Kettu 之外的日志，自动发现多配置目录。只读 token 数、模型和时间，不读内容。",
+      "description_web": "同时统计 {{host}} 上各类智能体（Claude Code、Codex、opencode、Pi、Oh My Pi、Google Antigravity、Gemini CLI、GitHub Copilot、CodeBuddy、DeepSeek、Kimi Code、MiniMax、Grok、Qoder、Qoder CN、ZCode、Cline、Qwen Code、Kilo Code、goose、Hermes Agent、Mistral Vibe、Devin）在 Kettu 之外的日志，自动发现多配置目录。只读 token 数、模型和时间，不读内容。",
       "keywords": "日志 历史 导入 token 统计"
     },
     "logToggle": "扫描 {{agent}} 的本地日志",
@@ -465,7 +545,7 @@
     "reimport": {
       "button": "重新导入…",
       "title": "重新导入 {{agent}} 的日志？",
-      "description": "Kettu 会清除从 {{agent}} 导入的数据，然后重新读取它的日志。智能体已经从日志中删除的历史无法恢复。",
+      "description": "Kettu 会清掉从它导入的数据，再重新读取日志；它已经从日志里删掉的历史就找不回了。",
       "confirm": "重新导入"
     },
     "sidebar": {
@@ -479,10 +559,11 @@
     "indicators": {
       "name": "底栏用量指示器",
       "description": "选择会话底栏常驻显示的实时用量指示项。",
-      "keywords": "用量 指示器 底栏 状态栏 上下文 窗口 模型 配额 剩余 重置 时间 usage indicators context quota reset",
+      "keywords": "用量 指示器 底栏 状态栏 上下文 窗口 模型 配额 剩余 重置 时间 缓存 命中率 usage indicators context quota reset cache hit",
       "context": "上下文用量",
       "quota": "模型配额",
-      "reset": "重置时间"
+      "reset": "重置时间",
+      "cacheHit": "缓存命中率"
     },
     "tokenUnit": {
       "name": "Token 计量单位",
@@ -505,12 +586,20 @@
         "bundled": "内置"
       }
     },
+    "turnDisplay": {
+      "name": "回复用量按钮",
+      "description": "每条回复下方用量按钮显示的内容。没有已知价格的模型始终显示 Token。",
+      "keywords": "回复 本轮 用量 按钮 费用 金额 Token 两者 美元 价格 turn usage cost tokens both",
+      "cost": "费用",
+      "tokens": "Token",
+      "both": "两者"
+    },
     "clear": {
       "name": "清除 Kettu 的记录",
-      "description": "删除 Kettu 自己统计的数据。智能体自己的日志不受影响。",
+      "description": "只删 Kettu 自己统计的数据，智能体自己的日志不受影响。",
       "button": "清除…",
       "title": "清除 Kettu 的用量记录？",
-      "confirm": "清除记录"
+      "confirm": "清除"
     }
   },
   "timeOfDay": {
@@ -545,12 +634,12 @@
     },
     "confirm": {
       "title": "使用一张重置卡？",
-      "body": "{{account}} 的用量窗口会立即重新开始，此操作无法撤销。",
-      "one": "将使用 {{time}} 到期的那张。",
-      "oneNever": "将使用你持有的那张，它不会过期。",
+      "body": "{{account}} 的用量窗口会立即重新开始。",
+      "one": "用掉 {{time}} 到期的那张，不能撤回。",
+      "oneNever": "用掉这张永不过期的重置卡，不能撤回。",
       "which": "要使用的重置卡",
       "soonest": "最先到期",
-      "use": "使用重置卡"
+      "use": "使用"
     },
     "result": {
       "reset": "已使用重置卡，{{account}} 的用量窗口已重新开始。",
@@ -565,5 +654,10 @@
     "logs": "{{agents}} 按自己的日志统计",
     "kettu": "{{agents}} 按 Kettu 的记录统计",
     "zone": "时间按 {{zone}}"
+  },
+  "missing": {
+    "text": "{{names}} 没有答复，下面的数字不完整。",
+    "unknown": "用量未知",
+    "why": "这个账号的用量在 {{names}} 上，但没有收到答复。"
   }
 }

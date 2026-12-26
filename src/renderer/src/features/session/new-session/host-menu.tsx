@@ -1,5 +1,6 @@
 import { useState, type ComponentProps } from 'react'
 import { useTranslation } from 'react-i18next'
+import { isHostOnDemandStandby } from '@shared/remote/hosts'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -9,9 +10,14 @@ import {
 } from '@renderer/components/ui/dropdown-menu'
 import { HostChip } from '@renderer/features/session/composer/host-chip'
 import { useHostInfo } from '@renderer/features/session/composer/host-info'
-import { HostMenuLoad } from '@renderer/features/settings/host-load'
+import { HostMenuLoad } from '@renderer/features/settings/host-menu-load'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
-import { isAway, useOtherHosts } from '@renderer/stores/hosts'
+import {
+  isAway,
+  useActiveWorkspaceNewSessionScope,
+  useOtherHosts,
+  wakeOnDemandHost,
+} from '@renderer/stores/hosts'
 import { THIS_COMPUTER } from '@renderer/stores/view'
 
 /**
@@ -22,6 +28,7 @@ export function HostMenuContent({
   hostId,
   onChoose,
   disabled = false,
+  allowedHostIds,
   title,
   side = 'top',
   align = 'start',
@@ -30,6 +37,8 @@ export function HostMenuContent({
   hostId: string | null
   onChoose: (hostId: string | null) => void
   disabled?: boolean
+  /** Restricts the host list to these member host ids (null for this computer) when set. */
+  allowedHostIds?: readonly (string | null)[]
   /** Left header label beside CPU and Memory; defaults to the session host header. */
   title?: string
   side?: ComponentProps<typeof DropdownMenuContent>['side']
@@ -38,8 +47,12 @@ export function HostMenuContent({
 }) {
   const { t } = useTranslation('session')
   const { t: ts } = useTranslation('settings')
-  const hosts = useOtherHosts()
+  const allHosts = useOtherHosts()
   const here = useHostInfo(null)
+  const showThisComputer = !allowedHostIds || allowedHostIds.includes(null)
+  const hosts = allowedHostIds
+    ? allHosts.filter((host) => allowedHostIds.includes(host.id))
+    : allHosts
 
   return (
     <DropdownMenuContent
@@ -60,30 +73,45 @@ export function HostMenuContent({
         value={hostId ?? THIS_COMPUTER}
         onValueChange={(value) => {
           if (disabled) return
-          onChoose(value === THIS_COMPUTER ? null : String(value))
+          const next = value === THIS_COMPUTER ? null : String(value)
+          if (next !== null) wakeOnDemandHost(next)
+          onChoose(next)
         }}
       >
-        <DropdownMenuRadioItem value={THIS_COMPUTER} check={false}>
-          <HostIcon platform={here.platform} />
-          <span className="k-host-menu__name">{here.name}</span>
-          <HostMenuLoad hostId={null} />
-        </DropdownMenuRadioItem>
-        {hosts.map((host) => (
-          <DropdownMenuRadioItem
-            key={host.id}
-            value={host.id}
-            disabled={isAway(host.connection)}
-            check={false}
-          >
-            <HostIcon platform={host.platform} />
-            <span className="k-host-menu__name">{host.name}</span>
-            {isAway(host.connection) ? (
-              <span className="k-host-menu__offline">{t('newSession.hostOffline')}</span>
-            ) : (
-              <HostMenuLoad hostId={host.id} watch={host.connection.state === 'online'} />
-            )}
+        {showThisComputer && (
+          <DropdownMenuRadioItem value={THIS_COMPUTER} check={false}>
+            <HostIcon platform={here.platform} />
+            <span className="k-host-menu__name">{here.name}</span>
+            <HostMenuLoad hostId={null} />
           </DropdownMenuRadioItem>
-        ))}
+        )}
+        {hosts.map((host) => {
+          const wakeable = isHostOnDemandStandby(host)
+          return (
+            <DropdownMenuRadioItem
+              key={host.id}
+              value={host.id}
+              disabled={isAway(host.connection) && !wakeable}
+              check={false}
+            >
+              <HostIcon platform={host.platform} />
+              <span className="k-host-menu__name">{host.name}</span>
+              {isAway(host.connection) ? (
+                <span className="k-host-menu__offline">
+                  {host.connection.state === 'offline' && host.connection.disconnected
+                    ? ts('hosts.state.disconnected')
+                    : host.connection.state === 'offline' && host.connection.sshPaused
+                      ? ts(`hosts.state.ssh.${host.connection.sshPaused}`)
+                      : host.connection.state === 'offline' && host.connection.wslPaused
+                        ? ts(`hosts.state.wsl.${host.connection.wslPaused}`)
+                        : t('newSession.hostOffline')}
+                </span>
+              ) : (
+                <HostMenuLoad hostId={host.id} watch={host.connection.state === 'online'} />
+              )}
+            </DropdownMenuRadioItem>
+          )
+        })}
       </DropdownMenuRadioGroup>
     </DropdownMenuContent>
   )
@@ -105,6 +133,7 @@ export function HostMenu({
 }) {
   const { t } = useTranslation('session')
   const hosts = useOtherHosts()
+  const workspaceScope = useActiveWorkspaceNewSessionScope()
   const chosen = useHostInfo(hostId)
   const [open, setOpen] = useState(false)
   if (disabled && open) setOpen(false)
@@ -128,7 +157,12 @@ export function HostMenu({
         <HostIcon platform={chosen.platform} className="size-3.5" />
         <span className="kettu-tray-link__text">{chosen.name}</span>
       </DropdownMenuTrigger>
-      <HostMenuContent hostId={hostId} onChoose={onChoose} disabled={disabled} />
+      <HostMenuContent
+        hostId={hostId}
+        onChoose={onChoose}
+        disabled={disabled}
+        allowedHostIds={workspaceScope?.memberHostIds}
+      />
     </DropdownMenu>
   )
 }

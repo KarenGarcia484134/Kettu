@@ -24,9 +24,10 @@ import {
 } from '@shared/computer-overlay'
 import { defaultStopShortcut, type ComputerFrame, type ComputerHold } from '@shared/computer-use'
 import type { Locale } from '@shared/locale'
-import type { RemoteDesktopIndicatorState } from '@shared/remote-desktop'
+import type { RemoteDesktopIndicatorState, RemoteDesktopPointerEvent } from '@shared/remote-desktop'
 import type { SettingsFile } from '@shared/settings'
 import type { ThemesState } from '@shared/themes'
+import { liveContents } from './live-contents'
 import { createLogger } from './log'
 import { loadRenderer, rendererPage } from './renderer'
 import { appFocused, createOverlayWindow } from './window'
@@ -41,6 +42,8 @@ export const FOLLOW_MAX_BACKOFF_MS = 2_000
 const LIGHT_PAD = 96
 /** The label's distance from the top of the screen's work area when expanded. */
 export const LABEL_TOP = 6
+/** How long the label lets clicks through after remote pointer input over it. */
+export const REMOTE_POINTER_PASS_MS = 250
 /** A window this close to its screen's work area fills it, and takes the light inside. */
 const FILL_SLACK = 2
 const MAX_LABEL = { width: 960, height: 120 }
@@ -88,6 +91,7 @@ export class ComputerOverlay {
   private labelSize: { width: number; height: number } | null = null
   private labelTucked = false
   private labelOffsetX = 0
+  private labelPass: ReturnType<typeof setTimeout> | null = null
   private follow: ReturnType<typeof setTimeout> | null = null
   private reading = false
   private frameRead = false
@@ -174,6 +178,7 @@ export class ComputerOverlay {
   setRemoteDesktop(indicator: RemoteDesktopIndicatorState | null): void {
     this.remoteDesktop = indicator
     if (!indicator) {
+      this.endLabelPass()
       this.labelTucked = false
       if (!this.hold) {
         this.end()
@@ -184,21 +189,49 @@ export class ComputerOverlay {
     this.sync()
   }
 
+  /**
+   * Remote pointer input is about to be injected. The remote picture leaves the label out, so input
+   * over it goes to what the viewer sees there. The label takes clicks again after a moment, which
+   * keeps it usable for the person at the computer.
+   */
+  remotePointerInput(event: RemoteDesktopPointerEvent, onPrimaryDisplay: boolean): void {
+    const page = this.label
+    if (!this.remoteDesktop || !page || page.window.isDestroyed() || !page.window.isVisible()) {
+      return
+    }
+    try {
+      if (!pointerOver(page.window.getBounds(), event, onPrimaryDisplay)) return
+    } catch (error) {
+      log.debug(`Could not place the remote pointer: ${String(error)}`)
+      return
+    }
+    if (this.labelPass) clearTimeout(this.labelPass)
+    else page.window.setIgnoreMouseEvents(true)
+    this.labelPass = setTimeout(() => this.endLabelPass(), REMOTE_POINTER_PASS_MS)
+  }
+
+  private endLabelPass(): void {
+    if (!this.labelPass) return
+    clearTimeout(this.labelPass)
+    this.labelPass = null
+    const window = this.label?.window
+    if (window && !window.isDestroyed()) window.setIgnoreMouseEvents(false)
+  }
+
   /** The settings or the themes changed: the shortcut and the pages' look follow them. */
   settingsChanged(): void {
     this.syncShortcut()
     for (const page of [this.label, this.light]) {
-      if (!page || page.window.isDestroyed()) continue
-      page.window.webContents.send(CHANNELS.settingsChanged, this.deps.settings())
-      page.window.webContents.send(CHANNELS.themesChanged, this.deps.themes())
+      const contents = liveContents(page?.window)
+      if (!contents) continue
+      contents.send(CHANNELS.settingsChanged, this.deps.settings())
+      contents.send(CHANNELS.themesChanged, this.deps.themes())
     }
   }
 
   /** Whether `contents` is one of the overlay's pages, the only senders of its channels. */
   owns(contents: WebContents): boolean {
-    return [this.label, this.light].some(
-      (page) => page !== null && !page.window.isDestroyed() && page.window.webContents === contents,
-    )
+    return [this.label, this.light].some((page) => liveContents(page?.window) === contents)
   }
 
   private syncSoon(): void {
@@ -258,12 +291,14 @@ export class ComputerOverlay {
     if (this.syncing) clearTimeout(this.syncing)
     this.syncing = null
     this.stopFollowing()
+    this.endLabelPass()
     this.syncContentProtection(this.label, false)
-    for (const page of [this.label, this.light]) {
-      if (page && !page.window.isDestroyed()) page.window.destroy()
-    }
+    const pages = [this.label, this.light]
     this.label = null
     this.light = null
+    for (const page of pages) {
+      if (page && !page.window.isDestroyed()) page.window.destroy()
+    }
     this.syncShortcut()
   }
 
@@ -429,9 +464,9 @@ export class ComputerOverlay {
 
   private send(): void {
     for (const page of [this.label, this.light]) {
-      if (!page || !page.loaded || page.window.isDestroyed()) continue
+      if (!page || !page.loaded) continue
       const state = this.state(page.part)
-      if (state) page.window.webContents.send(CHANNELS.state, state)
+      if (state) liveContents(page.window)?.send(CHANNELS.state, state)
     }
   }
 
@@ -490,6 +525,7 @@ export class ComputerOverlay {
     })
     window.on('closed', () => {
       if (this.label === page) {
+        this.endLabelPass()
         this.label = null
         this.labelSize = null
         this.labelTucked = false
@@ -515,7 +551,7 @@ export class ComputerOverlay {
 
   private sender(event: IpcMainEvent): Page | null {
     if (!this.ownFrame(event)) return null
-    return [this.label, this.light].find((page) => page?.window.webContents === event.sender)!
+    return [this.label, this.light].find((page) => liveContents(page?.window) === event.sender)!
   }
 
   private onAction(event: IpcMainEvent, action: unknown): void {
@@ -625,6 +661,25 @@ export class ComputerOverlay {
     const hold = this.hold
     if (hold) this.deps.control(hold.sessionId, 'stop')
   }
+}
+
+/** Whether remote pointer input lands in `bounds`, which lie on the primary display. */
+function pointerOver(
+  bounds: Rectangle,
+  event: RemoteDesktopPointerEvent,
+  onPrimaryDisplay: boolean,
+): boolean {
+  const inside = (x: number, y: number): boolean =>
+    x >= bounds.x && x <= bounds.x + bounds.width && y >= bounds.y && y <= bounds.y + bounds.height
+  if (event.kind !== 'mouseMoveRel' && event.x !== undefined && event.y !== undefined) {
+    if (!onPrimaryDisplay) return false
+    const area = screen.getPrimaryDisplay().bounds
+    return inside(area.x + event.x * area.width, area.y + event.y * area.height)
+  }
+  // Input without a position acts where the pointer is, or moves it from there.
+  const cursor = screen.getCursorScreenPoint()
+  if (inside(cursor.x, cursor.y)) return true
+  return event.kind === 'mouseMoveRel' && inside(cursor.x + event.dx, cursor.y + event.dy)
 }
 
 /** The driver's screen points as Electron's: Windows reports physical pixels. */

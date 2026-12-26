@@ -1,12 +1,19 @@
-import { useMemo, type ReactElement, type ReactNode } from 'react'
+import {
+  cloneElement,
+  useMemo,
+  type ComponentProps,
+  type ReactElement,
+  type ReactNode,
+} from 'react'
+import type { IconSvgElement } from '@hugeicons/react'
 import { MoreHorizontalIcon, PencilEdit02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
-import type { SidebarPage } from '@shared/settings'
+import { isOwnSidebarPage, type OwnSidebarPage, type SidebarPage } from '@shared/settings'
 import { deriveSidebarMarketplaceSignal } from '@shared/marketplace-updates'
 import { isHiddenSidebarPageActive, partitionSidebarPages } from '@shared/sidebar-nav-hidden'
 import { newSession, resolveCurrentNewSessionDraft } from '@renderer/app/actions'
-import type { AppShellProps, ShellNavItem } from '@renderer/components/affect/app-shell'
+import { Icon, type AppShellProps, type ShellNavItem } from '@renderer/components/affect/app-shell'
 import { useLocalMarketplaceSummary } from '@renderer/features/marketplace/hooks'
 import { useOverviewBadge } from '@renderer/features/overview/use-overview'
 import { useRemoteDesktopAvailability } from '@renderer/features/remote-desktop/remote-desktop-availability'
@@ -16,18 +23,22 @@ import {
   signalText,
 } from '@renderer/features/routines/model'
 import { useShownRoutines } from '@renderer/features/routines/window-routines'
-import { useHasSessionDraft } from '@renderer/features/session/composer/drafts'
-import { formatShortcut } from '@renderer/lib/platform'
+import { useSidebarPages, type SidebarPageEntry } from '@renderer/features/slots/sidebar-slot'
+import { useThemeComponent, useThemeLayout } from '@renderer/features/theme-components/hooks'
+import { ThemedControl } from '@renderer/features/theme-components/themed-control'
+import { useFormattedShortcut } from '@renderer/lib/shortcuts'
 import { usePendingSession } from '@renderer/stores/pending-sessions'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { openMarketplace, useViewStore } from '@renderer/stores/view'
 import {
+  DraftHeld,
   MarketplaceSignalMark,
   NavDraftPill,
   NavShortcut,
   OverviewBadge,
+  PluginBadgeMark,
   RemoteDesktopSignalMark,
   RoutineSignalMark,
   TightestLimit,
@@ -35,7 +46,115 @@ import {
   TodayTokens,
 } from './nav-ends'
 import { HiddenPagesMenu, NavMenu } from './nav-menu'
-import { OPEN_PAGE, PAGE_ICON } from './sidebar-pages'
+import { arrangePages } from './sidebar-pages'
+
+/** What stands at the end of a page's row, and what it says in words. */
+type PageEnd = Pick<ShellNavItem, 'end' | 'ariaLabel'> & { detail?: string }
+
+export interface SidebarNavModel {
+  labels: Record<'newSession' | 'more', string>
+  /** The stored order, with the pages it does not name yet at its end. */
+  order: SidebarPage[]
+  hidden: SidebarPage[]
+  visiblePages: SidebarPageEntry[]
+  hiddenPages: SidebarPageEntry[]
+  availablePages: SidebarPageEntry[]
+  active: SidebarPage | 'newSession' | null
+  activeSidebarPage: SidebarPage | null
+  moreActive: boolean
+  /** Read with `useHasSessionDraft` by the row that marks it, so a draft renders that row alone. */
+  newSessionDraftKey: string
+  overviewWaiting: number
+  routineSignal: ReturnType<typeof strongestSignal>
+  routineRunningCount: number
+  routines: { end: ReactNode; name: string | undefined }
+  marketplaceSignal: ReturnType<typeof deriveSidebarMarketplaceSignal>
+  remoteDesktop: ReturnType<typeof useRemoteDesktopAvailability>
+  openPage: (page: SidebarPageEntry) => void
+}
+
+/**
+ * Shared navigation state and live signals used by both the Classic sidebar list and the Activity
+ * bar icon column so order, hidden pages, active highlight, and signals stay strictly in sync.
+ */
+export function useSidebarNavModel(): SidebarNavModel {
+  const { t } = useTranslation('sidebar')
+  const labels = { newSession: t('nav.newSession'), more: t('nav.more') }
+  const pages = useSidebarPages()
+  const routines = useRoutinesRow()
+  const overviewBadge = useOverviewBadge()
+  const remoteDesktop = useRemoteDesktopAvailability()
+  const marketplaceSummary = useLocalMarketplaceSummary()
+  const marketplaceSignal = deriveSidebarMarketplaceSignal(marketplaceSummary)
+  const focusedPaneId = useViewStore((s) => s.layout.focus)
+  const focusedPending = usePendingSession((s) => Boolean(s.byPane[focusedPaneId]))
+  const current = useViewStore((s) => {
+    if (s.settings.open) return null
+    if (s.main.kind === 'new') return 'newSession'
+    return pages.find((page) => page.shows(s.main))?.key ?? null
+  })
+  const openMarketplaceSmart = () => {
+    if (current !== 'marketplace') {
+      if (marketplaceSummary.attentionCount > 0 || marketplaceSummary.updateCount > 0) {
+        openMarketplace({ tab: 'installed' })
+        return
+      }
+    }
+    openMarketplace()
+  }
+  const openPage = (page: SidebarPageEntry) => {
+    if (page.key === 'marketplace') openMarketplaceSmart()
+    else page.open()
+  }
+  const routineRun = useRoutineRunShown()
+  // 当聚焦 pane 正展示「正在启动会话」视图时，取消「新建会话」的高亮，提示可随时点击再开新会话。
+  const resolvedCurrent = current === 'newSession' && focusedPending ? null : current
+  const active = resolvedCurrent ?? (routineRun ? 'routines' : null)
+  const chosen = useSettingsStore(
+    useShallow((s) => ({
+      stored: s.settings.appearance.sidebarOrder,
+      hidden: s.settings.appearance.sidebarHidden,
+    })),
+  )
+  const layout = useThemeLayout('sidebar.pages')
+  const byKey = new Map(pages.map((page) => [page.key, page]))
+  const { order, hidden } = arrangePages(chosen.stored, chosen.hidden, [...byKey.keys()], layout)
+  const entries = (keys: readonly SidebarPage[]) => keys.flatMap((key) => byKey.get(key) ?? [])
+  const split = partitionSidebarPages(
+    order,
+    hidden,
+    order.filter((key) => !byKey.has(key)),
+  )
+  const visiblePages = entries(split.visible)
+  const hiddenPages = entries(split.hidden)
+  const availablePages = entries(order)
+  const activeSidebarPage: SidebarPage | null = active && active !== 'newSession' ? active : null
+  const moreActive = isHiddenSidebarPageActive(activeSidebarPage, split.hidden)
+  const newSessionDraftKey = useCurrentNewSessionDraftKey()
+
+  return {
+    labels,
+    order,
+    hidden,
+    visiblePages,
+    hiddenPages,
+    availablePages,
+    active,
+    activeSidebarPage,
+    moreActive,
+    newSessionDraftKey,
+    overviewWaiting: overviewBadge.waiting,
+    routineSignal: routines.signal,
+    routineRunningCount: routines.runningCount,
+    routines: { end: routines.end, name: routines.name },
+    marketplaceSignal,
+    remoteDesktop,
+    openPage,
+  }
+}
+
+/** App Shell's row, which is a button. */
+type RowButton = ReactElement<ComponentProps<'button'>>
 
 /**
  * The sidebar's menu for App Shell: New session, then the pages Settings shows, in its order, with
@@ -44,71 +163,68 @@ import { OPEN_PAGE, PAGE_ICON } from './sidebar-pages'
  */
 export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavigate'> {
   const { t } = useTranslation('sidebar')
-  const { t: tu } = useTranslation('usage')
-  const { t: trd } = useTranslation('remoteDesktop')
-  const labels = {
-    newSession: t('nav.newSession'),
-    more: t('nav.more'),
-    overview: t('nav.overview'),
-    artifacts: t('nav.artifacts'),
-    routines: t('nav.routines'),
-    marketplace: t('nav.marketplace'),
-    usage: tu('nav.usage'),
-    remoteDesktop: trd('title'),
-    accounts: t('nav.accounts'),
-  }
-  const routines = useRoutinesRow()
+  const {
+    labels,
+    visiblePages,
+    hiddenPages,
+    active,
+    activeSidebarPage,
+    moreActive,
+    newSessionDraftKey,
+    overviewWaiting,
+    routines,
+    marketplaceSignal,
+    remoteDesktop,
+    openPage,
+  } = useSidebarNavModel()
   const usageEnd = useUsageEnd()
-  const overviewBadge = useOverviewBadge()
-  const remoteDesktop = useRemoteDesktopAvailability()
-  const marketplaceSummary = useLocalMarketplaceSummary()
-  const marketplaceSignal = deriveSidebarMarketplaceSignal(marketplaceSummary)
-  const openMarketplaceSmart = () => {
-    if (current !== 'marketplace') {
-      if (marketplaceSummary.attentionCount > 0) {
-        openMarketplace({ tab: 'installed' })
-        return
-      }
-      if (marketplaceSummary.updateCount > 0) {
-        openMarketplace({ tab: 'updates' })
-        return
-      }
+  const newSessionShortcut = useFormattedShortcut('newSession')
+  const themed = useThemeComponent('sidebar.pages')
+  const hover = useThemeLayout('sidebar.pages')?.hover
+  /** The row as the theme draws it, or App Shell's own. */
+  const draw = (
+    row: ReactElement,
+    {
+      id,
+      label,
+      icon,
+    }: { id: SidebarPage | 'newSession' | 'more'; label: string; icon: IconSvgElement },
+    end: ReactNode,
+    detail?: string,
+    draft = false,
+  ): ReactElement => {
+    if (!themed) {
+      return hover?.includes(id)
+        ? cloneElement(row as RowButton, { 'data-theme-hover': '' } as ComponentProps<'button'>)
+        : row
     }
-    OPEN_PAGE.marketplace()
+    return (
+      <ThemedControl
+        of={themed}
+        control={row as RowButton}
+        data={{
+          id,
+          label,
+          current: id === 'more' ? moreActive : active === id,
+          detail,
+          draft,
+          shortcut: id === 'newSession' ? newSessionShortcut || undefined : undefined,
+        }}
+        parts={{ icon: (size = 16) => <Icon icon={icon} size={size} />, end }}
+        {...(hover?.includes(id) ? { 'data-theme-hover': '' } : undefined)}
+      />
+    )
   }
-  const focusedPaneId = useViewStore((s) => s.layout.focus)
-  const focusedPending = usePendingSession((s) => Boolean(s.byPane[focusedPaneId]))
-  const current = useViewStore((s) => {
-    if (s.settings.open) return null
-    const main = s.main
-    if (main.kind === 'new') return 'newSession'
-    if (main.kind === 'overview') return 'overview'
-    if (main.kind === 'artifacts' || (main.kind === 'artifact' && main.back.kind === 'artifacts'))
-      return 'artifacts'
-    if (main.kind === 'routines' || main.kind === 'routine') return 'routines'
-    if (main.kind === 'marketplace') return 'marketplace'
-    if (main.kind === 'usage') return 'usage'
-    if (main.kind === 'remote-desktop-hub' || main.kind === 'remote-desktop') return 'remoteDesktop'
-    if (main.kind === 'accounts') return 'accounts'
-    return null
-  })
-  const routineRun = useRoutineRunShown()
-  // 当聚焦 pane 正展示「正在启动会话」视图时，取消「新建会话」的高亮，提示可随时点击再开新会话。
-  const resolvedCurrent = current === 'newSession' && focusedPending ? null : current
-  const active = resolvedCurrent ?? (routineRun ? 'routines' : null)
-  const { order, hidden } = useSettingsStore(
-    useShallow((s) => ({
-      order: s.settings.appearance.sidebarOrder,
-      hidden: s.settings.appearance.sidebarHidden,
-    })),
-  )
-  const ends: Record<SidebarPage, Partial<ShellNavItem>> = {
+  const ends: Record<OwnSidebarPage, PageEnd> = {
     overview: {
-      end:
-        overviewBadge.waiting > 0 ? <OverviewBadge waiting={overviewBadge.waiting} /> : undefined,
+      end: overviewWaiting > 0 ? <OverviewBadge waiting={overviewWaiting} /> : undefined,
+      detail:
+        overviewWaiting > 0
+          ? t('activityBar.signals.overviewWaiting', { count: overviewWaiting })
+          : undefined,
     },
     artifacts: {},
-    routines: { end: routines.end, ariaLabel: routines.name },
+    routines: { end: routines.end, ariaLabel: routines.name, detail: routines.name },
     marketplace: {
       end: marketplaceSignal ? <MarketplaceSignalMark signal={marketplaceSignal} /> : undefined,
     },
@@ -124,59 +240,89 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
     },
     accounts: {},
   }
-  const unavailable: SidebarPage[] = remoteDesktop.available ? [] : ['remoteDesktop']
-  const { visible: visiblePages, hidden: hiddenPages } = partitionSidebarPages(
-    order,
-    hidden,
-    unavailable,
-  )
-  const activeSidebarPage: SidebarPage | null = active && active !== 'newSession' ? active : null
-  const moreActive = isHiddenSidebarPageActive(activeSidebarPage, hiddenPages)
-  const newSessionDraftKey = useCurrentNewSessionDraftKey()
-  const hasNewSessionDraft = useHasSessionDraft(newSessionDraftKey)
-  const newSessionTooltip = hasNewSessionDraft ? (
+  const endOf = ({ key, badge }: SidebarPageEntry): PageEnd => {
+    if (isOwnSidebarPage(key)) return ends[key]
+    return badge === null ? {} : { end: <PluginBadgeMark badge={badge} /> }
+  }
+  const newSessionTooltip = (
     <>
       <span>{t('row.draftTooltip')}</span>
-      <span className="shrink-0 whitespace-pre opacity-60">{` ${formatShortcut('Mod+N')}`}</span>
+      {newSessionShortcut && (
+        <span className="shrink-0 whitespace-pre opacity-60">{` ${newSessionShortcut}`}</span>
+      )}
     </>
-  ) : undefined
+  )
+  const newSessionEnd = (drafted: boolean) =>
+    drafted ? (
+      <NavDraftPill active={active === 'newSession'} />
+    ) : (
+      <NavShortcut formatted={newSessionShortcut} />
+    )
+  const moreEnd =
+    hiddenPages.some((page) => page.key === 'marketplace') && marketplaceSignal ? (
+      <MarketplaceSignalMark signal={marketplaceSignal} />
+    ) : undefined
   const nav: ShellNavItem[] = [
     {
+      id: 'newSession',
       label: labels.newSession,
       icon: PencilEdit02Icon,
-      end: hasNewSessionDraft ? (
-        <NavDraftPill active={active === 'newSession'} />
-      ) : (
-        <NavShortcut keys="Mod+N" />
+      end: <DraftHeld draftKey={newSessionDraftKey}>{newSessionEnd}</DraftHeld>,
+      wrap: (row) => (
+        <DraftHeld draftKey={newSessionDraftKey}>
+          {(drafted) => (
+            <NavMenu
+              row={draw(
+                drafted
+                  ? cloneElement(row as RowButton, {
+                      'aria-label': `${labels.newSession} — ${t('row.draftTooltip')}`,
+                    })
+                  : row,
+                { id: 'newSession', label: labels.newSession, icon: PencilEdit02Icon },
+                newSessionEnd(drafted),
+                drafted ? t('row.draftTooltip') : undefined,
+                drafted,
+              )}
+              tooltip={drafted ? newSessionTooltip : undefined}
+            />
+          )}
+        </DraftHeld>
       ),
-      ariaLabel: hasNewSessionDraft ? `${labels.newSession} — ${t('row.draftTooltip')}` : undefined,
-      wrap: (row) => <NavMenu row={row} tooltip={newSessionTooltip} />,
     },
-    ...visiblePages.map((page) => ({
-      label: labels[page],
-      icon: PAGE_ICON[page],
-      ...ends[page],
-      wrap: (row: ReactElement) => <NavMenu row={row} page={page} />,
-    })),
+    ...visiblePages.map((page) => {
+      const { key: id, label, icon } = page
+      const { end, ariaLabel, detail } = endOf(page)
+      return {
+        id,
+        label,
+        icon,
+        end,
+        ariaLabel,
+        wrap: (row: ReactElement) => (
+          <NavMenu row={draw(row, { id, label, icon }, end, detail)} page={page} />
+        ),
+      }
+    }),
     ...(hiddenPages.length > 0
       ? [
           {
+            id: 'more',
             label: labels.more,
             icon: MoreHorizontalIcon,
             ariaLabel: t('nav.moreAria'),
             noNavigate: true,
-            end:
-              hiddenPages.includes('marketplace') && marketplaceSignal ? (
-                <MarketplaceSignalMark signal={marketplaceSignal} />
-              ) : undefined,
+            end: moreEnd,
             wrap: (row: ReactElement) => (
               <HiddenPagesMenu
-                row={row}
+                row={draw(
+                  row,
+                  { id: 'more', label: labels.more, icon: MoreHorizontalIcon },
+                  moreEnd,
+                )}
                 pages={hiddenPages}
-                labels={labels}
                 activePage={activeSidebarPage}
                 marketplaceSignal={marketplaceSignal}
-                onOpenMarketplace={openMarketplaceSmart}
+                onOpen={openPage}
               />
             ),
           },
@@ -185,13 +331,11 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
   ]
   return {
     nav,
-    active: moreActive ? labels.more : active ? labels[active] : undefined,
-    onNavigate: (label) => {
-      if (label === labels.newSession) return newSession()
-      const page = order.find((p) => labels[p] === label)
-      if (!page) return
-      if (page === 'marketplace') return openMarketplaceSmart()
-      OPEN_PAGE[page]()
+    active: moreActive ? 'more' : (active ?? undefined),
+    onNavigate: (id) => {
+      if (id === 'newSession') return newSession()
+      const page = visiblePages.find(({ key }) => key === id)
+      if (page) openPage(page)
     },
   }
 }
@@ -221,12 +365,17 @@ function useRoutineRunShown(): boolean {
 }
 
 /** 侧边栏「定时任务」导航行尾部标：聚合展示当前可见主机的运行态圆点/计数与最高优先级状态。 */
-function useRoutinesRow(): { end: ReactNode; name: string | undefined } {
+function useRoutinesRow(): {
+  end: ReactNode
+  name: string | undefined
+  signal: ReturnType<typeof strongestSignal>
+  runningCount: number
+} {
   const { t: tr } = useTranslation('routines')
   const routines = useShownRoutines()
   const signal = strongestSignal(routines)
   const runningCount = runningRoutinesCount(routines)
-  if (!signal) return { end: undefined, name: undefined }
+  if (!signal) return { end: undefined, name: undefined, signal: null, runningCount }
   const detail =
     runningCount > 0 && signal.kind !== 'running'
       ? tr('signal.withRunning', {
@@ -237,6 +386,8 @@ function useRoutinesRow(): { end: ReactNode; name: string | undefined } {
   return {
     end: <RoutineSignalMark signal={signal} runningCount={runningCount} />,
     name: tr('signal.name', { signal: detail }),
+    signal,
+    runningCount,
   }
 }
 

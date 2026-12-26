@@ -1,7 +1,10 @@
-import { memo, useCallback } from 'react'
+import { memo, useCallback, useContext, useMemo, useState } from 'react'
 import { AlertCircleIcon, LanguageSkillIcon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
+import { sliceClampedThoughtPreview } from '@shared/thought-disclosure'
+import { ToolCallCardOpenContext } from '@renderer/components/affect/tool-call-card'
+import { SegmentedControl } from '@renderer/components/segmented-control'
 import { Button } from '@renderer/components/ui/button'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { cn } from '@renderer/lib/utils'
@@ -120,45 +123,22 @@ function ThoughtViewToggle({
   onSelectOriginal: () => void
   onSelectTranslation: () => void
 }) {
-  const itemClass = compact
-    ? 'inline-flex h-4.5 items-center rounded-sm px-1.5 text-[11px] leading-none font-medium transition-colors outline-none focus-ring'
-    : 'inline-flex h-5 items-center rounded-sm px-2 text-caption font-medium transition-colors outline-none focus-ring'
   return (
-    <div
-      role="group"
+    <SegmentedControl
+      size="small"
       aria-label={switchLabel}
-      data-thought-toggle=""
-      className="inline-flex items-center gap-0.5 rounded-md bg-segment-track p-0.5 shadow-[inset_0_0_0_var(--hairline)_var(--segment-track-border)]"
-    >
-      <button
-        type="button"
-        aria-pressed={view === 'original'}
-        data-thought-view="original"
-        className={cn(
-          itemClass,
-          view === 'original'
-            ? 'bg-segment-thumb text-(--segment-text-active) shadow-segment'
-            : 'text-(--segment-text) hover:text-(--segment-text-hover)',
-        )}
-        onClick={onSelectOriginal}
-      >
-        {originalLabel}
-      </button>
-      <button
-        type="button"
-        aria-pressed={view === 'translation'}
-        data-thought-view="translation"
-        className={cn(
-          itemClass,
-          view === 'translation'
-            ? 'bg-segment-thumb text-(--segment-text-active) shadow-segment'
-            : 'text-(--segment-text) hover:text-(--segment-text-hover)',
-        )}
-        onClick={onSelectTranslation}
-      >
-        {translationLabel}
-      </button>
-    </div>
+      value={view}
+      onChange={(next) => (next === 'original' ? onSelectOriginal() : onSelectTranslation())}
+      itemClassName={
+        compact
+          ? 'h-4.5 px-1.5 text-[calc(11px*var(--ui-scale))] leading-none'
+          : 'h-5 px-2 text-caption'
+      }
+      segments={[
+        { value: 'original', label: originalLabel },
+        { value: 'translation', label: translationLabel },
+      ]}
+    />
   )
 }
 
@@ -201,7 +181,7 @@ export const ThoughtTranslationHeaderAction = memo(function ThoughtTranslationHe
         size="xs"
         disabled
         aria-busy="true"
-        className="h-5 gap-1 px-1.5 text-[11px]"
+        className="h-5 gap-1 px-1.5 text-[calc(11px*var(--ui-scale))]"
         data-thought-translating=""
       >
         <Spinner className="size-3" />
@@ -232,7 +212,7 @@ export const ThoughtTranslationHeaderAction = memo(function ThoughtTranslationHe
 
 /**
  * 渲染智能体思考摘要并支持按需手动翻译与原文/译文切换。
- * 默认不自动翻译；在步骤卡片内（controlsPlacement="external"）正文顶格紧贴标题栏，
+ * 自动翻译由线程 store 触发，不在这里；在步骤卡片内（controlsPlacement="external"）正文顶格紧贴标题栏，
  * 翻译动作由卡片标题栏承载，仅译文态在正文底部轻放来源注脚。
  */
 export const ThoughtSummaryView = memo(function ThoughtSummaryView({
@@ -261,11 +241,52 @@ export const ThoughtSummaryView = memo(function ThoughtSummaryView({
     handleSelectTranslation,
   } = useThoughtTranslationState({ sessionId, entryId, markdown, streaming, requester })
 
+  const [clampOpen, setClampOpen] = useState(defaultOpen || forceOpenNonce > 0)
+  const [everExpanded, setEverExpanded] = useState(defaultOpen || forceOpenNonce > 0)
+  const [seenResetKey, setSeenResetKey] = useState(resetKey)
+  const [seenDefaultOpen, setSeenDefaultOpen] = useState(defaultOpen)
+  const [seenForceNonce, setSeenForceNonce] = useState(forceOpenNonce)
+  if (resetKey !== seenResetKey || defaultOpen !== seenDefaultOpen) {
+    setSeenResetKey(resetKey)
+    setSeenDefaultOpen(defaultOpen)
+    const nextOpen = defaultOpen || forceOpenNonce > 0
+    setClampOpen(nextOpen)
+    if (nextOpen) setEverExpanded(true)
+  }
+  if (forceOpenNonce !== seenForceNonce) {
+    setSeenForceNonce(forceOpenNonce)
+    if (forceOpenNonce > 0) {
+      setClampOpen(true)
+      setEverExpanded(true)
+    }
+  }
+  const handleClampOpenChange = useCallback((next: boolean) => {
+    setClampOpen(next)
+    if (next) setEverExpanded(true)
+  }, [])
+
+  const cardOpen = useContext(ToolCallCardOpenContext)
+  // Slice long settled thoughts to a short preview while collapsed behind Clamp so first card
+  // expansion does not synchronously parse hundreds of clipped lines.
+  const usePreview = !everExpanded && !clampOpen && !streaming && forceOpenNonce === 0
+  const preview = useMemo(
+    () => (usePreview ? sliceClampedThoughtPreview(displayedMarkdown) : null),
+    [usePreview, displayedMarkdown],
+  )
+  const renderedMarkdown = preview ? preview.markdown : displayedMarkdown
+  const hasMore = preview?.truncated ?? false
+  const progressive: boolean | 'paused' =
+    !usePreview && !streaming && forceOpenNonce === 0
+      ? cardOpen && clampOpen
+        ? true
+        : 'paused'
+      : false
+
   const sourceNode =
     showingTranslation && translationSource ? (
       <span
         data-thought-translated-source=""
-        className="min-w-0 truncate text-[11px] leading-4 text-tertiary"
+        className="min-w-0 truncate text-[calc(11px*var(--ui-scale))] leading-4 text-tertiary"
         title={translationSource}
       >
         {translationSource}
@@ -356,14 +377,17 @@ export const ThoughtSummaryView = memo(function ThoughtSummaryView({
             defaultOpen={defaultOpen}
             resetKey={resetKey}
             forceOpenNonce={forceOpenNonce}
+            hasMore={hasMore}
+            onOpenChange={handleClampOpenChange}
             buttonClassName="-ml-1.5"
             footerExtra={footerExtra}
           >
             <div data-search-body="" className="min-w-0">
               <Markdown
-                markdown={displayedMarkdown}
+                markdown={renderedMarkdown}
                 streaming={showingTranslation ? false : streaming}
-                textLineage={showingTranslation ? undefined : textLineage}
+                textLineage={showingTranslation || usePreview ? undefined : textLineage}
+                progressive={progressive}
                 className="markdown-muted markdown-thought"
               />
             </div>

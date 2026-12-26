@@ -1,3 +1,4 @@
+import { randomId } from '@shared/random-id'
 import { orderedBackLayers, type BackLayer } from '@renderer/stores/back-layers'
 
 /** State key stored in `history.state` to track Kettu's shallow mobile UI layer stack. */
@@ -6,10 +7,7 @@ export const MOBILE_HISTORY_STATE_KEY = '__kettuNav'
 const PENDING_BACK_TIMEOUT_MS = 800
 const MAX_STALE_SKIPS = 20
 
-const DEFAULT_RUN_ID =
-  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-    ? crypto.randomUUID()
-    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+const DEFAULT_RUN_ID = randomId()
 
 export interface MobileLayer {
   key: string
@@ -19,6 +17,8 @@ export interface MobileLayer {
 export interface MobileLayerStackInput {
   narrow: boolean
   phone: boolean
+  botSettingsOpen: boolean
+  closeBotSettings: () => void
   sidePanelOpen: boolean
   closeSidePanel: () => void
   sidebarDrawer: boolean
@@ -44,6 +44,9 @@ export function resolveMobileLayerStack(input: MobileLayerStackInput): MobileLay
   if (!input.narrow) return []
 
   const stack: MobileLayer[] = []
+  if (input.botSettingsOpen) {
+    stack.push({ key: 'bot-settings', dismiss: input.closeBotSettings })
+  }
   if (input.sidePanelOpen) {
     stack.push({ key: 'side-panel', dismiss: input.closeSidePanel })
   }

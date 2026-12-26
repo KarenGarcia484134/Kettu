@@ -3,7 +3,10 @@ import { ArrowDown01Icon, Copy01Icon, GitBranchIcon, Tick02Icon } from '@hugeico
 import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
 import { computeProjectCardRowLayout } from '@shared/board'
+import { changedFileCount } from '@shared/git'
+import { Bar } from '@renderer/components/ui/bar'
 import { Button } from '@renderer/components/ui/button'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { openGitPane } from '@renderer/features/git/pane/open-pane'
 import { contextSummary, shownUsage } from '@renderer/features/session/composer/context-bar'
 import { useHostInfo } from '@renderer/features/session/composer/host-info'
@@ -156,12 +159,7 @@ export function ProjectCard({
   const branch = gitStatus?.head.branch ?? summary?.worktree?.branch ?? summary?.branch ?? null
   const ahead = gitStatus?.upstream?.ahead ?? gitStatus?.base?.ahead ?? 0
   const behind = gitStatus?.upstream?.behind ?? gitStatus?.base?.behind ?? 0
-  const changes = gitStatus
-    ? gitStatus.changes.staged +
-      gitStatus.changes.unstaged +
-      gitStatus.changes.untracked +
-      gitStatus.changes.conflicted
-    : 0
+  const changes = gitStatus ? changedFileCount(gitStatus.changes) : 0
 
   const effectiveUsage = shownUsage(usage, context?.breakdown ?? null)
   const ctxPending = Boolean(effectiveUsage?.pending && effectiveUsage.size > 0)
@@ -315,12 +313,7 @@ export function ProjectCard({
                 title={t(ctxPending ? 'project.contextPendingTitle' : 'project.contextTitle')}
               >
                 <span>{ctx ? `${ctx.percent}%` : '—'}</span>
-                <span className="kb-meter" aria-hidden>
-                  <span
-                    className="kb-meter__fill"
-                    style={{ width: `${ctx && clampedPercent !== null ? clampedPercent : 0}%` }}
-                  />
-                </span>
+                <Bar className="kb-meter" value={(ctx && clampedPercent) ?? 0} />
               </span>
             )}
             <PaneIcon icon={ArrowDown01Icon} size={12} className="kb-proj__chev" />
@@ -354,23 +347,39 @@ export function ProjectCard({
             {(ctx || ctxPending) && effectiveUsage && (
               <>
                 <dt>{t('project.context')}</dt>
-                <dd
-                  title={
+                {(() => {
+                  const autoCompact =
+                    ctx?.autoCompactWindow ??
+                    (typeof effectiveUsage.autoCompactWindow === 'number' &&
+                    Number.isFinite(effectiveUsage.autoCompactWindow) &&
+                    effectiveUsage.autoCompactWindow > 0 &&
+                    effectiveUsage.autoCompactWindow < effectiveUsage.size
+                      ? effectiveUsage.autoCompactWindow
+                      : null)
+                  const detailTitle = [
                     ctx
                       ? `${exactCount(ctx.used)} / ${exactCount(ctx.cap)}`
-                      : exactCount(effectiveUsage.size)
-                  }
-                >
-                  {ctx
-                    ? t('project.contextDetail', {
-                        percent: ctx.percent,
-                        used: tokens(ctx.used, tokenUnit),
-                        cap: tokens(ctx.cap, tokenUnit),
-                      })
-                    : t('project.contextPendingDetail', {
-                        cap: tokens(effectiveUsage.size, tokenUnit),
-                      })}
-                </dd>
+                      : exactCount(effectiveUsage.size),
+                    ...(autoCompact !== null
+                      ? [t('project.contextAutoCompact', { size: exactCount(autoCompact) })]
+                      : []),
+                  ].join(' · ')
+                  const detailText = [
+                    ctx
+                      ? t('project.contextDetail', {
+                          percent: ctx.percent,
+                          used: tokens(ctx.used, tokenUnit),
+                          cap: tokens(ctx.cap, tokenUnit),
+                        })
+                      : t('project.contextPendingDetail', {
+                          cap: tokens(effectiveUsage.size, tokenUnit),
+                        }),
+                    ...(autoCompact !== null
+                      ? [t('project.contextAutoCompact', { size: tokens(autoCompact, tokenUnit) })]
+                      : []),
+                  ].join(' · ')
+                  return <dd title={detailTitle}>{detailText}</dd>
+                })()}
               </>
             )}
           </dl>
@@ -393,7 +402,7 @@ export function ProjectCard({
               variant="ghost"
               size="xs"
               onClick={() => {
-                void navigator.clipboard.writeText(rawPath).then(() => setCopied(true))
+                void copyOrTell(rawPath, () => setCopied(true))
               }}
             >
               <PaneIcon icon={copied ? Tick02Icon : Copy01Icon} size={12} />

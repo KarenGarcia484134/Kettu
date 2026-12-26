@@ -1,22 +1,26 @@
-// What is wrong with a thing on one computer, in words and with the way to put it right: the
-// cards of Installed's Needs you and the rows of an item page's list of computers share it.
+// What is wrong with a thing on one computer, in words and with the way to put it right, for the
+// list of computers on an item's page.
 
 import type { ReactNode } from 'react'
 import type { AttentionState, ComputerFacts } from '@shared/marketplace-computers'
-import { missingSettings } from '@shared/plugins'
-import { Button } from '@renderer/components/affect/button'
+import { changedCount } from '@shared/mcp-insight'
+import { recallText, type PluginRecallState } from '@shared/plugin-recalls'
+import { missingSettings, type InstalledKettuPlugin } from '@shared/plugins'
 import { toast } from '@renderer/components/ui/toast'
-import { HostScopeContext, scopeOfHost } from '@renderer/stores/host-scope'
+import { currentLocale } from '@renderer/lib/i18n'
+import { HostScopeContext, scopeOfHost, type HostScope } from '@renderer/stores/host-scope'
 import { openMarketplace } from '@renderer/stores/view'
 import { useWorkflowsStore, workflowsKey } from '@renderer/stores/workflows'
-import type { InstallFailure } from './computer-failures'
+import { retryInstallFailure, type InstallFailure } from './computer-failures'
 import { openThing, type ThingRead } from './computer-things'
 import type { MarketplaceT } from './installed-common'
-import { McpSignIn } from './mcp-library'
+import { McpSignIn } from './mcp-sign-in'
+import { MarketButton } from './market-ui'
 import { itemKey } from './model'
 import { useNativePluginsStore } from './native-plugin-hooks'
+import { startPluginProgram } from './plugin-actions'
 import { openPluginPage } from './plugin-landing'
-import { missingWords } from './plugin-model'
+import { heldWords, holdsProgramOnly, missingWords, programDown } from './plugin-model'
 import { workflowState } from './workflow-model'
 
 /** What is wrong with a thing on a computer. */
@@ -34,7 +38,41 @@ export interface Attention {
   action: ReactNode
 }
 
-/** What a card of Needs you says is wrong on a computer, and the way to put it right. */
+/** A plugin whose own program stays down: why, and a way to start it again. */
+export function programAttention(
+  t: MarketplaceT,
+  plugin: InstalledKettuPlugin,
+  scope: HostScope,
+): Attention {
+  return {
+    marker: t('marketplace:plugin.state.program'),
+    note: plugin.program?.problem ?? '',
+    action: (
+      <MarketButton deed="warn" onClick={() => void startPluginProgram(scope, plugin)}>
+        {t('marketplace:plugin.program.startAgain')}
+      </MarketButton>
+    ),
+  }
+}
+
+/** A plugin a recall keeps off: why, and its page, which says what to do about it. */
+export function recallAttention(
+  t: MarketplaceT,
+  recall: PluginRecallState,
+  open: () => void,
+): Attention {
+  return {
+    marker: t('marketplace:recall.mark'),
+    note: recallText(recall.reason, currentLocale()),
+    action: (
+      <MarketButton deed="warn" onClick={open}>
+        {t('marketplace:recall.view')}
+      </MarketButton>
+    ),
+  }
+}
+
+/** What is wrong with it on a computer, and the way to put it right. */
 export function describeAttention(
   t: MarketplaceT,
   item: AttentionCase,
@@ -47,9 +85,9 @@ export function describeAttention(
       marker: t('marketplace:computers.needs.couldntInstall'),
       note: item.reason ?? t('marketplace:computers.needs.noReason'),
       action: failure ? (
-        <Button size="sm" variant="primary" onClick={failure.retry}>
+        <MarketButton deed="warn" onClick={() => void retryInstallFailure(failure)}>
           {t('marketplace:mcp.retry')}
-        </Button>
+        </MarketButton>
       ) : null,
     }
   }
@@ -57,25 +95,44 @@ export function describeAttention(
   const source = read?.source
   const open = read ? () => openThing(read) : undefined
   const review = open && (
-    <Button size="sm" variant="primary" onClick={open}>
+    <MarketButton deed="warn" onClick={open}>
       {t('marketplace:mcp.review')}
-    </Button>
+    </MarketButton>
   )
   const reviewNote = t('marketplace:computers.needs.reviewNote')
 
+  if (item.why === 'recalled' && read) {
+    const recall =
+      source?.kind === 'plugin'
+        ? source.plugin.recall
+        : source?.kind === 'native'
+          ? useNativePluginsStore.getState().plugins.find((plugin) => plugin.id === source.id)
+              ?.recall
+          : null
+    if (recall) {
+      return recallAttention(t, recall, () =>
+        source?.kind === 'plugin'
+          ? openPluginPage(source.plugin.id, { hostId: computer.id })
+          : openThing(read),
+      )
+    }
+  }
+
   if (item.why === 'review' && source) {
     const open = (action: () => void) => (
-      <Button size="sm" variant="primary" onClick={action}>
+      <MarketButton deed="warn" onClick={action}>
         {t('marketplace:mcp.review')}
-      </Button>
+      </MarketButton>
     )
     if (source.kind === 'plugin') {
       const version = source.plugin.held?.version
       return {
         marker: t('marketplace:redesign.installed.updateNeedsReview'),
-        note: version
-          ? t('marketplace:installedView.pluginAsksNewPermissions', { version })
-          : t('marketplace:plugin.row.asksNote'),
+        note: holdsProgramOnly(source.plugin)
+          ? heldWords(source.plugin).title
+          : version
+            ? t('marketplace:installedView.pluginAsksNewPermissions', { version })
+            : t('marketplace:plugin.row.asksNote'),
         action: open(() => openPluginPage(source.plugin.id, { hostId: computer.id })),
       }
     }
@@ -96,9 +153,7 @@ export function describeAttention(
     }
     if (source.kind === 'mcp') {
       const changes = scope.useMarketplaceStore.getState().mcpToolChanges[source.server.id]
-      const count = changes
-        ? changes.added.length + changes.changed.length + changes.removed.length
-        : 0
+      const count = changedCount(changes)
       return {
         marker: t('marketplace:redesign.installed.toolsChanged', { count: Math.max(count, 1) }),
         note: t('marketplace:redesign.installed.toolsChangedNote'),
@@ -142,9 +197,8 @@ export function describeAttention(
             })
           : t('marketplace:redesign.installed.connErrorNote'),
       action: (
-        <Button
-          size="sm"
-          variant="primary"
+        <MarketButton
+          deed="warn"
           onClick={() =>
             void scope
               .request('market.checkMcp', { serverId: source.server.id })
@@ -152,7 +206,7 @@ export function describeAttention(
           }
         >
           {t('marketplace:mcp.retry')}
-        </Button>
+        </MarketButton>
       ),
     }
   }
@@ -164,15 +218,17 @@ export function describeAttention(
           what: missingWords(missingSettings(source.plugin)),
         }),
         action: (
-          <Button
-            size="sm"
-            variant="primary"
+          <MarketButton
+            deed="warn"
             onClick={() => openPluginPage(source.plugin.id, { setup: true, hostId: computer.id })}
           >
             {t('marketplace:plugin.row.setUp')}
-          </Button>
+          </MarketButton>
         ),
       }
+    }
+    if (programDown(source.plugin)) {
+      return programAttention(t, source.plugin, scopeOfHost(computer.id))
     }
     return {
       marker: t('marketplace:redesign.installed.stopped'),
@@ -189,9 +245,8 @@ export function describeAttention(
       marker: t('marketplace:nativePlugins.state.failed'),
       note: detail ?? t('marketplace:redesign.installed.nativeFailedNote'),
       action: (
-        <Button
-          size="sm"
-          variant="primary"
+        <MarketButton
+          deed="warn"
           onClick={() => {
             void window.kettu.nativePlugins
               .restart(source.id)
@@ -199,7 +254,7 @@ export function describeAttention(
           }}
         >
           {t('marketplace:nativePlugins.restart')}
-        </Button>
+        </MarketButton>
       ),
     }
   }

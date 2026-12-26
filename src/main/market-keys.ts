@@ -21,6 +21,7 @@ import {
 import { t, tEnglish } from './i18n'
 import { quarantineFile, readJsonFile, writeFileAtomic } from './json-file'
 import type { Logger } from './log'
+import { noteUnread } from './unread-files'
 import type { IdentityCipher } from './remote-identity'
 import { MAX_MARKET_SERVERS } from './settings-schema'
 
@@ -42,6 +43,8 @@ export interface MarketKeysPush {
   backupKey?: string
   /** Model provider API keys by provider id, left out with none; agent host memory only. */
   providerKeys?: Record<string, string>
+  /** The addresses each provider key was entered for; one without an entry predates them. */
+  providerKeyAddresses?: Record<string, string[]>
   /** True when provider keys are stored in an unencrypted owner-only file (e.g. daemon). */
   providerKeysPlainText?: boolean
 }
@@ -63,6 +66,8 @@ const WEBHOOK_ID = /^[A-Za-z0-9_-]{16,64}$/
 const MAX_CHANNEL_CONNECTIONS = 1000
 /** The most credentials one connection keeps. */
 const MAX_CHANNEL_FIELDS = 16
+/** The most addresses one model provider key is kept for. */
+const MAX_KEY_ADDRESSES = 64
 const MAX_SEALED_CHARS = 64 * 1024 * 1024
 /** The most a server's OAuth sign-in may hold, in UTF-8 bytes. */
 export const MAX_OAUTH_BYTES = 64 * 1024
@@ -96,6 +101,7 @@ interface Contents {
   botChannelSecrets: Keys
   backupKey: string | null
   providerKeys: Map<string, string>
+  providerKeyAddresses: Map<string, string[]>
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -207,6 +213,26 @@ function parseProviderKeys(raw: unknown): Map<string, string> | null {
   return secrets
 }
 
+/** A valid list of addresses, or an empty one, which leaves the key to be confirmed. */
+function keyAddresses(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_KEY_ADDRESSES) return []
+  const texts = raw.filter((each): each is string => typeof each === 'string' && each.length > 0)
+  if (texts.length !== raw.length || texts.some((each) => each.length > MAX_KEY_BYTES)) return []
+  return [...new Set(texts)].sort()
+}
+
+function parseKeyAddresses(
+  raw: unknown,
+  providerKeys: ReadonlyMap<string, string>,
+): Map<string, string[]> {
+  const addresses = new Map<string, string[]>()
+  if (!isRecord(raw)) return addresses
+  for (const [id, list] of Object.entries(raw)) {
+    if (providerKeys.has(id)) addresses.set(id, keyAddresses(list))
+  }
+  return addresses
+}
+
 function parseChannelSecrets(raw: unknown): Keys | null {
   const secrets = parseValues(raw, MAX_CHANNEL_CONNECTIONS)
   if (!secrets) return null
@@ -242,6 +268,7 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
         botChannelSecrets: new Map(),
         backupKey: null,
         providerKeys: new Map(),
+        providerKeyAddresses: new Map(),
       }
     )
   }
@@ -277,6 +304,7 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
       botChannelSecrets,
       backupKey,
       providerKeys,
+      providerKeyAddresses: parseKeyAddresses(raw.providerKeyAddresses, providerKeys),
     }
   )
 }
@@ -296,6 +324,7 @@ function contentsObject({
   botChannelSecrets,
   backupKey,
   providerKeys,
+  providerKeyAddresses,
 }: Contents): MarketKeysPush {
   return {
     values: toObject(keys),
@@ -308,6 +337,9 @@ function contentsObject({
     ...(botChannelSecrets.size > 0 ? { botChannelSecrets: toObject(botChannelSecrets) } : {}),
     ...(backupKey ? { backupKey } : {}),
     ...(providerKeys.size > 0 ? { providerKeys: Object.fromEntries(providerKeys) } : {}),
+    ...(providerKeyAddresses.size > 0
+      ? { providerKeyAddresses: Object.fromEntries(providerKeyAddresses) }
+      : {}),
   }
 }
 
@@ -336,6 +368,7 @@ function pruned(
     botChannelSecrets,
     backupKey,
     providerKeys,
+    providerKeyAddresses,
   }: Contents,
   servers: readonly MarketServer[],
 ): Contents {
@@ -348,6 +381,7 @@ function pruned(
     botChannelSecrets,
     backupKey,
     providerKeys,
+    providerKeyAddresses,
   }
   for (const server of servers) {
     const inputs = keys.get(server.id)
@@ -393,16 +427,36 @@ interface KeysFile {
   contents: string | MarketKeysPush
 }
 
+/**
+ * How long the keys and sign-in of an uninstalled server are held, in memory only, so Undo of the
+ * uninstall brings the server back as it was.
+ */
+export const UNINSTALL_HOLD_MS = 10 * 60_000
+
+/** The keys and sign-in of an uninstalled server, held for Undo. */
+interface HeldServer {
+  /** The server's spec as it was, so only that same server takes them back. */
+  spec: string
+  keys: Map<string, string> | undefined
+  oauth: string | undefined
+  at: number
+}
+
+function specOf(server: MarketServer): string {
+  return JSON.stringify(server.spec)
+}
+
 export interface MarketKeysOptions {
   file: string
   cipher: IdentityCipher
   /** Keeps keys in the file alone where the system cannot encrypt them: the daemon's way. */
   plainTextAllowed: boolean
-  /** The servers the settings keep now. */
-  servers(): readonly MarketServer[]
+  /** The servers the settings keep now; null while the settings could not be read. */
+  servers(): readonly MarketServer[] | null
   /** The contents changed, for the agent host, which is sent them whole. */
   changed(contents: MarketKeysPush): void
   log: Logger
+  now?: () => number
 }
 
 function changedInputs(
@@ -432,12 +486,16 @@ function changedInputs(
 /** Owns `market-keys.json`. Every change runs in turn, so none is lost to another. */
 export class MarketKeys {
   private queue: Promise<unknown> = Promise.resolve()
+  /** The servers the settings kept at the last prune, by id, with their specs. */
+  private known = new Map<string, string>()
+  /** The keys and sign-in of servers uninstalled lately, by id. */
+  private readonly held = new Map<string, HeldServer>()
 
   private constructor(
     private readonly options: MarketKeysOptions,
     private contents: Contents,
     /** Why the file is not written this run, as when this system cannot decrypt it now. */
-    private readonly readOnly: ReadOnly | null,
+    private readOnly: ReadOnly | null,
     private storedPlainText: boolean,
   ) {}
 
@@ -453,6 +511,7 @@ export class MarketKeys {
       botChannelSecrets: new Map(),
       backupKey: null,
       providerKeys: new Map(),
+      providerKeyAddresses: new Map(),
     }
     const canEncrypt = await cipher.available()
     let storedPlainText = !canEncrypt
@@ -469,7 +528,10 @@ export class MarketKeys {
     }
     // The parser's message quotes the text, which holds keys.
     if (read.kind === 'unreadable') {
-      await quarantine(read.reason.startsWith('Invalid JSON') ? 'not JSON' : read.reason)
+      await quarantine('not JSON')
+    } else if (read.kind === 'failed') {
+      log.error(`Could not read ${file}: ${read.reason}; it stays as it is, its keys not used`)
+      readOnly = 'unreadable'
     } else if (read.kind === 'ok') {
       const raw = read.value
       const version = isRecord(raw) ? raw.version : undefined
@@ -525,8 +587,22 @@ export class MarketKeys {
           log.error(`Could not write ${file}`, error)
         })
     }
+    if (read.kind === 'failed') noteUnread(file, () => store.retry())
     store.prune()
     return store
+  }
+
+  /** Reads the file again after it could not be read, and uses its keys once it does. */
+  private async retry(): Promise<boolean> {
+    const read = await MarketKeys.load(this.options)
+    if (read.readOnly === 'unreadable') return false
+    await this.run(async () => {
+      this.contents = read.contents
+      this.readOnly = read.readOnly
+      this.storedPlainText = read.storedPlainText
+      this.options.changed(this.contentsForHost())
+    })
+    return true
   }
 
   /** Which inputs of each server have a value; never the values. */
@@ -692,10 +768,10 @@ export class MarketKeys {
   }
 
   /**
-   * Keeps or, with a null value, clears a model provider's API key. Settles once the file holds
-   * the change; a clearing takes effect immediately.
+   * Keeps or, with a null value, clears a model provider's API key and the addresses it was entered
+   * for. Settles once the file holds the change; a clearing takes effect immediately.
    */
-  async setProviderKey(providerId: unknown, value: unknown): Promise<void> {
+  async setProviderKey(providerId: unknown, value: unknown, addresses?: unknown): Promise<void> {
     if (typeof providerId !== 'string' || !PROVIDER_ID_RE.test(providerId)) {
       throw invalid('Not a model provider')
     }
@@ -703,8 +779,10 @@ export class MarketKeys {
     await this.run(async () => {
       if (this.readOnly) throw new MarketKeysError('unavailable', readOnlyText(this.readOnly))
       const providerKeys = new Map(this.contents.providerKeys)
+      const providerKeyAddresses = new Map(this.contents.providerKeyAddresses)
       if (value === null) {
         if (!providerKeys.delete(providerId)) return
+        providerKeyAddresses.delete(providerId)
       } else {
         const trimmed = value.trim()
         const problem = valueProblem(trimmed, true)
@@ -713,8 +791,9 @@ export class MarketKeys {
           throw invalid('Too many model providers keep keys')
         }
         providerKeys.set(providerId, trimmed)
+        providerKeyAddresses.set(providerId, keyAddresses(addresses))
       }
-      await this.commit({ ...this.contents, providerKeys }, value !== null)
+      await this.commit({ ...this.contents, providerKeys, providerKeyAddresses }, value !== null)
     })
   }
 
@@ -735,14 +814,15 @@ export class MarketKeys {
     const patch = parsePatch(raw)
     return this.run(async () => {
       if (this.readOnly) throw new MarketKeysError('unavailable', readOnlyText(this.readOnly))
-      const server = this.options.servers().find((each) => each.id === patch.serverId)
-      if (!server) throw invalid(t('marketKeys.noServer'))
+      const servers = this.options.servers()
+      const server = servers?.find((each) => each.id === patch.serverId)
+      if (!servers || !server) throw invalid(t('marketKeys.noServer'))
       const inputs = changedInputs(server, this.contents.keys.get(server.id), patch.values)
       const keys: Keys = new Map(this.contents.keys)
       if (inputs.size > 0) keys.set(server.id, inputs)
       else keys.delete(server.id)
       const next = { ...this.contents, keys }
-      await this.commit(pruned(next, this.options.servers()), true)
+      await this.commit(pruned(next, servers), true)
       return this.state()
     })
   }
@@ -795,7 +875,7 @@ export class MarketKeys {
       if (typeof serverId !== 'string' || (state !== null && !isOAuthState(state))) {
         return refused('the message is not one')
       }
-      const server = this.options.servers().find((each) => each.id === serverId)
+      const server = this.options.servers()?.find((each) => each.id === serverId)
       if (!server || !signsIn(server)) {
         return refused(`"${serverId}" is no server that signs in with OAuth`)
       }
@@ -839,6 +919,8 @@ export class MarketKeys {
   /** Applies E2EE synced secrets (upserts & deletes) atomically without ever touching `backupKey`. */
   async applySyncSecrets(patch: {
     providerKeys?: Record<string, string | null>
+    /** The addresses the synced keys were entered for, left out for one that came without them. */
+    providerKeyAddresses?: Record<string, string[]>
     mcpValues?: Record<string, Record<string, string> | null>
     mcpOauth?: Record<string, string | null>
     agentEnv?: Record<string, Record<string, string> | null>
@@ -949,6 +1031,8 @@ export class MarketKeys {
         }
       }
 
+      const providerKeyAddresses = new Map(this.contents.providerKeyAddresses)
+
       const isServerId = (id: string): boolean => id.length > 0 && id.length <= MAX_SERVER_ID
       applyFlat(
         'providerKeys',
@@ -962,6 +1046,18 @@ export class MarketKeys {
         PROVIDER_MAX_COUNT,
         true,
       )
+      for (const id of Object.keys(patch.providerKeys ?? {})) {
+        const key = providerKeys.get(id)
+        const synced = patch.providerKeyAddresses?.[id]
+        if (key === undefined) {
+          providerKeyAddresses.delete(id)
+        } else if (key !== this.contents.providerKeys.get(id)) {
+          providerKeyAddresses.set(id, keyAddresses(synced))
+        } else if (synced && providerKeyAddresses.has(id)) {
+          const both = new Set([...providerKeyAddresses.get(id)!, ...keyAddresses(synced)])
+          providerKeyAddresses.set(id, [...both].sort().slice(0, MAX_KEY_ADDRESSES))
+        }
+      }
       applyNested('mcpValues', keys, patch.mcpValues, isServerId, MAX_MARKET_SERVERS, MAX_INPUTS)
       applyFlat(
         'mcpOauth',
@@ -1008,6 +1104,7 @@ export class MarketKeys {
         botChannelSecrets,
         backupKey: this.contents.backupKey,
         providerKeys,
+        providerKeyAddresses,
       }
       if (!sameContents(next, this.contents)) {
         await this.commit(next, true)
@@ -1015,14 +1112,69 @@ export class MarketKeys {
     })
   }
 
-  /** Drops the keys of servers and inputs the settings no longer have, as after an uninstall. */
+  /**
+   * Drops the keys of servers and inputs the settings no longer have, as after an uninstall. Those
+   * of a server that is gone are held for a while, and come back if the same server does.
+   */
   prune(): void {
     void this.run(async () => {
-      const next = pruned(this.contents, this.options.servers())
+      const servers = this.options.servers()
+      if (!servers) return
+      const next = pruned(this.withHeld(servers), servers)
+      this.hold(servers)
       if (!sameContents(next, this.contents)) await this.commit(next, false)
     }).catch((error: unknown) => {
       this.options.log.error(`Could not write ${this.options.file}`, error)
     })
+  }
+
+  /** The contents with the held keys of the servers that came back as they were. */
+  private withHeld(servers: readonly MarketServer[]): Contents {
+    const now = (this.options.now ?? Date.now)()
+    let keys: Keys | null = null
+    let oauth: Map<string, string> | null = null
+    for (const server of servers) {
+      const held = this.held.get(server.id)
+      if (!held) continue
+      this.held.delete(server.id)
+      if (now - held.at >= UNINSTALL_HOLD_MS || held.spec !== specOf(server)) continue
+      if (held.keys && !this.contents.keys.has(server.id)) {
+        keys ??= new Map(this.contents.keys)
+        keys.set(server.id, held.keys)
+      }
+      if (held.oauth !== undefined && !this.contents.oauth.has(server.id)) {
+        oauth ??= new Map(this.contents.oauth)
+        oauth.set(server.id, held.oauth)
+      }
+    }
+    if (!keys && !oauth) return this.contents
+    return {
+      ...this.contents,
+      keys: keys ?? this.contents.keys,
+      oauth: oauth ?? this.contents.oauth,
+    }
+  }
+
+  /** Holds the keys and sign-in of the servers that left the settings since the last prune. */
+  private hold(servers: readonly MarketServer[]): void {
+    const now = (this.options.now ?? Date.now)()
+    const ids = new Set(servers.map((server) => server.id))
+    for (const [id, spec] of this.known) {
+      if (ids.has(id)) continue
+      const keys = this.contents.keys.get(id)
+      const oauth = this.contents.oauth.get(id)
+      if (keys === undefined && oauth === undefined) continue
+      const entry: HeldServer = { spec, keys, oauth, at: now }
+      this.held.set(id, entry)
+      // Lets go of the values once Undo can no longer take them, prune or not.
+      setTimeout(() => {
+        if (this.held.get(id) === entry) this.held.delete(id)
+      }, UNINSTALL_HOLD_MS).unref?.()
+    }
+    for (const [id, held] of this.held) {
+      if (now - held.at >= UNINSTALL_HOLD_MS) this.held.delete(id)
+    }
+    this.known = new Map(servers.map((server) => [server.id, specOf(server)]))
   }
 
   /** Resolves once every change asked for so far is written. */

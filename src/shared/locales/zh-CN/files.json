@@ -23,7 +23,9 @@
   },
   "rail": {
     "show": "展开文件列表",
-    "hide": "收起文件列表"
+    "hide": "收起文件列表",
+    "resize": "调整文件列表宽度",
+    "resizeHint": "拖动以调整宽度，双击恢复默认。"
   },
   "search": {
     "modeLabel": "搜索模式",
@@ -34,8 +36,8 @@
   },
   "drag": {
     "dropToMention": "松手 @引用",
-    "overlaySingle": "松手在对话中引用 {{name}}",
-    "overlayMany": "松手在对话中引用 {{count}} 项",
+    "overlaySingle": "松手 @ {{name}}",
+    "overlayMany": "松手 @ {{count}} 项",
     "overlayHint": "将作为 @引用 附加到输入框"
   },
   "review": {
@@ -63,6 +65,7 @@
     "searching": "正在搜索…",
     "noLine": "没有包含“{{query}}”的行。",
     "partialSearchError": "部分目录无法搜索。",
+    "searchIncomplete": "部分文件未被搜索，结果可能不完整。",
     "truncated_other": "仅显示前 {{count}} 行。"
   },
   "change": {
@@ -81,7 +84,7 @@
     "edit": "编辑",
     "copyPath": "复制路径",
     "showChanges": "看改动",
-    "reference": "在对话中引用",
+    "reference": "@ 到当前对话",
     "quoteLine": "在对话中引用第 {{line}} 行",
     "quoteLines": "在对话中引用第 {{start}}–{{end}} 行",
     "quoteSelection": "在对话中引用选中的内容",
@@ -125,6 +128,7 @@
     "sheetsHiddenTitle": "没有可显示的内容",
     "sheetsHiddenDescription": "这个工作簿的所有工作表都已隐藏。",
     "sheets": "{{name}}的工作表",
+    "sheetChartUnread": "Kettu 无法显示这个图表。",
     "sheetZoom": "表格缩放",
     "sheetZoomOut": "缩小",
     "sheetZoomIn": "放大",
@@ -135,10 +139,21 @@
     "revert": "撤销改动",
     "save": "保存",
     "changedOnDisk": "这个文件在磁盘上被改动了。",
+    "changedOnDiskBinary": "这个文件在磁盘上变成了二进制文件。",
+    "changedOnDiskTooLarge": "这个文件在磁盘上被改动且超过了读取上限。",
+    "changedOnDiskUnverifiable": "这个文件在磁盘上被改动，当前主机无法校验其版本以直接覆盖。请重新载入，或将当前修改另存为副本。",
+    "changedOnDiskBinaryUnverifiable": "这个文件在磁盘上变成了二进制文件，当前主机无法校验其版本以直接覆盖。请重新载入，或将当前修改另存为副本。",
+    "changedOnDiskTooLargeUnverifiable": "这个文件在磁盘上超过了读取上限，当前主机无法校验其版本以直接覆盖。请重新载入，或将当前修改另存为副本。",
+    "changedOnDiskDirectory": "这个文件在磁盘上已被同名文件夹替换。你可以将当前修改另存为副本，或放弃更改。",
     "reload": "重新载入",
+    "discardEdits": "放弃更改",
     "keepMine": "保留我的",
+    "saveCopy": "另存副本",
+    "saveCopyTooMany": "此文件夹中已存在过多副本。",
+    "saveCopyTooLong": "文件名太长，无法另存副本，请先缩短文件名。",
     "saveFailed": "无法保存：{{message}}",
     "readOnly": "只读：这个文件不是有效的 UTF-8，保存可能改变它的字节。",
+    "readOnlyEncoding": "只读：这个文件按 {{encoding}} 显示，保存会把它转换成 UTF-8。",
     "agentFile": "只读：这是 {{agent}} 为这个会话保存的文件，不属于项目。"
   },
   "tabs": {
@@ -176,7 +191,8 @@
     }
   },
   "link": {
-    "open": "打开 {{target}}"
+    "open": "打开 {{target}}",
+    "outside": "在项目之外"
   },
   "hoverPreview": {
     "openInFiles": "在文件面板打开",
@@ -241,27 +257,88 @@
     "controlCharacter": "控制字符",
     "completions": "补全"
   },
+  "encoding": {
+    "title": "编码",
+    "automatic": "自动",
+    "passedOver": "这个文件按之前选的 {{encoding}} 显示会有很多乱码，已改为自动识别。",
+    "useAnyway": "改回 {{encoding}}"
+  },
   "diff": {
     "failed": "无法显示此更改",
-    "binaryDescription": "不显示二进制文件的更改。",
-    "tooLargeTitle": "文件太大，无法比较",
-    "tooLargeDescription": "此更改有一侧超过 1 MB。",
+    "tooLargeTitle": "文件太大，不显示改动",
+    "tooLargeDiffTitle": "改动太多，不显示",
+    "tooLargeLongLinesTitle": "有的行太长，不显示改动",
+    "partialPatchNotice": "文件超过 1 MB，仅展示变更片段。",
     "sameTitle": "没有可显示的更改",
-    "sameDescription": "此文件两侧的内容现在相同。",
+    "sameEncoding": "文字没变，编码从 {{before}} 变成了 {{after}}",
     "mentionLine": "提及第 {{line}} 行",
     "mentionLines": "提及第 {{start}}–{{end}} 行",
     "selectHint": "点击行号即可提及这些行",
-    "atCommit": "此提交中的改动",
     "noComposer": "先打开一个会话再提及",
-    "hunks_one": "{{count}} 处改动",
     "hunks_other": "{{count}} 处改动",
     "previous": "上一处改动",
     "next": "下一处改动",
     "position": "{{current}} / {{total}}",
+    "workingTree": "工作区",
     "openFile": "打开文件",
     "style": "差异显示方式",
     "unified": "统一",
-    "split": "并排"
+    "split": "并排",
+    "binaryTitle": "二进制文件，不显示改动",
+    "sameText": "文字没变，可能只改了权限或换行符",
+    "noText": "没有可以对比的文字",
+    "renamedSame": "从 {{name}} 改名，内容没变",
+    "onlyWhitespace": "只有空白不同",
+    "showWhitespace": "显示空白改动",
+    "emptyAdded": "新的空文件",
+    "emptyDeleted": "删除的空文件",
+    "unmodified_other": "{{count, number}} 行未改动",
+    "moreUnmodified": "后面可能还有未改动的行",
+    "expandAll": "全部展开",
+    "expandLine": "显示整行",
+    "noNewline": "文件末尾没有换行符",
+    "imageLayout": "图片对比方式",
+    "imageBeside": "并排",
+    "imageOver": "叠加",
+    "imageBefore": "改动前",
+    "imageAfter": "改动后",
+    "imageDivider": "改动前后的分隔线",
+    "parentCommit": "父提交",
+    "splitRegion": "左右对比",
+    "changesList": "此文件中的改动",
+    "kindChanged": "改动",
+    "kindAdded": "新增",
+    "kindDeleted": "删除",
+    "lineSpan_other": "第 {{lines}} 行",
+    "changeSummaryChanged": "{{kind}}，旧{{oldLines}}，新{{newLines}}",
+    "changeSummaryAdded": "{{kind}}，新{{lines}}",
+    "changeSummaryDeleted": "{{kind}}，旧{{lines}}",
+    "activeChangeAnnouncement": "第 {{current}} / {{total}} 处：{{summary}}",
+    "askAction": "让智能体改这里",
+    "askSelection": "让智能体改这里",
+    "askPlaceholder": "让智能体改这里，或者问一句",
+    "askInputLabel": "针对此改动向智能体提问",
+    "askSend": "发送",
+    "askLine": "第 {{line}} 行",
+    "askLines": "第 {{start}}–{{end}} 行",
+    "askQueuedHint": "会话正在运行，发送后将加入队列",
+    "askSent": "已发送到当前会话",
+    "mentionedInComposer": "已放入输入框",
+    "askDisabled": {
+      "noSession": "先打开一个活跃会话，即可向智能体提问。",
+      "subagent": "子智能体会话不能直接接收消息。",
+      "starting": "请等待会话启动完成后再发送。",
+      "heldOutside": "此会话正由外部终端占用，暂时无法发送。",
+      "unavailable": "当前会话暂时无法接收消息。"
+    },
+    "revertChange": "还原这一处",
+    "includeInCommit": "纳入提交",
+    "reverted": "已还原这一处",
+    "undoRevert": "撤销",
+    "revertUnsaved": "编辑器中有未保存的更改，保存后再还原",
+    "revertStale": "文件已变动，未还原；已重新加载对比。",
+    "undoRevertStale": "文件已变动，无法撤销；已重新加载对比。",
+    "dismissNotice": "关闭"
   },
   "floatingChat": {
     "label": "全屏悬浮对话",
@@ -291,12 +368,28 @@
   "changes": {
     "emptyTitle": "没有未提交的更改",
     "emptyDescription": "智能体或你改动的文件会显示在这里。",
-    "files_one": "{{count}} 个文件",
     "files_other": "{{count}} 个文件",
     "commit": "提交…",
     "discard": "丢弃",
     "discardFile": "丢弃 {{name}} 的更改",
     "discardPick": "选择一个文件来丢弃它的更改"
+  },
+  "folderLink": {
+    "title": "“{{name}}”指向项目之外",
+    "description": "这是一个链接，指向这个文件夹：",
+    "descriptionHost": "这是一个链接，指向 {{host}} 上的这个文件夹：",
+    "changed": "链接刚刚变了，现在指向另一个文件夹。添加前请核对：",
+    "addHint": "添加之前，Kettu 不会读取其中的内容。添加后，在这个项目里工作的智能体也能使用它。",
+    "addHintShared": "项目“{{name}}”也有这个文件夹，添加后它仍然保留。两个项目里工作的智能体都能使用它。",
+    "added": "这个文件夹已经在项目里。",
+    "otherProject": "这个文件夹已经属于项目“{{name}}”。",
+    "restricted": "磁盘根目录、主目录、系统目录和存放凭据的文件夹不能通过链接添加。",
+    "noProject": "这个会话的文件夹不属于任何项目，不能在这里添加。",
+    "unavailable": "不能把这个文件夹添加到项目。",
+    "missing": "{{path}} 指向的位置已经不存在。",
+    "loop": "{{path}} 是一个循环链接，最终指回了自己。",
+    "add": "把这个文件夹添加到项目",
+    "show": "在文件面板中查看"
   },
   "tree": {
     "newFile": "新建文件",
@@ -306,7 +399,7 @@
     "newFolderLabel": "新文件夹的名字",
     "renameLabel": "{{name}} 的新名字",
     "openTerminal": "在终端中打开",
-    "mention": "引用到对话",
+    "mention": "@ 到当前对话",
     "noComposer": "打开这个会话后才能在消息里引用文件",
     "cut": "剪切",
     "copy": "复制",
@@ -318,30 +411,39 @@
     "delete": "删除",
     "items_other": "{{count}} 项",
     "nameInvalid": "不能用这个名字。",
+    "nameTooLong": "名字太长。",
     "nameTaken": "这里已经有“{{name}}”了，换个名字吧。",
     "taken": "那里已经有同名的文件或文件夹。",
+    "moveIntoItself": "{{path}} 不能移动到它自己里面",
+    "copyIntoItself": "{{path}} 不能复制到它自己里面",
     "failed": "没能修改文件：{{message}}",
     "readFailed": "没能读取 {{name}}：{{message}}",
     "readTruncated_other": "只显示 {{name}} 里的前 {{count, number}} 项。",
+    "truncatedTitle": "仅加载部分文件（上限 {{limit, number}}）",
+    "truncatedHint": "筛选和 @ 提及仅覆盖已加载文件。展开被截断的文件夹可按需加载，也建议检查 .gitignore 排除构建产物、依赖或数据集目录。",
+    "truncatedRoots": "已截断目录：{{roots}}",
     "externalSymlinkBadge": "外链",
-    "externalSymlinkTooltip": "指向工作区外的符号链接目录，按安全策略不展开。可将其作为独立项目打开，或在项目设置中添加为附加目录。",
+    "externalSymlinkTooltip": "指向工作区外的链接目录。点开可查看它指向哪里，并把那个文件夹添加到项目。",
     "externalSymlinkCount_other": "{{count, number}} 个外部链接目录未展开",
-    "externalSymlinkHint": "指向工作区外的符号链接目录按安全策略不展开。可将其作为独立项目打开，或在项目设置中添加为附加目录。",
+    "externalSymlinkHint": "指向工作区外的链接目录按安全策略不展开。点开可查看它指向哪里并添加到项目，也可将其作为独立项目打开。",
     "externalSymlinkMore_other": "另有 {{count, number}} 项",
     "trash": {
       "mac": "废纸篓",
       "windows": "回收站",
       "linux": "回收站"
     },
-    "deleteOne": "删除“{{name}}”？",
-    "deleteMany": "删除这 {{count}} 项？",
-    "deleteForGoodOne": "永久删除“{{name}}”？",
-    "deleteForGoodMany": "永久删除这 {{count}} 项？",
-    "toTrash": "之后可以从{{trash}}里找回。",
-    "noTrash": "这台电脑上没法放进废纸篓，删除后无法撤销。",
-    "unsavedGo": "{{names}} 里没保存的修改会丢失。",
+    "deleteOne": "把「{{name}}」移到{{trash}}？",
+    "deleteMany": "把 {{count}} 项移到{{trash}}？",
+    "deleteForGoodOne": "永久删除「{{name}}」？",
+    "deleteForGoodMany": "永久删除 {{count}} 项？",
+    "toTrash": "之后可以从{{trash}}放回。",
+    "noTrash": "这台电脑上没法放进废纸篓，删掉后找不回来。",
+    "unsavedGo": "「{{names}}」里没保存的修改会丢失。",
     "moveToTrash": "移到{{trash}}",
-    "deleteForGood": "永久删除"
+    "deleteForGood": "永久删除",
+    "unsavedGoMany": "{{names}} 里没保存的修改会丢失。",
+    "movedToTrashOne": "已把「{{name}}」移到{{trash}}",
+    "movedToTrashMany": "已把 {{count}} 项移到{{trash}}"
   },
   "upload": {
     "choose": "上传文件…",
@@ -361,13 +463,15 @@
     "tooLarge": "超过了 {{limit}}，一次上传最多这么大",
     "unreadable": "没能读取这个文件",
     "hostTooOld": "那台电脑上的 Kettu 版本太旧，还不能上传。请先在那台电脑上更新。",
-    "replaceTitle": "替换“{{name}}”？",
-    "replaceFile": "{{place}} 里已经有“{{name}}”了。替换会覆盖原来的那个。",
-    "replaceFolder": "{{place}} 里已经有文件夹“{{name}}”了。替换会把两个文件夹合在一起：同名的文件被覆盖，其余的都留着。",
+    "replaceTitle": "替换「{{name}}」？",
+    "replaceFile": "{{place}}里已经有同名文件，替换会覆盖它。",
+    "replaceFolder": "{{place}}里已有同名文件夹，合并只覆盖同名文件。",
     "forTheRest": "后面的也这样处理",
     "replace": "替换",
     "skip": "跳过",
-    "stop": "停止上传"
+    "stop": "停止上传",
+    "mergeTitle": "合并到「{{name}}」？",
+    "merge": "合并"
   },
   "reader": {
     "callout": {
@@ -440,7 +544,10 @@
       "xlsxDroppedPictures_other": "{{count}} 张图片不导入",
       "xlsxRest": "数据透视表、条件格式和宏不导入",
       "csvKeeps": "{{rows}}、{{columns}}，成为一个工作表",
-      "reading": "正在读取文件…"
+      "reading": "正在读取文件…",
+      "leftOut": "{{item}}不导入",
+      "xlsxHidden_other": "{{count}} 个隐藏的工作表会显示出来",
+      "xlsxLooks": "主题颜色和打印设置不导入"
     },
     "whenSaving": "存回时",
     "ask": "写入前先问",
@@ -455,7 +562,8 @@
       "document": "文档",
       "slides": "幻灯片",
       "sheet": "表格"
-    }
+    },
+    "incomplete": "这个文件不能完整读入，所以不能存回。改动可以导出为新文件，{{file}} 保持不变。"
   },
   "transfer": {
     "download": "下载",
@@ -472,6 +580,13 @@
     "cancel": "取消",
     "dismiss": "关闭",
     "reveal": "在文件夹中显示"
+  },
+  "inboxAsk": {
+    "title": "<b>{{device}}</b> 想给你发送文件",
+    "file": "文件",
+    "waiting_other": "还有 {{count}} 个文件在等你回答。",
+    "receive": "接收",
+    "decline": "拒绝"
   },
   "hostBrowser": {
     "title": "{{host}} 的文件",
@@ -492,6 +607,9 @@
     "selectHint": "点击左侧文件查看或编辑内容，点击文件夹进入下级目录。",
     "saved": "已保存文件",
     "copiedPath": "已复制路径",
-    "confirmDelete": "确定要删除“{{name}}”吗？"
+    "movedToTrash": "已把「{{name}}」移到 {{host}} 的废纸篓",
+    "deletePermanentTitle": "删除「{{name}}」？",
+    "deletePermanentDescription": "会从 {{host}} 上永久删除，不经过废纸篓。",
+    "deletePermanentAction": "永久删除"
   }
 }

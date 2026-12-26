@@ -16,12 +16,14 @@ import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
 import {
+  botAccessOfLevel,
   BOT_NAME_CHARS,
   DEFAULT_BOT_LIMITS,
   botProjectBasename,
   type BotGrant,
   type BotLimits,
 } from '@shared/bots'
+import { botToolTitle } from '@shared/bot-tools'
 import type { BotChangeEntry as Entry } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { PermissionRequest } from '@renderer/components/affect/permission-request'
@@ -36,17 +38,11 @@ import { agentName } from '@renderer/stores/agents'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useHostsStore, useResolveHostLabel } from '@renderer/stores/hosts'
 import { openBot, openBotEditor } from '@renderer/stores/view'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { useEntry, useEntryAnimation } from '../use-thread'
 import { revealWaiting } from './helpers'
 import { useSessionHost } from './session-host'
 import { useAnswering } from './use-answering'
-
-function formatEffort(effort: string | null): string | null {
-  if (!effort) return null
-  const trimmed = effort.trim()
-  if (!trimmed) return null
-  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1)
-}
 
 export const BotChangeEntry = memo(function BotChangeEntry({
   sessionId,
@@ -78,6 +74,7 @@ function BotChangeCard({
   agentName: string
   className?: string
 }) {
+  const effortName = useLevelName()
   const { t } = useTranslation(['bots', 'session'])
   const { answering, error, away, send } = useAnswering(sessionId)
   const { hostId, name: sessionHostName } = useSessionHost(sessionId)
@@ -118,7 +115,7 @@ function BotChangeCard({
   const homeHostLabel = sessionHostName ?? selfName ?? t('bots:thisComputer')
   const limits = entry.bot.limits ?? DEFAULT_BOT_LIMITS
   const agentLabel = (fields: Entry['bot']): string =>
-    [agentName(fields.agentId, hostId), fields.model, formatEffort(fields.effort)]
+    [agentName(fields.agentId, hostId), fields.model, fields.effort && effortName(fields.effort)]
       .filter(Boolean)
       .join(' · ')
   const grantLabel = (grant: BotGrant): string =>
@@ -156,6 +153,7 @@ function BotChangeCard({
         effort: entry.bot.effort,
         grants: proposedGrants,
         limits,
+        description: entry.bot.description,
         roleMarkdown: entry.bot.roleMarkdown ?? '',
         createdBy: entry.proposer?.createdBy,
         proposal: { sessionId, entryId: entry.id, hostId },
@@ -271,6 +269,40 @@ function BotChangeCard({
             ? t('bots:changeCard.showWorkInProjectsOn')
             : t('bots:changeCard.showWorkInProjectsOff'),
         ),
+      )
+    }
+    const toolKeys = (from: typeof before) =>
+      new Set((from.ownTools ?? []).map((item) => `${item.kind}:${item.id}`))
+    const [had, has] = [toolKeys(before), toolKeys(after)]
+    const added = (after.ownTools ?? []).filter((item) => !had.has(`${item.kind}:${item.id}`))
+    const gone = (before.ownTools ?? []).filter((item) => !has.has(`${item.kind}:${item.id}`))
+    if (added.length + gone.length > 0) {
+      row(
+        'tools',
+        t('bots:tools.card.field'),
+        <span className="kbh-facts__lines">
+          {added.map((item) => (
+            <span key={`+${item.kind}:${item.id}`}>
+              <ins>{botToolTitle(item)}</ins>
+            </span>
+          ))}
+          {gone.map((item) => (
+            <span key={`-${item.kind}:${item.id}`}>
+              <del>{botToolTitle(item)}</del>
+            </span>
+          ))}
+        </span>,
+      )
+    }
+    const usedInstalled = before.installedTools !== false
+    const usesInstalled = after.installedTools !== false
+    if (usedInstalled !== usesInstalled) {
+      const words = (on: boolean) =>
+        on ? t('bots:tools.card.installedOn') : t('bots:tools.card.installedOff')
+      row(
+        'installedTools',
+        t('bots:tools.card.installed'),
+        diff(words(usedInstalled), words(usesInstalled)),
       )
     }
     if ((before.roleMarkdown ?? '') !== (after.roleMarkdown ?? '')) {
@@ -448,8 +480,8 @@ function grantName(
 function levelName(grant: BotGrant, t: T): string {
   if (grant.kind === 'mcp_tool') return t('bots:grants.mcpToolAlways')
   return grant.kind === 'ssh'
-    ? t(`bots:grants.sshLevels.${grant.level}`)
-    : t(`bots:grants.levels.${grant.level}`)
+    ? t('bots:grants.sshAll')
+    : t(`bots:grants.access.${botAccessOfLevel(grant.level)}`)
 }
 
 function grantKey(grant: BotGrant): string {

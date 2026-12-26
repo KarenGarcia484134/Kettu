@@ -4,7 +4,6 @@
 
 import { randomUUID } from 'node:crypto'
 import {
-  detectHighRiskSshCommand,
   SSH_CANARY_THRESHOLD,
   type HighRiskMatch,
   type ManagedSshServer,
@@ -13,6 +12,8 @@ import {
   type SshLeaseDurationMinutes,
   type SshServerTier,
 } from '@shared/ssh-vault'
+import { gateFor, type AccessTier } from '../permission-gates'
+import { detectHighRiskSshCommand } from './command-risk'
 
 /** Simplified permission bucket mapped from the active session's harness mode. */
 export type SshSessionMode = 'full_access' | 'auto' | 'ask' | 'plan' | 'unknown'
@@ -27,17 +28,22 @@ export interface SshExecPolicyDecision {
 
 /**
  * Evaluates whether `ssh_exec` may proceed directly, requires an approval card, or is hard-denied.
- * In Full access mode, allows all commands directly (including production servers, high-risk
- * commands, large batches, and full-access routines).
+ * Kettu's shared gate decides first: Full access allows every command (production servers,
+ * high-risk commands, large batches and full-access routines included); Auto allows ordinary
+ * commands on non-production servers, any number at once, and asks for high-risk commands and
+ * production servers. Below Auto, `mode` keeps the rules that follow.
  */
 export function evaluateSshExecPolicy(options: {
   mode: SshSessionMode
+  tier: AccessTier
   unattended: boolean
   servers: readonly ManagedSshServer[]
   command: string
+  /** The folder it runs in; the user's home without one. */
+  cwd?: string
 }): SshExecPolicyDecision {
   const hasProduction = options.servers.some((s) => s.tier === 'production')
-  const highRiskMatches = detectHighRiskSshCommand(options.command)
+  const highRiskMatches = detectHighRiskSshCommand(options.command, options.cwd)
   const defaultCanary = options.servers.length > SSH_CANARY_THRESHOLD
 
   if (options.mode === 'plan') {
@@ -50,7 +56,11 @@ export function evaluateSshExecPolicy(options: {
       defaultCanary,
     }
   }
-  if (options.mode === 'full_access') {
+  const gate = gateFor(
+    options.tier,
+    hasProduction || highRiskMatches.length > 0 ? 'ssh.exec.risky' : 'ssh.exec',
+  )
+  if (gate === 'allow' && (options.tier === 'full' || !options.unattended)) {
     return {
       decision: 'allow',
       hasProduction,
@@ -115,6 +125,8 @@ export function evaluateSshExecPolicy(options: {
 export class SshLeaseManager {
   private readonly leases = new Map<string, SshAccessLease>()
   private readonly timers = new Map<string, NodeJS.Timeout>()
+  /** Leases granted without a card. */
+  private readonly unconfirmed = new Set<string>()
 
   constructor(
     private readonly onRevoked: (
@@ -132,6 +144,7 @@ export class SshLeaseManager {
     level: SshAccessLevel
     durationMinutes: SshLeaseDurationMinutes
     approvedByDevice: string
+    unconfirmed?: boolean
   }): SshAccessLease {
     const now = Date.now()
     const expiresAt = options.durationMinutes > 0 ? now + options.durationMinutes * 60_000 : null
@@ -154,6 +167,7 @@ export class SshLeaseManager {
     }
 
     this.leases.set(lease.id, lease)
+    if (options.unconfirmed) this.unconfirmed.add(lease.id)
     if (expiresAt !== null) {
       const timer = setTimeout(
         () => {
@@ -167,16 +181,21 @@ export class SshLeaseManager {
     return { ...lease, serverIds: [...lease.serverIds], serverAliases: [...lease.serverAliases] }
   }
 
-  /** Finds active leases covering every requested server id at or above `requiredLevel`. */
+  /**
+   * Finds active leases covering every requested server id at or above `requiredLevel`; only those
+   * the user confirmed with `confirmed`.
+   */
   hasAccess(
     sessionId: string,
     serverIds: readonly string[],
     requiredLevel: SshAccessLevel,
+    options?: { confirmed?: boolean },
   ): boolean {
     const now = Date.now()
     const covered = new Set<string>()
     for (const lease of this.leases.values()) {
       if (lease.sessionId !== sessionId) continue
+      if (options?.confirmed && this.unconfirmed.has(lease.id)) continue
       if (lease.expiresAt !== null && lease.expiresAt <= now) continue
       if (requiredLevel === 'exec' && lease.level !== 'exec') continue
       for (const id of lease.serverIds) covered.add(id)
@@ -257,6 +276,7 @@ export class SshLeaseManager {
 
   private remove(leaseId: string): void {
     this.leases.delete(leaseId)
+    this.unconfirmed.delete(leaseId)
     const timer = this.timers.get(leaseId)
     if (timer) {
       clearTimeout(timer)

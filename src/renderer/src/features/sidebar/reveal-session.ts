@@ -3,8 +3,10 @@ import {
   applyRevealPlanToViewState,
   checkSessionRevealAvailability,
   computeSessionRevealPlan,
+  pickPreferredRevealRowIndex,
   type SidebarRevealAvailability,
   type SidebarRevealPlan,
+  type SidebarRevealResult,
   type SidebarRevealUnavailableReason,
 } from '@shared/sidebar-reveal'
 import { allTaskStepSessionIds } from '@shared/workflow-step-rows'
@@ -13,13 +15,19 @@ import { draftedIds } from '@renderer/features/session/composer/drafts'
 import { isNarrowWindow, useNarrowWindow } from '@renderer/features/shell/narrow'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { i18n } from '@renderer/lib/i18n'
-import { shownHosts, sidebarHosts, useOtherHosts } from '@renderer/stores/hosts'
+import { awayHosts, isAway, shownHosts, sidebarHosts, useOtherHosts } from '@renderer/stores/hosts'
 import { shownProjectBotIdsKey, parseShownProjectBotIds, useBotsStore } from '@renderer/stores/bots'
 import { noProjectKey, useProjectsStore } from '@renderer/stores/projects'
-import { hostGroup, noProjectGroup, useSessionsStore } from '@renderer/stores/sessions'
+import {
+  childSummaries,
+  hostGroup,
+  noProjectGroup,
+  useSessionsStore,
+} from '@renderer/stores/sessions'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { PINNED_GROUP, useViewStore } from '@renderer/stores/view'
+import { sidebarScroller } from './sidebar-glide'
 
 export type RevealSessionSource = 'manual' | 'auto'
 
@@ -40,6 +48,8 @@ const REVEAL_PULSE_MS = 950
 const REVEAL_PULSE_REDUCED_MS = 750
 const VISIBLE_EDGE_MARGIN_PX = 8
 const MAX_FIND_FRAMES = 10
+/** Twice what a fold takes to glide open. */
+const MAX_GLIDE_WAIT_MS = 640
 
 const SIDEBAR_REVEAL_KEYS = {
   pinnedGroup: PINNED_GROUP,
@@ -79,17 +89,19 @@ function findSidebarSessionRow(sessionId: string): HTMLElement | null {
     typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
       ? CSS.escape(sessionId)
       : sessionId.replace(/["\\]/g, '\\$&')
-  const matches = list.querySelectorAll<HTMLElement>(`[data-session-id="${escaped}"]`)
+  const matches = Array.from(list.querySelectorAll<HTMLElement>(`[data-session-id="${escaped}"]`))
   if (matches.length === 0) return null
-  // Prefer the canonical row under Pinned / Projects over the duplicate Needs you shortcut.
-  for (const match of matches) {
-    if (!match.closest('[data-needs-you-group]')) return match
-  }
-  return matches[0] ?? null
+  const index = pickPreferredRevealRowIndex(
+    matches.map((match) => ({
+      inPinnedRows: Boolean(match.closest('[data-pinned-rows]')),
+      inNeedsYou: Boolean(match.closest('[data-needs-you-group]')),
+    })),
+  )
+  return index >= 0 ? (matches[index] ?? null) : null
 }
 
 function scrollRowIntoSidebar(row: HTMLElement, reducedMotion: boolean): boolean {
-  const container = row.closest<HTMLElement>('.ui-as-side__nav')
+  const container = sidebarScroller(row)
   if (!container || container.clientHeight <= 0) return false
   const containerRect = container.getBoundingClientRect()
   const rowRect = row.getBoundingClientRect()
@@ -139,6 +151,7 @@ function scheduleRowReveal(
 ): void {
   if (typeof requestAnimationFrame !== 'function') return
   let attempts = 0
+  const giveUpAt = performance.now() + MAX_GLIDE_WAIT_MS
   const tick = () => {
     pendingRafId = null
     if (seq !== activeRevealSeq) return
@@ -149,6 +162,11 @@ function scheduleRowReveal(
       }
       return
     }
+    // While a list around the row glides open, there is not yet room to scroll the row into.
+    if (row.closest('[data-folding]') && performance.now() < giveUpAt) {
+      pendingRafId = requestAnimationFrame(tick)
+      return
+    }
     const reduced = prefersReducedMotion()
     const didScroll = scrollRowIntoSidebar(row, reduced)
     if (source === 'manual' || didExpand || didScroll) {
@@ -156,6 +174,35 @@ function scheduleRowReveal(
     }
   }
   pendingRafId = requestAnimationFrame(tick)
+}
+
+/** What to open for the row of `sessionId` to show, or why the sidebar lists no such row. */
+function revealPlan(sessionId: string): SidebarRevealResult {
+  const projectsState = useProjectsStore.getState()
+  return computeSessionRevealPlan({
+    sessionId,
+    sessionsById: useSessionsStore.getState().byId,
+    projects: projectsState.projects,
+    tasks: useTasksStore.getState().summaries,
+    noProjects: projectsState.noProjects,
+    projectGroups: projectsState.projectGroups,
+    hosts: sidebarHosts(),
+    away: awayHosts(),
+    sessionStatusFilters: useViewStore.getState().sessionStatusFilters,
+    flat: useSettingsStore.getState().settings.appearance.sidebarArrangement === 'flat',
+    draftedIds: draftedIds(),
+    shownBotIds: parseShownProjectBotIds(shownProjectBotIdsKey(useBotsStore.getState().byId)),
+    fallbackTitle: i18n.t('app:newSession'),
+    locale: i18n.language || undefined,
+    hostOfPath,
+    keys: SIDEBAR_REVEAL_KEYS,
+  })
+}
+
+/** The headings, groups and folder around the row of `sessionId`, outermost first. */
+export function sessionContainerKeys(sessionId: string): readonly string[] {
+  const plan = revealPlan(sessionId)
+  return plan.ok ? plan.expandCollapsedKeys : []
 }
 
 /**
@@ -169,28 +216,7 @@ export function revealSession(
   options?: RevealSessionOptions,
 ): RevealSessionOutcome {
   const source: RevealSessionSource = options?.source ?? 'manual'
-  const sessionsState = useSessionsStore.getState()
-  const projectsState = useProjectsStore.getState()
-  const tasksState = useTasksStore.getState()
-  const hosts = sidebarHosts()
-
-  const plan = computeSessionRevealPlan({
-    sessionId,
-    sessionsById: sessionsState.byId,
-    projects: projectsState.projects,
-    tasks: tasksState.summaries,
-    noProjects: projectsState.noProjects,
-    projectGroups: projectsState.projectGroups,
-    hosts,
-    globalPins: useSettingsStore.getState().settings.appearance.sidebarPins === 'global',
-    draftedIds: draftedIds(),
-    shownBotIds: parseShownProjectBotIds(shownProjectBotIdsKey(useBotsStore.getState().byId)),
-    fallbackTitle: i18n.t('app:newSession'),
-    locale: i18n.language || undefined,
-    hostOfPath,
-    keys: SIDEBAR_REVEAL_KEYS,
-  })
-
+  const plan = revealPlan(sessionId)
   if (!plan.ok) return plan
 
   const seq = ++activeRevealSeq
@@ -205,6 +231,13 @@ export function revealSession(
     if (viewPatch.collapsedProjects) next.collapsedProjects = viewPatch.collapsedProjects
     if (viewPatch.expandedParents) next.expandedParents = viewPatch.expandedParents
     if (viewPatch.allRowsShown) next.allRowsShown = viewPatch.allRowsShown
+
+    // Unfold the owning Activity bar explorer view when revealing a session inside it.
+    // Top-level Pinned opens via `collapsedProjects[PINNED_GROUP]` above.
+    if (!plan.expandCollapsedKeys.includes(PINNED_GROUP) && s.activityViewCollapsed.projects) {
+      next.activityViewCollapsed = { ...s.activityViewCollapsed, projects: false }
+      expanded = true
+    }
 
     if (source === 'manual') {
       if (s.sidebarView !== 'projects') {
@@ -242,6 +275,8 @@ export function locateUnavailableMessage(
       return i18n.t('sidebar:nav.locateSessionUnavailable.archivedProject')
     case 'host-filtered':
       return i18n.t('sidebar:nav.locateSessionUnavailable.hostFiltered')
+    case 'status-filtered':
+      return i18n.t('sidebar:nav.locateSessionUnavailable.statusFiltered')
     case 'unlisted':
       return i18n.t('sidebar:nav.locateSessionUnavailable.unlisted')
     case 'not-found':
@@ -278,9 +313,15 @@ export function useActiveSessionLocateState(): ActiveSessionLocateState {
   const others = useOtherHosts()
   const hostFilter = useViewStore((s) => s.hostFilter)
   const hostOrder = useViewStore((s) => s.hostOrder)
+  const hostWorkspaces = useSettingsStore((s) => s.settings.hostWorkspaces)
+  const sessionStatusFilters = useViewStore((s) => s.sessionStatusFilters)
   const hosts = useMemo(
-    () => (others.length > 0 ? shownHosts(others, hostFilter, hostOrder) : null),
-    [others, hostFilter, hostOrder],
+    () => (others.length > 0 ? shownHosts(others, hostFilter, hostOrder, hostWorkspaces) : null),
+    [others, hostFilter, hostOrder, hostWorkspaces],
+  )
+  const away = useMemo(
+    () => others.filter((host) => isAway(host.connection)).map((host) => host.id),
+    [others],
   )
   const shownBotKey = useBotsStore((s) => shownProjectBotIdsKey(s.byId))
   const shownBotIds = useMemo(() => parseShownProjectBotIds(shownBotKey), [shownBotKey])
@@ -289,9 +330,12 @@ export function useActiveSessionLocateState(): ActiveSessionLocateState {
     return checkSessionRevealAvailability({
       sessionId,
       sessionsById: s.byId,
+      childrenOf: (parentId) => childSummaries(s.byId, parentId),
       projects,
       tasks,
       hosts,
+      away,
+      sessionStatusFilters,
       shownBotIds,
       hostOfPath,
       keys: SIDEBAR_REVEAL_KEYS,

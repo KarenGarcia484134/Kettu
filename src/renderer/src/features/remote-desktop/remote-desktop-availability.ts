@@ -1,21 +1,23 @@
 // Conditional availability & live signal summary for the sidebar Remote Desktop entry.
-// Rule: shown when the local host OR any paired remote host has installed `sh.kettu.remote-desktop`
-// (or when a viewer session is currently live/suspended). Completely hidden otherwise so single-host
-// local coding and headless-daemon-only setups stay zero-noise.
+// Rule: shown when this computer may be controlled, when a paired one is a desktop computer that can
+// be (or when a viewer session is currently live/suspended). Completely hidden otherwise so
+// single-host local coding and headless-daemon-only setups stay zero-noise.
 
-import { useEffect, useMemo, useState } from 'react'
-import { REMOTE_DESKTOP_PLUGIN_ID, type NativePluginRecord } from '@shared/native-plugins'
+import { useEffect, useMemo } from 'react'
 import type { RemoteDesktopHostStatus } from '@shared/remote-desktop'
-import { isWeb } from '@renderer/lib/platform'
-import { isAway, useOtherHosts } from '@renderer/stores/hosts'
+import { isWeb, multiHost } from '@renderer/lib/platform'
+import { isHostOnline, useOtherHosts } from '@renderer/stores/hosts'
 import {
   isRemoteDesktopSessionAlive,
   useRemoteDesktopSessionsStore,
   type RemoteDesktopSessionSnapshot,
 } from '@renderer/stores/remote-desktop-sessions'
+import { useScreenWindowCount } from '@renderer/stores/screen-window-list'
+import { useSettingsStore } from '@renderer/stores/settings'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import {
   prefetchRemoteDesktopHostStatus,
+  pruneRemoteDesktopHostStatuses,
   useCachedRemoteDesktopStatuses,
   useRemoteDesktopHostStatus,
 } from './remote-desktop-client'
@@ -23,11 +25,11 @@ import {
 export interface RemoteDesktopAvailability {
   /** True when the sidebar entry and Command Palette action should be available. */
   available: boolean
-  /** True when the local desktop app has installed `sh.kettu.remote-desktop`. */
-  localInstalled: boolean
-  /** True when any paired remote host has installed `sh.kettu.remote-desktop`. */
-  anyRemoteInstalled: boolean
-  /** Count of live (attached/streaming/connecting) viewer sessions. */
+  /** True when this computer allows remote control. */
+  localAllowed: boolean
+  /** True when any paired host is a computer whose screen Kettu can share. */
+  anyRemoteSupported: boolean
+  /** Count of live (attached/streaming/connecting) viewer sessions, in windows of their own too. */
   liveCount: number
   /** Count of background keep-alive suspended viewer sessions. */
   pausedCount: number
@@ -37,19 +39,21 @@ export interface RemoteDesktopAvailability {
 
 /** Pure availability calculation shared by hooks and unit tests. */
 export function computeRemoteDesktopAvailability(input: {
-  localInstalled: boolean
+  localAllowed: boolean
   cachedStatuses: Readonly<Record<string, RemoteDesktopHostStatus>>
   sessions: Readonly<Record<string, RemoteDesktopSessionSnapshot>>
-  webHostInstalled?: boolean
+  webHostSupported?: boolean
+  /** How many windows of their own show a screen. */
+  ownWindows?: number
 }): RemoteDesktopAvailability {
-  let anyRemoteInstalled = Boolean(input.webHostInstalled)
+  let anyRemoteSupported = Boolean(input.webHostSupported)
   let agentCount = 0
   for (const [key, status] of Object.entries(input.cachedStatuses)) {
-    if (key !== 'self' && status.installed) anyRemoteInstalled = true
+    if (key !== 'self' && status.supported) anyRemoteSupported = true
     if (key !== 'self' && status.agentOperator) agentCount += 1
   }
 
-  let liveCount = 0
+  let liveCount = input.ownWindows ?? 0
   let pausedCount = 0
   const agentKeys = new Set<string>()
   for (const [key, status] of Object.entries(input.cachedStatuses)) {
@@ -64,45 +68,16 @@ export function computeRemoteDesktopAvailability(input: {
   }
   agentCount = agentKeys.size
 
-  const available = input.localInstalled || anyRemoteInstalled || liveCount > 0 || pausedCount > 0
+  const available = input.localAllowed || anyRemoteSupported || liveCount > 0 || pausedCount > 0
 
   return {
     available,
-    localInstalled: input.localInstalled,
-    anyRemoteInstalled,
+    localAllowed: input.localAllowed,
+    anyRemoteSupported,
     liveCount,
     pausedCount,
     agentCount,
   }
-}
-
-/** Tracks whether the local desktop app currently has `sh.kettu.remote-desktop` installed. */
-export function useLocalRemoteDesktopPluginInstalled(): boolean {
-  const [installed, setInstalled] = useState(false)
-
-  useEffect(() => {
-    if (isWeb) return
-    const api = window.kettu.nativePlugins
-    if (!api) return
-    let live = true
-    const hasInstalled = (list: NativePluginRecord[]): boolean =>
-      list.some((item) => item.id === REMOTE_DESKTOP_PLUGIN_ID && item.installState === 'installed')
-    const stop = api.onChanged((snapshot) => {
-      if (live) setInstalled(hasInstalled(snapshot.plugins))
-    })
-    void api
-      .list()
-      .then((list) => {
-        if (live) setInstalled(hasInstalled(list))
-      })
-      .catch(() => {})
-    return () => {
-      live = false
-      stop()
-    }
-  }, [])
-
-  return installed
 }
 
 /**
@@ -110,23 +85,29 @@ export function useLocalRemoteDesktopPluginInstalled(): boolean {
  * whether the sidebar entry & Command Palette action should appear.
  */
 export function useRemoteDesktopAvailability(): RemoteDesktopAvailability {
-  const localInstalled = useLocalRemoteDesktopPluginInstalled()
+  const localAllowed = useSettingsStore((s) => !isWeb && s.settings.remoteDesktop.enabled)
   const otherHosts = useOtherHosts()
   const webHost = useWebHostStore((s) => (isWeb ? s.host : null))
   const webOnline = isWeb && webHost?.connection.state === 'online'
   const { status: webStatus } = useRemoteDesktopHostStatus(null, webOnline)
   const cachedStatuses = useCachedRemoteDesktopStatuses()
   const sessions = useRemoteDesktopSessionsStore((s) => s.byKey)
+  const ownWindows = useScreenWindowCount()
 
-  // Prefetch Remote Desktop status once per online paired host (deduplicated & cached).
+  useEffect(() => {
+    if (multiHost) pruneRemoteDesktopHostStatuses(otherHosts)
+  }, [otherHosts])
+
+  // Prefetch Remote Desktop status each time a paired host comes online (deduplicated & cached),
+  // so one that failed while the host was still connecting is read again.
   const onlineHostKey = otherHosts
-    .filter((host) => !isAway(host.connection))
+    .filter((host) => isHostOnline(host.connection))
     .map((host) => host.id)
     .sort()
     .join(',')
 
   useEffect(() => {
-    if (isWeb || !onlineHostKey) return
+    if (!onlineHostKey) return
     for (const hostId of onlineHostKey.split(',')) {
       if (hostId) prefetchRemoteDesktopHostStatus(hostId)
     }
@@ -135,11 +116,12 @@ export function useRemoteDesktopAvailability(): RemoteDesktopAvailability {
   return useMemo(
     () =>
       computeRemoteDesktopAvailability({
-        localInstalled,
+        localAllowed,
         cachedStatuses,
         sessions,
-        webHostInstalled: isWeb ? Boolean(webStatus?.installed) : false,
+        webHostSupported: isWeb ? Boolean(webStatus?.supported) : false,
+        ownWindows,
       }),
-    [localInstalled, cachedStatuses, sessions, webStatus?.installed],
+    [localAllowed, cachedStatuses, sessions, webStatus?.supported, ownWindows],
   )
 }

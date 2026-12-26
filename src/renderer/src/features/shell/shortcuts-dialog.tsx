@@ -1,13 +1,27 @@
 import { useMemo, useState } from 'react'
 import { Search01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { isCustomizableShortcutId, isCustomizedShortcut } from '@shared/shortcuts'
 import { Button } from '@renderer/components/ui/button'
-import { Dialog, DialogClose, DialogContent, DialogTitle } from '@renderer/components/ui/dialog'
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@renderer/components/ui/dialog'
 import { Kbd } from '@renderer/components/ui/kbd'
-import { isWeb } from '@renderer/lib/platform'
+import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { isMac, isWeb, platform } from '@renderer/lib/platform'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { openSettings, showShortcuts, useViewStore } from '@renderer/stores/view'
-import { keyCaps, shortcutList, type Shortcut, type ShortcutGroupName } from './shortcuts'
+import {
+  keyCaps,
+  shortcutList,
+  shortcutMatches,
+  type Shortcut,
+  type ShortcutGroupName,
+} from './shortcuts'
 import { Glyph } from './glyph'
 
 /** The shortcut table over the screen, from the account menu or Mod+/ anywhere. */
@@ -18,16 +32,15 @@ export function ShortcutsDialog() {
   const runningSend = useSettingsStore((s) => s.settings.general.runningSend)
   const overrides = useSettingsStore((s) => s.settings.shortcuts?.overrides)
   const toggleWindow = useSettingsStore((s) => s.settings.shortcuts?.toggleWindow ?? '')
+  const captureArea = useSettingsStore((s) =>
+    isMac ? (s.settings.shortcuts?.captureArea ?? '') : '',
+  )
   const [query, setQuery] = useState('')
   const rows = useMemo(() => {
-    const needle = query.trim().toLowerCase()
-    return shortcutList(sendKey, runningSend, !isWeb, overrides, toggleWindow).filter(
-      (row) =>
-        needle === '' ||
-        t(`shortcuts.${row.action}`).toLowerCase().includes(needle) ||
-        keyCaps(row.keys).join(' ').toLowerCase().includes(needle),
+    return shortcutList(sendKey, runningSend, !isWeb, overrides, toggleWindow, captureArea).filter(
+      (row) => shortcutMatches(query, row.keys, t(`shortcuts.${row.action}`)),
     )
-  }, [overrides, query, runningSend, sendKey, t, toggleWindow])
+  }, [captureArea, overrides, query, runningSend, sendKey, t, toggleWindow])
 
   return (
     <Dialog
@@ -38,11 +51,14 @@ export function ShortcutsDialog() {
       }}
     >
       <DialogContent
-        showCloseButton={false}
-        className="flex max-h-[min(640px,85svh)] flex-col gap-0 px-5.5 pt-5 pb-4.5 sm:max-w-[820px]"
+        size="wide"
+        showCloseButton
+        className="flex max-h-[min(640px*var(--ui-scale),85svh,var(--dialog-room))] flex-col"
       >
-        <DialogTitle>{t('shortcuts.title')}</DialogTitle>
-        <label className="mt-3.5 flex h-8 shrink-0 items-center gap-2 rounded-[9px] bg-(--shell-chip) px-2.5 text-(--shell-muted) focus-ring-within">
+        <DialogHeader>
+          <DialogTitle>{t('shortcuts.title')}</DialogTitle>
+        </DialogHeader>
+        <label className="flex h-8 shrink-0 items-center gap-2 rounded-[9px] bg-(--shell-chip) px-2.5 text-(--shell-muted) focus-ring-within">
           <Glyph icon={Search01Icon} size={14} className="shrink-0" />
           <input
             type="search"
@@ -54,28 +70,27 @@ export function ShortcutsDialog() {
           />
         </label>
         {/* The key caps' ring sits a pixel outside them, which the scroll box would clip. */}
-        <div className="@container -mx-px mt-4 min-h-0 overflow-y-auto px-px">
+        <div className="@container -mx-px min-h-0 flex-1 overflow-y-auto px-px">
           {rows.length === 0 ? (
             <p className="py-6 text-center text-control text-tertiary">{t('shortcuts.noMatch')}</p>
           ) : (
-            <div className="grid grid-cols-1 gap-x-7 gap-y-5 @min-[560px]:grid-cols-2 @min-[720px]:grid-cols-3">
+            <div className="grid grid-cols-1 gap-x-7 gap-y-5 @min-[520px]:grid-cols-2">
               <div className="flex flex-col gap-5">
                 <ShortcutGroup group="general" rows={rows} />
-              </div>
-              <div className="flex flex-col gap-5">
-                <ShortcutGroup group="sessions" rows={rows} />
                 <ShortcutGroup group="terminal" rows={rows} />
               </div>
               <div className="flex flex-col gap-5">
+                <ShortcutGroup group="sessions" rows={rows} />
                 <ShortcutGroup group="composer" rows={rows} />
+                <ShortcutGroup group="git" rows={rows} />
               </div>
             </div>
           )}
         </div>
-        <div className="mt-4.5 flex shrink-0 items-center justify-between gap-2">
+        <DialogFooter className="shrink-0">
           <Button
-            variant="ghost"
-            size="dialog"
+            variant="outline"
+            size="md"
             onClick={() => {
               showShortcuts(false)
               setQuery('')
@@ -84,42 +99,69 @@ export function ShortcutsDialog() {
           >
             {t('shortcuts.customize')}
           </Button>
-          <DialogClose render={<Button variant="outline" size="dialog" />}>
-            {t('common:actions.done')}
-          </DialogClose>
-        </div>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   )
 }
 
 function ShortcutGroup({ group, rows }: { group: ShortcutGroupName; rows: Shortcut[] }) {
-  const { t } = useTranslation('shell')
+  const { t } = useTranslation(['shell', 'settings'])
+  const overrides = useSettingsStore((s) => s.settings.shortcuts?.overrides)
   const mine = rows.filter((row) => row.group === group)
   if (mine.length === 0) return null
   return (
-    <section aria-label={t(`shortcuts.groups.${group}`)} className="flex flex-col">
+    <section aria-label={t(`shell:shortcuts.groups.${group}`)} className="flex flex-col">
       <h3 className="mb-1 text-small font-semibold text-tertiary">
-        {t(`shortcuts.groups.${group}`)}
+        {t(`shell:shortcuts.groups.${group}`)}
       </h3>
       <dl className="flex flex-col">
-        {mine.map((row) => (
-          <div
-            key={`${row.group}:${row.action}`}
-            className="flex h-7.5 items-center gap-4 border-b border-border-soft"
-          >
-            <dt className="min-w-0 flex-1 truncate text-control text-foreground">
-              {t(`shortcuts.${row.action}`)}
-            </dt>
-            <dd className="flex shrink-0 gap-0.75">
-              {keyCaps(row.keys).map((cap, i) => (
-                <Kbd key={i} className="h-5.5 min-w-5.5 rounded-tile px-1.5 text-small font-medium">
-                  {cap}
-                </Kbd>
-              ))}
-            </dd>
-          </div>
-        ))}
+        {mine.map((row) => {
+          const editable =
+            isCustomizableShortcutId(row.action) ||
+            row.action === 'toggleWindow' ||
+            row.action === 'captureArea'
+          const customized =
+            isCustomizableShortcutId(row.action) &&
+            isCustomizedShortcut(row.action, overrides, platform)
+          const caps = keyCaps(row.keys)
+          return (
+            <div
+              key={`${row.group}:${row.action}`}
+              className="flex h-7.5 items-center gap-4 border-b border-border-soft"
+            >
+              <dt className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-control text-foreground">
+                {customized && (
+                  <span className="size-1.5 shrink-0 rounded-full bg-(--control-on)" aria-hidden />
+                )}
+                <span className="truncate">{t(`shell:shortcuts.${row.action}`)}</span>
+              </dt>
+              <dd className="flex shrink-0 items-center gap-0.75">
+                {editable ? (
+                  caps.map((cap, i) => (
+                    <Kbd
+                      key={i}
+                      className="h-5.5 min-w-5.5 rounded-tile px-1.5 text-small font-medium"
+                    >
+                      {cap}
+                    </Kbd>
+                  ))
+                ) : (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <span className="font-mono text-small text-tertiary">
+                          {caps.join(isMac ? '' : '+')}
+                        </span>
+                      }
+                    />
+                    <TooltipContent>{t('settings:shortcuts.fixedHint')}</TooltipContent>
+                  </Tooltip>
+                )}
+              </dd>
+            </div>
+          )
+        })}
       </dl>
     </section>
   )

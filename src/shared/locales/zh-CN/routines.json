@@ -102,19 +102,15 @@
     "never": "尚未运行",
     "nextAtRich": "{{when}} · <away>{{away}}</away>",
     "nextLabelRich": "下次：{{when}} · <away>{{away}}</away>",
-    "unseenResult_one": "{{count}} 条新结果",
     "unseenResult_other": "{{count}} 条新结果",
-    "unseenFailed_one": "{{count}} 次失败",
     "unseenFailed_other": "{{count}} 次失败",
     "onHost": "{{host}} · {{line}}",
     "missingBot": "已删除的 Bot"
   },
   "signal": {
     "name": "定时任务，{{signal}}",
-    "waiting_one": "{{count}} 个运行在等待批准",
     "waiting_other": "{{count}} 个运行在等待批准",
     "failed": "一个运行失败",
-    "running_one": "{{count}} 个定时任务运行中",
     "running_other": "{{count}} 个定时任务运行中",
     "withRunning": "{{signal}}，{{running}}",
     "unread": "一个运行已结束"
@@ -147,6 +143,27 @@
     "resumesDay": "定时任务将于 {{day}} {{time}} 恢复。",
     "notice": "{{use}}{{resume}}"
   },
+  "owed": {
+    "plan_limit": {
+      "title": "等待套餐额度",
+      "then": "额度恢复后补跑一次。"
+    },
+    "overlap": {
+      "title": "等待上次运行结束",
+      "then": "上次运行结束后补跑一次。"
+    },
+    "bot_slots": {
+      "title": "等待 Bot 名额",
+      "then": "它的 Bot 有空闲名额后补跑一次。"
+    },
+    "bot_daily": {
+      "title": "等待 Bot 名额",
+      "then": "它的 Bot 每日上限重新计算后补跑一次。"
+    },
+    "after": "{{time}} 额度恢复后补跑一次。",
+    "afterDay": "{{day}} {{time}} 额度恢复后补跑一次。",
+    "notice": "{{then}}{{use}}"
+  },
   "when": {
     "today": "今天 {{time}}",
     "tomorrow": "明天 {{time}}",
@@ -173,7 +190,7 @@
     "weeklySaturday": "每周六 {{time}}",
     "once": "{{date}} {{time}}，仅一次",
     "everyMinutes": "每 {{count}} 分钟，从 {{time}} 起算",
-    "everyHours_one": "每小时，从 {{time}} 起算",
+    "everyHour": "每小时，从 {{time}} 起算",
     "everyHours_other": "每 {{count}} 小时，从 {{time}} 起算",
     "cron": "Cron {{expression}}",
     "kind": {
@@ -194,6 +211,9 @@
     "countedFrom": "起算时间",
     "date": "日期",
     "time": "时间",
+    "pickTime": "选择时间",
+    "hours": "时",
+    "minutes": "分",
     "days": "星期",
     "on": "日期",
     "expression": "Cron 表达式",
@@ -213,6 +233,7 @@
     },
     "problem": {
       "format": "{{field}}：{{detail}}",
+      "timeFormat": "{{field}}：请输入 24 小时制时间，例如 8:00、08:00 或 0800。",
       "range": "{{field}}：{{detail}} 超出 {{min}} 到 {{max}}。",
       "past": "{{field}}：选择一个将来的时间。",
       "never": "{{field}}：未来五年内不会运行。",
@@ -220,6 +241,8 @@
       "empty": "{{field}}：至少选择一天。"
     },
     "unvalid": "未保存。定时任务仍按上一个有效计划运行：{{schedule}}",
+    "remoteChanged": "已在其他设备更新",
+    "remoteChangedDetail": "当前已保存的计划为：{{schedule}}。你尚未保存的修改已保留。",
     "runs": "运行",
     "runsOnce": "只运行一次",
     "dstNote": "夏令时调整时钟时，运行会顺延一小时，但不会被跳过。",
@@ -233,6 +256,7 @@
     "name": "定时任务名称",
     "rename": "重命名",
     "create": "创建定时任务",
+    "createdToast": "已创建「{{name}}」",
     "cancel": "取消",
     "runNow": "立即运行",
     "markRead": "标为已读",
@@ -256,9 +280,7 @@
     "collapsePrompt": "收起",
     "promptMarkdownHint": "支持 Markdown 格式",
     "promptEditHint": "{{mod}}↵ 完成 · Esc 取消",
-    "promptLines_one": "{{count}} 行",
     "promptLines_other": "{{count}} 行",
-    "promptChars_one": "{{formatted}} 字",
     "promptChars_other": "{{formatted}} 字",
     "promptStats": "{{lines}} · {{chars}}",
     "project": "项目",
@@ -273,12 +295,20 @@
     "timeLimitDescription": "运行到达这个时间后自动中止，等待批准的时间一并计入。",
     "limits": "限制",
     "keptRuns": "保留的运行会话",
-    "keptRunsDescription": "更早的运行会话会被移除，结果仍留在运行记录里。",
+    "keptRunsDescription": "更早的运行会话会被删除，结果仍留在运行记录里。置顶的、有草稿的、第一条消息之后又写过消息的、正在运行或等你处理的，以及有未提交或未合并改动的会话始终保留，也不计入数量。",
+    "keptRunsAll": "全部",
+    "keptRunsAllDescription": "不会自动删除任何运行会话。",
+    "keptRunsOlderHost": "更早的运行会话会被删除，置顶的也不例外，结果仍留在运行记录里。更新这台电脑上的 Kettu 后，仍有用的会话会保留。",
+    "keptRunsWaiting": "已在另一台电脑上设为最近 {{waiting}} 次。你看过会删除多少会话并确认之前，这台电脑仍保留最近 {{kept}} 次。",
+    "keptRunsWaitingAll": "已在另一台电脑上设为最近 {{waiting}} 次。你看过会删除多少会话并确认之前，这台电脑仍全部保留。",
+    "keptRunsReview": "查看",
     "keptRunsOption": "最近 {{count}} 次",
-    "keptConfirmTitle": "只保留最近 {{count}} 次的运行会话？",
-    "keptConfirm_one": "会移除 {{count}} 个更早的运行会话，结果仍留在运行记录里。",
-    "keptConfirm_other": "会移除 {{count}} 个更早的运行会话，结果仍留在运行记录里。",
-    "keptConfirmAction": "移除会话",
+    "keptConfirm_other": "删除后无法恢复。最近 {{count}} 次和始终保留的会话会留下，结果仍留在运行记录里。",
+    "keptConfirmOlderHost_other": "只保留最近 {{count}} 次；这些运行的结果仍留在运行记录里。",
+    "keptConfirmNoneTitle_other": "保留最近 {{count}} 次？",
+    "keptConfirmNone": "现在不会删除会话。之后有新的运行开始时，更早的会话会被删除，结果仍留在运行记录里。",
+    "keptConfirmNoneAction": "保留",
+    "keptConfirmAction": "删除",
     "schedule": "计划",
     "scheduleHint": "按本地时间",
     "scheduleNotSaved": "这个计划尚未保存；修正后即可保存。",
@@ -301,12 +331,13 @@
     "runFailed": "无法开始运行：{{error}}",
     "deleted": "这个定时任务已被删除。",
     "backToRoutines": "返回定时任务",
-    "deleteTitle": "删除 {{name}}？",
-    "deleteWithSessions_one": "它的 {{count}} 个运行会话会一并删除。",
-    "deleteWithSessions_other": "它的 {{count}} 个运行会话会一并删除。",
-    "deleteNoSessions": "它没有运行会话。",
+    "deleteTitle": "删除定时任务「{{name}}」？",
+    "deleteWithSessions_other": "定时计划和它保留的 {{count}} 个运行会话会一起删掉。",
+    "deleteNoSessions": "定时计划会删掉，不再按计划运行。",
+    "deleteSynced": "定时任务同步已开启，其他同步的电脑上也会一起删掉。",
     "deleteConfirm": "删除",
-    "deleteFailed": "无法删除定时任务：{{error}}"
+    "deleteFailed": "无法删除定时任务：{{error}}",
+    "keptConfirmTitle_other": "删除 {{count}} 个更早的运行会话？"
   },
   "runsHint": {
     "now": "立即运行可以先试一次。",
@@ -317,6 +348,15 @@
     "newAt": "创建之后，立即运行可以先试一次，或等第一次运行：{{when}}。"
   },
   "permission": {
+    "held": {
+      "outside": "有 Kettu 外部的人要求建立或修改了这个定时任务。",
+      "chat": "这个定时任务是在权限受限的聊天里建立或修改的。",
+      "read": "不管下面怎么设，它运行时只能读取。",
+      "write": "它运行时最多只能读取和修改文件。",
+      "commands": "它运行时最多只能读取、修改文件和运行命令。",
+      "full": "它运行时按下面的设置来。",
+      "own": "在这里改动任意一项设置，它就算你自己的了。"
+    },
     "levels": "权限",
     "level": {
       "read": {
@@ -353,6 +393,13 @@
       "description": "直接指定运行会话使用的权限档位（覆盖上方范围）；默认遵循上方权限范围。",
       "botLockedDescription": "该定时任务已指派给 Bot，会话权限模式将锁定为遵循 Bot 的权限范围上限。",
       "botLockedLabel": "由已绑定 Bot 接管",
+      "botFullDescription": "受该 Bot 在当前目标上的授权上限约束；当前目标最高允许「完全访问」。",
+      "botCappedDescription": "受该 Bot 在当前目标上的授权上限约束，当前目标最高可选「{{max}}」。",
+      "botNoGrantDescription": "该 Bot 尚未获得当前目标授权；请先在授权中放行该目标，或切换至 Bot 工作区。",
+      "botNoGrantLabel": "目标未授权",
+      "botOptionExceedsGrant": "超出该 Bot 在当前目标的授权上限",
+      "botCappedNotice": "当前配置为「{{configured}}」，受该 Bot 在目标上的授权上限约束，实际运行时将封顶为「{{effective}}」。",
+      "botNoGrantNotice": "当前配置为「{{configured}}」，但该 Bot 尚未获得当前目标的访问授权。",
       "followScope": "遵循上方权限范围",
       "followScopeDesc": "默认 · 由上方 3 档与联网开关控制",
       "ask": "每次询问",
@@ -385,13 +432,33 @@
   },
   "limit": {
     "minutes": "{{count}} 分钟",
-    "hours_one": "{{count}} 小时",
     "hours_other": "{{count}} 小时"
   },
   "trigger": {
     "manual": "立即运行",
     "catchUp": "补运行",
     "schedule": "按计划"
+  },
+  "delivery": {
+    "title": "完成后发到",
+    "note": "每次运行的完整结果由 Bot 发到这个会话，可以直接在那里回复、继续聊。只有你能设置。",
+    "emptyNote": "先在这个 Bot 的频道里配对私聊，或让它加入群。",
+    "goneNote": "Bot 已经不能往这个会话发消息，结果不会发出。请重新选择。",
+    "replyOnly": "这个渠道只能回复消息",
+    "replyOnlyUpdate": "这个渠道的插件更新后才能主动发消息",
+    "needsThread": "这个渠道只能在某个 issue 下发消息",
+    "replyOnlyNote": "这个渠道只能回复消息，结果发不到 {{chat}}。",
+    "needsThreadNote": "这个渠道只能在某个 issue 下发消息，结果发不到 {{chat}}。",
+    "updatePlugin": "更新 {{channel}} 插件",
+    "none": "不指定",
+    "private": "私聊",
+    "privateWith": "和 {{name}} 的私聊",
+    "group": "群",
+    "unavailable": "已失效：{{chat}}",
+    "sent": "已发到 {{chat}}。",
+    "partial": "只有一部分发到了 {{chat}}。",
+    "failed": "没能发到 {{chat}}。",
+    "gone": "没有发出：Bot 已经不能往 {{chat}} 发消息。"
   },
   "run": {
     "starting": "启动中",
@@ -411,6 +478,72 @@
     "duration": "工作了 {{duration}}",
     "working": "已工作 {{duration}}",
     "waitingFor": "已等待 {{duration}}",
-    "announce": "{{name}}：{{status}}"
+    "announce": "{{name}}：{{status}}",
+    "scheduledFor": "原定时间",
+    "againWith": "再跑时使用",
+    "againHint": "按当前设置立即开始一次新运行。提示词里的「今天」指实际运行的那天。"
+  },
+  "card": {
+    "today": "今天",
+    "tomorrow": "明天",
+    "yesterday": "昨天",
+    "dayAndSchedule": "{{day}} · {{schedule}}",
+    "runNow": "现在就跑",
+    "openRun": "打开运行",
+    "waiting": "等你批准",
+    "running": "正在运行",
+    "starting": "启动中",
+    "queued": "排队中",
+    "queuedHint": "前面的运行一结束就开始",
+    "paused": "已暂停",
+    "resumesAt": "{{time}} 恢复",
+    "done": "已完成",
+    "off": "已关闭",
+    "on": "已开启",
+    "nextThen": "下一次 {{when}}",
+    "manualRun": "你点的立即运行",
+    "offline": "{{host}} 离线",
+    "noRuns": "还没跑过",
+    "beforeOff_other": "关闭前最近 {{count}} 次",
+    "recent_other": "最近 {{count}} 次 · {{span}}",
+    "spanHours_other": "近 {{count}} 小时",
+    "spanDays_other": "近 {{count}} 天",
+    "spanMonths_other": "近 {{count}} 个月",
+    "allSucceeded": "全部成功",
+    "streak_other": "连续 {{count}} 次失败",
+    "streakTimedOut_other": "连续 {{count}} 次超时",
+    "succeeded_other": "{{count}} 次成功",
+    "failed_other": "{{count}} 次失败",
+    "skipped_other": "{{count}} 次跳过",
+    "neverHint": "第一次跑完，它说了什么会写在这里。",
+    "strip": "运行记录：用左右方向键逐次查看",
+    "nextSlot": "下一次",
+    "status": {
+      "succeeded": "成功",
+      "failed": "失败",
+      "timedOut": "超时",
+      "skipped": "已跳过",
+      "cancelled": "已取消",
+      "interrupted": "已中断",
+      "waiting": "等你批准",
+      "queued": "排队中",
+      "running": "正在运行"
+    }
+  },
+  "tip": {
+    "took": "用了 {{duration}}",
+    "working": "已跑 {{duration}}",
+    "waited": "等了 {{duration}}",
+    "notRun": "没有跑",
+    "manual": "手动运行",
+    "catchUp": "补跑",
+    "new": "新",
+    "openSession": "打开这次的会话",
+    "runAgain": "再跑一次",
+    "stop": "停止",
+    "next": "下一次",
+    "runNow": "现在就跑",
+    "runAnyway": "仍然现在跑",
+    "offHint": "打开开关后按计划运行。"
   }
 }

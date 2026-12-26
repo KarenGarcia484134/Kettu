@@ -3,15 +3,39 @@
 // and cleaned up only on explicit cancel/leave, draft discard, or publish completion.
 
 import type { PublishPlan } from './agent-host'
-import type { PublishVisibility } from './market-publish'
+import type { ListingText } from './market-listing-text'
+import type { PublishScreenshot, PublishVisibility, UnsavedListing } from './market-publish'
 
 export interface PublishFlowEdits {
   name?: string
   line?: string
   about?: string
   notes?: string
+  /** The feedback this version settles, and the number picked for it. */
+  fixes?: string[]
+  version?: string
   visibility?: PublishVisibility
   handle?: string
+  /** The name and one line in each language, as the publish page left them. */
+  text?: ListingText
+  /** The categories picked, at most `LISTING_CATEGORIES_MAX`. */
+  categories?: string[]
+  /** Example requests in the original language, the homepage and the license. */
+  examples?: string[]
+  homepage?: string | null
+  license?: string | null
+  /** A first publish's screenshots, once the page changed the folder's own. */
+  screenshots?: PublishScreenshot[]
+  /** What of these an existing listing does not have yet. */
+  unsaved?: UnsavedListing
+  /** The lightweight model already picked a category once for this publish. */
+  prepared?: boolean
+}
+
+/** The agent's card a publish answers, when an agent asked for it in a session. */
+export interface PublishFlowAgentAsk {
+  sessionId: string
+  entryId: string
 }
 
 export interface PublishPlanLike {
@@ -45,6 +69,10 @@ export interface PublishFlowRecord<TPlan = PublishPlan> {
   published: boolean
   /** Listing fields edited by the publisher, kept across navigation away and back. */
   edits?: PublishFlowEdits
+  /** The agent's card this publish answers instead of publishing the folder itself. */
+  agentAsk?: PublishFlowAgentAsk | null
+  /** The other items picked of the same repository, each reviewed once the one before is out. */
+  next?: PublishFlowInit<TPlan>[]
 }
 
 export interface PublishFlowInit<TPlan = PublishPlan> {
@@ -54,6 +82,8 @@ export interface PublishFlowInit<TPlan = PublishPlan> {
   label?: string | null
   draftId?: string | null
   plan?: TPlan | null
+  agentAsk?: PublishFlowAgentAsk | null
+  next?: PublishFlowInit<TPlan>[]
 }
 
 export type PublishFlowMap<TPlan = PublishPlan> = Record<string, PublishFlowRecord<TPlan>>
@@ -87,6 +117,68 @@ export type PublishSheetPlanAction<TPlan extends PublishPlanLike = PublishPlan> 
   | { kind: 'review'; init: PublishFlowInit<TPlan> }
   | { kind: 'github-candidates'; source: string; items: NonNullable<TPlan['candidates']> }
   | { kind: 'failed'; discardFolder: string | null }
+
+export type PublishSheetSettled<TPlan extends PublishPlanLike = PublishPlan> =
+  PublishSheetPlanAction<TPlan> | { kind: 'stale'; discardFolder: string | null }
+
+/**
+ * Tracks monotonically increasing request sequence numbers and sheet liveness for `PublishSheet`
+ * so stale responses from superseded or closed requests are dropped and their staging directories
+ * are discarded instead of mutating UI state or hijacking navigation.
+ */
+export interface PublishSheetRequestGuard {
+  /** Restores open state on mount/remount while invalidating any pre-close sequence numbers. */
+  reopen(): void
+  /** Starts a new request, invalidating any earlier in-flight requests. */
+  begin(): number
+  /** Invalidates in-flight requests while keeping the sheet open (for example on tab switch). */
+  invalidate(): void
+  /** Marks the sheet closed and invalidates all in-flight requests. */
+  close(): void
+  /** Whether the sheet is still open. */
+  isOpen(): boolean
+  /** Whether `seq` is still the latest request on an open sheet. */
+  isCurrent(seq: number): boolean
+  /**
+   * Resolves a completed `PublishPlan` for `seq`: returns the sheet action when `seq` is still
+   * current on an open sheet, or `{ kind: 'stale', discardFolder }` when superseded or closed.
+   */
+  settle<TPlan extends PublishPlanLike>(seq: number, plan: TPlan): PublishSheetSettled<TPlan>
+}
+
+export function createPublishSheetRequestGuard(): PublishSheetRequestGuard {
+  let open = true
+  let current = 0
+  return {
+    reopen() {
+      open = true
+      current += 1
+    },
+    begin() {
+      current += 1
+      return current
+    },
+    invalidate() {
+      current += 1
+    },
+    close() {
+      open = false
+      current += 1
+    },
+    isOpen() {
+      return open
+    },
+    isCurrent(seq: number) {
+      return open && seq === current
+    },
+    settle<TPlan extends PublishPlanLike>(seq: number, plan: TPlan): PublishSheetSettled<TPlan> {
+      if (!open || seq !== current) {
+        return { kind: 'stale', discardFolder: plan.stagedPath ?? null }
+      }
+      return classifySheetPlan(plan)
+    },
+  }
+}
 
 function normalizeSubpath(subpath: string | null | undefined): string {
   if (!subpath) return ''
@@ -188,6 +280,8 @@ export function createPublishFlow<TPlan = PublishPlan>(
     draftId: init.draftId ?? null,
     plan: init.plan ?? null,
     published: false,
+    ...(init.agentAsk ? { agentAsk: init.agentAsk } : {}),
+    ...(init.next?.length ? { next: init.next } : {}),
   }
   return {
     flow,
@@ -290,17 +384,19 @@ export function pickPublishFlowCandidate<TPlan = PublishPlan>(
 
 /**
  * Updates a flow after `market.convertFolder` writes a converted Kettu plugin. When conversion ran
- * on a subpackage inside a staged archive, the output still lives inside `stagingRoot`, so staging
- * ownership is preserved instead of discarding the newly converted directory.
+ * on a staged source, the host writes the converted package into managed staging (`convertedStaged`
+ * is true, or inside the existing `stagingRoot`), so `staged: true`, `stagingRoot`, and the
+ * human-readable `label` are preserved and any superseded staging root is discarded.
  */
 export function adoptConvertedPublishFlow<TPlan = PublishPlan>(
   flows: PublishFlowMap<TPlan>,
   id: string,
   convertedPath: string,
   localLabel: string,
+  convertedStaged = false,
 ): PublishFlowPlanAdoptResult<TPlan> {
   const flow = flows[id]
-  if (!flow) return { flows, discardFolder: null }
+  if (!flow) return { flows, discardFolder: convertedStaged ? convertedPath : null }
   const stagingRoot = flow.staged ? (flow.stagingRoot ?? flow.folder) : null
   if (stagingRoot && isInsideRoot(stagingRoot, convertedPath)) {
     return {
@@ -315,6 +411,21 @@ export function adoptConvertedPublishFlow<TPlan = PublishPlan>(
         },
       },
       discardFolder: null,
+    }
+  }
+  if (convertedStaged) {
+    return {
+      flows: {
+        ...flows,
+        [id]: {
+          ...flow,
+          folder: convertedPath,
+          staged: true,
+          stagingRoot: convertedPath,
+          plan: null,
+        },
+      },
+      discardFolder: stagingRoot,
     }
   }
   return {

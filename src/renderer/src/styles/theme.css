@@ -74,6 +74,95 @@
   initial-value: 0px;
 }
 
+/* Registered color properties read via getComputedStyle().getPropertyValue() by Canvas 2D
+   renderers (effort wave & canvas note handoff) so derived var()/color-mix() values compute to
+   concrete sRGB strings automatically. */
+@property --effort-wave-line {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --effort-wave-node {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --effort-wave-node-on {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --effort-wave-blue {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --effort-wave-violet {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --effort-wave-halo-blue {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --effort-wave-halo-violet {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --effort-wave-halo-clear {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --note-ink {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --note-red {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --note-orange {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --note-yellow {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --note-green {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --note-blue {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --note-violet {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --sticky-paper {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+@property --sticky-ink {
+  syntax: '<color>';
+  inherits: true;
+  initial-value: transparent;
+}
+
 @theme inline {
   /* The faces the theme gives each kind of text, below. Page titles, a reply's first heading and
      dialog titles take the display face; other headings the prose face. */
@@ -131,6 +220,8 @@
   --color-kind-slides-tint: var(--kind-slides-tint);
   --color-kind-sheet: var(--kind-sheet);
   --color-kind-sheet-tint: var(--kind-sheet-tint);
+  --color-kind-diagram: var(--kind-diagram);
+  --color-kind-diagram-tint: var(--kind-diagram-tint);
   --color-warning: var(--warning);
   --color-warning-tint: var(--warning-tint);
   --color-link: var(--link);
@@ -163,8 +254,8 @@
   --color-destructive-tint: var(--destructive-tint);
   --color-destructive-tint-hover: var(--destructive-tint-hover);
   --color-accent-foreground: var(--accent-foreground);
-  /* The palette itself, not --accent and --muted: App Shell's frame redefines both for its own
-     parts (a blue and a text gray), and every utility inside the frame would read those. */
+  /* The palette itself, not --accent and --muted: App Shell's frame redefines --accent as a blue,
+     which every utility inside the frame would read, and --muted is its text gray everywhere. */
   --color-accent: var(--bg-hover);
   --color-muted-foreground: var(--muted-foreground);
   --color-muted: var(--bg-subtle);
@@ -219,6 +310,10 @@
   --color-diff-add-word: var(--diff-add-word);
   --color-diff-del: var(--diff-del);
   --color-diff-del-word: var(--diff-del-word);
+  --color-diff-mod: var(--diff-mod);
+  --color-diff-mod-word: var(--diff-mod-word);
+  --color-diff-gone: var(--diff-gone);
+  --color-diff-gone-word: var(--diff-gone-word);
   --color-code-success: var(--code-success);
   --color-code-danger: var(--code-danger);
   --color-brand-claude: var(--brand-claude);
@@ -309,95 +404,99 @@
   --text-prose--line-height: var(--line-height-prose);
   /* The type scale of the design system. Page and dialog titles take the display face through
      font-display, at weight 700. Ratios scale steps while user settings own base text/code sizes. */
-  --text-xs: calc(0.75rem * var(--type-scale-small));
+  --text-xs: calc(0.75rem * var(--type-scale-small) * var(--ui-scale));
   --text-xs--line-height: calc(1 / 0.75);
+  /* Tailwind's own steps, for text no step above names. */
+  --text-sm: calc(0.875rem * var(--ui-scale));
+  --text-base: calc(1rem * var(--ui-scale));
+  --text-lg: calc(1.125rem * var(--ui-scale));
+  --text-xl: calc(1.25rem * var(--ui-scale));
+  --text-3xl: calc(1.875rem * var(--ui-scale));
   --text-greeting: clamp(
-    calc(28px * var(--type-scale-display)),
+    calc(28px * var(--type-scale-display) * var(--ui-scale)),
     5cqi,
-    calc(36px * var(--type-scale-display))
+    calc(36px * var(--type-scale-display) * var(--ui-scale))
   );
   --text-greeting--line-height: var(--line-height-title);
   --text-greeting--letter-spacing: normal;
   /* A figure on the usage page, at weight 500 with tabular figures. */
-  --text-figure: calc(24px * var(--type-scale-display));
-  --text-figure--line-height: calc(30px * var(--type-scale-display));
-  --text-figure--letter-spacing: -0.01em;
-  --text-title: calc(22px * var(--type-scale-display));
+  --text-figure: calc(24px * var(--type-scale-display) * var(--ui-scale));
+  --text-figure--line-height: calc(30px * var(--type-scale-display) * var(--ui-scale));
+  --text-title: calc(22px * var(--type-scale-display) * var(--ui-scale));
   --text-title--line-height: var(--line-height-title);
   --text-title--letter-spacing: calc(var(--letter-spacing-title) * 1em);
-  --text-dialog-title: calc(17px * var(--type-scale-heading));
+  --text-dialog-title: calc(17px * var(--type-scale-heading) * var(--ui-scale));
   --text-dialog-title--line-height: var(--line-height-tight);
-  --text-dialog-title--letter-spacing: -0.012em;
-  --text-heading: calc(16.5px * var(--type-scale-heading));
+  --text-heading: calc(16.5px * var(--type-scale-heading) * var(--ui-scale));
   --text-heading--line-height: var(--line-height-heading);
   --text-heading--letter-spacing: calc(var(--letter-spacing-heading) * 1em);
   /* The session's title in its top bar, at weight 600. */
-  --text-subheading: calc(15px * var(--type-scale-heading));
-  --text-subheading--line-height: 20px;
-  --text-subheading--letter-spacing: -0.006em;
+  --text-subheading: calc(15px * var(--type-scale-heading) * var(--ui-scale));
+  --text-subheading--line-height: calc(20px * var(--ui-scale));
   /* A sidebar row, and a settings row's label. */
   --text-row: var(--ui-size);
-  --text-row--line-height: 20px;
+  --text-row--line-height: calc(20px * var(--ui-scale));
   --text-label: var(--ui-size);
-  --text-label--line-height: 20px;
+  --text-label--line-height: calc(20px * var(--ui-scale));
   --text-group: var(--ui-size);
-  --text-group--line-height: 18px;
-  --text-small: calc(12px * var(--type-scale-small));
+  --text-group--line-height: calc(18px * var(--ui-scale));
+  --text-small: calc(12px * var(--type-scale-small) * var(--ui-scale));
   --text-small--line-height: 1.45;
   /* Hints and a segmented control's segments. */
-  --text-hint: calc(12px * var(--type-scale-small));
-  --text-hint--line-height: 18px;
+  --text-hint: calc(12px * var(--type-scale-small) * var(--ui-scale));
+  --text-hint--line-height: calc(18px * var(--ui-scale));
   --text-control: var(--ui-size);
-  --text-control--line-height: 18px;
+  --text-control--line-height: calc(18px * var(--ui-scale));
   --text-control--letter-spacing: calc(var(--letter-spacing-ui) * 1em);
-  --text-command: calc(12px * var(--type-scale-small));
-  --text-command--line-height: 18px;
+  --text-command: calc(12px * var(--type-scale-small) * var(--ui-scale));
+  --text-command--line-height: calc(18px * var(--ui-scale));
   --text-code: 12px;
   --text-code--line-height: 20px;
-  --text-meta: calc(12px * var(--type-scale-small));
-  --text-meta--line-height: 16px;
+  --text-meta: calc(12px * var(--type-scale-small) * var(--ui-scale));
+  --text-meta--line-height: calc(16px * var(--ui-scale));
   /* Tooltips and a menu item's shortcut. */
-  --text-caption: calc(11px * var(--type-scale-caption));
-  --text-caption--line-height: 16px;
+  --text-caption: calc(11px * var(--type-scale-caption) * var(--ui-scale));
+  --text-caption--line-height: calc(16px * var(--ui-scale));
   /* A file card's name in a reply. */
   --text-file: var(--ui-size);
-  --text-file--line-height: 18px;
+  --text-file--line-height: calc(18px * var(--ui-scale));
   /* A menu item, and rows read like one. */
   --text-menu: var(--ui-size);
-  --text-menu--line-height: 18px;
+  --text-menu--line-height: calc(18px * var(--ui-scale));
   --text-menu--letter-spacing: calc(var(--letter-spacing-ui) * 1em);
   /* A count over a picture, such as a grid's +3. */
-  --text-count: calc(11px * var(--type-scale-caption));
-  --text-count--line-height: 14px;
+  --text-count: calc(11px * var(--type-scale-caption) * var(--ui-scale));
+  --text-count--line-height: calc(14px * var(--ui-scale));
   /* The extension at the foot of a file card's type tile, in bold. */
-  --text-file-type: calc(9px * var(--type-scale-caption));
-  --text-file-type--line-height: 11px;
+  --text-file-type: calc(9px * var(--type-scale-caption) * var(--ui-scale));
+  --text-file-type--line-height: calc(11px * var(--ui-scale));
   /* Mono beside interface text: commit ids, line counts, a worktree's path. */
-  --text-code-sm: calc(11px * var(--type-scale-caption));
-  --text-code-sm--line-height: 16px;
+  --text-code-sm: calc(11px * var(--type-scale-caption) * var(--ui-scale));
+  --text-code-sm--line-height: calc(16px * var(--ui-scale));
   /* The letter in a file's change tile. */
-  --text-badge: calc(9.5px * var(--type-scale-caption));
+  --text-badge: calc(9.5px * var(--type-scale-caption) * var(--ui-scale));
   --text-badge--line-height: 1;
   /* The number on an answer's key cap. */
-  --text-key: calc(11px * var(--type-scale-caption));
-  --text-key--line-height: 16px;
+  --text-key: calc(11px * var(--type-scale-caption) * var(--ui-scale));
+  --text-key--line-height: calc(16px * var(--ui-scale));
   /* A Settings section's title in the display face, and the 13.5 px of its list, its line under
      the title and its choices. */
-  --text-section: calc(19px * var(--type-scale-display));
-  --text-section--line-height: normal;
-  --text-section--letter-spacing: -0.012em;
-  --text-lede: 13.5px;
+  --text-section: calc(19px * var(--type-scale-display) * var(--ui-scale));
+  --text-section--line-height: calc(23px * var(--type-scale-display) * var(--ui-scale));
+  --text-lede: calc(13.5px * var(--ui-scale));
   --text-lede--line-height: 1.5;
   /* Kettu's name on the About page. */
-  --text-app-name: calc(20px * var(--type-scale-display));
+  --text-app-name: calc(20px * var(--type-scale-display) * var(--ui-scale));
   --text-app-name--line-height: var(--line-height-title);
   /* A dialog's title over Settings. */
-  --text-sheet-title: calc(18px * var(--type-scale-heading));
+  --text-sheet-title: calc(18px * var(--type-scale-heading) * var(--ui-scale));
   --text-sheet-title--line-height: 1.3;
 }
 
 /* Runtime-overridable Tailwind theme scales (non-inline so utilities emit var(--...)). */
 @theme {
+  /* Tailwind's spacing step, so a box sized by a utility keeps the room its text has at 13 px. */
+  --spacing: calc(0.25rem * var(--ui-scale));
   /* Scale from --radius (6 px): nested corners step down by padding between. */
   --radius-xs: calc(var(--radius) / 3);
   --radius-sm: calc(var(--radius) * 0.7);
@@ -410,7 +509,7 @@
   --radius-3xl: calc(var(--radius) * 2);
   --radius-modal: calc(var(--radius) * 2);
   --radius-card: calc(var(--radius) * 2);
-  --radius-dialog: calc(var(--radius) * 2);
+  --radius-dialog: calc(var(--radius) * 8 / 3);
   --radius-segments: calc(var(--radius) * 4 / 3);
   --radius-segment: var(--radius);
   --radius-pill: 9999px;
@@ -426,6 +525,13 @@
   --border-width-strong: 1.5px;
   --border-width-focus: 1.5px;
 
+  /* Interface text: the sidebar, menus and controls, from the one number Settings > Appearance
+     sets. Every interface step, line and row is its 13 px design value times --ui-scale; replies,
+     code and the terminal have sizes of their own below. */
+  --ui-px: 13;
+  --ui-scale: calc(var(--ui-px) / 13);
+  --ui-size: calc(var(--ui-px) * 1px);
+
   /* Density: heights, base radius, and spacing multiplier. */
   --radius: 6px;
   --spacing-scale: 1;
@@ -435,43 +541,68 @@
   --space-4: calc(16px * var(--spacing-scale));
   --space-5: calc(20px * var(--spacing-scale));
   --space-6: calc(24px * var(--spacing-scale));
-  --control-height: 28px;
-  --control-height-sm: 24px;
-  --control-height-lg: 36px;
-  --button-height: 32px;
-  --row-height: 32px;
-  --sidebar-row-height: 30px;
-  /* Interface text: the sidebar, menus and controls. Prose has its own size below. */
-  --ui-size: 13px;
-  --card-header: 40px;
+  --control-height: round(28px * var(--ui-scale), 1px);
+  --control-height-sm: round(24px * var(--ui-scale), 1px);
+  --control-height-lg: round(36px * var(--ui-scale), 1px);
+  --button-height: round(32px * var(--ui-scale), 1px);
+  --row-height: round(32px * var(--ui-scale), 1px);
+  --sidebar-row-height: round(30px * var(--ui-scale), 1px);
+  --card-header: round(40px * var(--ui-scale), 1px);
   --composer-min: 56px;
   --icon-size: 16px;
-  --top-bar: 52px;
+  /* The row across the window's top, on the desk: the window's own controls, the corner's buttons
+     and the heads of the sheets that touch it. Main centres the traffic lights on it, and its
+     title bar overlay has the same height. */
+  --title-row: 44px;
+  /* The tallest a centered dialog may be: it stays clear of the title row, where the window's own
+     buttons are drawn over everything. On a phone, which has no such row, it keeps 16 px. */
+  --dialog-room: calc(100dvh - 2 * max(16px, calc(var(--title-row) + 4px)));
+  /* The head of a sheet below another, which a theme may resize; one in the row is as tall as it. */
+  --top-bar: 44px;
+  --head-height: var(--title-row);
+  /* How much of a sheet lies in the row, over its card, and where the card's inside starts; a
+     sheet below another has none (features/shell/sheet.ts). */
+  --sheet-head: var(--title-row);
+  --sheet-head-fill: var(--bg-sidebar);
+  --sheet-body: calc(var(--title-row) + var(--border-width));
   /* The desk around the sheets: from the window's edges and between two sheets. */
   --sheet-gap: calc(8px * var(--spacing-scale));
   /* Interactive pointer hit strip centered on the outer right-panel divider; visible line stays 1px. */
   --panel-resizer-hit: 14px;
-  /* Windows and Linux: the band across the window's top, where the window controls sit;
-     main's title bar overlay has the same height. */
-  --title-bar: 40px;
   /* 页面缩放倍率（来自外观设置）；macOS 交通灯尺寸不随页面缩放变化，按 macOS 26+ 60pt 物理灯宽预留占位。 */
   --zoom: 1;
   --traffic-lights: calc(60px / var(--zoom));
-  /* 交通灯（或 Web 桌面端左起占位）与左上角控件之间的默认间距。 */
-  --corner-gap: 12px;
+  /* 交通灯与左上角控件之间的间距；没有交通灯时为 0。 */
+  --corner-gap: 0px;
+  /* What a title bar keeps free to drag the window by, however long its title is. */
+  --bar-room: 48px;
+  /* Where the corner's lights and controls start, from the window's left edge. */
+  --corner-start: 20px;
   /* A top bar in the window's top left corner starts where the corner's controls do, from the
-     edge of its sheet. */
-  --corner-inset: calc(20px + var(--corner-gap) - var(--sheet-gap) + var(--traffic-lights));
+     edge of its sheet. Beside the activity bar and without lights they start before the sheet;
+     --corner-overlap is by how much. */
+  --corner-inset: max(
+    0px,
+    calc(var(--corner-start) + var(--traffic-lights) + var(--corner-gap) - var(--sheet-gap))
+  );
+  --corner-overlap: 0px;
+  /* Windows and Linux: the room the window's own buttons take at the row's right end. */
+  --caption-room: 0px;
   /* 侧栏收起时主区顶栏为左上角控件预留的宽度：侧栏开关 28px + 间距 2px + 后退/前进各 24px + 16px 尾留白。 */
-  --corner-controls: calc(28px + 2px + 2 * 24px + 16px);
+  --corner-controls: calc((28px * var(--ui-scale)) + 2px + 2 * (24px * var(--ui-scale)) + 16px);
   /* The corners of a layer over a sheet's whole inside (features/shell/sheet.ts). */
   --sheet-inside-radius: calc(var(--radius-card) - var(--border-width));
   --scroll-fade-size: 28px;
-  /* Scrollbar geometry and mode. */
+  /* Scrollbars (styles/scrollbars.css): the gutter a scroller keeps (narrower in menus, popovers
+     and text fields), the bar's gap to the edge, and its width while scrolling and under the
+     pointer. auto lets Kettu draw them; thin hands them to the system and none hides them. */
   --scrollbar-size: 10px;
-  --scrollbar-inset: 3px;
+  --scrollbar-size-tight: 8px;
+  --scrollbar-inset: 2px;
+  --scrollbar-thumb-size: 4px;
+  --scrollbar-thumb-size-hover: 8px;
   --scrollbar-radius: 9999px;
-  --scrollbar-width: thin;
+  --scrollbar-width: auto;
 
   /* Backdrop blur defaults (system prefers-reduced-transparency overrides these to 0). */
   --blur-surface: 0px;
@@ -491,6 +622,8 @@
   --motion-easing: cubic-bezier(0.2, 0.8, 0.2, 1);
   --motion-none: off;
   --ease: var(--ease-out-quint);
+  /* Lists that fold away: a soft start, then a long settle. */
+  --ease-fold: cubic-bezier(0.32, 0.72, 0, 1);
   --duration-instant: calc(60ms * var(--motion-scale));
   --duration-xs: calc(120ms * var(--motion-scale));
   --duration-sm: calc(140ms * var(--motion-scale));
@@ -534,7 +667,7 @@
   --link-icon-radius: calc(var(--radius) * 0.5);
   --code-block-radius: calc(var(--radius) * 1.6);
   --code-block-border-width: 0.5px;
-  --code-block-header-height: 32px;
+  --code-block-header-height: calc(32px * var(--ui-scale));
   --code-block-shadow: none;
   --composer-radius: calc(var(--radius) * 8 / 3);
   --composer-border-width: 0.5px;
@@ -545,6 +678,10 @@
   --button-radius-sm: calc(var(--radius) * 7 / 6);
   --button-font-weight: var(--weight-medium);
   --button-shadow: none;
+  --git-row-height: calc(26px * var(--ui-scale));
+  --git-row-radius: calc(var(--radius) * 5 / 6);
+  --git-button-radius: calc(var(--radius) * 7 / 6);
+  --git-line-width: 1px;
   --switch-width: 32px;
   --switch-height: 20px;
   --switch-radius: var(--radius);
@@ -570,10 +707,10 @@
   --line-height-heading: 1.4;
   --line-height-title: 1.2;
   --line-height-tight: 1.35;
-  --letter-spacing-ui: -0.003;
+  --letter-spacing-ui: 0;
   --letter-spacing-prose: 0;
-  --letter-spacing-heading: -0.008;
-  --letter-spacing-title: -0.015;
+  --letter-spacing-heading: 0;
+  --letter-spacing-title: 0;
   --letter-spacing-code: 0;
 
   /* Base sizes stay user preferences (Settings > Appearance). */
@@ -582,6 +719,7 @@
   --thread-prose-size: calc(var(--prose-size) - 1px);
   /* Code size adjustment: 0 px at default so existing textSize presets keep their exact rendering. */
   --code-size-offset: 0px;
+  --code-ligatures: none;
   --code-line-height-offset: 0px;
   /* Code editor, diffs and tool code blocks: 12 px / 20 px at default, stepped by Code size. */
   --code-size: calc(var(--text-code) + var(--code-size-offset));
@@ -590,8 +728,12 @@
       (var(--line-height-code) / 1.7)
   );
   /* Font files load only when text uses their face. */
+  /* The platform's interface font: SF Pro by the names Safari and Chromium know it by on Apple's
+     systems, Segoe UI on Windows, where a Chinese system answers `system-ui` with YaHei, and the
+     desktop's own on Linux. */
   --face-system:
-    system-ui, 'Platform Chinese', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, 'Platform Chinese', 'PingFang SC',
+    'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
   --face-inter:
     'Inter Variable', 'Platform Chinese', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC',
     system-ui, sans-serif;
@@ -611,7 +753,7 @@
   /* Pure-Latin prefixes of the system faces, used only when a custom Chinese face is set while the
      primary face stays at the theme default so `system-ui` does not intercept Chinese glyphs. */
   --face-system-latin:
-    'SF Pro Text', 'Helvetica Neue', 'Segoe UI', 'Liberation Sans', 'DejaVu Sans';
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Liberation Sans', 'DejaVu Sans';
   --face-system-mono-latin:
     'SF Mono', 'Cascadia Code', Menlo, Consolas, 'Liberation Mono', 'DejaVu Sans Mono';
 
@@ -627,10 +769,13 @@
   --user-prose-fallback: var(--face-neutral-sans);
   --user-code-fallback: var(--theme-code-face);
 
-  --theme-ui-face: var(--face-inter);
-  --theme-ui-latin: 'Inter Variable';
-  --theme-prose-face: var(--face-inter);
-  --theme-prose-latin: 'Inter Variable';
+  --theme-ui-face: var(--face-system);
+  --theme-ui-latin: var(--face-system-latin);
+  --theme-prose-face: var(--face-system);
+  --theme-prose-latin: var(--face-system-latin);
+  /* The document reader is set like a page, in Inter, unless the theme or the user names a face. */
+  --theme-reader-face: var(--face-inter);
+  --theme-reader-label-face: var(--face-inter);
   --theme-heading-face: var(--ui-face);
   --theme-window-opacity: 1;
   --display-face: var(--theme-heading-face);
@@ -644,31 +789,46 @@
   --ui-face: var(--user-ui-face, var(--theme-ui-face));
   --prose-face: var(--user-prose-face, var(--theme-prose-face));
   --code-face: var(--user-code-face, var(--theme-code-face));
+  --reader-face: var(--user-prose-face, var(--theme-reader-face));
+  --reader-label-face: var(--user-ui-face, var(--theme-reader-label-face));
   /* Bridge affectUI font hooks to the app's interface and monospace faces. */
   --aui-font: var(--font-sans);
   --aui-font-mono: var(--font-mono);
-  /* Inter's single-storey a, where its files keep that variant: the bundled subsets do not, so
-     it draws Inter's default a. Another face keeps its own letters. */
-  --ui-features: 'cv11';
-  --prose-features: 'cv11';
+  /* A theme set in Inter asks for its single-storey a below; other faces keep their letters. */
+  --ui-features: normal;
+  --prose-features: normal;
   /* The serif reads about a size smaller than the sans faces at the same pixel size. */
   --prose-scale: 1;
   --weight-normal: 400;
   --weight-medium: 500;
   --weight-semibold: 600;
   --weight-bold: 700;
-  /* Diffs: code at the code step, separators in Inter. @pierre/diffs reads these in its shadow
-     root, where its own fallbacks are the platform's faces. */
+  /* Diffs: code at the code step, separators in the interface face. @pierre/diffs reads these in its
+     shadow root, where its own fallbacks are the platform's faces. */
   --diffs-font-family: var(--font-mono);
   --diffs-font-size: var(--code-size);
   --diffs-line-height: var(--code-line-height);
   --diffs-header-font-family: var(--font-sans);
 }
 
-/* macOS 桌面端：为红绿灯右侧保留 14px 清晰呼吸间距，并在前进按钮后增加 2px 间距与 24px 窗口置顶按钮。 */
+/* 桌面端：前进按钮后增加 2px 间距与 24px 窗口置顶按钮。 */
+:root[data-client='desktop'] {
+  --corner-controls: calc(
+    (28px * var(--ui-scale)) + 2px + 2 * (24px * var(--ui-scale)) + 2px + (24px * var(--ui-scale)) +
+      16px
+  );
+}
+/* macOS：为红绿灯右侧保留 14px 清晰呼吸间距。 */
 :root[data-client='desktop'][data-platform='darwin'] {
   --corner-gap: 14px;
-  --corner-controls: calc(28px + 2px + 2 * 24px + 2px + 24px + 16px);
+}
+/* Windows 与 Linux：左侧没有交通灯，系统窗口按钮占标题行右端。 */
+:root[data-client='desktop']:not([data-platform='darwin']) {
+  --traffic-lights: 0px;
+  --caption-room: max(
+    0px,
+    calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) - var(--sheet-gap))
+  );
 }
 /* macOS 原生全屏时系统隐藏交通灯，收回左侧红绿灯占位与呼吸间距，避免顶栏及收起态主区留白过宽。 */
 :root[data-client='desktop'][data-platform='darwin'][data-fullscreen] {
@@ -677,10 +837,16 @@
 }
 /* 调试模式在前进按钮后增加 2px 间距与 24px 调试标记按钮。 */
 :root[data-debug] {
-  --corner-controls: calc(28px + 2px + 2 * 24px + 2px + 24px + 16px);
+  --corner-controls: calc(
+    (28px * var(--ui-scale)) + 2px + 2 * (24px * var(--ui-scale)) + 2px + (24px * var(--ui-scale)) +
+      16px
+  );
 }
-:root[data-client='desktop'][data-platform='darwin'][data-debug] {
-  --corner-controls: calc(28px + 2px + 2 * 24px + 2 * (2px + 24px) + 16px);
+:root[data-client='desktop'][data-debug] {
+  --corner-controls: calc(
+    (28px * var(--ui-scale)) + 2px + 2 * (24px * var(--ui-scale)) + 2 *
+      (2px + (24px * var(--ui-scale))) + 16px
+  );
 }
 :root[data-font-ui='system'] {
   --theme-ui-face: var(--face-system);
@@ -698,8 +864,11 @@
   --theme-ui-face: var(--face-jetbrains-mono);
   --theme-ui-latin: 'JetBrains Mono Variable';
 }
-:root[data-font-ui]:not([data-font-ui='inter']) {
-  --ui-features: normal;
+:root[data-font-ui='inter'] {
+  --ui-features: 'cv11';
+}
+:root[data-font-ui] {
+  --theme-reader-label-face: var(--theme-ui-face);
 }
 :root[data-font-prose='system'] {
   --theme-prose-face: var(--face-system);
@@ -718,8 +887,11 @@
   --theme-prose-face: var(--face-jetbrains-mono);
   --theme-prose-latin: 'JetBrains Mono Variable';
 }
-:root[data-font-prose]:not([data-font-prose='inter']) {
-  --prose-features: normal;
+:root[data-font-prose='inter'] {
+  --prose-features: 'cv11';
+}
+:root[data-font-prose] {
+  --theme-reader-face: var(--theme-prose-face);
 }
 :root[data-font-code='system'] {
   --theme-code-face: var(--face-system-mono);
@@ -731,21 +903,6 @@
 :root[data-user-font-prose] {
   --prose-features: normal;
   --prose-scale: 1;
-}
-
-:root[data-text-size='small'] {
-  --prose-size: 14px;
-}
-:root[data-text-size='large'] {
-  --prose-size: 16px;
-}
-:root[data-code-size='small'] {
-  --code-size-offset: -1px;
-  --code-line-height-offset: -2px;
-}
-:root[data-code-size='large'] {
-  --code-size-offset: 1px;
-  --code-line-height-offset: 2px;
 }
 
 /* The keyboard focus ring: the fox at half strength, 1.5 px, 2 px clear of the element. */

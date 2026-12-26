@@ -2,28 +2,17 @@
 
 .k-arts-shell {
   position: relative;
+  display: flex;
+  flex-direction: column;
   height: 100%;
 }
 .k-arts-scroll {
   position: relative;
-  height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
   container: k-arts / inline-size;
-}
-.k-arts-drag {
-  position: absolute;
-  inset: 0 0 auto;
-  height: 40px;
-}
-.k-arts-corner {
-  position: absolute;
-  top: 0;
-  left: 0;
-  display: flex;
-  align-items: center;
-  height: 52px;
-  padding-left: var(--corner-inset, 12px);
 }
 .k-arts {
   max-width: 1120px;
@@ -62,7 +51,7 @@
 }
 .k-arts__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(calc(220px * var(--ui-scale)), 1fr));
   gap: var(--space-5) calc(14px * var(--spacing-scale));
   margin-top: 16px;
 }
@@ -106,7 +95,7 @@
   background: var(--chip);
 }
 
-/* Ask an agent: a compact line of four tiles over the cards. */
+/* Ask an agent: rows of three compact tiles, one for each kind, over the cards. */
 .k-arts__make {
   margin-top: 22px;
 }
@@ -114,12 +103,12 @@
   display: block;
   margin-bottom: 8px;
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--muted);
 }
 .k-arts__make-row {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: calc(10px * var(--spacing-scale));
 }
 .k-arts__make-tile {
@@ -127,7 +116,7 @@
   align-items: center;
   gap: calc(10px * var(--spacing-scale));
   min-width: 0;
-  height: 52px;
+  height: calc(52px * var(--ui-scale));
   padding: 0 12px 0 10px;
   border-radius: var(--radius-card);
   background: var(--card);
@@ -172,6 +161,10 @@
 .k-arts__make-mark[data-kind='sheet'] {
   --k-mark: var(--kind-sheet);
 }
+[data-kind='diagram'] > .k-arts__make-mark,
+.k-arts__make-mark[data-kind='diagram'] {
+  --k-mark: var(--kind-diagram);
+}
 .k-arts__make-text {
   display: grid;
   min-width: 0;
@@ -179,7 +172,7 @@
 .k-arts__make-text b {
   overflow: hidden;
   font-size: var(--ui-size);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   font-weight: var(--weight-medium);
   color: var(--strong);
   white-space: nowrap;
@@ -188,7 +181,7 @@
 .k-arts__make-text small {
   overflow: hidden;
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--muted);
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -209,12 +202,12 @@
   display: inline-flex;
   align-items: center;
   gap: calc(5px * var(--spacing-scale));
-  height: 26px;
+  height: calc(26px * var(--ui-scale));
   padding: 0 4px 0 9px;
   border-radius: var(--radius);
   background: var(--card);
   box-shadow: var(--card-shadow);
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   color: var(--ink);
 }
 .k-arts__chip-group {
@@ -235,7 +228,7 @@
 .k-arts__link {
   padding: 2px 4px;
   border-radius: calc(var(--radius) * 5 / 6);
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   font-weight: var(--weight-medium);
   color: var(--accent);
 }
@@ -252,7 +245,7 @@
 .k-arts__select-hint {
   flex-wrap: wrap;
   height: auto;
-  min-height: 22px;
+  min-height: calc(22px * var(--ui-scale));
   gap: calc(2px * var(--spacing-scale));
 }
 
@@ -338,11 +331,11 @@
   align-items: center;
   gap: var(--space-2);
   max-width: 100%;
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 8px 0 6px;
   margin-left: -6px;
   border-radius: calc(var(--radius) * 7 / 6);
-  font-size: 14px;
+  font-size: calc(14px * var(--ui-scale));
   font-weight: var(--weight-medium);
   color: var(--strong);
 }
@@ -365,7 +358,7 @@
 }
 .k-arts__group-head small {
   flex: none;
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   font-weight: var(--weight-normal);
   color: var(--faint);
 }
@@ -421,7 +414,7 @@
   display: inline-flex;
   align-items: center;
   gap: calc(5px * var(--spacing-scale));
-  height: 26px;
+  height: calc(26px * var(--ui-scale));
   padding: 0 8px;
   border-radius: var(--radius);
   font-size: var(--text-small);
@@ -478,7 +471,7 @@
   align-items: center;
   gap: var(--space-1);
   margin: 10px 0 0;
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   color: var(--muted);
 }
 .k-arts__bin-body .k-arts__grid {
@@ -503,7 +496,7 @@
   background: var(--toast);
   color: var(--toast-foreground);
   box-shadow: var(--elevation-toast);
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   animation: k-arts-bulk-in var(--duration-fast) var(--ease-standard) both;
 }
 @keyframes k-arts-bulk-in {
@@ -521,7 +514,7 @@
   display: inline-flex;
   align-items: center;
   gap: calc(5px * var(--spacing-scale));
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 10px;
   border-radius: calc(var(--radius) * 7 / 6);
   background: color-mix(in srgb, var(--toast-foreground) 12%, transparent);
@@ -578,20 +571,20 @@
 }
 .k-arts__empty h2 {
   margin: 0;
-  font-size: calc(15px * var(--type-scale-heading));
-  line-height: 22px;
+  font-size: calc(15px * var(--type-scale-heading) * var(--ui-scale));
+  line-height: calc(22px * var(--ui-scale));
   font-weight: var(--weight-medium);
   color: var(--strong);
 }
 .k-arts__empty > p {
   margin: 2px 0 0;
   font-size: var(--ui-size);
-  line-height: 20px;
+  line-height: calc(20px * var(--ui-scale));
   color: var(--muted);
 }
 .k-arts__empty-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: calc(14px * var(--spacing-scale));
   margin-top: 16px;
 }
@@ -656,9 +649,15 @@
   }
 }
 
-@container k-arts (max-width: 900px) {
+@container k-arts (max-width: 640px) {
   .k-arts__make-row,
   .k-arts__empty-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container k-arts (max-width: 380px) {
+  .k-arts__make-row,
+  .k-arts__empty-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

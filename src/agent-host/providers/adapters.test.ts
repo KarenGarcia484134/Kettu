@@ -6,21 +6,25 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   checkHarnessProviderCompatibility,
   HARNESS_SUPPORTED_PROTOCOLS,
+  resolveProviderEffortOption,
   supportsModelProviders,
   supportsTerminalProviderConfig,
 } from '@shared/agent-providers'
 import type { HarnessId } from '@shared/thread'
-import type { ModelProvider } from '@shared/providers'
-import { compactWindows, contextWindow } from '../claude/compact-window'
+import type { ModelProvider, ModelReasoningLevel } from '@shared/providers'
+import { compactWindows, contextWindow, resolveContextWindow } from '../claude/compact-window'
 import { configBackupsLedgerFile, SealedConfigBackups } from '../config-backup'
 import {
+  buildForeignClaudeCompactWindowClear,
   buildOfficialClaudeIsolationEnv,
   buildOpenCodeProviderEntry,
   buildSessionProviderLaunch,
   clearTerminalProviderConfig,
+  codexWindow,
   inspectClaudeNativeEndpoint,
   mergeOpenCodeConfigContent,
   PI_PROVIDERS_ENV,
+  readPiUserCompat,
   scanDiscoveredProvidersWithSecrets,
   terminalConfigPath,
   writeTerminalProviderConfig,
@@ -89,6 +93,37 @@ afterEach(async () => {
 })
 
 describe('静态模型服务商 adapters（直连、本机反代、终端直写与只读发现）', () => {
+  it('gives Claude Code a placeholder token only for a provider that needs no key (#10290)', () => {
+    const launch = (provider: Partial<ModelProvider>) =>
+      buildSessionProviderLaunch({
+        harnessId: 'claude-code',
+        provider: makeProvider(provider),
+        binding: { providerId: 'deepseek', mainModel: 'deepseek-chat' },
+        protocol: 'anthropic',
+        model: 'deepseek-chat',
+        baseUrl: 'http://127.0.0.1:8080',
+        apiKey: null,
+      })
+    // Any value of its own keeps Claude Code from asking for, or sending, the official sign-in.
+    for (const provider of [
+      { authKind: 'none' as const, isLocal: false },
+      { authKind: 'none' as const, isLocal: true },
+      { authKind: 'bearer' as const, isLocal: true },
+    ]) {
+      const spec = launch(provider)
+      expect(spec.claudeFlagEnv).toMatchObject({
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:8080',
+        ANTHROPIC_AUTH_TOKEN: 'local-no-key',
+        ANTHROPIC_API_KEY: '',
+      })
+      expect(spec.env).toEqual(spec.claudeFlagEnv)
+    }
+    expect(launch({ authKind: 'bearer', isLocal: false }).claudeFlagEnv).toMatchObject({
+      ANTHROPIC_AUTH_TOKEN: '',
+      ANTHROPIC_API_KEY: '',
+    })
+  })
+
   it('Claude Code 严格按 bearer / x-api-key / none 与 headers 直连上游', () => {
     const bearerSpec = buildSessionProviderLaunch({
       harnessId: 'claude-code',
@@ -109,12 +144,13 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
       ANTHROPIC_CUSTOM_HEADERS: 'X-Tenant: acme',
       ANTHROPIC_MODEL: 'deepseek-chat',
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: '128000',
-      CLAUDE_CODE_AUTO_COMPACT_WINDOW: '128000',
     })
-    // Passing CLAUDE_CODE_AUTO_COMPACT_WINDOW ensures Claude Code and Kettu's context meter
-    // cap unknown third-party models instead of assuming a 1M window.
+    expect(bearerSpec.claudeFlagEnv?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
+    // Passing CLAUDE_CODE_MAX_CONTEXT_TOKENS ensures Claude Code and Kettu's context meter
+    // cap unknown third-party models without overriding native /autocompact.
     const windows = compactWindows({ env: bearerSpec.claudeFlagEnv }, bearerSpec.env)
-    expect(windows.env).toBe(128_000)
+    expect(windows.maxContext).toBe(128_000)
+    expect(windows.env).toBeNull()
     expect(contextWindow(windows, 'deepseek-chat', 1_000_000)).toBe(128_000)
 
     // Binding contextWindow override takes precedence over model metadata.
@@ -133,8 +169,8 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
     })
     expect(overrideSpec.claudeFlagEnv).toMatchObject({
       CLAUDE_CODE_MAX_CONTEXT_TOKENS: '64000',
-      CLAUDE_CODE_AUTO_COMPACT_WINDOW: '64000',
     })
+    expect(overrideSpec.claudeFlagEnv?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
 
     const xApiKeySpec = buildSessionProviderLaunch({
       harnessId: 'claude-code',
@@ -175,6 +211,240 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
     })
     expect(magpieSpec.claudeFlagEnv?.ANTHROPIC_AUTH_TOKEN).toBe('local-claude-code')
     expect(magpieSpec.claudeFlagEnv?.ANTHROPIC_BASE_URL).toBe('http://127.0.0.1:3425')
+  })
+
+  it('tells a Codex window someone chose from one public data filled in (#9916)', () => {
+    const provider = makeProvider({
+      models: [
+        { id: 'own', contextWindow: 500_000, price: null, enabled: true, source: 'custom' },
+        {
+          id: 'filled',
+          contextWindow: 1_000_000,
+          contextFilled: true,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        { id: 'none', contextWindow: null, price: null, enabled: true, source: 'custom' },
+      ],
+    })
+    const binding = { providerId: provider.id, mainModel: 'own' }
+    expect(codexWindow(provider, binding, 'own')).toEqual({ tokens: 500_000, guessed: false })
+    expect(codexWindow(provider, binding, 'filled')).toEqual({ tokens: 1_000_000, guessed: true })
+    expect(codexWindow(provider, binding, 'none')).toBeNull()
+    expect(codexWindow(provider, { ...binding, contextWindow: 400_000 }, 'filled')).toEqual({
+      tokens: 400_000,
+      guessed: false,
+    })
+  })
+
+  it('gives Claude Code no window written for another model (#10939)', () => {
+    const provider = makeProvider({
+      models: [
+        { id: 'known', contextWindow: 1_000_000, price: null, enabled: true, source: 'synced' },
+        { id: 'unknown', contextWindow: null, price: null, enabled: true, source: 'synced' },
+      ],
+    })
+    const envFor = (model: string, contextWindow?: number) =>
+      buildSessionProviderLaunch({
+        harnessId: 'claude-code',
+        provider,
+        // As an import of a gateway's settings.json left it: its largest window beside one model.
+        binding: { providerId: provider.id, mainModel: 'first-used', contextWindow },
+        protocol: 'anthropic',
+        model,
+        baseUrl: 'http://127.0.0.1:3425',
+        apiKey: 'local',
+      }).claudeFlagEnv ?? {}
+    expect(envFor('known', 4_194_304).CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('1000000')
+    const unknown = envFor('unknown', 4_194_304)
+    expect(unknown.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('')
+    // The empty value covers the one the user's settings.json holds.
+    const settings = { env: { CLAUDE_CODE_MAX_CONTEXT_TOKENS: '4194304', ...unknown } }
+    expect(contextWindow(compactWindows(settings, {}), 'unknown', null)).toBeNull()
+    expect(contextWindow(compactWindows(settings, {}), 'unknown', 200_000)).toBe(200_000)
+    // A size picked in Settings is for every model of the provider.
+    expect(envFor('unknown', 400_000).CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('400000')
+  })
+
+  it('sets only CLAUDE_CODE_MAX_CONTEXT_TOKENS and leaves CLAUDE_CODE_AUTO_COMPACT_WINDOW unset so native /autocompact works (#11240)', async () => {
+    const spec1m = buildSessionProviderLaunch({
+      harnessId: 'claude-code',
+      provider: makeProvider({
+        models: [
+          {
+            id: 'custom-1m',
+            contextWindow: 1_000_000,
+            price: null,
+            enabled: true,
+            source: 'custom',
+          },
+        ],
+      }),
+      binding: { providerId: 'deepseek', mainModel: 'custom-1m', contextWindow: 1_000_000 },
+      protocol: 'anthropic',
+      model: 'custom-1m',
+      baseUrl: 'https://api.example.com/anthropic',
+      apiKey: 'sk-test-token',
+    })
+    expect(spec1m.claudeFlagEnv?.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('1000000')
+    expect('CLAUDE_CODE_AUTO_COMPACT_WINDOW' in (spec1m.claudeFlagEnv ?? {})).toBe(false)
+    expect('CLAUDE_CODE_AUTO_COMPACT_WINDOW' in spec1m.env).toBe(false)
+
+    // User's native /autocompact 800K setting applies cleanly under the 1M max context window.
+    const windows1m = compactWindows(
+      {
+        env: spec1m.claudeFlagEnv,
+        modelSettings: { 'custom-1m': { autoCompactWindow: 800_000 } },
+      },
+      spec1m.env,
+    )
+    expect(windows1m.env).toBeNull()
+    expect(resolveContextWindow(windows1m, 'custom-1m', 800_000)).toEqual({
+      size: 1_000_000,
+      autoCompactWindow: 800_000,
+    })
+
+    // A smaller provider context window (e.g. 128K) still caps the resolved window without setting
+    // CLAUDE_CODE_AUTO_COMPACT_WINDOW.
+    const spec128k = buildSessionProviderLaunch({
+      harnessId: 'claude-code',
+      provider: makeProvider(),
+      binding: { providerId: 'deepseek', mainModel: 'deepseek-chat', contextWindow: 128_000 },
+      protocol: 'anthropic',
+      model: 'deepseek-chat',
+      baseUrl: 'https://api.deepseek.com/anthropic',
+      apiKey: 'sk-test-token',
+    })
+    expect(spec128k.claudeFlagEnv?.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('128000')
+    expect('CLAUDE_CODE_AUTO_COMPACT_WINDOW' in (spec128k.claudeFlagEnv ?? {})).toBe(false)
+    const windows128k = compactWindows({ env: spec128k.claudeFlagEnv }, spec128k.env)
+    expect(resolveContextWindow(windows128k, 'deepseek-chat', 1_000_000)).toEqual({
+      size: 128_000,
+      autoCompactWindow: null,
+    })
+
+    // Terminal config write also stops copying contextWindow into CLAUDE_CODE_AUTO_COMPACT_WINDOW
+    // and removes any stale CLAUDE_CODE_AUTO_COMPACT_WINDOW left from older versions while keeping
+    // the user's autoCompactWindow settings intact.
+    const root = await makeTempDir()
+    const claudeDir = path.join(root, '.claude')
+    await mkdir(claudeDir, { recursive: true })
+    const settingsPath = path.join(claudeDir, 'settings.json')
+    await writeFile(
+      settingsPath,
+      JSON.stringify({
+        autoCompactWindow: 800_000,
+        env: { FOO: 'bar', CLAUDE_CODE_AUTO_COMPACT_WINDOW: '1000000' },
+      }),
+      'utf8',
+    )
+    const backups = makeBackups(root)
+    await writeTerminalProviderConfig({
+      agentId: 'claude-code',
+      harnessId: 'claude-code',
+      env: {},
+      platform: 'darwin',
+      home: root,
+      provider: makeProvider(),
+      binding: { providerId: 'deepseek', mainModel: 'deepseek-chat', contextWindow: 1_000_000 },
+      protocol: 'anthropic',
+      baseUrl: 'https://api.example.com/anthropic',
+      token: 'sk-test-token',
+      backups,
+    })
+    const written = JSON.parse(await readFile(settingsPath, 'utf8'))
+    expect(written.autoCompactWindow).toBe(800_000)
+    expect(written.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe('1000000')
+    expect(written.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBeUndefined()
+
+    // Foreign gateway leak clearance handles Windows case-insensitivity and leaves official/clean configs alone.
+    expect(
+      buildForeignClaudeCompactWindowClear(
+        {
+          env: {
+            anthropic_base_url: 'http://127.0.0.1:3425',
+            claude_code_auto_compact_window: '128000',
+          },
+        },
+        {},
+        'win32',
+      ),
+    ).toEqual({ CLAUDE_CODE_AUTO_COMPACT_WINDOW: '' })
+    expect(
+      buildForeignClaudeCompactWindowClear(
+        { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000' } },
+        {},
+        'darwin',
+      ),
+    ).toEqual({})
+  })
+
+  it('caps recognized claude-* and [1m] models below 1M via CLAUDE_CODE_AUTO_COMPACT_WINDOW in both session launch and terminal config (#11240)', async () => {
+    const cases: Array<{
+      model: string
+      contextWindow: number
+      expectedCompact: string | undefined
+    }> = [
+      { model: 'claude-opus-4-8', contextWindow: 200_000, expectedCompact: '200000' },
+      { model: 'anthropic/claude-opus-4-8', contextWindow: 200_000, expectedCompact: '200000' },
+      { model: 'claude-opus-4-8', contextWindow: 1_000_000, expectedCompact: undefined },
+      { model: 'deepseek-chat', contextWindow: 128_000, expectedCompact: undefined },
+      { model: 'x[1m]', contextWindow: 400_000, expectedCompact: '400000' },
+      // Below Claude Code's 100K minimum: clamped to 100000 to avoid warning while still capping.
+      { model: 'claude-opus-4-8', contextWindow: 64_000, expectedCompact: '100000' },
+    ]
+
+    for (const { model, contextWindow: cap, expectedCompact } of cases) {
+      const provider = makeProvider({
+        models: [{ id: model, contextWindow: cap, price: null, enabled: true, source: 'custom' }],
+      })
+      const binding = { providerId: provider.id, mainModel: model, contextWindow: cap }
+
+      const spec = buildSessionProviderLaunch({
+        harnessId: 'claude-code',
+        provider,
+        binding,
+        protocol: 'anthropic',
+        model,
+        baseUrl: 'https://api.example.com/anthropic',
+        apiKey: 'sk-test-token',
+      })
+      expect(spec.claudeFlagEnv?.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe(String(cap))
+      if (expectedCompact === undefined) {
+        expect('CLAUDE_CODE_AUTO_COMPACT_WINDOW' in (spec.claudeFlagEnv ?? {})).toBe(false)
+        expect('CLAUDE_CODE_AUTO_COMPACT_WINDOW' in spec.env).toBe(false)
+      } else {
+        expect(spec.claudeFlagEnv?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe(expectedCompact)
+        expect(spec.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe(expectedCompact)
+      }
+
+      const root = await makeTempDir()
+      const claudeDir = path.join(root, '.claude')
+      await mkdir(claudeDir, { recursive: true })
+      const settingsPath = path.join(claudeDir, 'settings.json')
+      await writeFile(
+        settingsPath,
+        JSON.stringify({ env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '999999' } }),
+        'utf8',
+      )
+      await writeTerminalProviderConfig({
+        agentId: 'claude-code',
+        harnessId: 'claude-code',
+        env: {},
+        platform: 'darwin',
+        home: root,
+        provider,
+        binding,
+        protocol: 'anthropic',
+        baseUrl: 'https://api.example.com/anthropic',
+        token: 'sk-test-token',
+        backups: makeBackups(root),
+      })
+      const written = JSON.parse(await readFile(settingsPath, 'utf8'))
+      expect(written.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe(String(cap))
+      expect(written.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe(expectedCompact)
+    }
   })
 
   it('Codex 正确生成 bearer / x-api-key 与 http_headers 线程配置', () => {
@@ -547,6 +817,73 @@ describe('静态模型服务商 adapters（直连、本机反代、终端直写�
     })
     // 确认只读发现绝不改写原文件。
     expect(await readFile(settingsPath, 'utf8')).toBe(original)
+  })
+
+  it('matches a configuration to the provider with its key when several share the address (#8988)', async () => {
+    const root = await makeTempDir()
+    const claudeDir = path.join(root, '.claude')
+    await mkdir(claudeDir, { recursive: true })
+    const endpoints = { anthropic: 'http://127.0.0.1:3425' }
+    const keys: Record<string, string> = {
+      magpie: 'key-of-the-first',
+      'magpie-2': 'key-of-the-second',
+    }
+    const matched = async (env: Record<string, string>, boundProviderIds: string[] = []) => {
+      await writeFile(
+        path.join(claudeDir, 'settings.json'),
+        JSON.stringify({ env: { ANTHROPIC_BASE_URL: endpoints.anthropic, ...env } }),
+      )
+      const found = await scanDiscoveredProvidersWithSecrets({
+        agentId: 'claude-code',
+        harnessId: 'claude-code',
+        env: {},
+        platform: 'darwin',
+        home: root,
+        presets: [],
+        existingProviders: [
+          makeProvider({ id: 'magpie', name: 'Magpie', endpoints }),
+          makeProvider({ id: 'magpie-2', name: 'Magpie 2', endpoints }),
+        ],
+        readProviderKey: async (id) => keys[id] ?? null,
+        boundProviderIds,
+      })
+      return found[0].discovered.matchedProviderId
+    }
+    expect(await matched({ ANTHROPIC_AUTH_TOKEN: 'key-of-the-second' })).toBe('magpie-2')
+    expect(await matched({ ANTHROPIC_AUTH_TOKEN: 'key-of-the-first' }, ['magpie-2'])).toBe('magpie')
+    expect(await matched({ ANTHROPIC_AUTH_TOKEN: 'key-of-neither' })).toBeUndefined()
+    expect(await matched({}, ['magpie-2'])).toBe('magpie-2')
+  })
+
+  it('still matches a key written as a reference by address alone (#9139)', async () => {
+    const root = await makeTempDir()
+    const file = path.join(root, '.config', 'opencode', 'opencode.json')
+    await mkdir(path.dirname(file), { recursive: true })
+    const matched = async (apiKey: string) => {
+      await writeFile(
+        file,
+        JSON.stringify({
+          provider: { relay: { options: { baseURL: 'https://relay.example.com/v1', apiKey } } },
+        }),
+      )
+      const found = await scanDiscoveredProvidersWithSecrets({
+        agentId: 'opencode',
+        harnessId: 'opencode',
+        env: {},
+        platform: 'darwin',
+        home: root,
+        presets: [],
+        existingProviders: [
+          makeProvider({ id: 'relay', endpoints: { chat: 'https://relay.example.com/v1' } }),
+        ],
+        readProviderKey: async () => 'fake-key-a',
+      })
+      expect(found).toHaveLength(1)
+      return found[0].discovered.matchedProviderId
+    }
+    expect(await matched('fake-key-a')).toBe('relay')
+    expect(await matched('fake-key-b')).toBeUndefined()
+    expect(await matched('{env:RELAY_API_KEY}')).toBe('relay')
   })
 
   it('终端直写按 authKind 写入、自动加密备份并可干净清理且保留用户其它设置', async () => {
@@ -2019,5 +2356,403 @@ describe('buildSessionProviderLaunch on OMP', () => {
     const { payload } = omp('gemini', provider)
     expect(payload.api).toBe('google-generative-ai')
     expect(payload.baseUrl).toBe('https://generativelanguage.example.com/v1beta')
+  })
+})
+
+describe('buildSessionProviderLaunch on Hermes (#8383)', () => {
+  it('writes discover_models: false and per-model reasoning_efforts from Kettu model metadata', () => {
+    const provider = makeProvider({
+      id: 'gemini',
+      name: 'Google Gemini',
+      endpoints: { chat: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+      models: [
+        {
+          id: 'gemini-4-hydrogen',
+          name: 'Gemini 4 Hydrogen',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          price: null,
+          enabled: true,
+          source: 'preset',
+        },
+        {
+          id: 'gemini-helium',
+          name: 'Gemini Helium',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          reasoningLevels: ['low', 'high', 'max'],
+          price: null,
+          enabled: true,
+          source: 'preset',
+        },
+        {
+          id: 'plain-chat',
+          name: 'Plain Chat',
+          contextWindow: 128_000,
+          reasoning: false,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'disabled-model',
+          name: 'Disabled',
+          contextWindow: 128_000,
+          reasoning: true,
+          price: null,
+          enabled: false,
+          source: 'custom',
+        },
+      ],
+    })
+    const spec = buildSessionProviderLaunch({
+      harnessId: 'hermes',
+      provider,
+      binding: { providerId: 'gemini' },
+      protocol: 'chat',
+      model: 'gemini-4-hydrogen',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      apiKey: 'sk-gemini-secret',
+      user: { home: '/home/user', env: {}, platform: 'linux', configDir: null },
+    })
+    expect(spec.effortLevels).toEqual(['low', 'medium', 'high'])
+    const overlay = spec.mirrors![0]!.overlay['config.yaml'] as (current: string | null) => string
+    const yaml = overlay(null)
+    expect(yaml).toContain('discover_models: false')
+    expect(yaml).toContain('gemini-4-hydrogen:')
+    expect(yaml).toContain('gemini-helium:')
+    expect(yaml).toContain('plain-chat:')
+    expect(yaml).not.toContain('disabled-model')
+    expect(yaml).toMatch(
+      /gemini-4-hydrogen:\s*\n\s*reasoning_efforts:\s*\n\s*- low\s*\n\s*- medium\s*\n\s*- high/,
+    )
+    expect(yaml).toMatch(
+      /gemini-helium:\s*\n\s*reasoning_efforts:\s*\n\s*- low\s*\n\s*- high\s*\n\s*- max/,
+    )
+    expect(yaml).toMatch(/plain-chat:\s*\n\s*reasoning_efforts:\s*\n\s*- none/)
+  })
+})
+
+describe('buildSessionProviderLaunch on Antigravity (#8546)', () => {
+  it('expands catalog thinking variants per model metadata while keeping disabled and non-catalog models bare', () => {
+    const provider = makeProvider({
+      id: 'relay',
+      name: 'Custom Relay',
+      endpoints: { gemini: 'https://relay.example.com/v1beta' },
+      models: [
+        {
+          id: 'gemini-4-neon',
+          name: 'Gemini 4 Neon',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'gemini-4-carbon',
+          name: 'Gemini 4 Carbon',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'gemini-4-hydrogen',
+          name: 'Gemini 4 Hydrogen',
+          contextWindow: 1_000_000,
+          reasoning: false,
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'gpt-5.2',
+          name: 'GPT-5.2',
+          contextWindow: 400_000,
+          reasoning: true,
+          reasoningLevels: ['low', 'medium', 'high'],
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'gemini-4-argon',
+          name: 'Disabled Argon',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          price: null,
+          enabled: false,
+          source: 'custom',
+        },
+      ],
+    })
+    const spec = buildSessionProviderLaunch({
+      harnessId: 'antigravity',
+      provider,
+      binding: { providerId: 'relay' },
+      protocol: 'gemini',
+      model: 'gemini-4-neon',
+      baseUrl: 'https://relay.example.com/v1beta',
+      apiKey: 'sk-relay-secret',
+      user: { home: '/Users/me', env: {}, platform: 'darwin', configDir: null },
+    })
+    expect(spec.effortLevels).toEqual(['low', 'medium', 'high', 'xhigh'])
+    expect(spec.acpModel).toBe('gemini-4-neon')
+    expect(spec.env.AGY_LLM_GATEWAY_MODELS).toBe(
+      [
+        'gemini-4-neon-medium',
+        'gemini-4-neon-low',
+        'gemini-4-neon-high',
+        'gemini-4-neon-xhigh',
+        'gemini-4-carbon-medium',
+        'gemini-4-carbon-low',
+        'gemini-4-carbon-high',
+        'gemini-4-hydrogen',
+        'gpt-5.2',
+      ].join(','),
+    )
+    expect(spec.env.AGY_LLM_GATEWAY_TIER_PRO).toBe('gemini-4-neon-medium')
+    expect(spec.env.AGY_LLM_GATEWAY_TIER_FLASH).toBe('gemini-4-neon-medium')
+    expect(spec.env.AGY_LLM_GATEWAY_TIER_FLASH_LITE).toBe('gemini-4-neon-medium')
+  })
+
+  it("expands an ad-hoc binding mainModel when it matches agy's catalog even if absent from provider.models", () => {
+    const provider = makeProvider({
+      id: 'relay',
+      name: 'Custom Relay',
+      endpoints: { gemini: 'https://relay.example.com/v1beta' },
+      models: [],
+    })
+    const spec = buildSessionProviderLaunch({
+      harnessId: 'antigravity',
+      provider,
+      binding: { providerId: 'relay', mainModel: 'gemini-4-neon' },
+      protocol: 'gemini',
+      model: 'gemini-4-neon',
+      baseUrl: 'https://relay.example.com/v1beta',
+      apiKey: 'sk-relay-secret',
+      user: { home: '/Users/me', env: {}, platform: 'darwin', configDir: null },
+    })
+    expect(spec.effortLevels).toEqual(['low', 'medium', 'high', 'xhigh'])
+    expect(spec.env.AGY_LLM_GATEWAY_MODELS).toBe(
+      'gemini-4-neon-medium,gemini-4-neon-low,gemini-4-neon-high,gemini-4-neon-xhigh',
+    )
+    expect(spec.env.AGY_LLM_GATEWAY_TIER_PRO).toBe('gemini-4-neon-medium')
+    expect(spec.acpModel).toBe('gemini-4-neon')
+  })
+})
+
+describe('Claude models on the Anthropic protocol of Pi', () => {
+  const claudeProvider = (ids: readonly string[]) =>
+    makeProvider({
+      id: 'relay',
+      name: 'Relay',
+      endpoints: { anthropic: 'https://relay.example.com' },
+      models: ids.map((id) => ({
+        id,
+        contextWindow: 200_000,
+        price: null,
+        enabled: true,
+        source: 'custom' as const,
+      })),
+    })
+  const launch = (
+    harnessId: HarnessId,
+    ids: readonly string[],
+    protocol: 'anthropic' | 'chat' = 'anthropic',
+    extra: Partial<Parameters<typeof buildSessionProviderLaunch>[0]> = {},
+  ) =>
+    buildSessionProviderLaunch({
+      harnessId,
+      provider: claudeProvider(ids),
+      binding: { providerId: 'relay' },
+      protocol,
+      model: ids[0]!,
+      baseUrl: 'https://relay.example.com',
+      apiKey: 'sk-relay',
+      ...extra,
+    })
+  const fieldsOf = (id: string) => {
+    const entry = launch('pi', [id]).piProvider!.models[0]!
+    return { compat: entry.compat, map: entry.thinkingLevelMap }
+  }
+
+  const adaptive = { forceAdaptiveThinking: true }
+  const noTemperature = { ...adaptive, supportsTemperature: false }
+
+  it.each([
+    ['claude-opus-4-6', adaptive, { max: 'max' }],
+    ['anthropic/claude-sonnet-4.6', adaptive, { max: 'max' }],
+    ['us.anthropic.claude-opus-4-6-v1', adaptive, { max: 'max' }],
+    ['claude-4.6-opus', adaptive, { max: 'max' }],
+    ['claude-opus-4-7', noTemperature, { xhigh: 'xhigh', max: 'max' }],
+    ['claude-opus-4-8-20260401', noTemperature, { xhigh: 'xhigh', max: 'max' }],
+    ['claude-opus-5', noTemperature, { xhigh: 'xhigh', max: 'max' }],
+    ['claude-sonnet-5-20260601', noTemperature, { xhigh: 'xhigh', max: 'max' }],
+    ['claude-haiku-5-5', noTemperature, { xhigh: 'xhigh', max: 'max' }],
+    ['claude-opus-5-6', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+    ['aws-claude-sonnet-5-5[1m]', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+    ['Anthropic/Claude-Fable-5.2-fast', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+    ['~anthropic/claude-opus-latest', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+    ['claude-sonnet-6', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+    ['claude-newfamily-7-1', noTemperature, { off: null, xhigh: 'xhigh', max: 'max' }],
+  ])('marks %s as an adaptive thinking model', (id, compat, map) => {
+    expect(fieldsOf(id)).toEqual({ compat, map })
+  })
+
+  it.each([
+    'claude-haiku-4-5-20251001',
+    'claude-opus-4-5',
+    'claude-opus-4-1-20250805',
+    'claude-sonnet-4-20250514',
+    'anthropic.claude-opus-4-20250514-v1:0',
+    'claude-3-7-sonnet-20250219',
+    'anthropic/claude-3.5-sonnet',
+    'claude-3-opus-latest',
+    'claude-2.1',
+    'claude-instant-1.2',
+    'deepseek-v4.1',
+    'gpt-6',
+    'qwen3.5-27b-claude-4.6-opus',
+    'gemma-claude-opus-4.6-distilled',
+    'notclaude-opus-5',
+  ])('adds nothing to %s', (id) => {
+    expect(fieldsOf(id)).toEqual({ compat: undefined, map: undefined })
+  })
+
+  it('offers the levels of the entry, and keeps those the user listed', () => {
+    expect(launch('pi', ['claude-opus-5-6']).effortLevels).toEqual([
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ])
+    const provider = claudeProvider(['claude-opus-5-6'])
+    provider.models[0]!.reasoningLevels = ['low', 'high']
+    const listed = launch('pi', ['claude-opus-5-6'], 'anthropic', { provider })
+    expect(listed.effortLevels).toEqual(['low', 'high'])
+    expect(listed.piProvider?.models[0]).toMatchObject({
+      compat: noTemperature,
+      thinkingLevelMap: { off: null, minimal: null, medium: null },
+    })
+  })
+
+  it.each(['claude-opus-5-6', 'claude-opus-4-6', 'claude-haiku-4-5', 'deepseek-v4.1'])(
+    'starts %s with the levels New session shows for it',
+    (id) => {
+      for (const protocol of ['anthropic', 'chat'] as const) {
+        const record = { ...claudeProvider([id]), endpoints: { [protocol]: 'https://relay.test' } }
+        const shown = resolveProviderEffortOption({
+          harnessId: 'pi',
+          providerView: { providerId: 'relay', model: id },
+          providerRecord: record,
+          knownLevels: undefined,
+          fallbackOption: undefined,
+          pickedValue: undefined,
+        })
+        expect(shown?.choices.map((choice) => choice.value)).toEqual(
+          launch('pi', [id], protocol).effortLevels,
+        )
+      }
+    },
+  )
+
+  it('adds nothing on another protocol, and the same fields to the provider extension', () => {
+    expect(launch('pi', ['claude-opus-5-6'], 'chat').piProvider?.models[0]).not.toHaveProperty(
+      'compat',
+    )
+    const [extension] = JSON.parse(
+      launch('omp', ['claude-opus-5-6']).env.KETTU_MODEL_PROVIDERS!,
+    ) as { models: unknown[] }[]
+    expect(extension!.models).toEqual(launch('pi', ['claude-opus-5-6']).piProvider!.models)
+  })
+
+  it('names the levels the user listed to OMP in its own field, and never to Pi', () => {
+    const modelOf = (
+      harnessId: 'omp' | 'pi',
+      fields: Partial<ModelProvider['models'][number]> = {},
+    ): Record<string, unknown> => {
+      const provider = claudeProvider(['house-model'])
+      Object.assign(provider.models[0]!, fields)
+      const spec = launch(harnessId, ['house-model'], 'chat', { provider })
+      if (harnessId === 'pi') return { ...spec.piProvider!.models[0] }
+      const [payload] = JSON.parse(spec.env.KETTU_MODEL_PROVIDERS!) as {
+        models: Record<string, unknown>[]
+      }[]
+      return payload!.models[0]!
+    }
+    const listed = { reasoningLevels: ['none', 'low', 'xhigh', 'max'] as ModelReasoningLevel[] }
+    expect(modelOf('omp', listed).thinking).toEqual({ efforts: ['low', 'xhigh', 'max'] })
+    expect(modelOf('pi', listed)).not.toHaveProperty('thinking')
+    expect(modelOf('omp')).toEqual(modelOf('pi'))
+    expect(modelOf('omp', { ...listed, reasoning: false })).not.toHaveProperty('thinking')
+    // OMP takes no empty list.
+    expect(modelOf('omp', { reasoningLevels: ['none'] })).not.toHaveProperty('thinking')
+  })
+
+  it("keeps the user's own compat field by field in models.json and in sessions", async () => {
+    const root = await makeTempDir()
+    const ids = ['claude-opus-5-6', 'claude-sonnet-5-6', 'house-model']
+    const ctx = { agentId: 'pi', harnessId: 'pi', env: {}, platform: 'linux', home: root } as const
+    const file = terminalConfigPath(ctx)!
+    const write = (protocol: 'anthropic' | 'chat' = 'anthropic') =>
+      writeTerminalProviderConfig({
+        ...ctx,
+        provider: claudeProvider(ids),
+        binding: { providerId: 'relay', mainModel: ids[0]! },
+        protocol,
+        baseUrl: 'https://relay.example.com',
+        token: 'sk-relay',
+        backups: makeBackups(root),
+      })
+    const read = async () =>
+      JSON.parse(await readFile(file, 'utf8')).providers.kettu_relay as {
+        compat?: unknown
+        modelOverrides?: unknown
+        models: { id: string; compat?: Record<string, unknown> }[]
+      }
+
+    await write()
+    const first = await read()
+    expect(first.models.map((m) => m.compat)).toEqual([noTemperature, noTemperature, undefined])
+
+    first.compat = { supportsTemperature: true }
+    first.modelOverrides = { 'house-model': { compat: { allowEmptySignature: true } } }
+    first.models[0]!.compat = { ...noTemperature, forceAdaptiveThinking: false }
+    first.models[2]!.compat = { forceAdaptiveThinking: true }
+    await writeFile(file, JSON.stringify({ providers: { kettu_relay: first } }))
+
+    await write()
+    const second = await read()
+    expect(second.compat).toEqual({ supportsTemperature: true })
+    expect(second.modelOverrides).toEqual(first.modelOverrides)
+    expect(second.models.map((m) => m.compat)).toEqual([
+      { forceAdaptiveThinking: false },
+      { forceAdaptiveThinking: true },
+      { forceAdaptiveThinking: true },
+    ])
+
+    const piUserCompat = await readPiUserCompat(ctx, 'relay')
+    const session = launch('pi', ids, 'anthropic', { piUserCompat })
+    expect(session.piProvider?.models.map((m) => m.compat)).toEqual([
+      { forceAdaptiveThinking: false, supportsTemperature: true },
+      { forceAdaptiveThinking: true, supportsTemperature: true },
+      { forceAdaptiveThinking: true, supportsTemperature: true },
+    ])
+
+    // Kettu's own fields leave with the protocol that needed them; the user's stay.
+    await write('chat')
+    expect((await read()).models.map((m) => m.compat)).toEqual([
+      { forceAdaptiveThinking: false },
+      undefined,
+      { forceAdaptiveThinking: true },
+    ])
+    await writeFile(file, '{ broken')
+    expect(await readPiUserCompat(ctx, 'relay')).toBeUndefined()
   })
 })

@@ -2,6 +2,7 @@
 // host's out, and each client's port as it connects. index.ts runs it in Electron's utility
 // process, node-main.ts under Node.js.
 
+import path from 'node:path'
 import { CONTROL_WAIT_MS, ControlWait } from '@shared/control'
 import type {
   DeviceAction,
@@ -25,6 +26,7 @@ import { PortServer } from './server'
 
 /** The point agent-device reports a tap by reference at, in the device's points. */
 const TAPPED_AT = /^Tapped @\S+ \((-?[\d.]+), (-?[\d.]+)\)/m
+const RECONCILE_WAIT_MS = 1_500
 
 /** Actions that require the XCTest runner on a physical iOS device and thus verify it on success. */
 const RUNNER_VERIFIED_ACTIONS = new Set<DeviceAction['type']>([
@@ -43,6 +45,7 @@ export interface StartedDeviceHost {
     port: PortChannel<FromPort<DeviceEvent>>,
     windowId: number,
     device?: PortDevice | null,
+    devicePortId?: number,
   ): void
 }
 
@@ -50,18 +53,47 @@ function warn(message: string): void {
   writeLog('warn', 'host', message)
 }
 
+interface RunningAction {
+  sessionId: string
+  controller: AbortController
+  done: Promise<void>
+}
+
 export function startDeviceHost(
   control: ControlChannel<MainToDeviceHost, DeviceHostToMain>,
 ): StartedDeviceHost {
   const send = (message: DeviceHostToMain): void => control.send(message)
   let server: PortServer | null = null
+  let platform: NodeJS.Platform = process.platform
   let manager: DeviceManager | null = null
   let actions: AgentActions | null = null
-  const running = new Map<string, AbortController>()
+  const running = new Map<string, RunningAction>()
+  const pendingReconciles = new Map<number, (endedSessionIds: string[]) => void>()
+  let nextReconcileId = 1
   // Local and remote ports currently watching the device list; local watchers pause when hidden.
   const localListWatchers = new Set<string>()
   const remoteListWatchers = new Set<string>()
   let windowsVisible = true
+  let shuttingDown = false
+
+  /**
+   * Aborts matching in-flight agent-device commands and waits until their child processes exit
+   * so the device slot is released only once no command is running.
+   */
+  async function abortRunning(filter: {
+    deviceId?: string
+    sessionIds?: readonly string[]
+  }): Promise<void> {
+    const sessions = filter.sessionIds ? new Set(filter.sessionIds) : null
+    const pending: Promise<void>[] = []
+    for (const [deviceId, entry] of running) {
+      if (filter.deviceId !== undefined && deviceId !== filter.deviceId) continue
+      if (sessions && !sessions.has(entry.sessionId)) continue
+      entry.controller.abort()
+      pending.push(entry.done)
+    }
+    if (pending.length > 0) await Promise.allSettled(pending)
+  }
 
   function syncPolling(): void {
     const local = !!server && windowsVisible && localListWatchers.size > 0
@@ -71,6 +103,7 @@ export function startDeviceHost(
 
   function init(message: Extract<MainToDeviceHost, { type: 'device-host:init' }>): void {
     if (isLocale(message.locale)) setLocale(message.locale)
+    platform = message.platform
     windowsVisible = message.windowsVisible !== false
     let env: Promise<Env> | null = null
     const loadEnv = (): Promise<Env> => {
@@ -99,8 +132,31 @@ export function startDeviceHost(
           : Promise.resolve({ ok: false, problem: null, message: 'Runner probe unavailable' }),
       closeAgentDevice: (sessionId, deviceId) =>
         actions?.closeDevice?.(sessionId, deviceId) ?? Promise.resolve(),
+      abortDeviceActions: abortRunning,
       endAgentSessions: (sessionIds) => actions?.endSessions?.(sessionIds) ?? Promise.resolve(),
       disposeAgent: () => actions?.dispose?.() ?? Promise.resolve(),
+      ...(message.endedSessionIds && message.endedSessionIds.length > 0
+        ? { initialEndedSessionIds: message.endedSessionIds }
+        : {}),
+      ...(message.reconcileLeases
+        ? {
+            reconcileEndedSessions: (sessionIds: string[]) =>
+              new Promise<string[]>((resolve) => {
+                const requestId = nextReconcileId++
+                const timer = setTimeout(() => {
+                  pendingReconciles.delete(requestId)
+                  resolve([])
+                }, RECONCILE_WAIT_MS)
+                timer.unref?.()
+                pendingReconciles.set(requestId, (endedSessionIds) => {
+                  clearTimeout(timer)
+                  pendingReconciles.delete(requestId)
+                  resolve(endedSessionIds)
+                })
+                send({ type: 'device-host:reconcile-leases', requestId, sessionIds })
+              }),
+          }
+        : {}),
       log: (line) => console.log(line),
     })
     const devices = manager
@@ -129,24 +185,17 @@ export function startDeviceHost(
           syncPolling()
         },
         'devices.open': (_, params) => devices.open(params.deviceId, params.sessionId),
-        'devices.move': (_, params) => {
-          // The other session's agent may be acting on it right now.
-          running.get(params.deviceId)?.abort()
-          return devices.move(params.deviceId, params.sessionId)
-        },
+        'devices.move': (_, params) => devices.move(params.deviceId, params.sessionId),
         'devices.close': (_, params) =>
           devices.close(params.deviceId, params.sessionId, params.shutdown === true),
-        'devices.shutdown': (_, params) => {
-          running.get(params.deviceId)?.abort()
-          return devices.shutdown(params.deviceId, params.sessionId)
-        },
+        'devices.shutdown': (_, params) => devices.shutdown(params.deviceId, params.sessionId),
         'devices.watch': (port, params) => devices.watch(port, params.deviceId, params.sessionId),
         'devices.unwatch': (port, params) =>
           devices.unwatch(port, params.deviceId, params.sessionId),
         'devices.ack': (port, params) =>
           devices.ack(port, params.deviceId, params.seq, params.sessionId),
-        'devices.input': (_, params) => {
-          devices.input(params.deviceId, params.input, params.sessionId)
+        'devices.input': async (_, params) => {
+          await devices.input(params.deviceId, params.input, params.sessionId)
         },
         'devices.takeOver': (_, params) => {
           devices.takeOver(params.deviceId, params.sessionId)
@@ -171,11 +220,14 @@ export function startDeviceHost(
         }),
       },
       syncPolling,
-      (port) => {
+      (port, devicePortId) => {
         localListWatchers.delete(port)
         remoteListWatchers.delete(port)
         devices.portClosed(port)
         syncPolling()
+        if (!shuttingDown && devicePortId !== undefined) {
+          send({ type: 'device-host:device-port-closed', devicePortId })
+        }
       },
       warn,
     )
@@ -190,12 +242,13 @@ export function startDeviceHost(
     try {
       if (request.kind === 'list') {
         const list = await devices.list()
+        const watchedIds = list.filter((device) => devices.isWatched(device.id)).map((d) => d.id)
         const lines = list.map((device) => {
           const held =
             device.sessionId === request.sessionId
               ? ', open in this session'
               : device.sessionId
-                ? ', in use by another session'
+                ? `, in use by another session (id: ${device.sessionId})`
                 : ''
           const problems = device.problems.length ? `, needs: ${device.problems.join(', ')}` : ''
           return `- ${device.id}: ${device.name} (${device.platform} ${device.kind}${device.osVersion ? ` ${device.osVersion}` : ''}, ${device.state}${held}${problems})`
@@ -205,12 +258,19 @@ export function startDeviceHost(
             text: lines.length
               ? lines.join('\n')
               : 'No simulators, emulators or devices were found on this host.',
-            value: { devices: list },
+            value: { devices: list, watchedIds },
           },
         }
       }
       if (request.kind === 'open') {
-        const info = await devices.open(request.deviceId, request.sessionId)
+        const {
+          device: info,
+          reclaimedFrom,
+          reclaimReason,
+        } = await devices.openForAgent(request.deviceId, request.sessionId, {
+          reclaimFrom: request.reclaimFrom,
+          hasActiveCall: running.has(request.deviceId),
+        })
         server?.broadcast({
           type: 'device.opened',
           deviceId: info.id,
@@ -219,13 +279,20 @@ export function startDeviceHost(
         return {
           result: {
             text: `Opened ${info.name} (${info.id}). It is shown beside the session.`,
-            value: { device: info },
+            value: {
+              device: info,
+              ...(reclaimedFrom ? { reclaimedFrom, reclaimReason } : {}),
+            },
           },
         }
       }
       if (request.kind === 'close') {
         await devices.close(request.deviceId, request.sessionId, request.shutdown)
         return { result: { text: 'Closed.' } }
+      }
+      if (request.kind === 'reclaim_ended') {
+        await devices.endSessions(request.sessionIds)
+        return { result: { text: 'Reclaimed.' } }
       }
       const target = devices.target(request.deviceId)
       if (!target)
@@ -246,16 +313,28 @@ export function startDeviceHost(
         if (error instanceof ControlWait) return waitFailure(error)
         throw error
       }
+      if (devices.holder(request.deviceId) !== request.sessionId) {
+        end()
+        return failure('not_open', 'The device was closed or moved to another session.')
+      }
       if (running.has(request.deviceId)) {
         end()
         return failure('busy', 'Another action is running on this device.')
       }
       const controller = new AbortController()
-      running.set(request.deviceId, controller)
+      let finishActive!: () => void
+      const done = new Promise<void>((resolve) => {
+        finishActive = resolve
+      })
+      const active: RunningAction = { sessionId: request.sessionId, controller, done }
+      running.set(request.deviceId, active)
       try {
         const action = request.action
-        if (action.type === 'install' && request.projectPath && !action.path.startsWith('/')) {
-          action.path = `${request.projectPath}/${action.path}`
+        if (action.type === 'install' && request.projectPath) {
+          const pathApi = platform === 'win32' ? path.win32 : path.posix
+          if (!pathApi.isAbsolute(action.path)) {
+            action.path = pathApi.resolve(request.projectPath, action.path)
+          }
         }
         // A turn made through XCTest is invisible to the stream, which would keep drawing the
         // device upright; a device that streams is turned through its driver instead.
@@ -290,7 +369,8 @@ export function startDeviceHost(
         }
         throw error
       } finally {
-        running.delete(request.deviceId)
+        if (running.get(request.deviceId) === active) running.delete(request.deviceId)
+        finishActive()
         end()
       }
     } catch (error) {
@@ -330,6 +410,21 @@ export function startDeviceHost(
           .catch((error: unknown) => warn(`Cannot let go of ended sessions' devices: ${error}`))
         break
       }
+      case 'device-host:reconcile-leases-result': {
+        const ended = Array.isArray(message.endedSessionIds)
+          ? message.endedSessionIds.filter((id): id is string => typeof id === 'string')
+          : []
+        const resolve = pendingReconciles.get(message.requestId)
+        if (resolve) {
+          resolve(ended)
+        } else if (ended.length > 0) {
+          // Answer arrived after startup wait expired; still release orphan leases and refresh.
+          void manager
+            ?.endSessions(ended)
+            .catch((error: unknown) => warn(`Cannot reconcile ended sessions' devices: ${error}`))
+        }
+        break
+      }
       case 'device-host:turn-ended':
         if (typeof message.sessionId === 'string' || message.sessionId === null) {
           manager?.turnEnded(message.sessionId)
@@ -341,20 +436,30 @@ export function startDeviceHost(
         )
         break
       case 'device-host:shutdown':
-        for (const controller of running.values()) controller.abort()
-        running.clear()
-        void (manager?.dispose() ?? Promise.resolve()).finally(() => {
-          server?.closeAll()
-          send({ type: 'device-host:stopped' })
-          process.exit(0)
-        })
+        if (shuttingDown) return
+        shuttingDown = true
+        for (const resolve of [...pendingReconciles.values()]) resolve([])
+        pendingReconciles.clear()
+        void abortRunning({})
+          .then(() => manager?.dispose() ?? Promise.resolve())
+          .finally(() => {
+            server?.closeAll()
+            send({ type: 'device-host:stopped' })
+            process.exit(0)
+          })
     }
   })
 
   return {
-    connect: (port, windowId, device = null) => {
-      if (server) server.attach(port, windowId, device)
-      else port.close()
+    connect: (port, windowId, device = null, devicePortId) => {
+      if (!shuttingDown && server) {
+        server.attach(port, windowId, device, devicePortId)
+        return
+      }
+      port.close()
+      if (!shuttingDown && devicePortId !== undefined) {
+        send({ type: 'device-host:device-port-closed', devicePortId })
+      }
     },
   }
 }

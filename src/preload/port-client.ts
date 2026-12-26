@@ -3,6 +3,12 @@
 
 import type { HostResetEvent } from '@shared/ipc'
 import type { FromPort, PortConnectionState, PortError, PortErrorCode } from '@shared/port-rpc'
+import {
+  BEFORE_FIRST_CONNECTION,
+  HeldInput,
+  terminalAck,
+  terminalInput,
+} from '@shared/terminal-input'
 
 /** The DOM `MessagePort` members the client uses; the preload has no DOM typings. */
 export interface ClientPort {
@@ -52,13 +58,33 @@ export function portError(code: PortErrorCode, message: string, data?: unknown):
   return { name: 'PortRequestError', code, message, ...(data === undefined ? {} : { data }) }
 }
 
+/** The reset event as main sent it, with only the fields a client knows. */
+export function resetOf(event: unknown): HostResetEvent {
+  const { failed, revoked, reason } = (event ?? {}) as Partial<
+    Record<keyof HostResetEvent, unknown>
+  >
+  return {
+    failed: failed === true,
+    ...(revoked === true ? { revoked: true } : {}),
+    ...(typeof reason === 'string' ? { reason } : {}),
+  }
+}
+
 export class PortClient<Event> {
   private port: ClientPort | null = null
   private state: PortConnectionState | null = null
   private requested = false
+  /** What the host said on why it stays down. */
+  private reason: string | undefined
   private nextId = 1
   private readonly inFlight = new Map<number, Pending>()
   private queued: Queued[] = []
+  private readonly held = new HeldInput<Queued>((entry) => {
+    this.queued = this.queued.filter((other) => other !== entry)
+    if (entry.kind === 'request') entry.reject(this.away())
+  })
+  /** Whether there was a port since it was asked for, so one missing now is a dropped one. */
+  private attached = false
   private readonly eventListeners = new Set<(event: Event) => void>()
   private readonly connectionListeners = new Set<(state: PortConnectionState) => void>()
 
@@ -79,25 +105,51 @@ export class PortClient<Event> {
       )
     }
     if (this.state === 'failed') {
-      return Promise.reject(portError('host_restarted', `The ${this.options.label} is not running`))
+      return Promise.reject(this.notRunning())
     }
     return new Promise((resolve, reject) => {
       const pending = this.limited(method, { resolve, reject })
       if (this.port) this.post(this.port, method, params, pending)
-      else this.queued.push({ kind: 'request', method, params, ...pending })
+      else this.enqueue({ kind: 'request', method, params, ...pending })
     })
   }
 
   /**
    * Sends a one-way message without allocating a response slot or waiting for a reply.
-   * Used for latency-sensitive terminal input and flow-control acknowledgements.
+   * Used for latency-sensitive terminal input and flow-control acknowledgements. Without a port it
+   * waits for one, typing in a terminal only for a moment.
    */
   notify(method: string, params: unknown): void {
     if (typeof method !== 'string' || !this.options.methods.includes(method)) return
     this.connect()
     if (this.state === 'revoked' || this.state === 'failed') return
     if (this.port) this.postNotify(this.port, method, params)
-    else this.queued.push({ kind: 'notify', method, params })
+    else this.enqueue({ kind: 'notify', method, params })
+  }
+
+  private enqueue(entry: Queued): void {
+    // Each is about output of the connection that went, so the newest says enough.
+    const acked = terminalAck(entry.method, entry.params)
+    if (acked !== null) {
+      this.queued = this.queued.filter(
+        (other) => other.kind !== 'notify' || terminalAck(other.method, other.params) !== acked,
+      )
+    }
+    this.queued.push(entry)
+    const input = terminalInput(entry.method, entry.params)
+    if (input) this.held.hold(entry, input, this.attached ? Date.now() : BEFORE_FIRST_CONNECTION)
+  }
+
+  /** Empties the queue. */
+  private takeQueued(): Queued[] {
+    const queued = this.queued
+    this.queued = []
+    this.held.clear()
+    return queued
+  }
+
+  private away(): PortRejection {
+    return portError('unavailable', `The ${this.options.label} was not connected`)
   }
 
   /**
@@ -169,8 +221,8 @@ export class PortClient<Event> {
     this.requested = false
     const message = `The ${this.options.label} connection was closed`
     this.dropPort(message, 'unavailable')
-    const queued = this.queued
-    this.queued = []
+    this.attached = false
+    const queued = this.takeQueued()
     for (const entry of queued) {
       if (entry.kind === 'request') entry.reject(portError('unavailable', message))
     }
@@ -207,9 +259,10 @@ export class PortClient<Event> {
     this.nextId = 1
     port.onmessage = (message) => this.receive(port, message.data)
     port.start()
+    this.attached = true
     this.setState('connected')
-    const queued = this.queued
-    this.queued = []
+    this.held.release()
+    const queued = this.takeQueued()
     for (const entry of queued) {
       if (entry.kind === 'notify') this.postNotify(port, entry.method, entry.params)
       else
@@ -220,14 +273,19 @@ export class PortClient<Event> {
     }
   }
 
-  private reset({ failed, revoked }: HostResetEvent): void {
+  private notRunning(): PortRejection {
+    const data = this.reason === undefined ? undefined : { reason: this.reason }
+    return portError('host_restarted', `The ${this.options.label} is not running`, data)
+  }
+
+  private reset({ failed, revoked, reason }: HostResetEvent): void {
     if (!this.requested) return
+    this.reason = reason
     if (revoked) {
       const message = 'Window access was paused until it reloads'
       this.dropPort(message, 'window_revoked')
       this.setState('revoked')
-      const queued = this.queued
-      this.queued = []
+      const queued = this.takeQueued()
       for (const entry of queued) {
         if (entry.kind === 'request') entry.reject(portError('window_revoked', message))
       }
@@ -236,11 +294,10 @@ export class PortClient<Event> {
     this.dropPort(`The ${this.options.label} restarted`)
     if (failed) {
       this.setState('failed')
-      const queued = this.queued
-      this.queued = []
+      const queued = this.takeQueued()
       for (const entry of queued) {
         if (entry.kind === 'request') {
-          entry.reject(portError('host_restarted', `The ${this.options.label} is not running`))
+          entry.reject(this.notRunning())
         }
       }
       return

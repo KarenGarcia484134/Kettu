@@ -4,17 +4,56 @@
     "board": "Board",
     "files": "Files",
     "closePane": "Close pane",
-    "leaveSession": "Leave session",
-    "sideChatNews": "New answer"
+    "leaveSession": "Leave session"
   },
   "hostBanner": {
     "restarting": "Restarting the agent host. Your sessions come back by themselves.",
     "reconnecting": "Reconnecting to the host…",
+    "reconnectingTo": "Reconnecting to {{name}}…",
     "stopped": "The agent host stopped and could not be restarted.",
     "windowRevoked": "This window lost access to Kettu. Background tasks are not affected; reload to reconnect.",
     "reloadWindow": "Reload window",
     "restart": "Restart",
     "reportProblem": "Report a problem"
+  },
+  "unreadable": {
+    "sessions": {
+      "entries_one": "{{count}} session could not be read",
+      "entries_other": "{{count}} sessions could not be read",
+      "whole": "The session list could not be read"
+    },
+    "botRequests": {
+      "entries_one": "{{count}} Bot work request could not be read",
+      "entries_other": "{{count}} Bot work requests could not be read",
+      "whole": "The Bots' work requests could not be read"
+    },
+    "botHandoffs": {
+      "entries_one": "{{count}} Bot hand-off could not be read",
+      "entries_other": "{{count}} Bot hand-offs could not be read",
+      "whole": "The Bots' hand-offs could not be read"
+    },
+    "botRecords": {
+      "entries_one": "{{count}} Bot record could not be read",
+      "entries_other": "{{count}} Bot records could not be read",
+      "whole": "The Bots' chats and work requests could not be read"
+    },
+    "providers": {
+      "entries_one": "{{count}} model provider could not be read",
+      "entries_other": "{{count}} model providers could not be read",
+      "whole": "The model provider list could not be read"
+    },
+    "copy": "The original is kept at {{path}}",
+    "copyName": "The original is kept as {{name}}",
+    "untouched": "{{path}} was left unchanged and changes are not saved until it can be read",
+    "untouchedName": "{{name}} was left unchanged and changes are not saved until it can be read",
+    "show": "Show in folder"
+  },
+  "unread": {
+    "settings": "Kettu couldn’t read your settings",
+    "settingsKept": "Your settings file hasn’t been changed. For now Kettu uses the default settings and doesn’t save changes to them.",
+    "files": "Kettu couldn’t read some of its files",
+    "filesKept": "They haven’t been changed. For now Kettu works without them and saves nothing to them: {{files}}",
+    "read": "Kettu can read its files again"
   },
   "openProjectFailed": "Couldn't open the project: {{error}}",
   "launch": {
@@ -24,7 +63,7 @@
   "shortcuts": {
     "title": "Keyboard shortcuts",
     "search": "Search shortcuts",
-    "customize": "Customize shortcuts…",
+    "customize": "Customize shortcuts",
     "noMatch": "No shortcut matches.",
     "newSession": "New session",
     "newSessionNoProject": "New session without project",
@@ -32,6 +71,7 @@
     "openProject": "Open project",
     "settings": "Settings",
     "toggleSidebar": "Toggle sidebar",
+    "toggleSidePanel": "Show or hide side panel",
     "toggleAlwaysOnTop": "Toggle always on top",
     "toggleWindow": "Show or hide Kettu",
     "back": "Back",
@@ -40,6 +80,8 @@
     "zoomIn": "Zoom in",
     "zoomOut": "Zoom out",
     "resetZoom": "Actual size",
+    "wheelZoom": "Zoom over a conversation",
+    "wheel": "Scroll",
     "showShortcuts": "This list",
     "close": "Close tab or leave session",
     "quit": "Quit Kettu",
@@ -58,17 +100,23 @@
     "focusComposer": "Focus the composer",
     "addFiles": "Add files or photos",
     "addMenu": "Open the + menu",
+    "captureArea": "Capture an area to the composer",
     "stashPrompt": "Stash draft or toggle stashed list",
     "toggleTerminal": "Show or hide the terminal",
     "newTerminal": "New terminal",
     "askSelection": "Ask about the selection",
+    "gitCommit": "Commit",
+    "gitCommitAndPush": "Commit and push",
+    "gitNextChange": "Next change",
+    "gitPreviousChange": "Previous change",
     "groups": {
       "general": "General",
       "sessions": "Sessions",
       "composer": "Composer",
-      "terminal": "Terminal"
+      "terminal": "Terminal",
+      "git": "Git"
     },
-    "sideChat": "Open, focus or hide the side chat"
+    "sideChat": "Open or hide the side chat"
   },
   "topBar": {
     "showSidebar": "Show sidebar",
@@ -121,8 +169,10 @@
       "task": "Task",
       "marketplace": "Marketplace",
       "marketplaceItem": "Marketplace › {{item}}",
+      "pluginPage": "Plugin page",
       "settings": "Settings › {{section}}",
-      "settingsItem": "Settings › {{section}} › {{item}}"
+      "settingsItem": "Settings › {{section}} › {{item}}",
+      "botSettings": "{{name}} › Settings › {{page}}"
     }
   },
   "debugMode": {
@@ -163,10 +213,8 @@
       "devices": "Mobile device",
       "files": "Files",
       "git": "Git",
-      "gitGraph": "Branch graph",
       "board": "Board",
       "swarm": "Swarm",
-      "sideChat": "Side chat",
       "requests": "Requests",
       "computer": "Computer",
       "artifact": "Artifact",
@@ -186,7 +234,7 @@
         "computer": "While an agent uses it"
       }
     },
-    "reference": "Reference in conversation",
+    "reference": "Mention in conversation",
     "keep": "Keep",
     "uncommitted": "Uncommitted changes",
     "stopSharing": "Stop {{agent}} using it",
@@ -198,6 +246,7 @@
   },
   "turnNotice": {
     "open": "Open",
+    "dismissAll": "Dismiss all",
     "finished_one": "{{count}} session finished",
     "finished_other": "{{count}} sessions finished",
     "waiting_one": "{{count}} session needs a look",

@@ -3,7 +3,8 @@
 // and names are the ones Kettu's stored sessions and remembered choices already hold.
 
 import type { ModelProvider } from '@shared/agent-host'
-import { carriedEffort } from '@shared/effort'
+import { carriedEffort, formatEffortLabel } from '@shared/effort'
+import { piThinkingLevels } from '@shared/pi-levels'
 import type { ConfigOption } from '@shared/thread'
 import { t } from '../i18n'
 import type { PiModel } from './protocol'
@@ -35,31 +36,6 @@ export function isPiMode(value: string): value is PiMode {
 // The models an extension reports are bounded, since the extension runs in the agent.
 const MAX_SCOPE = 10_000
 
-const PI_THINKING_LEVELS: readonly string[] = [
-  'off',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-]
-
-/**
- * Derives the thinking levels a native Pi model supports from its `reasoning` flag and optional
- * `thinkingLevelMap` (matching Pi's `off..high` defaults, `null` exclusions, and opt-in `xhigh`/`max`).
- */
-export function modelThinkingLevels(model: PiModel): string[] {
-  if (model.reasoning !== true) return []
-  const map = model.thinkingLevelMap
-  return PI_THINKING_LEVELS.filter((level) => {
-    const mapped = map?.[level]
-    if (mapped === null) return false
-    if (level === 'xhigh' || level === 'max') return typeof mapped === 'string'
-    return true
-  })
-}
-
 function thinkingOption(levels: readonly string[], value: string): ConfigOption {
   return {
     id: CONFIG.level,
@@ -68,7 +44,7 @@ function thinkingOption(levels: readonly string[], value: string): ConfigOption 
     category: 'thought_level',
     type: 'select',
     value,
-    choices: levels.map((level) => ({ value: level, name: `Thinking: ${level}` })),
+    choices: levels.map((level) => ({ value: level, name: formatEffortLabel(level) ?? level })),
   }
 }
 
@@ -76,17 +52,13 @@ function thinkingOption(levels: readonly string[], value: string): ConfigOption 
  * Pre-computed per-model `thought_level` options for native Pi models listed by
  * `get_available_models` (`null` for explicit `reasoning: false`; omitted when `reasoning` is unknown).
  */
-export function modelLevels(
-  models: readonly PiModel[],
-  scope: ReadonlySet<string> | null,
-): Record<string, ConfigOption | null> {
+export function modelLevels(models: readonly PiModel[]): Record<string, ConfigOption | null> {
   const result: Record<string, ConfigOption | null> = {}
   for (const model of models) {
     if (!model.provider || !model.id || model.provider.startsWith('kettu_')) continue
     const key = modelValue(model)
-    if (scope && !scope.has(key)) continue
     if (model.reasoning === true) {
-      const levels = modelThinkingLevels(model)
+      const levels = piThinkingLevels(model)
       result[key] =
         levels.length > 0
           ? thinkingOption(levels, levels.includes('medium') ? 'medium' : levels[0]!)
@@ -141,6 +113,17 @@ export function parseScope(text: string | undefined): ReadonlySet<string> | null
   return scope.size > 0 ? scope : null
 }
 
+/** Whether two model scopes name the same models in the same order. */
+export function sameScope(a: ReadonlySet<string> | null, b: ReadonlySet<string> | null): boolean {
+  if (a === b) return true
+  if (!a || !b || a.size !== b.size) return false
+  const iterB = b.values()
+  for (const value of a) {
+    if (value !== iterB.next().value) return false
+  }
+  return true
+}
+
 /** The providers pi lists models from, in its order, with how many models each lists. */
 export function modelProviders(models: readonly PiModel[]): ModelProvider[] {
   const counts = new Map<string, number>()
@@ -160,7 +143,7 @@ export interface Choices {
   levels: readonly string[]
   /** Configured effort levels for a custom provider model (`[]` when reasoning is disabled). */
   customLevels?: readonly string[]
-  /** The models pi scoped the session to; null for every model. */
+  /** Pi's configured `enabledModels` scope prioritized in the primary list; null when unscoped. */
   scope: ReadonlySet<string> | null
 }
 
@@ -198,16 +181,32 @@ export function configOptions(choices: Choices): ConfigOption[] {
     (model) => model.provider && model.id && !model.provider.startsWith('kettu_'),
   )
   if (listed.length > 0 || current) {
-    const shown = listed.filter((model) => {
-      const value = modelValue(model)
-      return !choices.scope || choices.scope.has(value) || value === current
-    })
     // A native model pi runs but no longer lists stays in the menu; a Kettu-managed `kettu_*`
     // model keeps its active `value` without adding a duplicate entry to the native choice list.
     const known =
-      current === null || currentIsManaged || shown.some((model) => modelValue(model) === current)
-    const ordered = known || !choices.model ? shown : [choices.model, ...shown]
-    const models = groupByProvider(ordered)
+      current === null || currentIsManaged || listed.some((model) => modelValue(model) === current)
+    const allNative = known || !choices.model ? listed : [choices.model, ...listed]
+    const featuredSet = new Set<string>()
+    let models: PiModel[]
+    if (choices.scope && choices.scope.size > 0) {
+      const byValue = new Map<string, PiModel>()
+      for (const model of allNative) {
+        const value = modelValue(model)
+        if (!byValue.has(value)) byValue.set(value, model)
+      }
+      const scoped: PiModel[] = []
+      for (const value of choices.scope) {
+        const model = byValue.get(value)
+        if (model && !featuredSet.has(value)) {
+          scoped.push(model)
+          featuredSet.add(value)
+        }
+      }
+      const rest = allNative.filter((model) => !featuredSet.has(modelValue(model)))
+      models = [...scoped, ...groupByProvider(rest)]
+    } else {
+      models = groupByProvider(allNative)
+    }
     if (models.length > 0 || current) {
       const grouped = new Set(models.map((model) => model.provider).filter(Boolean)).size > 1
       options.push({
@@ -217,12 +216,16 @@ export function configOptions(choices: Choices): ConfigOption[] {
         category: 'model',
         type: 'select',
         value: current ?? modelValue(models[0]!),
-        choices: models.map((model) => ({
-          value: modelValue(model),
-          name: `${model.provider}/${model.name?.trim() || model.id}`,
-          modelId: model.id,
-          ...(grouped && model.provider ? { group: model.provider } : {}),
-        })),
+        choices: models.map((model) => {
+          const value = modelValue(model)
+          return {
+            value,
+            name: `${model.provider}/${model.name?.trim() || model.id}`,
+            modelId: model.id,
+            ...(grouped && model.provider ? { group: model.provider } : {}),
+            ...(featuredSet.has(value) ? { featured: true as const } : {}),
+          }
+        }),
       })
     }
   }
@@ -256,7 +259,7 @@ export function configOptions(choices: Choices): ConfigOption[] {
       choices.levels.length > 0
         ? choices.levels
         : activeModel?.reasoning === true
-          ? modelThinkingLevels(activeModel)
+          ? piThinkingLevels(activeModel)
           : []
     const levels = baseLevels.includes(choices.level) ? baseLevels : [...baseLevels, choices.level]
     options.push(thinkingOption(levels, choices.level))

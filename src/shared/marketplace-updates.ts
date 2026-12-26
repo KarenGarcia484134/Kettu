@@ -1,11 +1,12 @@
 // Pure Marketplace extension update & attention aggregation shared across Sidebar, Marketplace,
 // and Settings › Updates. Separates blocking/review items (orange attention count) from routine
-// available updates (quiet blue dot / updates count) and classifies workflow update risk.
+// available updates (quiet blue dot / updates count). Every new workflow version waits for the
+// user's approval, so it always counts as held.
 
 import { listingIdOf, type CommunityStanding } from './market-community'
 import { compareVersions } from './market-publish'
 import {
-  displayTitle,
+  skillTitle,
   type MarketConnection,
   type MarketServer,
   type MarketSkill,
@@ -18,7 +19,6 @@ import { nativePluginLocaleText, type NativePluginRecord } from './native-plugin
 import { missingSettings, pluginState, pluginText, type InstalledKettuPlugin } from './plugins'
 import type { ThemeMarketplaceInstallResult } from './themes'
 import { workflowText, type WireWorkflowEntry } from './workflow'
-import type { WorkflowSecurityDiff } from './workflow-diff'
 
 export type MarketplaceUpdateKind = 'plugins' | 'skills' | 'mcp' | 'workflows' | 'themes'
 
@@ -53,8 +53,6 @@ export interface BatchUpdateRunResult {
 export type SidebarMarketplaceSignal =
   { kind: 'attention'; count: number } | { kind: 'updates'; count: number } | null
 
-export type WorkflowUpdateRisk = 'low' | 'review'
-
 export interface MarketplaceKindCounts {
   attention: number
   updates: number
@@ -79,8 +77,6 @@ export interface MarketplaceUpdateSummaryInput {
   nativePlugins?: readonly NativePluginRecord[]
   includeLocalNative?: boolean
   workflows?: readonly WireWorkflowEntry[]
-  /** Optional pre-classified workflow update risk by workflow entry ID. */
-  workflowUpdateRisks?: Readonly<Record<string, WorkflowUpdateRisk>>
   standings?: Readonly<Record<string, CommunityStanding>> | null
   installedThemes?: readonly MarketplaceThemeUpdateItem[]
   themeFailed?: boolean
@@ -117,7 +113,6 @@ export interface MarketplaceUpdateSummary {
   nativePluginsError: number
   workflowsAttention: number
   workflowsHeld: number
-  workflowsUpdates: number
   themesFailed: number
   themesUpdates: number
 }
@@ -138,20 +133,15 @@ export function communityUpdateVersion(
 }
 
 /**
- * Classifies a workflow security diff as `'review'` (high-risk: requires explicit pre-update
- * review dialog and holds the current version) vs `'low'` (safe 1-step update & approve).
+ * The newest version of its listing the user has settled on for a workflow, by taking it or by
+ * keeping their own file over it, which is what an update must be newer than. Null for a workflow
+ * from elsewhere.
  */
-export function classifyWorkflowUpdateRisk(diff: WorkflowSecurityDiff): WorkflowUpdateRisk {
-  if (!diff.hasBaseline) return 'review'
-  if (diff.toolsAdded.mcp.length > 0 || diff.toolsAdded.skills.length > 0) return 'review'
-  if (
-    diff.riskFlags.includes('new_tools') ||
-    diff.riskFlags.includes('review_gate_removed') ||
-    diff.riskFlags.includes('remote_host_changed')
-  ) {
-    return 'review'
-  }
-  return 'low'
+export function settledVersion(entry: Pick<WireWorkflowEntry, 'origin' | 'kept'>): string | null {
+  if (entry.origin?.kind !== 'community') return null
+  const { version } = entry.origin
+  const kept = entry.kept?.version
+  return kept && compareVersions(kept, version) > 0 ? kept : version
 }
 
 /** Aggregates blocking attention counts and routine update counts across all 6 extension kinds. */
@@ -170,7 +160,6 @@ export function deriveMarketplaceUpdateSummary(
   const plugins = input.plugins ?? []
   const nativePlugins = input.includeLocalNative ? (input.nativePlugins ?? []) : []
   const workflows = input.workflows ?? []
-  const workflowUpdateRisks = input.workflowUpdateRisks ?? {}
   const installedThemes = input.includeLocalThemes ? (input.installedThemes ?? []) : []
 
   const updateNames: string[] = []
@@ -222,7 +211,7 @@ export function deriveMarketplaceUpdateSummary(
       : null
     if (hasSkillUpdate || communityVer) {
       skillsUpdates++
-      updateNames.push(displayTitle(skill.name))
+      updateNames.push(skillTitle(skill))
     }
   }
 
@@ -237,7 +226,7 @@ export function deriveMarketplaceUpdateSummary(
       pluginsNeedsSetup++
       attentionNames.push(title)
     }
-    if (state === 'error') {
+    if (state === 'error' || state === 'recalled') {
       pluginsError++
       attentionNames.push(title)
     }
@@ -256,7 +245,7 @@ export function deriveMarketplaceUpdateSummary(
   for (const native of nativePlugins) {
     if (native.installState === 'not-installed') continue
     const title = nativePluginLocaleText(native.manifest, locale).title
-    if (native.runState.state === 'failed') {
+    if (native.runState.state === 'failed' || native.recall?.stopped) {
       nativePluginsError++
       attentionNames.push(title)
     }
@@ -272,7 +261,6 @@ export function deriveMarketplaceUpdateSummary(
 
   let workflowsAttention = 0
   let workflowsHeld = 0
-  let workflowsUpdates = 0
   for (const entry of workflows) {
     const name = entry.workflow ? workflowText(entry.workflow, locale).name : entry.name
     const needsApprovalOrFix =
@@ -285,21 +273,15 @@ export function deriveMarketplaceUpdateSummary(
       attentionNames.push(name)
       continue
     }
-    if (entry.origin?.kind === 'community') {
-      const nextVer = communityUpdateVersion(
-        standings?.[entry.origin.listingId],
-        entry.origin.version,
-      )
-      if (nextVer) {
-        if (workflowUpdateRisks[entry.id] === 'review') {
-          workflowsAttention++
-          workflowsHeld++
-          attentionNames.push(name)
-        } else {
-          workflowsUpdates++
-          updateNames.push(name)
-        }
-      }
+    const nextVer =
+      entry.origin?.kind === 'community'
+        ? communityUpdateVersion(standings?.[entry.origin.listingId], settledVersion(entry))
+        : null
+    // A new version, waiting beside the approved one or still on its listing. The approved one goes
+    // on working until the user has read the new one, so nothing is broken meanwhile.
+    if (entry.pending || nextVer) {
+      workflowsHeld++
+      updateNames.push(name)
     }
   }
 
@@ -330,7 +312,7 @@ export function deriveMarketplaceUpdateSummary(
     },
     workflows: {
       attention: workflowsAttention,
-      updates: workflowsUpdates,
+      updates: workflowsHeld,
     },
     themes: {
       attention: themesFailed,
@@ -352,7 +334,7 @@ export function deriveMarketplaceUpdateSummary(
     byKind.workflows.updates +
     byKind.themes.updates
 
-  const readyUpdateCount = updateCount + pluginsHeld + workflowsHeld
+  const readyUpdateCount = updateCount + pluginsHeld
 
   return {
     attentionCount,
@@ -376,7 +358,6 @@ export function deriveMarketplaceUpdateSummary(
     nativePluginsError,
     workflowsAttention,
     workflowsHeld,
-    workflowsUpdates,
     themesFailed,
     themesUpdates,
   }

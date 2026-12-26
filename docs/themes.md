@@ -9,10 +9,27 @@ This reference documents the tokens and stable DOM selectors exposed by the Kett
 ## Precedence and Boundaries
 
 - **User font sizes stay user-owned**: Base prose size (`--prose-size`, `--thread-prose-size`) and base code size (`--text-code`, `--code-size`, `--code-size-offset`) are controlled exclusively by Settings > Appearance. Themes only adjust type-scale ratios, line heights, letter spacing, and font weights; switching themes never changes the user's chosen text size or code font size.
+- **Interface text size stays user-owned**: Settings > Appearance > Text sets the interface's base size (`--ui-px`, 12 to 16, default 13), and `--ui-scale` is its ratio to 13. Every interface text step, row, control, menu, and dialog width multiplies by `--ui-scale`. Themes cannot set either; the row, control, button, and card header heights a theme gives are its values at 13 px and scale with the rest. Theme CSS that sets its own pixel sizes should multiply them by `var(--ui-scale)`.
 - **Reduce motion wins over themes**: When the operating system enables `prefers-reduced-motion: reduce` or the user sets Settings > Appearance > Reduce motion to `always`, Kettu forces `--motion-scale: 0` and `--motion-none: on` with `!important` and disables JavaScript-driven transitions and animations.
 - **Reduce transparency wins over themes**: When the operating system enables `prefers-reduced-transparency: reduce`, Kettu forces every `--blur-*` token to `0px`, disables `backdrop-filter`, and flattens translucent sidebar, popover, and dialog backgrounds to opaque colors.
-- **Brand marks stay outside themes**: Kettu's app mark (`--app-mark`, `--app-mark-tile`) and each agent's brand colors (`--brand-*`) are intentionally excluded from `THEME_TOKENS` and `THEME_VALUE_TOKENS`.
-- **Component slots fall back to the theme palette**: Every component-slot color token defaults to the semantic palette token it derives from, so themes that only define base palette tokens stay cohesive automatically.
+- **Brand marks stay outside themes**: Kettu's app mark (`--app-mark`, `--app-mark-tile`, `--kettu-tile`) and each agent's brand colors (`--brand-*`) are intentionally excluded from `THEME_TOKENS` and `THEME_VALUE_TOKENS`.
+- **Approvals and sign-in follow the theme**: Permission and command approvals, install and publish confirmations, plugin permission consent, sign-in and secret entry, delete confirmations, and update prompts take the theme's tokens, fonts, `theme.css`, and components like everything else (from 0.1.98; earlier versions draw them in the built-in theme). They carry `data-kettu-trust` with their kind, such as `permission` or `sign-in`. Every word on them is Kettu's: text that CSS writes (`content`, `list-style-type` and the like) and words a component template writes itself are left out there. The steps of an animation write no text anywhere: such a declaration in `@keyframes` is taken out, and the rest of the animation plays (from 0.1.99). With **Settings › Appearance › Keep approvals and sign-in in Kettu's look** on, they stay in the built-in theme inside an isolated Shadow DOM layer, where Kettu draws every part itself, menus and popovers opened from there included (from 0.1.99). A theme's own error notices and "Restore default appearance" always stay there.
+- **All other interface colors derive from theme tokens**: Every other custom property in `tokens.css` is either a documented token in `THEME_TOKENS` / `THEME_VALUE_TOKENS` or derived from one via `color-mix()` or relative colors (`rgb(from ...)` / `oklch(from ...)`), enforced by `pnpm lint`. Palette-only themes therefore theme the whole interface cohesively without specifying every area token.
+- **Component slots fall back to the theme palette**: Every component-slot and area color token defaults to the semantic palette token it derives from, so themes that only define base palette tokens stay cohesive automatically.
+- **Mobile client compatibility**: Mobile clients ignore desktop/web-specific color tokens they do not consume (such as menu bar tray panel, embedded renderer, onboarding, or desktop pane tokens) and fall back to each platform's built-in colors.
+
+## Package Files
+
+A format 2 theme package holds `theme.json`, an optional `theme.css`, `assets/`, and `components/` with the templates of the parts of the interface the theme draws itself ([reference](./theme-components.md)).
+
+- **Files Kettu does not know are left out**: a package may carry files a newer Kettu reads. An older one installs the theme without them and names them after installing. Unknown types inside `assets/`, unsafe paths, and files over their size limit still refuse the package.
+- **A package of components alone** has no `light`, `dark`, `fonts`, `tokens`, `backgrounds`, `window`, `icons`, `sounds` or `theme.css`. Using it changes only the parts it draws and leaves the user's theme as it is (from 0.1.98). The user can also take one component of any theme, under **Components** on its page or among the installed themes.
+- **Saving a file shows it at once** (from 0.1.98): Kettu watches its themes folder, so an installed theme can be edited in place. **Show in Finder** on the theme's page opens it. A template or style with a mistake leaves that part to Kettu, and the theme's page names the file and the line. Kettu checks each part when it installs the theme and again before it draws it, and one that fails takes no other part with it (from 0.1.99).
+- **Inspect components** (from 0.1.98), in the menu of a theme's page and under **Components** among the installed themes, shows what each part of the running app is called, which theme draws it, and its fields and actions. It copies the template and style to start from.
+- **The menu bar panel draws a theme's parts too** (from 0.1.99): `tray.widget` for its widgets, each kind in each of its sizes, and `usage.limits` for the plan limits of an account. The panel is a page of its own that loads the theme in use for these two parts only, and `theme.css` does not reach it. Kettu keeps the grid: a template draws inside the place of its widget, so moving, resizing and removing widgets works the same with any theme.
+- **`usage.limits` in the panel** has `place` `account`, as on the account card, and `panel` with the size of the widget it stands in. A template written before 0.1.99 draws its account card there, except in the narrow `4x1`, which Kettu draws unless the template reads `panel`.
+- **`minKettuVersion`** in `theme.json`, such as `"0.2.0"`, is the oldest Kettu the theme works with. An older one refuses the theme and says which version it needs.
+- **`layout`** in `theme.json` arranges groups of the interface by their public name: `at` places a group, `show` leaves it out, `order` and `hide` take ids of its entries, and `hover` shows entries only while their row is pointed at. It is a default: an arrangement the user made wins.
 
 ## Non-Color Value Tokens
 
@@ -43,22 +60,22 @@ Each key `<name>` in `THEME_VALUE_TOKENS` (`src/shared/theme-tokens.ts`) maps to
 
 ### Elevation and Shadows
 
-| Token                     | Kind     | Default (light)                                                          | Notes                               |
-| ------------------------- | -------- | ------------------------------------------------------------------------ | ----------------------------------- |
-| `elevation-card`          | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`             | Cards and flat raised containers    |
-| `elevation-control`       | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`             | Resting controls and inputs         |
-| `elevation-control-hover` | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 12%), 0 1px 2px rgb(0 0 0 / 6%)`             | Hovered outline controls            |
-| `elevation-raised`        | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`             | Selected rows and raised pills      |
-| `elevation-float`         | `shadow` | `0 1px 2px rgb(0 0 0 / 5%), 0 10px 24px -10px rgb(0 0 0 / 14%)`          | Floating toolbars and composer lift |
-| `elevation-popover`       | `shadow` | `0 12px 28px -10px rgb(0 0 0 / 16%), 0 1px 2px rgb(0 0 0 / 5%)`          | Popovers, menus, and hover cards    |
-| `elevation-dialog`        | `shadow` | `0 24px 56px -16px rgb(0 0 0 / 22%), 0 1px 2px rgb(0 0 0 / 5%)`          | Dialogs and settings modal          |
-| `elevation-toast`         | `shadow` | `0 0 0 1px rgb(255 255 255 / 6%), 0 12px 30px -10px rgb(10 16 24 / 50%)` | Toast stack notifications           |
-| `elevation-primary`       | `shadow` | `0 2px 4px rgb(0 0 0 / 10%)`                                             | Primary action elevation            |
-| `elevation-thumb`         | `shadow` | `0 1px 3px rgb(0 0 0 / 22%)`                                             | Switch and slider thumb shadow      |
-| `elevation-sunk`          | `shadow` | `0 0 #0000`                                                              | Pressed or recessed controls        |
-| `elevation-sheet`         | `shadow` | `0 0 #0000`                                                              | Main workbench sheets               |
-| `elevation-tray-pop`      | `shadow` | `0 -14px 32px -16px rgb(0 0 0 / 22%)`                                    | Upward-expanding composer trays     |
-| `elevation-attention`     | `shadow` | `0 16px 36px -22px rgb(30 45 70 / 25%)`                                  | Attention and approval cards        |
+| Token                     | Kind     | Default (light)                                                 | Notes                               |
+| ------------------------- | -------- | --------------------------------------------------------------- | ----------------------------------- |
+| `elevation-card`          | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`    | Cards and flat raised containers    |
+| `elevation-control`       | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`    | Resting controls and inputs         |
+| `elevation-control-hover` | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 12%), 0 1px 2px rgb(0 0 0 / 6%)`    | Hovered outline controls            |
+| `elevation-raised`        | `shadow` | `0 1px 1px -1px rgb(0 0 0 / 10%), 0 1px 2px rgb(0 0 0 / 5%)`    | Selected rows and raised pills      |
+| `elevation-float`         | `shadow` | `0 1px 2px rgb(0 0 0 / 5%), 0 10px 24px -10px rgb(0 0 0 / 14%)` | Floating toolbars and composer lift |
+| `elevation-popover`       | `shadow` | `0 12px 28px -10px rgb(0 0 0 / 16%), 0 1px 2px rgb(0 0 0 / 5%)` | Popovers, menus, and hover cards    |
+| `elevation-dialog`        | `shadow` | `0 24px 56px -16px rgb(0 0 0 / 22%), 0 1px 2px rgb(0 0 0 / 5%)` | Dialogs and settings modal          |
+| `elevation-toast`         | `shadow` | `0 0 0 1px rgb(0 0 0 / 10%), 0 12px 32px rgb(0 0 0 / 14%)`      | Toast stack notifications           |
+| `elevation-primary`       | `shadow` | `0 2px 4px rgb(0 0 0 / 10%)`                                    | Primary action elevation            |
+| `elevation-thumb`         | `shadow` | `0 1px 3px rgb(0 0 0 / 22%)`                                    | Switch and slider thumb shadow      |
+| `elevation-sunk`          | `shadow` | `0 0 #0000`                                                     | Pressed or recessed controls        |
+| `elevation-sheet`         | `shadow` | `0 0 #0000`                                                     | Main workbench sheets               |
+| `elevation-tray-pop`      | `shadow` | `0 -14px 32px -16px rgb(0 0 0 / 22%)`                           | Upward-expanding composer trays     |
+| `elevation-attention`     | `shadow` | `0 16px 36px -22px rgb(30 45 70 / 25%)`                         | Attention and approval cards        |
 
 ### Backdrop Blur
 
@@ -92,10 +109,10 @@ When `blur-surface`, `blur-sidebar`, or `blur-overlay` is greater than `0px`, Ke
 | `line-height-heading`    | `number` | `1.05` .. `1.7`   | `1.4`    | Section and Markdown heading line height                              |
 | `line-height-title`      | `number` | `1.05` .. `1.6`   | `1.2`    | Display and page title line height                                    |
 | `line-height-tight`      | `number` | `1` .. `1.6`      | `1.35`   | Compact dialog and card title line height                             |
-| `letter-spacing-ui`      | `number` | `-0.04` .. `0.08` | `-0.003` | UI text tracking in `em`                                              |
+| `letter-spacing-ui`      | `number` | `-0.04` .. `0.08` | `0`      | UI text tracking in `em`                                              |
 | `letter-spacing-prose`   | `number` | `-0.04` .. `0.08` | `0`      | Prose tracking in `em`                                                |
-| `letter-spacing-heading` | `number` | `-0.05` .. `0.08` | `-0.008` | Heading tracking in `em`                                              |
-| `letter-spacing-title`   | `number` | `-0.06` .. `0.08` | `-0.015` | Page title tracking in `em`                                           |
+| `letter-spacing-heading` | `number` | `-0.05` .. `0.08` | `0`      | Heading tracking in `em`                                              |
+| `letter-spacing-title`   | `number` | `-0.06` .. `0.08` | `0`      | Page title tracking in `em`                                           |
 | `letter-spacing-code`    | `number` | `-0.04` .. `0.1`  | `0`      | Code tracking in `em`                                                 |
 | `weight-normal`          | `number` | `300` .. `500`    | `400`    | Normal font weight                                                    |
 | `weight-medium`          | `number` | `400` .. `650`    | `500`    | Medium font weight                                                    |
@@ -219,12 +236,17 @@ Each component slot exposes both non-color geometry tokens (`THEME_VALUE_TOKENS`
 
 ### 9. Scrollbars
 
+Kettu draws every scrollbar itself, the same on each platform: nothing at rest, a thin bar while the user scrolls that fades a moment after, and a wider bar on a faint track when the pointer reaches it.
+
 - **Value tokens**:
-  - `scrollbar-size` (`length`, `4..18`, default `10`)
-  - `scrollbar-inset` (`length`, `0..6`, default `3`)
+  - `scrollbar-size` (`length`, `4..18`, default `10`): the gutter a scroller keeps
+  - `scrollbar-size-tight` (`length`, `4..18`, default `8`): the gutter in menus, popovers, text fields and the sidebar's list
+  - `scrollbar-inset` (`length`, `0..6`, default `2`): the bar's gap to the edge
+  - `scrollbar-thumb-size` (`length`, `2..14`, default `4`): the bar while scrolling
+  - `scrollbar-thumb-size-hover` (`length`, `2..14`, default `8`): the bar under the pointer and while dragged
   - `scrollbar-radius` (`length`, `0..9999`, default `9999`)
-  - `scrollbar-width` (`enum`: `thin` | `auto` | `none`, default `thin`)
-- **Color tokens**: `scrollbar-thumb`, `scrollbar-thumb-hover` (`text-tertiary`), `scrollbar-track` (`transparent`).
+  - `scrollbar-width` (`enum`: `auto` | `thin` | `none`, default `auto`): where a scroller follows it, `auto` lets Kettu draw the bar, `thin` shows the system's thin bar and `none` hides it
+- **Color tokens**: `scrollbar-thumb` (while scrolling), `scrollbar-thumb-hover` (under the pointer, falls back to `scrollbar-thumb`), `scrollbar-thumb-active` (dragged, falls back to `scrollbar-thumb-hover`), `scrollbar-track` (`transparent`), `scrollbar-track-hover` (`bg-hover`), `scrollbar-track-active` (`bg-selected`). The terminal's bar takes the same colors.
 - **Selectors**: `[data-kettu-slot="scrollbar"]`, `[data-kettu-slot="scrollbar-thumb"]` (for custom ScrollArea bars; native scrollbars read `--scrollbar-*` directly).
 
 ### 10. Subagent Results
@@ -248,56 +270,288 @@ Each component slot exposes both non-color geometry tokens (`THEME_VALUE_TOKENS`
 - **Color tokens**: `status-dot-running` (`control-on`), `status-dot-active` (`send`), `status-dot-waiting` (`attention-dot`), `status-dot-done` (`success`), `status-dot-error` (`danger`), `status-dot-warning` (`warning`), `status-dot-idle` (`border-strong`), `status-dot-live` (`success`), `status-dot-unread` (`control-on`).
 - **Selectors**: `[data-kettu-slot="status-dot"]` with `[data-status]` where applicable (`running`, `active`, `waiting`, `done`, `error`, `warning`, `idle`, `live`, `unread`).
 
+### 12. Toasts
+
+- **Value tokens**:
+  - `elevation-toast` (`shadow`, default `0 0 0 1px rgb(0 0 0 / 10%), 0 12px 32px rgb(0 0 0 / 14%)`)
+  - `blur-surface` (`length`, `0..40`, default `0`)
+- **Color tokens**: `toast` (fallback `bg-surface` when a theme defines `bg-surface`), `toast-foreground` (`text-primary`), `toast-success` (`success`), `toast-warning` (`warning`), `toast-info` (`info`), `toast-muted` (`text-tertiary`).
+- **Selectors**: `[data-kettu-slot="toast"]` (with `[data-toast-placement="bottom" | "top"]`). Toasts show above every dialog. Themed toast CSS can never cover trust decisions: toasts sit below elevated inline trust cards on the page, and take the built-in theme over a trust dialog.
+
+## Extended Color Tokens (Embedded Renderers and Interface Areas)
+
+All color tokens live in `THEME_TOKENS` (`src/shared/themes.ts`) with light and dark defaults in `src/renderer/src/styles/tokens.css`. Every token below has a palette fallback or `color-mix()` derivation when omitted by a palette-only theme, so themes do not need to define these unless they want finer control. Mobile clients ignore newly added tokens they do not map and fall back to each platform's built-in values.
+
+### Embedded Renderers
+
+#### Terminal Search and Scrollbar
+
+Mapped in `src/renderer/src/features/terminal/xterm-registry.ts` and `terminal-search.ts` alongside `terminal-background`, `terminal-foreground`, `terminal-cursor`, `terminal-selection`, and `ansi-*`.
+
+| Token                         | Light Default      | Dark Default             | Palette Fallback when Omitted                                            |
+| ----------------------------- | ------------------ | ------------------------ | ------------------------------------------------------------------------ |
+| `terminal-selection-inactive` | `rgb(0 0 0 / 10%)` | `rgb(255 255 255 / 12%)` | `color-mix(in srgb, var(--terminal-selection) 45%, transparent)`         |
+| `terminal-scrollbar`          | `rgb(0 0 0 / 16%)` | `rgb(255 255 255 / 18%)` | `color-mix(in srgb, var(--terminal-foreground) 18%, transparent)`        |
+| `terminal-scrollbar-hover`    | `rgb(0 0 0 / 32%)` | `rgb(255 255 255 / 34%)` | `color-mix(in srgb, var(--terminal-foreground) 34%, transparent)`        |
+| `terminal-scrollbar-active`   | `rgb(0 0 0 / 46%)` | `rgb(255 255 255 / 48%)` | `color-mix(in srgb, var(--terminal-foreground) 48%, transparent)`        |
+| `terminal-match`              | `#fde68a`          | `#5c4814`                | `color-mix(in srgb, var(--ansi-yellow) 28%, var(--terminal-background))` |
+| `terminal-match-fg`           | `#1c1917`          | `#fef3c7`                | `text-primary`                                                           |
+| `terminal-match-active`       | `#f2581b`          | `#ff6a2b`                | `control-on`                                                             |
+| `terminal-match-active-fg`    | `#ffffff`          | `#111113`                | `terminal-background`                                                    |
+
+#### Mermaid Diagrams
+
+Mapped in `src/renderer/src/features/session/markdown/mermaid-render.ts`.
+
+| Token                    | Light Default | Dark Default | Palette Fallback when Omitted                                  |
+| ------------------------ | ------------- | ------------ | -------------------------------------------------------------- |
+| `diagram-node-bg`        | `#ffffff`     | `#202026`    | `bg-surface`                                                   |
+| `diagram-node-border`    | `#d5dae3`     | `#34363f`    | `border-default`                                               |
+| `diagram-primary-bg`     | `#eef4fe`     | `#1b2538`    | `color-mix(in srgb, var(--control-on) 12%, var(--bg-surface))` |
+| `diagram-primary-border` | `#adc9f7`     | `#324d78`    | `color-mix(in srgb, var(--control-on) 38%, var(--bg-surface))` |
+| `diagram-primary-ink`    | `#164999`     | `#9bc0fb`    | `text-primary`                                                 |
+| `diagram-cluster-bg`     | `#f7f8fa`     | `#1a1b20`    | `bg-subtle`                                                    |
+| `diagram-edge`           | `#9ca5b4`     | `#626977`    | `border-strong`                                                |
+| `diagram-label-bg`       | `#ffffff`     | `#141416`    | `bg-app`                                                       |
+
+#### Diff Viewer Overrides
+
+Mapped to `@pierre/diffs` (`--diffs-*`) in `src/renderer/src/styles/globals.css` alongside `code-success`, `code-danger`, `diff-add`, `diff-add-word`, `diff-del`, and `diff-del-word` (the four `--diff-add*` / `--diff-del*` line and word tints now also re-derive from `code-success` and `code-danger` when omitted by an installed theme).
+
+| Token               | Light Default           | Dark Default            | Palette Fallback when Omitted      |
+| ------------------- | ----------------------- | ----------------------- | ---------------------------------- |
+| `diff-bg`           | `var(--bg-code-block)`  | `var(--bg-code-block)`  | `bg-code-block`                    |
+| `diff-modified`     | `#009fff`               | `#69b1ff`               | `control-on`                       |
+| `diff-gutter-fg`    | `var(--syntax-comment)` | `var(--syntax-comment)` | `syntax-comment` (`text-tertiary`) |
+| `diff-separator-bg` | `var(--bg-subtle)`      | `var(--bg-subtle)`      | `bg-subtle`                        |
+| `diff-selection-bg` | `var(--selection)`      | `var(--selection)`      | `selection`                        |
+
+#### Document and Word Preview
+
+Mapped in `src/renderer/src/features/files/word-document.css`, PDF/sheet previews, and the artifact canvas.
+
+| Token          | Light Default         | Dark Default            | Palette Fallback when Omitted                                                                                                |
+| -------------- | --------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `canvas`       | `#ffffff`             | `#ffffff`               | Built-in paper (`#ffffff` unless explicitly overridden)                                                                      |
+| `canvas-ink`   | `#000000`             | `#000000`               | Built-in ink (`#000000` unless explicitly overridden)                                                                        |
+| `comment-mark` | `rgb(0 96 226 / 14%)` | `rgb(91 154 255 / 22%)` | `light-dark(color-mix(in srgb, var(--control-on) 14%, transparent), color-mix(in srgb, var(--control-on) 22%, transparent))` |
+
+### Interface Areas
+
+#### Menu Bar Tray Panel
+
+Derived tray surfaces (`--tray-sheet`, hover/press states, hairlines, skeleton steps, and tooltips) follow these tokens automatically.
+
+| Token           | Light Default | Dark Default | Palette Fallback when Omitted                                                                |
+| --------------- | ------------- | ------------ | -------------------------------------------------------------------------------------------- |
+| `tray-tile-bg`  | `#f3f6fa`     | `#212124`    | `light-dark(color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-surface)), var(--bg-surface))` |
+| `tray-ink`      | `#141a33`     | `#f4f4f5`    | `text-primary`                                                                               |
+| `tray-accent`   | `#2f6fe4`     | `#6b9bff`    | `control-on`                                                                                 |
+| `tray-fox`      | `#f2581b`     | `#ff6b2c`    | `send`                                                                                       |
+| `tray-pos`      | `#1f9d63`     | `#3fbf86`    | `success`                                                                                    |
+| `tray-danger`   | `#d8423b`     | `#f06e67`    | `danger`                                                                                     |
+| `tray-warn-ink` | `#b4690e`     | `#fbbf24`    | `warning`                                                                                    |
+
+#### Artifact Kinds
+
+Each kind's `-tint` and `-glow` variables derive automatically from its primary kind token.
+
+| Token           | Light Default | Dark Default | Palette Fallback when Omitted |
+| --------------- | ------------- | ------------ | ----------------------------- |
+| `kind-web`      | `#2d6e7e`     | `#6cc0d2`    | `ansi-cyan`                   |
+| `kind-canvas`   | `#7653c9`     | `#a88beb`    | `ansi-magenta`                |
+| `kind-document` | `#2f6bd1`     | `#7fa9f2`    | `ansi-blue`                   |
+| `kind-slides`   | `#c65a14`     | `#f2a066`    | `attention`                   |
+| `kind-sheet`    | `#1f7a4d`     | `#74cf9c`    | `success`                     |
+| `kind-diagram`  | `#a8386b`     | `#ef93b8`    | `ansi-red`                    |
+
+#### Diagram Artifacts
+
+The colors a diagram's nodes, lanes and edges are named by. The defaults are those of an exported picture, in `src/shared/diagram/palette.ts`. Other parts of a diagram take the Mermaid tokens above.
+
+| Token                 | Light Default | Dark Default | Palette Fallback when Omitted                                     |
+| --------------------- | ------------- | ------------ | ----------------------------------------------------------------- |
+| `diagram-gray-fill`   | `#f1f2f4`     | `#2b2c30`    | `color-mix(in srgb, var(--text-tertiary) 13%, var(--bg-surface))` |
+| `diagram-gray-line`   | `#a4a8b0`     | `#6c6f77`    | `color-mix(in srgb, var(--text-tertiary) 62%, var(--bg-surface))` |
+| `diagram-blue-fill`   | `#e8effb`     | `#1d2a40`    | `color-mix(in srgb, var(--ansi-blue) 13%, var(--bg-surface))`     |
+| `diagram-blue-line`   | `#7fa5e6`     | `#4f78bd`    | `color-mix(in srgb, var(--ansi-blue) 62%, var(--bg-surface))`     |
+| `diagram-green-fill`  | `#e6f2eb`     | `#1b3126`    | `color-mix(in srgb, var(--ansi-green) 13%, var(--bg-surface))`    |
+| `diagram-green-line`  | `#74b494`     | `#458a67`    | `color-mix(in srgb, var(--ansi-green) 62%, var(--bg-surface))`    |
+| `diagram-amber-fill`  | `#faf1dd`     | `#352b17`    | `color-mix(in srgb, var(--ansi-yellow) 13%, var(--bg-surface))`   |
+| `diagram-amber-line`  | `#d3a94c`     | `#957431`    | `color-mix(in srgb, var(--ansi-yellow) 62%, var(--bg-surface))`   |
+| `diagram-red-fill`    | `#f9e9e6`     | `#3a2320`    | `color-mix(in srgb, var(--ansi-red) 13%, var(--bg-surface))`      |
+| `diagram-red-line`    | `#d98c80`     | `#a85d52`    | `color-mix(in srgb, var(--ansi-red) 62%, var(--bg-surface))`      |
+| `diagram-violet-fill` | `#f0ebfa`     | `#2b2440`    | `color-mix(in srgb, var(--ansi-magenta) 13%, var(--bg-surface))`  |
+| `diagram-violet-line` | `#a78fdd`     | `#7a62b5`    | `color-mix(in srgb, var(--ansi-magenta) 62%, var(--bg-surface))`  |
+
+#### Bot Avatar Palettes
+
+Each palette's `-bg` and `-fg` backing/monogram tokens derive automatically from its `-paper` token.
+
+| Token                     | Default   | Palette Fallback when Omitted |
+| ------------------------- | --------- | ----------------------------- |
+| `bot-avatar-fox-paper`    | `#fa5615` | `attention-dot`               |
+| `bot-avatar-slate-paper`  | `#5d6e84` | `text-tertiary`               |
+| `bot-avatar-sage-paper`   | `#2e9e64` | `ansi-green`                  |
+| `bot-avatar-indigo-paper` | `#4f5be6` | `ansi-blue`                   |
+| `bot-avatar-amber-paper`  | `#f2a516` | `ansi-yellow`                 |
+| `bot-avatar-rose-paper`   | `#e8457a` | `ansi-red`                    |
+| `bot-avatar-cyan-paper`   | `#169cb8` | `ansi-cyan`                   |
+| `bot-avatar-plum-paper`   | `#9455d0` | `ansi-magenta`                |
+
+#### Agent Accent Dots and Project Icons
+
+| Group               | Tokens                                                                                                                                                                        | Palette Fallbacks when Omitted                                                                                                |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Agent accent dots   | `agent-teal`, `agent-violet`, `agent-amber`, `agent-rose`, `agent-green`, `agent-slate`                                                                                       | `ansi-cyan`, `ansi-magenta`, `warning`, `danger`, `success`, `text-tertiary`                                                  |
+| Project icon colors | `project-icon-red`, `project-icon-orange`, `project-icon-yellow`, `project-icon-green`, `project-icon-blue`, `project-icon-purple`, `project-icon-pink`, `project-icon-slate` | `ansi-red`, `attention-dot`, `ansi-yellow`, `ansi-green`, `ansi-blue`, `ansi-magenta`, `ansi-bright-magenta`, `text-tertiary` |
+| Default folder icon | `project-folder-tab` (`#1a8cf0`), `project-folder-body` (`#45b6ff`)                                                                                                           | `ansi-blue`, `color-mix(in srgb, var(--project-folder-tab) 74%, var(--canvas))`                                               |
+
+#### Panes, Onboarding, Composer Effort, and Semantic Fills
+
+| Token                    | Light Default | Dark Default | Palette Fallback when Omitted                                                                                                   |
+| ------------------------ | ------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `pane-agent`             | `#f2581b`     | `#ff6a2b`    | `send`                                                                                                                          |
+| `pane-asks`              | `#a855f7`     | `#c084fc`    | `merged`                                                                                                                        |
+| `pane-you`               | `#0ea5e9`     | `#38bdf8`    | `info`                                                                                                                          |
+| `onboarding-sky-top`     | `#e3ecf8`     | `#0b1122`    | `light-dark(color-mix(in srgb, var(--info) 16%, var(--bg-app)), color-mix(in srgb, var(--info) 12%, var(--bg-sidebar)))`        |
+| `onboarding-sky-low`     | `#e6ebf2`     | `#13151b`    | `light-dark(color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-app)), color-mix(in srgb, var(--bg-sidebar) 60%, var(--bg-app)))` |
+| `composer-ultra-text`    | `#7c3aed`     | `#a78bfa`    | `ansi-magenta`                                                                                                                  |
+| `destructive-foreground` | `#ffffff`     | `#121213`    | `bg-surface`                                                                                                                    |
+| `on-fill`                | `#ffffff`     | `#ffffff`    | Built-in `#ffffff` unless explicitly overridden                                                                                 |
+
+#### Plan Limits and Usage Meters (Palette Fallbacks)
+
+Existing tokens `limit-ok`, `limit-warn`, `limit-bad`, `usage-green`, `usage-blue`, `usage-orange`, and `usage-red` now inherit from `info`, `warning`, `danger`, `success`, `info`, `attention-dot`, and `danger` respectively when omitted by a palette-only theme, and all `--plan-wave-*` liquid meters derive from them.
+
 ## Stable DOM Selectors
 
-Theme stylesheets should target these documented `data-kettu-region` and `data-kettu-slot` attributes rather than internal layout classes.
+Theme stylesheets should target these documented `data-kettu-region`, `data-kettu-pane`, and `data-kettu-slot` attributes rather than internal layout classes.
+
+- **Naming**: All region, pane, and slot names are kebab-case.
+- **Plugin content slot prefix**: Content slots contributed by plugins are named `<region>.<kind>` (for example `sidebar.page`, `side-panel.pane`, `topbar.action`), so every region that hosts plugin content uses that exact prefix as its `data-kettu-region` name.
 
 ### Main Regions (`data-kettu-region`)
 
-| Selector                              | Area                                                               |
-| ------------------------------------- | ------------------------------------------------------------------ |
-| `[data-kettu-region="app"]`           | Root window container                                              |
-| `[data-kettu-region="workbench"]`     | Main shell frame containing sidebar and sheets                     |
-| `[data-kettu-region="sidebar"]`       | Left navigation and session list sidebar                           |
-| `[data-kettu-region="main"]`          | Main sheet frame beside the sidebar                                |
-| `[data-kettu-region="sheet"]`         | Individual workbench sheet or split pane                           |
-| `[data-kettu-region="topbar"]`        | Top bar header inside a sheet                                      |
-| `[data-kettu-region="thread"]`        | Session message thread scroller                                    |
-| `[data-kettu-region="composer"]`      | Prompt composer container                                          |
-| `[data-kettu-region="side-panel"]`    | Right side panel (files, terminal, browser, git, board, artifacts) |
-| `[data-kettu-region="bottom-dock"]`   | Bottom-docked terminal sheet                                       |
-| `[data-kettu-region="settings"]`      | Settings modal container                                           |
-| `[data-kettu-region="settings-nav"]`  | Settings left navigation rail                                      |
-| `[data-kettu-region="settings-body"]` | Settings active section scroller                                   |
+| Selector                                | Area                                                                                 |
+| --------------------------------------- | ------------------------------------------------------------------------------------ |
+| `[data-kettu-region="app"]`             | Root window container                                                                |
+| `[data-kettu-region="workbench"]`       | Main shell frame containing sidebar and sheets                                       |
+| `[data-kettu-region="sidebar"]`         | Left navigation and session list sidebar (classic and activity bar styles)           |
+| `[data-kettu-region="activity-bar"]`    | Vertical icon rail at the left edge of the sidebar when the activity bar style is on |
+| `[data-kettu-region="main"]`            | Main sheet frame beside the sidebar                                                  |
+| `[data-kettu-region="sheet"]`           | Individual workbench sheet or split pane                                             |
+| `[data-kettu-region="topbar"]`          | Top bar header inside a sheet or page                                                |
+| `[data-kettu-region="thread"]`          | Session message thread scroller                                                      |
+| `[data-kettu-region="composer"]`        | Prompt composer container                                                            |
+| `[data-kettu-region="side-panel"]`      | Right side panel (and Bot workbench browser/swarm drawers)                           |
+| `[data-kettu-region="bottom-dock"]`     | Bottom-docked terminal sheet                                                         |
+| `[data-kettu-region="settings"]`        | Settings modal container                                                             |
+| `[data-kettu-region="settings-nav"]`    | Settings left navigation rail                                                        |
+| `[data-kettu-region="settings-body"]`   | Settings active section scroller                                                     |
+| `[data-kettu-region="overview"]`        | Overview page (Review, Panorama, and Resolved views)                                 |
+| `[data-kettu-region="usage"]`           | Usage and Plan Limits page                                                           |
+| `[data-kettu-region="routines"]`        | Routines list, routine detail, and new routine pages                                 |
+| `[data-kettu-region="artifacts"]`       | Artifacts directory and Recently deleted page                                        |
+| `[data-kettu-region="artifact"]`        | Full-page artifact viewer                                                            |
+| `[data-kettu-region="marketplace"]`     | Marketplace directory, item listings, installed, updates, and publisher pages        |
+| `[data-kettu-region="bot"]`             | Bot workbench and New Bot pages                                                      |
+| `[data-kettu-region="task"]`            | Task flowchart and timeline workbench                                                |
+| `[data-kettu-region="workflow-editor"]` | Visual and YAML workflow editor                                                      |
+| `[data-kettu-region="remote-desktop"]`  | Remote Desktop hub and remote screen viewer                                          |
+| `[data-kettu-region="launch"]`          | Launch placeholder and startup retry state                                           |
+| `[data-kettu-region="new"]`             | New session start screen                                                             |
+| `[data-kettu-region="onboarding"]`      | First-run onboarding overlay                                                         |
+| `[data-kettu-region="tray"]`            | Menu bar panel root container                                                        |
+| `[data-kettu-region="search"]`          | Global search palette popup                                                          |
+
+### Side-Panel Panes (`data-kettu-pane`)
+
+Each side-panel pane kind exposes a `data-kettu-pane` attribute on `[data-kettu-region="side-panel"]` (and on standalone docks/rails where a pane can detach: `[data-kettu-region="bottom-dock"]` for `terminal`, the floating board rail for `board`, and Bot workbench drawers for `browser` and `swarm`).
+
+| Selector                        | Pane                                                         |
+| ------------------------------- | ------------------------------------------------------------ |
+| `[data-kettu-pane="files"]`     | Files workspace (tree, open file tabs, editor, and previews) |
+| `[data-kettu-pane="diff"]`      | Diff document tab                                            |
+| `[data-kettu-pane="git"]`       | Git changes, commits, stashes, and pull requests pane        |
+| `[data-kettu-pane="git-graph"]` | Git branch graph pane                                        |
+| `[data-kettu-pane="terminal"]`  | Integrated terminal pane (side panel and bottom dock)        |
+| `[data-kettu-pane="browser"]`   | In-app browser pane (side panel and Bot browser drawer)      |
+| `[data-kettu-pane="board"]`     | Session board (side panel and floating rail)                 |
+| `[data-kettu-pane="artifacts"]` | Session and project artifacts list pane                      |
+| `[data-kettu-pane="artifact"]`  | Artifact viewer opened in the side panel                     |
+| `[data-kettu-pane="swarm"]`     | Swarm lanes and board pane (side panel and Bot swarm drawer) |
+| `[data-kettu-pane="side-chat"]` | Side chat window                                             |
+| `[data-kettu-pane="requests"]`  | Requests inspector pane                                      |
+| `[data-kettu-pane="devices"]`   | Devices simulator and emulator pane                          |
+| `[data-kettu-pane="computer"]`  | Computer use live window pane                                |
+| `[data-kettu-pane="plugin"]`    | Plugin-contributed side-panel pane                           |
+| `[data-kettu-pane="surfaces"]`  | Side-panel surface chooser when no tab is selected           |
 
 ### Component Slots (`data-kettu-slot`)
 
-| Selector                                  | Component                                            | State Attributes                                                                      |
-| ----------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `[data-kettu-slot="message-user"]`        | User turn wrapper                                    | -                                                                                     |
-| `[data-kettu-slot="message-user-bubble"]` | User message bubble                                  | `[data-run-notice]`                                                                   |
-| `[data-kettu-slot="message-agent"]`       | Agent reply container                                | `[data-entry-id]`                                                                     |
-| `[data-kettu-slot="link"]`                | Inline web or file link in replies                   | -                                                                                     |
-| `[data-kettu-slot="link-icon"]`           | Site icon tile inside a link                         | `[data-local]`                                                                        |
-| `[data-kettu-slot="code-block"]`          | Code block or command bar frame                      | `[data-transcript]`, `[data-run]`                                                     |
-| `[data-kettu-slot="code-block-header"]`   | Code block header bar                                | -                                                                                     |
-| `[data-kettu-slot="composer-tray"]`       | Expandable tray above the composer                   | `[data-open]`, `[data-alone]`                                                         |
-| `[data-kettu-slot="composer-send"]`       | Composer send, queue, or stop button                 | `[data-stop]`, `[aria-busy="true"]`                                                   |
-| `[data-kettu-slot="sidebar-item"]`        | Sidebar navigation, folder, or session row           | `[aria-current="page"]`, `[data-multi-selected]`                                      |
-| `[data-kettu-slot="sidebar-group"]`       | Sidebar section label                                | -                                                                                     |
-| `[data-kettu-slot="tabs"]`                | Tab bar or segmented tab list                        | `[data-variant]`                                                                      |
-| `[data-kettu-slot="tab"]`                 | Individual tab button or surface tab                 | `[data-selected]`, `[data-active]`, `[aria-selected="true"]`                          |
-| `[data-kettu-slot="button"]`              | Button primitive                                     | `[data-variant]`, `[data-size]`                                                       |
-| `[data-kettu-slot="switch"]`              | Toggle switch track                                  | `[data-checked]`, `[data-unchecked]`, `[data-size]`                                   |
-| `[data-kettu-slot="switch-thumb"]`        | Toggle switch thumb                                  | -                                                                                     |
-| `[data-kettu-slot="scrollbar"]`           | Custom ScrollArea bar track                          | `[data-orientation]`                                                                  |
-| `[data-kettu-slot="scrollbar-thumb"]`     | Custom ScrollArea thumb                              | -                                                                                     |
-| `[data-kettu-slot="subagent-result"]`     | Subagent progress card or ended row                  | `[data-state="done" \| "stopped" \| "failed" \| "running" \| "waiting" \| "pending"]` |
-| `[data-kettu-slot="status-dot"]`          | Status indicator dot                                 | `[data-status]`                                                                       |
-| `[data-kettu-slot="dialog"]`              | Dialog popup surface                                 | -                                                                                     |
-| `[data-kettu-slot="popover"]`             | Popover, menu, select, combobox, or hover card popup | -                                                                                     |
-| `[data-kettu-slot="tooltip"]`             | Tooltip popup                                        | -                                                                                     |
-| `[data-kettu-slot="toast"]`               | Toast stack container                                | -                                                                                     |
+| Selector                                     | Component                                                               | State Attributes                                                                                 |
+| -------------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `[data-kettu-slot="message-user"]`           | User turn wrapper                                                       | -                                                                                                |
+| `[data-kettu-slot="message-user-bubble"]`    | User message bubble                                                     | `[data-run-notice]`                                                                              |
+| `[data-kettu-slot="message-agent"]`          | Agent reply container                                                   | `[data-entry-id]`                                                                                |
+| `[data-kettu-slot="link"]`                   | Inline web or file link in replies                                      | -                                                                                                |
+| `[data-kettu-slot="link-icon"]`              | Site icon tile inside a link                                            | `[data-local]`                                                                                   |
+| `[data-kettu-slot="code-block"]`             | Code block or command bar frame                                         | `[data-transcript]`, `[data-run]`                                                                |
+| `[data-kettu-slot="code-block-header"]`      | Code block header bar                                                   | -                                                                                                |
+| `[data-kettu-slot="composer-tray"]`          | Expandable tray above the composer                                      | `[data-open]`, `[data-alone]`                                                                    |
+| `[data-kettu-slot="composer-send"]`          | Composer send, queue, or stop button                                    | `[data-stop]`, `[aria-busy="true"]`                                                              |
+| `[data-kettu-slot="composer-stash-trigger"]` | Prompt stash trigger button in the composer toolbar                     | `[disabled]`                                                                                     |
+| `[data-kettu-slot="sidebar-item"]`           | Sidebar navigation, activity bar, folder, bot, task, or session button  | `[aria-current="page"]`, `[data-multi-selected]`                                                 |
+| `[data-kettu-slot="sidebar-group"]`          | Sidebar section heading or collapsible view header                      | -                                                                                                |
+| `[data-kettu-slot="user-action"]`            | Sidebar Settings action button (classic footer and activity bar)        | `[aria-current="page"]`                                                                          |
+| `[data-kettu-slot="session-row"]`            | Sidebar session, task, or bot work group row wrapper                    | `[data-indent]`, `[data-menu]`, `[data-has-badges]`, `[data-badge-open]`                         |
+| `[data-kettu-slot="row-badge"]`              | Session row inline badge (worktree, PR, subagent, host, folder, draft)  | `[data-worktree-mark]`, `[data-pr-badge]`, `[data-subagent-badge]`, `[data-host-pill]`           |
+| `[data-kettu-slot="tabs"]`                   | Tab bar or segmented tab list                                           | `[data-variant]`                                                                                 |
+| `[data-kettu-slot="tab"]`                    | Individual tab button or surface tab                                    | `[data-selected]`, `[data-active]`, `[aria-selected="true"]`                                     |
+| `[data-kettu-slot="button"]`                 | Button primitive                                                        | `[data-variant]`, `[data-size]`                                                                  |
+| `[data-kettu-slot="input"]`                  | Text input primitive and Settings inputs                                | `[disabled]`, `[aria-invalid="true"]`                                                            |
+| `[data-kettu-slot="textarea"]`               | Multi-line textarea primitive                                           | `[disabled]`, `[aria-invalid="true"]`                                                            |
+| `[data-kettu-slot="select"]`                 | Select trigger button (UI primitive, Settings, and Routines)            | `[data-variant]`, `[data-size]`, `[data-popup-open]`, `[aria-expanded="true"]`                   |
+| `[data-kettu-slot="checkbox"]`               | Checkbox primitive                                                      | `[data-checked]`, `[data-unchecked]`, `[data-indeterminate]`, `[data-disabled]`                  |
+| `[data-kettu-slot="radio"]`                  | Radio item or radio option tile                                         | `[data-variant="tile"]`, `[data-checked]`, `[data-unchecked]`, `[data-disabled]`                 |
+| `[data-kettu-slot="switch"]`                 | Toggle switch track (UI primitive, Settings, and Routines)              | `[data-checked]`, `[data-unchecked]`, `[aria-checked]`, `[data-size]`                            |
+| `[data-kettu-slot="switch-thumb"]`           | Toggle switch thumb                                                     | -                                                                                                |
+| `[data-kettu-slot="card"]`                   | Card primitive, Settings row group cards, and plan quota cards          | `[data-variant]`, `[data-size]`                                                                  |
+| `[data-kettu-slot="badge"]`                  | Badge primitive and Settings status pills                               | `[data-variant]`, `[data-tone]`                                                                  |
+| `[data-kettu-slot="empty"]`                  | Empty state container (UI primitive and side-panel empty state)         | -                                                                                                |
+| `[data-kettu-slot="avatar"]`                 | Avatar primitive and Bot squircle avatar                                | `[data-size]`                                                                                    |
+| `[data-kettu-slot="callout"]`                | Inline alert, notice, or callout banner                                 | `[data-variant]`, `[data-tone]`                                                                  |
+| `[data-kettu-slot="progress"]`               | Progress bar and Settings quota meter                                   | `[data-tone]`                                                                                    |
+| `[data-kettu-slot="skeleton"]`               | Skeleton loading placeholder                                            | -                                                                                                |
+| `[data-kettu-slot="kbd"]`                    | Keyboard shortcut key cap                                               | `[data-variant]`                                                                                 |
+| `[data-kettu-slot="menu-item"]`              | Dropdown, context, select, combobox, and shell menu item                | `[data-variant]`, `[data-highlighted]`, `[data-checked]`, `[data-disabled]`                      |
+| `[data-kettu-slot="scrollbar"]`              | Custom ScrollArea bar track                                             | `[data-orientation]`                                                                             |
+| `[data-kettu-slot="scrollbar-thumb"]`        | Custom ScrollArea thumb                                                 | -                                                                                                |
+| `[data-kettu-slot="subagent-result"]`        | Subagent progress card or ended row                                     | `[data-state="done" \| "stopped" \| "failed" \| "running" \| "waiting" \| "pending"]`            |
+| `[data-kettu-slot="status-dot"]`             | Status indicator dot                                                    | `[data-status]`, `[data-tone]`                                                                   |
+| `[data-kettu-slot="file-tree-row"]`          | File tree row (single-root, multi-root, and external symlink rows)      | `[aria-selected="true"]`, `[aria-expanded]`, `[aria-current]`, `[data-chosen]`, `[data-ignored]` |
+| `[data-kettu-slot="diff-view"]`              | Diff container (Files diff tab, Bot diff dialog, and inline diffs)      | -                                                                                                |
+| `[data-kettu-slot="git-change-row"]`         | Git changed-file row (Git pane, branch graph commit files, and popover) | `[data-expanded]`, `[aria-current]`                                                              |
+| `[data-kettu-slot="marketplace-card"]`       | Marketplace item, featured, search hit, theme, and avatar pack cards    | -                                                                                                |
+| `[data-kettu-slot="artifact-card"]`          | Artifact grid tile, thread artifact card, and starter cards             | `[data-kind]`, `[data-form]`, `[data-open]`, `[data-selected]`, `[data-gone]`                    |
+| `[data-kettu-slot="usage-chart"]`            | Usage page chart and summary metric sections                            | -                                                                                                |
+| `[data-kettu-slot="overview-card"]`          | Overview pulse tiles, surface cards, and review card hosts              | `[data-risk]`                                                                                    |
+| `[data-kettu-slot="dialog"]`                 | Dialog or non-trust AlertDialog popup surface                           | -                                                                                                |
+| `[data-kettu-slot="popover"]`                | Popover, menu, select, combobox, or hover card popup                    | -                                                                                                |
+| `[data-kettu-slot="tooltip"]`                | Tooltip popup                                                           | -                                                                                                |
+| `[data-kettu-slot="toast"]`                  | Toast stack container                                                   | `[data-toast-placement="bottom" \| "top"]`                                                       |
+
+### Section and Setting Row Attributes (`data-section`, `data-setting-row`)
+
+In addition to `data-kettu-*`, these scoped attributes identify named sections and individual settings rows:
+
+| Attribute / Selector                                                | Scope and Values                                                                                                                                                                                                                                                                                                           |
+| ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `[data-kettu-region="settings-body"] [data-section="<id>"]`         | Active Settings section body (`general`, `appearance`, `conversation`, `notifications`, `shortcuts`, `account`, `browser`, `remote`, `agents`, `roles`, `harnesses`, `providers`, `memory`, `workflows`, `bots`, `devtools`, `permissions`, `artifacts`, `usage`, `migration`, `storage`, `advanced`, `updates`, `about`). |
+| `[data-kettu-slot="composer-tray"] [data-section="<id>"]`           | Composer tray section (`inter-session-queue`, `stash`, `live`, `ssh-forwards`, `swarm-worker`).                                                                                                                                                                                                                            |
+| `[data-kettu-pane="board"] [data-section="<id>"]`                   | Session board section (`git`, `agents`, `terminals`, `status`, `artifacts`).                                                                                                                                                                                                                                               |
+| `[data-kettu-region="settings-body"] [data-setting-row="<row-id>"]` | Individual Settings row, row group card, or item page header identified by its stable catalog row ID (such as `storage`, `github`, `environment`, `font-<role>-cjk`, `providers-<layer>`).                                                                                                                                 |
 
 ### Example Theme CSS
 
@@ -317,8 +571,17 @@ Theme stylesheets should target these documented `data-kettu-region` and `data-k
 }
 ```
 
+## Measuring a Theme
+
+[`tools/theme-bench`](../tools/theme-bench/README.md) runs the same work in an installed Kettu with the built-in theme and with yours, and shows what yours adds at rest, while typing, opening sessions, streaming and scrolling. It names the slowest selectors and lists the usual causes. It is one file without dependencies:
+
+```sh
+node tools/theme-bench/run.mjs path/to/my-theme
+```
+
 ## Selector Renames and Changelog
 
-Any change to a documented `data-kettu-region` or `data-kettu-slot` name, or its state attribute values, must be recorded here alongside the release that changes it.
+Any change to a documented `data-kettu-region`, `data-kettu-pane`, or `data-kettu-slot` name, or its state attribute values, must be recorded here alongside the release that changes it.
 
+- **Full view, pane, and component selector coverage**: Added `data-kettu-region` for main views and chrome (`overview`, `usage`, `routines`, `artifacts`, `artifact`, `marketplace`, `bot`, `task`, `workflow-editor`, `remote-desktop`, `launch`, `new`, `activity-bar`, `onboarding`, `tray`, `search`); added `data-kettu-pane` for every side-panel pane kind (`files`, `diff`, `git`, `git-graph`, `terminal`, `browser`, `board`, `artifacts`, `artifact`, `swarm`, `side-chat`, `requests`, `devices`, `computer`, `plugin`, `surfaces`); added `data-kettu-slot` for shared primitives and feature components (`input`, `textarea`, `select`, `checkbox`, `radio`, `card`, `badge`, `empty`, `avatar`, `callout`, `progress`, `skeleton`, `kbd`, `menu-item`, `session-row`, `row-badge`, `file-tree-row`, `diff-view`, `git-change-row`, `marketplace-card`, `artifact-card`, `usage-chart`, `overview-card`); and documented existing `user-action`, `composer-stash-trigger`, `data-section`, and `data-setting-row` attributes plus the `<region>.<kind>` plugin content slot prefix rule.
 - **Initial stable contract**: Introduced `data-kettu-region` (`app`, `workbench`, `sidebar`, `main`, `sheet`, `topbar`, `thread`, `composer`, `side-panel`, `bottom-dock`, `settings`, `settings-nav`, `settings-body`) and `data-kettu-slot` (`message-user`, `message-user-bubble`, `message-agent`, `link`, `link-icon`, `code-block`, `code-block-header`, `composer-tray`, `composer-send`, `sidebar-item`, `sidebar-group`, `tabs`, `tab`, `button`, `switch`, `switch-thumb`, `scrollbar`, `scrollbar-thumb`, `subagent-result`, `status-dot`, `dialog`, `popover`, `tooltip`, `toast`).

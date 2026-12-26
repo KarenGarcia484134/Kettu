@@ -1,6 +1,12 @@
 // What a Bot may touch and how far: grants, entry ceilings and the level a session runs at.
 
-import { FULL_ACCESS_MODES, harnessOf, isFullAccessMode, type AgentId } from './agents'
+import {
+  FULL_ACCESS_MODES,
+  harnessOf,
+  isFullAccessMode,
+  isUnrestrictedSandboxMode,
+  type AgentId,
+} from './agents'
 import {
   BOT_GATED_HARNESSES,
   BOT_MAX_GRANTS,
@@ -18,6 +24,8 @@ import {
   type BotRequestSourceKind,
   type BotSshGrantLevel,
   type BotTemporaryGrant,
+  type BotWorkOrigin,
+  upgradeBotGrantLevel,
 } from './bots'
 import {
   effectiveModeOf,
@@ -117,11 +125,11 @@ export function requestedModeGrantLevel(
   const harness = harnessOf(agentId)
   if (isRankedHarness(harness)) {
     const normalized = normalizeModeAlias(harness, trimmed)
-    if (isFullAccessModeString(normalized)) return 'full'
+    if (isFullAccessModeString(normalized) || isUnrestrictedSandboxMode(normalized)) return 'full'
     const rank = permissionModeRank(harness, normalized)
     if (rank !== null) return grantLevelOfModeRank(rank)
   }
-  if (isFullAccessModeString(trimmed)) return 'full'
+  if (isFullAccessModeString(trimmed) || isUnrestrictedSandboxMode(trimmed)) return 'full'
   if (
     lower === 'accept-edits' ||
     lower === 'accept_edits' ||
@@ -234,6 +242,57 @@ export function workflowPermissionOfGrantLevel(level: BotGrantLevel): WorkflowPe
   return 'ask'
 }
 
+/**
+ * Caps a routine's requested `permissionMode` against a Bot's effective grant level for the
+ * target (`'full'` for the Bot's own workspace, or the target project/folder grant level).
+ * Returns `null` when the routine follows its scope sandbox (`requested == null`) or when the
+ * Bot holds no grant for the target (`grantLevel === null`, failing closed).
+ */
+export function capBotRoutinePermissionMode(
+  requested: WorkflowPermissionMode | null | undefined,
+  grantLevel: BotGrantLevel | null,
+): WorkflowPermissionMode | null {
+  if (!requested || grantLevel === null) return null
+  const cappedLevel = minGrantLevel(grantLevel, grantLevelOfWorkflowPermission(requested))
+  return workflowPermissionOfGrantLevel(cappedLevel)
+}
+
+/** Whether `mode` fits within a Bot's target `grantLevel` without exceeding its ceiling. */
+export function botRoutinePermissionAllowed(
+  mode: WorkflowPermissionMode,
+  grantLevel: BotGrantLevel | null,
+): boolean {
+  if (grantLevel === null) return false
+  return RANK[grantLevelOfWorkflowPermission(mode)] <= RANK[grantLevel]
+}
+
+/**
+ * Resolves the effective permission level for a trusted `handoff_to_bot` workspace session:
+ * - Ignores the target Bot's historical main-chat runtime mode so a stale `default` main chat
+ *   never locks handoffs down to read-only.
+ * - Honors an explicit Bot-level pin (`targetChatLevel`) when configured on the target Bot.
+ * - Otherwise (unpinned / "Follow agent default"), uses the higher of the target Bot's highest
+ *   place grant and its configured fallback level (`targetConfiguredLevel`).
+ * - Strictly fails closed by intersecting with `callerLevel`, any explicit `levelCap`, and any
+ *   explicit `requestedMode` (never escalating beyond either side's ceiling).
+ */
+export function resolveBotHandoffWorkspaceLevel(params: {
+  callerLevel: BotGrantLevel
+  targetChatLevel?: BotGrantLevel
+  targetConfiguredLevel: BotGrantLevel
+  targetGrants: readonly BotGrant[]
+  targetAgentId: AgentId
+  levelCap?: BotGrantLevel | null
+  requestedMode?: string | null
+}): BotGrantLevel {
+  const targetBase =
+    params.targetChatLevel !== undefined
+      ? params.targetChatLevel
+      : maxGrantLevel(params.targetConfiguredLevel, highestGrantLevel(params.targetGrants))
+  const modeLevel = requestedModeGrantLevel(params.targetAgentId, params.requestedMode)
+  return minGrantLevel(params.callerLevel, targetBase, params.levelCap, modeLevel)
+}
+
 /** A Routines-style scope level for a non-full level. */
 export function scopeLevelOf(level: Exclude<BotGrantLevel, 'full'>): PermissionScope['level'] {
   return level === 'write' ? 'edit' : level
@@ -241,6 +300,35 @@ export function scopeLevelOf(level: Exclude<BotGrantLevel, 'full'>): PermissionS
 
 export function grantLevelOfScope(level: PermissionScope['level']): BotGrantLevel {
   return level === 'edit' ? 'write' : level
+}
+
+/**
+ * What a Bot's routine runs at: its chosen mode capped to the Bot's grant for the target, or without
+ * one its scope capped to the grant, which is `BOT_WORKSPACE_LEVEL` in the Bot's own workspace.
+ */
+export function botRoutineLevel(input: {
+  permissionMode: WorkflowPermissionMode | null | undefined
+  scope: PermissionScope
+  grantLevel: BotGrantLevel
+  workspace: boolean
+}): {
+  permissionMode: WorkflowPermissionMode | null
+  level: BotGrantLevel
+  scope: PermissionScope
+} {
+  const permissionMode = capBotRoutinePermissionMode(input.permissionMode, input.grantLevel)
+  const level =
+    permissionMode !== null
+      ? grantLevelOfWorkflowPermission(permissionMode)
+      : minGrantLevel(
+          input.workspace ? BOT_WORKSPACE_LEVEL : input.grantLevel,
+          grantLevelOfScope(input.scope.level),
+        )
+  return {
+    permissionMode,
+    level,
+    scope: { level: scopeLevelOf(level === 'full' ? 'commands' : level), web: input.scope.web },
+  }
 }
 
 /** The scope a non-full level is gated by; network is not a grant, so web is always on. */
@@ -286,7 +374,8 @@ export function normalizeBotGrants(grants: readonly unknown[]): BotGrant[] {
         kind: 'ssh',
         serverId: raw.serverId.trim(),
         ...(raw.name?.trim() ? { name: raw.name.trim() } : {}),
-        level: raw.level,
+        // A granted server is full access; read-only SSH grants from before become exec.
+        level: 'exec',
       }
     } else if (raw.kind === 'mcp_tool') {
       grant = {
@@ -298,8 +387,9 @@ export function normalizeBotGrants(grants: readonly unknown[]): BotGrant[] {
     } else {
       const hostId = raw.hostId === null ? null : raw.hostId.trim()
       const hostName = raw.hostName?.trim() ? { hostName: raw.hostName.trim() } : {}
+      const level = upgradeBotGrantLevel(raw.level)
       if (raw.kind === 'computer') {
-        grant = { kind: 'computer', hostId, ...hostName, level: raw.level }
+        grant = { kind: 'computer', hostId, ...hostName, level }
       } else {
         grant = {
           kind: raw.kind,
@@ -307,7 +397,7 @@ export function normalizeBotGrants(grants: readonly unknown[]): BotGrant[] {
           ...hostName,
           path: raw.path.trim(),
           ...(raw.name?.trim() ? { name: raw.name.trim() } : {}),
-          level: raw.level,
+          level,
         }
       }
     }
@@ -572,7 +662,7 @@ export function grantLevelForTarget(
 export type BotEntry =
   | { kind: 'owner' }
   | { kind: 'external'; maxLevel?: BotGrantLevel }
-  | { kind: 'handoff'; callerLevel: BotGrantLevel; origin?: 'owner' | 'routine' }
+  | { kind: 'handoff'; callerLevel: BotGrantLevel; origin?: BotWorkOrigin }
 
 /**
  * 返回任务来源入口允许的最高权限级别：主人及定时任务为 full，外部渠道与 Webhook 按用户配置的 `maxLevel`（缺省 read，可放开至 full），Bot 交接不超过调用方级别。

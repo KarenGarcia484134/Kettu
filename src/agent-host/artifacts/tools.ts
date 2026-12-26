@@ -17,6 +17,7 @@ import {
   INLINE_FILE_BYTES,
   isHtmlPath,
   isTextType,
+  newArtifactPathProblem,
   VERSION_BYTES,
   VERSION_FILES,
 } from '@shared/artifact-files'
@@ -49,6 +50,7 @@ import {
 } from '@shared/artifact-comments'
 import { CLI_AGENTS_DEFAULT_LABEL, CLI_AGENTS_STARTER } from '@shared/cli-agents'
 import { isExternalStarter } from '@shared/external-mcp'
+import { pluginOfStarter } from '@shared/plugin-caller'
 import {
   ARTIFACT_TYPES,
   type ArtifactTypeInfo,
@@ -61,11 +63,14 @@ import type { Declaration } from './runtime/calls'
 import { countPages } from './pages'
 import { readSource, SourceError } from './sources'
 import { HostError } from '../errors'
+import { CanvasUnsavedError } from './live-canvas'
 import { ArtifactError, type ArtifactStore, type FoundVersion, type SessionTurn } from './store'
 import type { PluginTemplate, PluginTemplates } from './plugin-templates'
 import { ArtifactTypes, ContentError } from './types/registry'
-import { readSheetFile, readSlidesFile } from './import'
-import { changedPlaces, placeFields, placesOf, placesText } from './places'
+import { prepareDiagramFromStore } from './diagram-files'
+import { checkNewDiagramRefs } from './embedded-diagrams'
+import { sheetFromFile, slidesFromFile } from './office-files'
+import { changedPlaces, type Place, placeFields, placesOf, placesText } from './places'
 
 export const NOTE_CHARS = 200
 export const EDITS = 50
@@ -102,8 +107,15 @@ export interface ExternalCallerInfo {
   starterId: string
   /** 客户端展示名（如 `claude-code`、`cursor` 或 `External MCP`）。 */
   label: string
-  /** 接入传输类型。 */
-  transport: 'bridge' | 'http'
+  /** 接入传输类型；`plugin` 为插件脚本经 `tools.call` 发起。 */
+  transport: 'bridge' | 'http' | 'plugin'
+}
+
+/** How a caller without a session says which project a tool works in, for the error that asks. */
+export function projectHint({ transport }: ExternalCallerInfo): string {
+  return transport === 'plugin'
+    ? 'Name the project in the call: tools.call(name, input, { project }).'
+    : 'Connect from a registered project folder (stdio bridge) or pass the X-Kettu-Project HTTP header.'
 }
 
 /**
@@ -125,6 +137,8 @@ export interface ArtifactToolsDeps {
   store: ArtifactStore
   /** A session's title, null for one without a title, or undefined for one Kettu forgot. */
   sessionTitle(sessionId: string): string | null | undefined
+  /** The title of the plugin that wrote an artifact; null for one that is gone. */
+  pluginTitle?(pluginId: string): string | null
   /**
    * The session's running turn, compared by identity, so that what it reads or writes counts as
    * using the artifact only while that same turn runs. Null between turns.
@@ -214,7 +228,7 @@ function filesSchema(mode: 'create' | 'update' | 'typed'): Schema {
       mode === 'update'
         ? 'Files to add, replace or remove, each with one of content, source or remove.'
         : mode === 'typed'
-          ? 'Content files for the type (document.md, slides.json, workbook.json) and images, each with content or source.'
+          ? 'Content files for the type (document.md, slides.json, workbook.json, or diagram.json or a .mmd) and images, each with content or source.'
           : `Files with content or source: ${ARTIFACT_ENTRY} (unless html gives it), or ${CANVAS_FILE} + page files (avoid ${ARTIFACT_ENTRY}).`,
   }
 }
@@ -258,14 +272,15 @@ const PLACE_LIST: Schema = {
   items: {
     type: 'object',
     properties: {
-      kind: { type: 'string', enum: ['frame', 'section', 'slide'] },
+      kind: { type: 'string', enum: ['frame', 'section', 'slide', 'sheet', 'page', 'node'] },
       name: { type: 'string' },
       link: { type: 'string' },
     },
     required: ['kind', 'name', 'link'],
   },
   description:
-    "A canvas's frames, a document's sections or a deck's slides, each with the link to write in " +
+    "A canvas's frames, a document's sections, a deck's slides, a workbook's sheets or a " +
+    "diagram's pages and nodes, each with the link to write in " +
     'a reply as [name](link) to point the user at it.',
 }
 const PLACES_MORE: Schema = {
@@ -388,37 +403,44 @@ export const TOOLS: Tool[] = [
       },
       ['id'],
     ),
-    outputSchema: output({
-      id: ID,
-      title: TITLE,
-      version: VERSION,
-      head: VERSION,
-      pages: PAGES,
-      updated_at: TIME,
-      files: FILE_LIST,
-      capabilities: { type: 'array', items: { type: 'string' } },
-      path: PATH,
-      text: {
-        type: ['string', 'null'],
-        description: 'The text from offset on; null for a binary file.',
+    outputSchema: output(
+      {
+        id: ID,
+        title: TITLE,
+        version: VERSION,
+        head: VERSION,
+        pages: PAGES,
+        updated_at: TIME,
+        files: FILE_LIST,
+        capabilities: { type: 'array', items: { type: 'string' } },
+        path: PATH,
+        text: {
+          type: ['string', 'null'],
+          description: 'The text from offset on; null for a binary file.',
+        },
+        offset: { type: 'integer' },
+        next_offset: {
+          type: ['integer', 'null'],
+          description: 'Where the rest of the text starts; null when this is its end.',
+        },
+        unsaved_edits: {
+          type: 'boolean',
+          description: 'True when the user has newer edits that are not saved, so not in it.',
+        },
+        type: {
+          type: ['string', 'null'],
+          description: 'The type it was made from, such as document; null for a page.',
+        },
+        format: {
+          type: ['integer', 'null'],
+          description: "The version of its type's content format; null for a page.",
+        },
+        link: LINK,
+        places: PLACE_LIST,
+        places_more: PLACES_MORE,
       },
-      offset: { type: 'integer' },
-      next_offset: {
-        type: ['integer', 'null'],
-        description: 'Where the rest of the text starts; null when this is its end.',
-      },
-      type: {
-        type: ['string', 'null'],
-        description: 'The type it was made from, such as document; null for a page.',
-      },
-      format: {
-        type: ['integer', 'null'],
-        description: "The version of its type's content format; null for a page.",
-      },
-      link: LINK,
-      places: PLACE_LIST,
-      places_more: PLACES_MORE,
-    }),
+      ['unsaved_edits'],
+    ),
     annotations: { ...ON_ARTIFACTS, readOnlyHint: true },
   },
   {
@@ -573,7 +595,8 @@ export const TOOLS: Tool[] = [
     name: 'list_artifact_types',
     title: 'List artifact types',
     description:
-      'Lists the types an artifact can be made from, such as a document, a slide deck or a sheet, which ' +
+      'Lists the types an artifact can be made from, such as a document, a slide deck, a sheet or a ' +
+      'diagram, which ' +
       "Kettu shows with a viewer of its own and exports, and the templates of the user's plugins, " +
       'each of a type and marked with its plugin; read_artifact_type explains one.',
     inputSchema: object({}),
@@ -698,7 +721,7 @@ TOOLS.push(
               description:
                 'The element: its tag, the offset of its start tag in path, and the start of ' +
                 'its text; null for the page itself. gone is true when no element of the ' +
-                'latest version matches.',
+                'latest version matches. On a diagram, nodes lists the ids of the nodes meant.',
             },
             comments: {
               type: 'array',
@@ -730,9 +753,11 @@ TOOLS.push(
   },
   {
     name: 'resolve_comment',
-    title: 'Resolve artifact comment',
+    title: 'Mark artifact comment changed',
     description:
-      'Marks a comment thread on an artifact of this project as resolved, once what it asks is done.',
+      'Marks a comment thread on an artifact of this project as changed and ready for the user ' +
+      'to look over, once you have made the requested change. Only the user resolves a thread; ' +
+      'if you need an answer from the user instead, reply with reply_comment and do not call this.',
     inputSchema: object({ id: ID, thread: THREAD }, ['id', 'thread']),
     outputSchema: output({ id: ID, thread: THREAD }),
     annotations: { ...ON_ARTIFACTS, destructiveHint: false, idempotentHint: true },
@@ -897,9 +922,9 @@ type FileSpec =
   | { path: string; source: string }
   | { path: string; remove: true }
 
-function checkedPath(value: unknown, label: string): string {
+function checkedPath(value: unknown, label: string, strict = false): string {
   if (typeof value !== 'string') throw invalid(`${label}: path must be text.`)
-  const problem = artifactPathProblem(value)
+  const problem = strict ? newArtifactPathProblem(value) : artifactPathProblem(value)
   if (problem) throw invalid(`${label}: the path ${JSON.stringify(value)} ${problem}.`)
   return value
 }
@@ -916,7 +941,9 @@ function fileSpecs(o: Args, update: boolean, allowEmptyFiles = false): FileSpec[
     const named = new Set<string>()
     value.forEach((item: unknown, i) => {
       const entry = args(item, keys)
-      const path = checkedPath(entry.path, `files[${i}]`)
+      // New artifacts check every file strictly; updates defer the strict check to `draft` so
+      // legacy files already stored in `base` can still be kept, edited, or removed.
+      const path = checkedPath(entry.path, `files[${i}]`, !update)
       const label = `files[${i}] (${path})`
       if (named.has(path)) throw invalid(`${label}: the path is named twice.`)
       named.add(path)
@@ -1051,6 +1078,8 @@ interface Draft {
   canvas: boolean
   /** Where the write changes something, for the writer's pointer; null for the document alone. */
   focus: ArtifactFocus | null
+  /** What the write's conversion left out or drew otherwise, for its answer. */
+  notes: string[]
 }
 
 /**
@@ -1103,6 +1132,14 @@ function pagesText(pages: number, canvas = false): string {
   return canvas || pages >= 2
     ? `a canvas of ${pages} page${pages === 1 ? '' : 's'}`
     : 'a single page'
+}
+
+/** What an updated artifact is, a diagram with as many pages as its places show. */
+function kindText(type: ArtifactTypeInfo | null, draft: Draft, places: readonly Place[]): string {
+  if (!type) return pagesText(draft.pages, draft.canvas)
+  if (type.name !== 'diagram') return `a ${type.name}`
+  const pages = Math.max(1, places.filter((place) => place.kind === 'page').length)
+  return `a diagram of ${count(pages, 'page', 'pages')}`
 }
 
 function filesText(files: number): string {
@@ -1198,6 +1235,9 @@ export class ArtifactTools {
       settle?.(false)
       if (error instanceof ToolError) return failure(error)
       if (error instanceof ArtifactError) return failure(await this.refusal(caller, error, input))
+      if (error instanceof CanvasUnsavedError) {
+        return failure(new ToolError('conflict', error.english))
+      }
       // A canvas the live document refused, such as an operation that would break it.
       if (error instanceof HostError && error.code === 'invalid_params') {
         const reason =
@@ -1309,6 +1349,8 @@ export class ArtifactTools {
     if (sessionId === null || sessionId === NO_SESSION) return 'user'
     if (sessionId === CLI_AGENTS_STARTER) return CLI_AGENTS_DEFAULT_LABEL
     if (isExternalStarter(sessionId)) return 'External MCP'
+    const pluginId = pluginOfStarter(sessionId)
+    if (pluginId !== null) return this.deps.pluginTitle?.(pluginId) ?? 'A plugin'
     const known = this.deps.sessionTitle(sessionId)
     if (known === undefined) return 'Deleted session'
     return known ?? 'Untitled session'
@@ -1326,8 +1368,7 @@ export class ArtifactTools {
   private requireProject(caller: Caller): string {
     if (caller.external && caller.project === '') {
       throw invalid(
-        'Creating an artifact from external MCP requires a project directory. Connect from a ' +
-          'registered project folder (stdio bridge) or pass the X-Kettu-Project HTTP header.',
+        `Creating an artifact outside a session needs a project. ${projectHint(caller.external)}`,
       )
     }
     return caller.project
@@ -1390,7 +1431,9 @@ export class ArtifactTools {
     list: readonly Edit[],
     type: ArtifactTypeInfo | null = null,
     canvas: Buffer | null = null,
+    mergeHead: FoundVersion | null = null,
   ): Promise<Draft> {
+    const existingPaths = new Set(base?.files.map((file) => file.path) ?? [])
     const sizes = new Map(base?.files.map((file) => [file.path, file.size]) ?? [])
     const changed = new Map<string, Buffer | null>()
     const of = base ? ` in version ${base.version.version}` : ''
@@ -1402,6 +1445,10 @@ export class ArtifactTools {
         sizes.delete(spec.path)
         changed.set(spec.path, null)
         continue
+      }
+      if (!existingPaths.has(spec.path)) {
+        const problem = newArtifactPathProblem(spec.path)
+        if (problem) throw invalid(`The path ${JSON.stringify(spec.path)} ${problem}.`)
       }
       const bytes =
         'content' in spec
@@ -1486,9 +1533,14 @@ export class ArtifactTools {
         throw invalid(`${path} is not UTF-8 text; HTML files must be.`)
       }
     }
-    if (type?.name === 'sheet') await sheetFromFile(sizes, changed)
-    if (type?.name === 'slides') await slidesFromFile(sizes, changed)
-    if (type) await this.checkType(type, base, sizes, changed)
+    if (type?.name === 'sheet' || type?.name === 'slides') {
+      const convert = type.name === 'sheet' ? sheetFromFile : slidesFromFile
+      const refused = await convert(sizes, changed)
+      if (refused !== null) throw invalid(refused)
+    }
+    const notes =
+      type?.name === 'diagram' ? await this.diagram(base, sizes, changed, mergeHead) : []
+    if (type) await this.checkType(caller, type, base, sizes, changed)
     const entry = changed.get(ARTIFACT_ENTRY)
     return {
       changes: [...changed].map(([path, data]) => ({ path, data })),
@@ -1503,6 +1555,7 @@ export class ArtifactTools {
       files: sizes.size,
       canvas: doc !== null,
       focus: focusOf(changed, texts, firstEdit),
+      notes,
     }
   }
 
@@ -1550,8 +1603,21 @@ export class ArtifactTools {
     return doc
   }
 
+  /** Turns Mermaid into the diagram it draws and places its nodes; what it left out, as notes. */
+  private async diagram(
+    base: FoundVersion | null,
+    sizes: Map<string, number>,
+    changed: Map<string, Buffer | null>,
+    mergeHead: FoundVersion | null = null,
+  ): Promise<string[]> {
+    const done = await prepareDiagramFromStore(this.deps.store, sizes, changed, base, mergeHead)
+    if ('refused' in done) throw invalid(done.refused)
+    return done.notes
+  }
+
   /** Refuses a typed version whose content does not fit its format, saying what to fix. */
   private async checkType(
+    caller: Caller,
     type: ArtifactTypeInfo,
     base: FoundVersion | null,
     sizes: ReadonlyMap<string, number>,
@@ -1559,22 +1625,32 @@ export class ArtifactTools {
   ): Promise<void> {
     const entryPath = CONTENT_ENTRIES[type.name]
     const stored = base?.files.find((file) => file.path === entryPath)
-    const bytes = changed.has(entryPath)
-      ? changed.get(entryPath)
-      : stored && base
-        ? await this.deps.store.bytes(base, stored)
-        : null
+    const prevBytes = stored && base ? await this.deps.store.bytes(base, stored) : null
+    const bytes = changed.has(entryPath) ? changed.get(entryPath) : prevBytes
+    const nextText = bytes ? utf8(bytes) : null
     const written = new Map<string, Uint8Array>()
     for (const [path, data] of changed) if (data) written.set(path, data)
     try {
       this.types.check(type, {
         paths: new Set(sizes.keys()),
-        entry: bytes ? utf8(bytes) : null,
+        entry: nextText,
         changed: written,
       })
     } catch (error) {
       if (error instanceof ContentError) throw contentRefusal(error)
       throw error
+    }
+    if ((type.name === 'document' || type.name === 'slides') && nextText !== null) {
+      const project = base ? base.artifact.project : this.requireProject(caller)
+      const prevText = prevBytes ? utf8(prevBytes) : null
+      const refProblems = await checkNewDiagramRefs(
+        this.deps.store,
+        project,
+        type.name,
+        nextText,
+        prevText,
+      )
+      if (refProblems.length > 0) throw invalid(refProblems.join(' '))
     }
   }
 
@@ -1584,8 +1660,7 @@ export class ArtifactTools {
     if (caller.external && dir === '') {
       throw new ToolError(
         'invalid',
-        `${path}: reading local source files requires a working directory (connect from a ` +
-          'project folder or set the X-Kettu-Project HTTP header).',
+        `${path}: reading a source file needs a project’s folder. ${projectHint(caller.external)}`,
       )
     }
     try {
@@ -1638,6 +1713,11 @@ export class ArtifactTools {
     const offset = optionalNumber(o, 'offset', 0) ?? 0
     const limit = optionalNumber(o, 'limit', 1, MAX_READ_CHARS) ?? READ_CHARS
     const reader = this.turn(caller)
+    if (version === undefined) {
+      await this.deps.store.canvases.beforeRead(artifactId, () =>
+        this.deps.store.get(artifactId, this.projectReach(caller)),
+      )
+    }
     const found = await this.deps.store.read(artifactId, {
       ...this.projectReach(caller),
       ...(version === undefined ? {} : { version }),
@@ -1703,9 +1783,15 @@ export class ArtifactTools {
         ? [`Capabilities: ${declared.capabilities.join(', ')}`]
         : []),
     ]
+    // The user's edits an open viewer has not saved cannot be waited for here, so it is said.
+    const unsaved = n === artifact.head && this.deps.store.edits.has(artifactId)
+    const newer = unsaved
+      ? ' The user has made newer edits in an open viewer that are not saved yet, so this version ' +
+        'is without them; read it again in a moment to see them.'
+      : ''
     const summary =
       `${artifactId}, "${artifact.title}", version ${n} of ${artifact.head}, ` +
-      `${kind}${filesText(found.files.length)}. ${about}.${looking}` +
+      `${kind}${filesText(found.files.length)}. ${about}.${looking}${newer}` +
       placesText(artifactId, places, 'Its places')
     const header = `${summary}\n${metaLines.join('\n')}`
     const contentText = text !== null && text.length > 0 ? `${header}\n\n${text}` : header
@@ -1722,6 +1808,7 @@ export class ArtifactTools {
       text,
       offset,
       next_offset: nextOffset,
+      ...(unsaved ? { unsaved_edits: true } : {}),
       type: found.type?.name ?? null,
       format: found.type?.format ?? null,
       ...placeFields(artifactId, places),
@@ -1852,39 +1939,49 @@ export class ArtifactTools {
     {
       // The latest version: a write lands on it when no file it writes changed since its base,
       // which the store checks.
-      const base = await store.get(artifactId, this.projectReach(caller))
+      let head = await store.get(artifactId, this.projectReach(caller))
+      // A diagram's write is merged with the user's edits, so those a viewer holds land first.
+      if (head.type?.name === 'diagram' && store.edits.has(artifactId)) {
+        await store.edits.settle(artifactId)
+        head = await store.get(artifactId, this.projectReach(caller))
+      }
       // A typed version keeps its format; Kettu moves it to a new one when it is opened.
-      if (base.type && input.html) {
+      if (head.type && input.html) {
         throw invalid(
-          `${artifactId} is a ${base.type.name}, which has no ${ARTIFACT_ENTRY}: change ` +
-            `${CONTENT_ENTRIES[base.type.name]} with files or edits.`,
+          `${artifactId} is a ${head.type.name}, which has no ${ARTIFACT_ENTRY}: change ` +
+            `${CONTENT_ENTRIES[head.type.name]} with files or edits.`,
         )
       }
-      const typed = base.type
+      const typed = head.type
+      const mergeDiagram = typed?.name === 'diagram' && baseVersion < head.artifact.head
+      const base = mergeDiagram
+        ? await store.get(artifactId, { ...this.projectReach(caller), version: baseVersion })
+        : head
       const draft = await this.draft(
         caller,
         base,
         specs,
         // An edit names the typed artifact's content file when it names no file.
         typed
-          ? list.map((edit) =>
-              edit.path === ARTIFACT_ENTRY ? { ...edit, path: CONTENT_ENTRIES[typed.name] } : edit,
+          ? list.map((e) =>
+              e.path === ARTIFACT_ENTRY ? { ...e, path: CONTENT_ENTRIES[typed.name] } : e,
             )
           : list,
         typed,
         canvas?.data ?? null,
+        mergeDiagram ? head : null,
       )
       const editor = this.turn(caller)
       const { version } = await store.write({
         id: artifactId,
-        baseVersion,
+        baseVersion: mergeDiagram ? head.artifact.head : baseVersion,
         changes: draft.changes,
         pages: draft.pages,
         author: caller.external?.starterId ?? caller.sessionId,
         note: versionNote,
         ...this.projectReach(caller),
         ...(declared ? { declaration: declared } : {}),
-        type: base.type,
+        type: head.type,
         ...(canvas ? { unchecked: [CANVAS_FILE] } : {}),
         ...(editor ? { editor, ...pointer(draft.focus, input.ops) } : {}),
       })
@@ -1892,11 +1989,13 @@ export class ArtifactTools {
       const changes = await store
         .changes(artifactId, version - 1, version, this.projectReach(caller))
         .catch(() => null)
-      const changed = changedPlaces(await placesOf(store, written), changes)
+      const places = await placesOf(store, written)
+      const changed = changedPlaces(places, changes)
       return result(
-        `Updated ${artifactId} to version ${version}, ${pagesText(draft.pages, draft.canvas)}` +
+        `Updated ${artifactId} to version ${version}, ${kindText(head.type, draft, places)}` +
           `${filesText(draft.files)}.` +
-          placesText(artifactId, changed, 'The places it changed'),
+          placesText(artifactId, changed, 'The places it changed') +
+          notesText(draft.notes),
         { id: artifactId, version, pages: draft.pages, ...placeFields(artifactId, changed) },
       )
     }
@@ -2029,16 +2128,19 @@ export class ArtifactTools {
     const threads = shown.map((t: CommentThread) => ({
       thread: t.id,
       resolved: t.resolvedAt !== null,
+      changed: t.resolvedAt === null && t.changedAt != null,
       path: t.anchor.path,
       page: t.anchor.page ? (t.anchor.page.name ?? `Page ${t.anchor.page.number}`) : null,
       element:
-        t.anchor.offset === null && t.anchor.tag === null
+        t.anchor.offset === null && t.anchor.tag === null && !t.anchor.area
           ? null
           : {
               tag: t.anchor.tag,
               offset: t.anchor.missing ? null : t.anchor.offset,
               text: t.anchor.text,
               gone: t.anchor.missing,
+              ...(t.anchor.nodes && { nodes: t.anchor.nodes.ids }),
+              ...(t.anchor.area && { area: t.anchor.area }),
             },
       comments: t.comments.map((c) => ({
         author: this.author(c.author),
@@ -2054,10 +2156,12 @@ export class ArtifactTools {
       const anchor = t.element
         ? `, <${t.element.tag ?? 'element'}>` +
           `${t.element.offset !== null ? ` @${t.element.offset}` : ''}` +
+          `${t.element.nodes ? ` ${t.element.nodes.join(', ')}` : ''}` +
           `${t.element.gone ? ' (gone)' : ''}` +
           `${t.element.text ? ` "${t.element.text.slice(0, 80)}"` : ''}`
         : ''
-      const head = `- ${t.thread} (${t.resolved ? 'resolved' : 'open'}, ${t.path}${t.page ? `, ${t.page}` : ''}${anchor})`
+      const label = t.resolved ? 'resolved' : t.changed ? 'changed, waiting for user' : 'open'
+      const head = `- ${t.thread} (${label}, ${t.path}${t.page ? `, ${t.page}` : ''}${anchor})`
       const notes = t.comments.map((c) => `  [${c.author} at ${c.at}] ${c.text}`)
       return [head, ...notes].join('\n')
     })
@@ -2095,10 +2199,18 @@ export class ArtifactTools {
     const thread = this.threadOf(o)
     await this.limited(caller, () =>
       this.deps.store
-        .resolve(artifactId, thread, true, this.projectReach(caller))
+        .markThreadChanged(
+          artifactId,
+          thread,
+          caller.external?.starterId ?? caller.sessionId,
+          this.projectReach(caller),
+        )
         .catch((error: unknown) => this.noThread(error, artifactId, thread)),
     )
-    return result(`Resolved ${thread}.`, { id: artifactId, thread })
+    return result(`Marked ${thread} as changed and waiting for the user to review.`, {
+      id: artifactId,
+      thread,
+    })
   }
 
   /** A thread the artifact does not have reads as such, not as a missing artifact. */
@@ -2270,6 +2382,7 @@ export class ArtifactTools {
           `${template ? ` and the template ${template.id} of the plugin ${template.plugin}` : ''}` +
           `${filesText(draft.files)}. Kettu shows it with its viewer; change it with ` +
           `update_artifact.${placesText(id, places, 'Its places')}` +
+          notesText(draft.notes) +
           (projectFile
             ? ` Kettu also saved it in the project as ${projectFile}, with its pictures under ` +
               `images/ beside it, and writes every new version of the artifact there; change ` +
@@ -2288,66 +2401,6 @@ export class ArtifactTools {
   }
 }
 
-/**
- * A sheet given as one .csv or .xlsx file instead of its workbook.json: the file converted in its
- * place, as the type takes its content.
- */
-async function sheetFromFile(
-  sizes: Map<string, number>,
-  changed: Map<string, Buffer | null>,
-): Promise<void> {
-  const entry = CONTENT_ENTRIES.sheet
-  const given = [...changed].filter(([path, bytes]) => bytes && /\.(?:csv|xlsx)$/i.test(path)) as [
-    string,
-    Buffer,
-  ][]
-  if (given.length === 0 || changed.get(entry)) return
-  if (given.length > 1) {
-    throw invalid(`Give one .csv or .xlsx file for a sheet, not ${given.length}.`)
-  }
-  const [path, bytes] = given[0]!
-  const read = await readSheetFile(path, bytes)
-  if (!read || 'failed' in read) {
-    throw invalid(
-      `${path} could not be read as ${path.toLowerCase().endsWith('.csv') ? 'UTF-8 CSV' : 'an Excel workbook'}.`,
-    )
-  }
-  const data = Buffer.from(read.files[0]!.data)
-  changed.delete(path)
-  sizes.delete(path)
-  changed.set(entry, data)
-  sizes.set(entry, data.length)
-}
-
-/**
- * A deck given as one .pptx file instead of its slides.json: the file converted in its place, its
- * pictures added under images/, as the type takes its content.
- */
-async function slidesFromFile(
-  sizes: Map<string, number>,
-  changed: Map<string, Buffer | null>,
-): Promise<void> {
-  const entry = CONTENT_ENTRIES.slides
-  const given = [...changed].filter(([path, bytes]) => bytes && /\.pptx$/i.test(path)) as [
-    string,
-    Buffer,
-  ][]
-  if (given.length === 0 || changed.get(entry)) return
-  if (given.length > 1) throw invalid(`Give one .pptx file for a deck, not ${given.length}.`)
-  const [path, bytes] = given[0]!
-  const read = await readSlidesFile(path, bytes)
-  if (!read || 'failed' in read) {
-    throw invalid(
-      read && 'failed' in read && read.failed === 'too_large'
-        ? `${path} holds more pictures than a version can.`
-        : `${path} could not be read as a PowerPoint file.`,
-    )
-  }
-  changed.delete(path)
-  sizes.delete(path)
-  for (const file of read.files) {
-    const data = Buffer.from(file.data)
-    changed.set(file.path, data)
-    sizes.set(file.path, data.length)
-  }
+function notesText(notes: readonly string[]): string {
+  return notes.length > 0 ? ` Not taken as written: ${notes.join(' ')}` : ''
 }

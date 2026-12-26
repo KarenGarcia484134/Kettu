@@ -13,6 +13,7 @@ import {
   type SessionView,
 } from '@renderer/stores/view'
 import { itemKey } from './model'
+import { settingRow } from './plugin-model'
 
 /** What a way onto the page asks of it. */
 export interface PluginLanding {
@@ -33,12 +34,6 @@ const useLandings = create<{ byId: Record<string, StoredLanding> }>()(() => ({ b
 
 function matchesHost(landing: StoredLanding | undefined, hostId: string | null): boolean {
   return landing !== undefined && (landing.hostId === undefined || landing.hostId === hostId)
-}
-
-/** The pending landing for `id` on `hostId`, if one matches; undefined otherwise. */
-export function pluginLandingFor(id: string, hostId: string | null): PluginLanding | undefined {
-  const entry = useLandings.getState().byId[id]
-  return matchesHost(entry, hostId) ? entry : undefined
 }
 
 /** What waits for the plugin's page on `hostId` to take it; undefined once taken. */
@@ -89,6 +84,11 @@ export function openPluginPage(
   const { tab = 'installed', from, hostId, ...landing } = options
   if (landing.row || landing.setup) land(id, hostId, landing)
   show(id, tab, from, hostId)
+}
+
+/** Opens a plugin's page at a setting to fill in. */
+export function openPluginSetting(id: string, key: string): void {
+  openPluginPage(id, { row: settingRow(key) })
 }
 
 /**

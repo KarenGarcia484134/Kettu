@@ -1,105 +1,14 @@
 /* Kettu plugins in the Marketplace: tags, the install and update cards, and the marks of what a
    plugin brought. */
 
-/* The tags under a plugin's line: what the package holds, and an amber one for a script */
-.k-plug-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1) calc(6px * var(--spacing-scale));
-  margin-top: 6px;
-}
-.k-plug-tag {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-1);
-  height: 18px;
-  padding: 0 6px;
-  border-radius: var(--radius);
-  background: var(--chip);
-  font-size: var(--text-caption);
-  font-weight: var(--weight-medium);
-  line-height: 1;
-  color: var(--muted);
-  white-space: nowrap;
-}
-.k-plug-tag[data-kind='script'] {
-  background: var(--tone-amber-fill);
-  box-shadow: inset 0 0 0 0.5px var(--tone-amber-edge);
-  color: var(--tone-amber);
-}
-
-/* A plugin's row holds a facts line, tags and its actions, so each takes the full width */
-.k-mkt-scroll .k-plug-grid {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-/* An update that asks for more, after a plugin's name */
-.k-plug-asks {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-1);
-  height: 18px;
-  padding: 0 6px;
-  border-radius: var(--radius);
-  background: var(--tone-amber-fill);
-  box-shadow: inset 0 0 0 0.5px var(--tone-amber-edge);
-  font-size: var(--text-caption);
-  font-weight: var(--weight-medium);
-  line-height: 1;
-  color: var(--tone-amber);
-  white-space: nowrap;
-}
-
-/* The same line across a plugin's page, with its button */
-.k-plug-banner {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  margin-top: 20px;
-  padding: 10px 10px 10px 14px;
-  border-radius: var(--radius-card);
-  background: var(--tone-amber-fill);
-  box-shadow: inset 0 0 0 0.5px var(--tone-amber-edge);
-  color: var(--tone-amber);
-}
-.k-plug-banner[data-tone='danger'] {
-  background: var(--danger-tint);
-  box-shadow: inset 0 0 0 0.5px var(--danger-border);
-  color: var(--danger);
-}
-.k-plug-banner[data-tone='danger'] b {
-  color: var(--danger);
-}
-.k-plug-banner > svg {
-  flex: none;
-}
-.k-plug-banner > span {
-  display: grid;
-  flex: 1;
-  gap: calc(2px * var(--spacing-scale));
-  min-width: 0;
-}
-.k-plug-banner b {
-  font-size: var(--ui-size);
-  font-weight: var(--weight-medium);
-  color: var(--ink);
-}
-.k-plug-banner small {
-  font-size: var(--text-small);
-  line-height: 16px;
-  color: var(--muted);
-}
-
 /* What an item came with, in the place of its own controls */
 .k-plug-from {
   display: inline-flex;
   flex: none;
   align-items: center;
   gap: calc(5px * var(--spacing-scale));
-  height: 28px;
-  max-width: 220px;
+  height: calc(28px * var(--ui-scale));
+  max-width: calc(220px * var(--ui-scale));
   padding: 0 10px;
   border: 0;
   border-radius: calc(var(--radius) * 4 / 3);
@@ -137,344 +46,82 @@
   color: var(--text);
 }
 
-/* The install and update cards */
-.k-plug-dtitle {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  min-width: 0;
-}
-.k-plug-dtitle > span:last-child {
-  display: grid;
-  min-width: 0;
-}
-.k-plug-dtitle small {
-  overflow: hidden;
-  font-size: var(--text-small);
-  font-weight: var(--weight-normal);
-  line-height: 16px;
-  letter-spacing: 0;
-  color: var(--muted);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.k-plug-body {
-  gap: var(--space-4);
-  /* The card's buttons stay in view; a long list scrolls under its header. */
-  max-height: max(240px, calc(100vh - 372px));
-  padding-bottom: 14px;
-  overflow-y: auto;
-}
-.k-plug-group {
-  display: grid;
-  gap: var(--space-2);
-}
-.k-plug-group > h3 {
-  display: flex;
-  align-items: center;
-  gap: calc(6px * var(--spacing-scale));
-  margin: 0;
-  font-size: var(--text-small);
-  font-weight: var(--weight-medium);
-  color: var(--faint);
-}
-.k-plug-line b {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1) var(--space-2);
-}
-.k-plug-line[data-risk='high'] {
-  background: var(--danger-tint);
-}
-.k-mkt-list > .k-plug-line:first-child {
-  border-top-left-radius: var(--radius-card);
-  border-top-right-radius: var(--radius-card);
-}
-.k-mkt-list > .k-plug-line:last-child {
-  border-bottom-left-radius: var(--radius-card);
-  border-bottom-right-radius: var(--radius-card);
-}
-.k-plug-line[data-risk='high'] > svg,
-.k-plug-line[data-risk='high'] b {
-  color: var(--danger);
-}
-.k-plug-high {
-  display: inline-flex;
-  align-items: center;
-  height: 17px;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: var(--danger-tint);
-  box-shadow: inset 0 0 0 0.5px var(--danger-border);
-  font-size: calc(10.5px * var(--type-scale-caption));
-  font-weight: var(--weight-medium);
-  line-height: 1;
-  color: var(--danger);
-}
-.k-plug-domain {
-  font-family: var(--code-face);
-  font-size: var(--text-small);
-  font-weight: var(--weight-normal);
-  color: var(--muted);
-}
-.k-plug-kind {
-  display: inline-flex;
-  align-items: center;
-  height: 17px;
-  padding: 0 6px;
-  border-radius: var(--radius);
-  background: var(--chip);
-  font-size: calc(10.5px * var(--type-scale-caption));
-  font-weight: var(--weight-medium);
-  line-height: 1;
-  color: var(--muted);
-}
-.k-plug-note,
-.k-plug-quiet,
-.k-plug-problem {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-2);
-  margin: 0;
-  font-size: calc(12.5px * var(--type-scale-small));
-  line-height: 18px;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-.k-plug-note > svg,
-.k-plug-quiet > svg,
-.k-plug-problem > svg {
-  flex: none;
-  margin-top: 2px;
-}
-.k-plug-note {
-  padding: 10px 12px;
-  border-radius: calc(var(--radius) * 5 / 3);
-  background: var(--subtle);
-}
-.k-plug-problem {
-  color: var(--danger);
-}
-.k-plug-fold {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  width: 100%;
-  padding: 2px 0;
-  border: 0;
-  background: none;
-  font: inherit;
-  font-size: var(--text-small);
-  font-weight: var(--weight-medium);
-  color: var(--faint);
-  cursor: default;
-}
-.k-plug-fold:hover {
-  color: var(--muted);
-}
-.k-plug-fold:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-  border-radius: var(--radius);
-}
-.k-plug-fold__count {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  font-weight: var(--weight-normal);
-}
-
-.k-plug-devnote {
-  margin-top: 14px;
-}
-
-/* The line the script sets, under the page's head, or why its script was stopped */
-.k-plug-status {
-  display: flex;
-  align-items: center;
-  gap: calc(6px * var(--spacing-scale));
-  margin: 14px 0 0;
-  font-size: var(--ui-size);
-  line-height: 20px;
-  color: var(--muted);
-  overflow-wrap: anywhere;
-}
-.k-plug-status > svg {
-  flex: none;
-  color: var(--tone-green);
-}
-.k-plug-status[data-state='error'] {
-  color: var(--danger);
-}
-.k-plug-status[data-state='error'] > svg {
-  color: currentColor;
-}
-
-/* A section of the page: its heading, with a count or a name at its end */
-.k-plug-sec > h3 {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-}
-.k-plug-sec__count {
-  font-weight: var(--weight-normal);
-  color: var(--faint);
-  font-variant-numeric: tabular-nums;
-}
-.k-plug-sec__note {
-  margin-left: auto;
-  min-width: 0;
-  overflow: hidden;
-  font-size: var(--text-small);
-  font-weight: var(--weight-normal);
-  color: var(--muted);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.k-plug-sec__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  margin: 0 0 6px;
-}
-.k-plug-home .k-plug-sec__head > h3 {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-  min-width: 0;
-  margin: 0;
-}
-.k-plug-sec__sub {
-  min-width: 0;
-  overflow: hidden;
-  font-size: var(--text-small);
-  font-weight: var(--weight-normal);
-  color: var(--muted);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.k-plug-sec__lead {
-  margin: 0 2px 10px;
-  font-size: var(--text-small);
-  line-height: 18px;
-  color: var(--muted);
-}
-.k-plug-sec__hint {
-  margin: 8px 2px 0;
-  font-size: var(--text-small);
-  line-height: 18px;
-  color: var(--muted);
-}
-.k-plug-home .k-plug-sec > .ui-sg-card + .ui-sg-card {
-  margin-top: 10px;
-}
-
 /* Settings still missing: the card outlined in amber, and the line under it says what */
-.k-plug-sec[data-attention] > .ui-sg-card {
-  box-shadow:
-    var(--card-shadow),
-    0 0 0 1px var(--tone-amber-edge);
-}
-.k-plug-missing {
-  display: flex;
-  align-items: center;
-  gap: calc(6px * var(--spacing-scale));
-  margin: 10px 2px 0;
-  font-size: calc(12.5px * var(--type-scale-small));
-  line-height: 18px;
-  color: var(--tone-amber);
-}
-.k-plug-missing > svg {
-  flex: none;
-}
 .k-plug-required {
   display: inline-flex;
   align-items: center;
-  height: 16px;
+  height: calc(16px * var(--ui-scale));
   margin-left: 6px;
   padding: 0 5px;
   border-radius: calc(var(--radius) * 5 / 6);
   background: var(--chip);
-  font-size: calc(10.5px * var(--type-scale-caption));
+  font-size: calc(10.5px * var(--type-scale-caption) * var(--ui-scale));
   font-weight: var(--weight-medium);
   vertical-align: 1px;
   color: var(--muted);
 }
 
-/* Where else the plugin shows up: the place, what it adds there, and a way to it */
-.k-plug-where {
-  display: grid;
-  grid-template-columns: 16px 96px minmax(0, 1fr) auto;
-  align-items: center;
-  gap: calc(10px * var(--spacing-scale));
-  min-height: 52px;
-  padding: 10px 14px;
+/* A heading the plugin puts over some of its settings, between their cards */
+.k-plug-group-head {
+  margin: 16px 2px 8px;
 }
-.k-plug-where + .k-plug-where {
-  box-shadow: inset 0 0.5px 0 var(--line);
+.k-plug-group-head > h4 {
+  margin: 0;
+  font-size: var(--text-small);
+  font-weight: var(--weight-medium);
+  line-height: calc(18px * var(--ui-scale));
+  color: var(--ink);
 }
-.k-plug-where > svg {
+.k-plug-group-head > p {
+  margin: 0;
+  font-size: var(--text-small);
+  line-height: calc(18px * var(--ui-scale));
   color: var(--muted);
 }
-.k-plug-where__place {
-  font-size: var(--text-small);
+.k-plug-unset {
   color: var(--faint);
 }
-.k-plug-where__text {
-  display: grid;
-  gap: calc(2px * var(--spacing-scale));
-  min-width: 0;
+/* The plugin's own line of a setting, over the one that says what a choice opens to it */
+.k-plug-says {
+  display: block;
 }
-.k-plug-where__text > b {
-  overflow: hidden;
-  font-size: var(--ui-size);
-  font-weight: var(--weight-medium);
-  color: var(--ink);
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.k-plug-where__text > small {
-  overflow: hidden;
-  font-size: var(--text-small);
+.k-plug-none.k-select > .k-select__value {
   color: var(--muted);
-  white-space: nowrap;
-  text-overflow: ellipsis;
 }
-.k-plug-where__end {
+.k-plug-unit {
+  color: var(--muted);
+}
+.k-plug-path {
+  display: inline-flex;
+  min-width: 0;
+  max-width: calc(260px * var(--ui-scale));
+}
+.kettu-sd .k-plug-text.k-input.ui-sg-input {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: calc(84px * var(--ui-scale));
+  max-height: calc(320px * var(--ui-scale));
+  padding: 8px 10px;
+  line-height: calc(20px * var(--ui-scale));
+  resize: vertical;
+}
+/* No color picked yet: the wheel shows an empty well, not a gray one */
+.kettu-sd .k-plug-wheel[data-empty]::-webkit-color-swatch {
+  background: transparent !important;
+}
+
+/* A plugin installed with the one that needs it, on the consent: set apart, with all it may do */
+.k-plug-address {
   display: flex;
   align-items: center;
+  gap: calc(6px * var(--spacing-scale));
+  flex-wrap: wrap;
 }
-.k-plug-go,
-.k-plug-select {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  height: 26px;
-  padding: 0 8px;
-  border-radius: calc(var(--radius) * 7 / 6);
-  font-size: var(--text-small);
-  color: var(--muted);
-  white-space: nowrap;
-  transition:
-    background-color var(--duration-xs) ease,
-    color var(--duration-xs) ease;
-}
-.k-plug-select {
-  background: var(--chip);
-  color: var(--ink);
-}
-.k-plug-go:hover,
-.k-plug-select:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-.k-plug-go:focus-visible,
-.k-plug-select:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
+/* Where the plugin takes requests */
+.k-plug-address {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
 }
 
 /* The plugin's own views on its page, and its actions under them */
@@ -535,7 +182,7 @@
   display: inline-flex;
   flex: none;
   align-items: center;
-  height: 19px;
+  height: calc(19px * var(--ui-scale));
   padding: 0 7px;
   border-radius: 999px;
   background: var(--chip);
@@ -570,43 +217,6 @@
   justify-content: space-between;
   gap: var(--space-2);
 }
-.k-plug-diag__seg {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: calc(var(--radius) * 4 / 3);
-  background: var(--segment-track);
-}
-.k-plug-diag__seg-btn {
-  display: inline-flex;
-  align-items: center;
-  height: 24px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: var(--radius);
-  background: transparent;
-  font: inherit;
-  font-size: var(--text-caption);
-  font-weight: var(--weight-medium);
-  color: var(--segment-text);
-  cursor: pointer;
-  transition:
-    background-color var(--duration-xs) ease,
-    color var(--duration-xs) ease;
-}
-.k-plug-diag__seg-btn:hover {
-  color: var(--segment-text-hover);
-}
-.k-plug-diag__seg-btn[data-active='true'] {
-  background: var(--segment-thumb);
-  box-shadow: var(--segment-thumb-shadow);
-  color: var(--segment-text-active);
-}
-.k-plug-diag__seg-btn:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
 .k-plug-diag__actions {
   display: flex;
   align-items: center;
@@ -619,7 +229,7 @@
   border-radius: calc(var(--radius) * 4 / 3);
   background: var(--bg-code-block);
   font-family: var(--code-face);
-  font-size: calc(11.5px * var(--type-scale-small));
+  font-size: calc(11.5px * var(--type-scale-small) * var(--ui-scale));
   line-height: 1.6;
   color: var(--text-primary);
   overflow-y: auto;
@@ -643,7 +253,7 @@
 }
 .k-plug-diag__lvl {
   flex: none;
-  width: 40px;
+  width: calc(40px * var(--ui-scale));
   font-weight: var(--weight-semibold);
   color: var(--muted);
 }
@@ -657,11 +267,4 @@
   flex: 1;
   min-width: 0;
   user-select: text;
-}
-
-/* Uninstall ends the page */
-.k-plug-uninstall {
-  display: flex;
-  padding-top: 18px;
-  box-shadow: inset 0 0.5px 0 var(--line);
 }

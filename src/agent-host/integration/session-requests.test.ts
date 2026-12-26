@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { ALREADY_ANSWERED } from '@shared/agent-host'
 import { DEFAULT_SETTINGS, type HostSettings } from '@shared/settings'
 import { startTestHost, type TestHost, type TestPort } from '../testing/harness'
@@ -647,6 +647,38 @@ it('routes notification answerPermission for bot_work through BotManager and sur
     formAttention && 'allowOnce' in formAttention ? formAttention.allowOnce : undefined,
   ).toBeUndefined()
 
+  // A command of the work session: the Bot's notice shows the command, not the title beside it.
+  const beforeCommand = host.sent.length
+  await sessions.addBotWorkRequestEntry(mainId, {
+    kind: 'bot_work_request',
+    workSessionId: workId,
+    workSessionTitle: 'Check PR',
+    workAgentId: 'fake-agent',
+    workHostId: null,
+    workHostName: 'Mac',
+    toolTitle: 'Clean up old files',
+    toolKind: 'execute',
+    locations: [],
+    rawInput: 'rm -r out',
+    permission: {
+      requestId: 'req-command-title',
+      options: [
+        { id: 'allow-once', name: 'Allow', kind: 'allow_once' },
+        { id: 'reject-once', name: 'Deny', kind: 'reject_once' },
+      ],
+    },
+    permissionResult: null,
+  })
+  expect(
+    host.sent
+      .slice(beforeCommand)
+      .find((m) => m.type === 'host:attention' && m.kind === 'permission'),
+  ).toMatchObject({
+    body: 'Wants to run rm -r out',
+    parts: { kind: 'run', command: 'rm -r out' },
+    allowOnce: { requestId: 'req-command-title', optionId: 'allow-once' },
+  })
+
   // 4. bot_work 触发控制交接（control_ask）时，允许用户直接调用 control.answerAsk 放行，不再被 assertUserWritable 误拦。
   const controlSessions = (
     host.host as unknown as {
@@ -820,13 +852,21 @@ it('silences bot_work turn-ended and error attention by default, restores with o
   const userDone = attentionsFor(mark, userId).find((m) => m.kind === 'turn-ended')
   expect(userDone).toBeDefined()
   expect(userDone?.soundScenario).toBeUndefined()
+  const userParts = userDone?.parts
+  if (userParts?.kind !== 'turn-ended') throw new Error('The end of a turn names its parts')
+  expect(userParts.done).toBe(true)
+  expect(userDone?.title).toBe(`${userParts.session} \u00b7 done`)
+  expect(userParts.changedFiles).toBe(2)
+  expect(userDone?.body).toBe(`${userParts.reply} 2 files changed.`)
 
   mark = host.sent.length
   await window.request('sessions.prompt', {
     sessionId: userId,
     content: [{ type: 'text', text: '/error' }],
   })
-  await window.until(() => attentionsFor(mark, userId).some((m) => m.kind === 'error'))
+  await vi.waitFor(() =>
+    expect(attentionsFor(mark, userId).some((m) => m.kind === 'error')).toBe(true),
+  )
   await window.untilStatus(userId, 'ready')
 
   // 2. Bot main conversation (bot_main): turn-ended (soundScenario: 'bot') and error stay active.
@@ -852,7 +892,9 @@ it('silences bot_work turn-ended and error attention by default, restores with o
     sessionId: mainId,
     content: [{ type: 'text', text: '/error' }],
   })
-  await window.until(() => attentionsFor(mark, mainId).some((m) => m.kind === 'error'))
+  await vi.waitFor(() =>
+    expect(attentionsFor(mark, mainId).some((m) => m.kind === 'error')).toBe(true),
+  )
   await window.untilStatus(mainId, 'ready')
 
   // 3. Bot work session (bot_work) with default botWorkNotifications: false -> turn-ended and error stay silent.
@@ -917,7 +959,9 @@ it('silences bot_work turn-ended and error attention by default, restores with o
   })
   const workOptInErrId = workOptInErr.sessionId!
   await window.open(workOptInErrId)
-  await window.until(() => attentionsFor(mark, workOptInErrId).some((m) => m.kind === 'error'))
+  await vi.waitFor(() =>
+    expect(attentionsFor(mark, workOptInErrId).some((m) => m.kind === 'error')).toBe(true),
+  )
 
   // 5. Even with botWorkNotifications: true, per-Bot notify switches (done/failed) are still respected.
   await window.request('bots.update', {

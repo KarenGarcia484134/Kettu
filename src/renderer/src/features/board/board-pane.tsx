@@ -20,10 +20,14 @@ import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import { harnessOf, isAgentId } from '@shared/agents'
 import {
+  BOARD_SECTION_IDS,
   BOARD_STATUS_DEFAULT_LIMIT,
   STATUS_PRIORITY_TIER,
   type BoardSectionId,
 } from '@shared/board'
+import { changedFileCount } from '@shared/git'
+import { isScheduledTask } from '@shared/scheduled-tasks'
+import { arrange } from '@shared/theme-components/layout'
 import type { BackgroundTaskView, ThreadEntry, ToolEntry } from '@shared/thread'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { toast } from '@renderer/components/ui/toast'
@@ -32,6 +36,9 @@ import { PaneBody, PaneEmpty, PaneIcon } from '@renderer/features/shell/panel-bu
 import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { SortableList } from '@renderer/features/sidebar/sortable-list'
 import { useOutputs } from '@renderer/features/sidebar/use-outputs'
+import { BoardLines } from '@renderer/features/slots/board-slot'
+import { usePluginLines } from '@renderer/features/slots/slot-items'
+import { useThemeComponent, useThemeLayout } from '@renderer/features/theme-components/hooks'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { sessionFolder } from '@renderer/lib/session-folder'
 import { artifactListShown, artifactStanding, useArtifactsStore } from '@renderer/stores/artifacts'
@@ -98,6 +105,7 @@ import { computeOverlaySectionMaxHeights } from './floating-board-glide'
 import { BoardGitAllCleanRow, BoardGitMultiRepoList, BoardGitSectionContent } from './git-section'
 import { AgentLive, TaskLive } from './live-rows'
 import { ProjectCard } from './project-card'
+import { drawnCardHeights } from './drawn-card'
 import { BoardSection } from './section-shell'
 import { collectBoardStatus } from './status-model'
 import { BoardStatusRow } from './status-section'
@@ -109,6 +117,8 @@ const NO_REFS: string[] = []
 const NO_TOOL_ENTRIES: ToolEntry[] = []
 // Past this many live rows, those that do not wait for the user keep one line.
 const ROOMY = 6
+/** The rows of plugins that stand under Status; more of them wait in its drawer. */
+const PLUGIN_ROWS = 4
 
 /**
  * Keeps `+N` drawers closed by default and opens an expanded section's drawer for 5s when an item
@@ -269,7 +279,14 @@ export function BoardContent({
   )
   const outputs = useOutputs(summary)
 
-  const sectionOrder = useBoardStore((s) => s.sectionOrder)
+  const ownOrder = useBoardStore((s) => s.sectionOrder)
+  const cardLayout = useThemeLayout('board.card')
+  // The theme's order holds until the user moves a section.
+  const untouched = ownOrder.every((id, index) => id === BOARD_SECTION_IDS[index])
+  const sectionOrder = untouched
+    ? arrange(ownOrder, (id) => id, { order: cardLayout?.order })
+    : ownOrder
+  const hiddenSections = untouched ? cardLayout?.hide : undefined
   const sectionOpen = useBoardStore((s) => s.sectionOpen)
   const historyMap = useBoardStore((s) => s.historyOpen[sessionId])
   const focusRequest = useBoardStore((s) => s.focusRequest)
@@ -318,15 +335,7 @@ export function BoardContent({
   const refreshingAllRepos = useGitStore((s) =>
     gitSummaryKey ? !!s.refreshingAllRepos[gitSummaryKey] : false,
   )
-  const branchPr =
-    boardGit.mode === 'single'
-      ? boardGit.branchPr
-      : boardGit.mode === 'multi'
-        ? ((boardGit.activeRepoRoot ? gitCurrentPrMap[boardGit.activeRepoRoot] : null) ??
-          (workFolder ? gitCurrentPrMap[workFolder] : null) ??
-          (summary?.projectPath ? gitCurrentPrMap[summary.projectPath] : null) ??
-          null)
-        : null
+  const branchPr = boardGit.mode === 'none' ? null : boardGit.branchPr
   // 仅订阅当前会话所属主机的 Git 缓存，避免其他主机状态变动带动当前看板重渲染。
   const hostGit = useGitStore((s) => hostGitOf(s, hostId))
 
@@ -349,7 +358,12 @@ export function BoardContent({
   useEffect(() => {
     if (!focusRequest || focusRequest.sessionId !== sessionId) return
     const target = sectionRefs.current[focusRequest.section]
-    if (target) {
+    const item = focusRequest.itemId
+      ? target?.querySelector(`[data-board-item="${CSS.escape(focusRequest.itemId)}"]`)
+      : null
+    if (item) {
+      item.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    } else if (target) {
       target.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     }
     clearBoardFocusRequest(focusRequest.seq)
@@ -398,6 +412,7 @@ export function BoardContent({
   const live = liveAgents.length + liveTasks.length
   const compact = live > ROOMY
 
+  const plugged = usePluginLines('board.status', hostId, summary ? sessionId : null)
   const statusPartition = useMemo(
     () =>
       collectBoardStatus({
@@ -543,13 +558,16 @@ export function BoardContent({
     git: boardGit.mode !== 'none',
     agents: subagents.length > 0,
     terminals: orderedTasks.length > 0 || plainCommandRuns.length > 0,
-    status: statusPartition.all.length > 0,
+    status: statusPartition.all.length > 0 || plugged.lines.length > 0,
     artifacts: artifacts.length > 0,
   }
 
-  const visibleSections = sectionOrder.filter((id) => hasSectionContent[id])
+  const visibleSections = sectionOrder.filter(
+    (id) => hasSectionContent[id] && !hiddenSections?.includes(id),
+  )
   const empty = visibleSections.length === 0
 
+  const place = layout === 'side' ? 'panel' : overlay ? 'over' : 'thread'
   const renderSection = (id: BoardSectionId, index: number): ReactNode => {
     const open = sectionOpen[id]
     const setSectionRef = (el: HTMLElement | null) => {
@@ -564,11 +582,7 @@ export function BoardContent({
     if (id === 'git' && boardGit.mode === 'single') {
       const gitStatus = boardGit.status
       const gitRunning = gitRunningMap[gitStatus.projectPath] ?? null
-      const dirtyCount =
-        gitStatus.changes.staged +
-        gitStatus.changes.unstaged +
-        gitStatus.changes.untracked +
-        gitStatus.changes.conflicted
+      const dirtyCount = changedFileCount(gitStatus.changes)
       const ahead = gitStatus.upstream?.ahead ?? gitStatus.base?.ahead ?? 0
       const behind = gitStatus.upstream?.behind ?? gitStatus.base?.behind ?? 0
       const unpublished = !gitStatus.upstream && !gitStatus.head.detached && !!gitStatus.head.oid
@@ -619,7 +633,7 @@ export function BoardContent({
                   <PaneIcon
                     icon={RefreshIcon}
                     size={13}
-                    spin={fetching ? 'kb-icon-spin' : undefined}
+                    spin={fetching ? 'animate-spin' : undefined}
                   />
                 </button>
               )}
@@ -630,7 +644,7 @@ export function BoardContent({
                 aria-label={t('git.historyHint')}
                 onClick={() =>
                   openGitPane(gitStatus.projectPath, {
-                    tab: 'commits',
+                    tab: 'history',
                     panel: sessionId,
                     repoRoot: gitStatus.repo?.root,
                   })
@@ -645,6 +659,7 @@ export function BoardContent({
           overlayMaxHeight={overlayMaxHeight}
           bodyContentRef={setBodyContentRef}
           sortableDisabled={visibleSections.length <= 1}
+          place={place}
         >
           <BoardGitSectionContent
             sessionId={sessionId}
@@ -774,7 +789,7 @@ export function BoardContent({
                   <PaneIcon
                     icon={RefreshIcon}
                     size={11}
-                    spin={refreshingAllRepos ? 'kb-icon-spin' : undefined}
+                    spin={refreshingAllRepos ? 'animate-spin' : undefined}
                   />
                   <span>{refreshingAllRepos ? t('git.refreshingAll') : t('git.refreshAll')}</span>
                 </button>
@@ -786,6 +801,7 @@ export function BoardContent({
           overlayMaxHeight={overlayMaxHeight}
           bodyContentRef={setBodyContentRef}
           sortableDisabled={visibleSections.length <= 1}
+          place={place}
         >
           {boardGit.changedRepos.length > 0 ? (
             <BoardGitMultiRepoList
@@ -862,6 +878,7 @@ export function BoardContent({
           overlayMaxHeight={overlayMaxHeight}
           bodyContentRef={setBodyContentRef}
           sortableDisabled={visibleSections.length <= 1}
+          place={place}
           drawerContent={singleLayer ? undefined : endedList}
         >
           {singleLayer
@@ -886,12 +903,22 @@ export function BoardContent({
       const singleLayer =
         liveTasks.length === 0 && (endedTasks.length > 0 || plainCommandRuns.length > 0)
       const drawerOpen = isDrawerOpen(id)
-      const rollup =
-        liveTasks.length > 0
-          ? t('section.rollupRunning', { count: liveTasks.length })
-          : t('section.rollupEnded', {
-              count: hasBackground ? endedTasks.length : plainCommandRuns.length,
-            })
+      const executingTasks = liveTasks.filter((task) => !isScheduledTask(task))
+      const scheduledTasks = liveTasks.filter(isScheduledTask)
+      const rollupParts: ReactNode[] = []
+      if (executingTasks.length > 0) {
+        rollupParts.push(t('section.rollupRunning', { count: executingTasks.length }))
+      }
+      if (scheduledTasks.length > 0) {
+        rollupParts.push(t('section.rollupScheduled', { count: scheduledTasks.length }))
+      }
+      if (rollupParts.length === 0) {
+        rollupParts.push(
+          t('section.rollupEnded', {
+            count: hasBackground ? endedTasks.length : plainCommandRuns.length,
+          }),
+        )
+      }
       const endedList =
         endedTasks.length > 0 ? (
           <div className="kb-ended">
@@ -914,8 +941,8 @@ export function BoardContent({
           title={t('sections.terminals')}
           open={singleLayer ? isSingleLayerOpen(id) : open}
           onToggleOpen={() => (singleLayer ? toggleSingleLayer(id) : toggleBoardSection(id))}
-          rollup={rollup}
-          rollupDot={liveTasks.length > 0 ? 'green' : failedEnded > 0 ? 'danger' : null}
+          rollup={joinRollup(rollupParts)}
+          rollupDot={executingTasks.length > 0 ? 'green' : failedEnded > 0 ? 'danger' : null}
           remainingCount={singleLayer ? 0 : endedTasks.length}
           remainingHasFailure={singleLayer ? false : failedEnded > 0}
           moreLabel={t('section.moreEnded')}
@@ -942,6 +969,7 @@ export function BoardContent({
           overlayMaxHeight={overlayMaxHeight}
           bodyContentRef={setBodyContentRef}
           sortableDisabled={visibleSections.length <= 1}
+          place={place}
           drawerContent={singleLayer ? undefined : endedList}
         >
           {singleLayer
@@ -962,8 +990,13 @@ export function BoardContent({
     if (id === 'status') {
       const { visible, folded, liveCount, attentionCount, backlogCount, settledCount } =
         statusPartition
-      const singleLayer = visible.length === 0 && folded.length > 0
+      const pluginRows = plugged.lines.slice(0, PLUGIN_ROWS)
+      const moreRows = plugged.lines.slice(PLUGIN_ROWS)
+      const singleLayer = visible.length === 0 && folded.length > 0 && pluginRows.length === 0
       const drawerOpen = isDrawerOpen(id)
+      const foldedFailure =
+        statusPartition.foldedHasAttention ||
+        moreRows.some(({ item, error }) => error !== null || item?.tone === 'danger')
       const rollupParts: ReactNode[] = []
       if (liveCount > 0) rollupParts.push(t('section.rollupLive', { count: liveCount }))
       if (attentionCount > 0) {
@@ -978,11 +1011,12 @@ export function BoardContent({
         rollupParts.push(t('section.rollupSettled', { count: settledCount }))
       }
       const foldedList =
-        folded.length > 0 ? (
+        folded.length > 0 || moreRows.length > 0 ? (
           <>
             {folded.map((entry) => (
               <BoardStatusRow key={entry.key} sessionId={sessionId} hostId={hostId} entry={entry} />
             ))}
+            <BoardLines lines={moreRows} />
           </>
         ) : undefined
       return (
@@ -995,28 +1029,25 @@ export function BoardContent({
           onToggleOpen={() => (singleLayer ? toggleSingleLayer(id) : toggleBoardSection(id))}
           rollup={joinRollup(rollupParts)}
           rollupDot={
-            attentionCount > 0
-              ? 'live'
-              : liveCount > 0
-                ? 'green'
-                : statusPartition.foldedHasAttention
-                  ? 'danger'
-                  : null
+            attentionCount > 0 ? 'live' : liveCount > 0 ? 'green' : foldedFailure ? 'danger' : null
           }
-          remainingCount={singleLayer ? 0 : folded.length}
-          remainingHasFailure={singleLayer ? false : statusPartition.foldedHasAttention}
-          moreLabel={t('section.moreArchived')}
+          remainingCount={singleLayer ? 0 : folded.length + moreRows.length}
+          remainingHasFailure={singleLayer ? false : foldedFailure}
+          moreLabel={t(moreRows.length > 0 ? 'section.more' : 'section.moreArchived')}
           drawerOpen={singleLayer ? false : drawerOpen}
           onToggleDrawer={singleLayer ? undefined : () => toggleDrawer(id)}
           sectionRef={setSectionRef}
           overlayMaxHeight={overlayMaxHeight}
           bodyContentRef={setBodyContentRef}
           sortableDisabled={visibleSections.length <= 1}
+          place={place}
           drawerContent={singleLayer ? undefined : foldedList}
         >
-          {singleLayer
-            ? foldedList
-            : visible.map((entry) => (
+          {singleLayer ? (
+            foldedList
+          ) : (
+            <>
+              {visible.map((entry) => (
                 <BoardStatusRow
                   key={entry.key}
                   sessionId={sessionId}
@@ -1024,6 +1055,9 @@ export function BoardContent({
                   entry={entry}
                 />
               ))}
+              <BoardLines lines={pluginRows} />
+            </>
+          )}
         </BoardSection>
       )
     }
@@ -1062,6 +1096,7 @@ export function BoardContent({
         overlayMaxHeight={overlayMaxHeight}
         bodyContentRef={setBodyContentRef}
         sortableDisabled={visibleSections.length <= 1}
+        place={place}
         drawerContent={singleArtifacts ? undefined : foldedArtifactList}
       >
         {singleArtifacts
@@ -1084,7 +1119,7 @@ export function BoardContent({
     if (!movedId || !targetId) return
     const fullFrom = sectionOrder.indexOf(movedId)
     const fullTo = sectionOrder.indexOf(targetId)
-    if (fullFrom >= 0 && fullTo >= 0) moveBoardSection(fullFrom, fullTo)
+    if (fullFrom >= 0 && fullTo >= 0) moveBoardSection(fullFrom, fullTo, sectionOrder)
   }
 
   const railRef = useRef<HTMLElement>(null)
@@ -1105,6 +1140,7 @@ export function BoardContent({
   }, [])
 
   const visibleSectionsKey = visibleSections.join(',')
+  const cardsDrawn = useThemeComponent('board.card') !== null
   const overlayLayoutSig = visibleSections
     .map(
       (id) =>
@@ -1112,6 +1148,7 @@ export function BoardContent({
           id !== 'git' && peekOpen[id] === true ? 1 : 0
         }`,
     )
+    .concat(cardsDrawn ? 'drawn' : 'own')
     .join('|')
 
   const syncOverlaySectionHeights = useCallback(() => {
@@ -1157,6 +1194,7 @@ export function BoardContent({
     const naturalHeights = visibleSections.map((id) => {
       const sec = sectionRefs.current[id]
       if (!sec) return 0
+      if (sec.dataset.kc) return drawnCardHeights(sec, bodyContentRefs.current[id]).natural
       if (sec.dataset.open === 'false') return Math.ceil(sec.offsetHeight)
       const secStyle = getComputedStyle(sec)
       const secPadY =
@@ -1178,7 +1216,12 @@ export function BoardContent({
     const next: Partial<Record<BoardSectionId, number>> = {}
     visibleSections.forEach((id, idx) => {
       const cap = caps[idx]
-      if (cap != null) next[id] = cap
+      if (cap == null) return
+      const sec = sectionRefs.current[id]
+      // A card a theme draws scrolls in its body, whatever is around it.
+      next[id] = sec?.dataset.kc
+        ? Math.max(0, cap - drawnCardHeights(sec, bodyContentRefs.current[id]).around)
+        : cap
     })
 
     setOverlayMaxHeights((prev) => {
@@ -1255,11 +1298,15 @@ export function BoardContent({
     ) : null
 
   if (layout === 'floating') {
-    if ((!summary && empty) || summary?.origin === 'bot_main') return null
+    const hasProjectCard = Boolean(summary || workFolder)
+    if (summary?.origin === 'bot_main') return null
+    if (!hasProjectCard && empty) return plugged.readers
     return (
       <>
+        {plugged.readers}
         <aside
           ref={railRef}
+          data-kettu-pane="board"
           className="kb-floating-rail"
           aria-label={t('title')}
           data-overflow-scroll={floatScrollState.overflow ? 'true' : undefined}
@@ -1268,7 +1315,9 @@ export function BoardContent({
           <FloatingBoardWidthGrip />
           <div ref={floatScrollRef} className="kb-floating-scroll" onScroll={syncFloatScrollState}>
             <div ref={floatStackRef} className="kb-float-stack">
-              {summary && <ProjectCard sessionId={sessionId} summary={summary} />}
+              {hasProjectCard && (
+                <ProjectCard sessionId={sessionId} summary={summary} projectPath={workFolder} />
+              )}
               {!empty && (
                 <SortableList className="kb-float-sections" onMove={handleMove}>
                   {visibleSections.map((id, index) => renderSection(id, index))}
@@ -1284,6 +1333,7 @@ export function BoardContent({
 
   return (
     <>
+      {plugged.readers}
       <PaneBody className="kb-pane" aria-label={t('title')}>
         {(summary || workFolder) && (
           <ProjectCard sessionId={sessionId} summary={summary} projectPath={workFolder} />
@@ -1323,12 +1373,21 @@ export default function BoardPane({
 /** Independent multi-card rail mounted beside or over the thread when `boardPlacement === 'floating'`. */
 export function FloatingBoardRail({
   sessionId,
+  projectPath = null,
   overlay = false,
 }: {
   sessionId: string
+  projectPath?: string | null
   overlay?: boolean
 }) {
-  return <BoardContent sessionId={sessionId} layout="floating" overlay={overlay} />
+  return (
+    <BoardContent
+      sessionId={sessionId}
+      projectPath={projectPath}
+      layout="floating"
+      overlay={overlay}
+    />
+  )
 }
 
 function queryBoardStageTargets(): BoardStageTarget[] {

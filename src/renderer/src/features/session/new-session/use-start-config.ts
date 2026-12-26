@@ -9,7 +9,7 @@ import {
   type OptionValues,
 } from '@renderer/stores/agent-options'
 import { isSelect } from '@renderer/features/session/composer/options'
-import { preparedConfig, startConfig } from './start-options'
+import { preparedConfig, startConfig, withOwnModels } from './start-options'
 
 /** The prepared session's config once its agent answered, else the cached options. */
 function resolveStartConfig(
@@ -20,12 +20,13 @@ function resolveStartConfig(
 ): ConfigOption[] | null {
   if (prepared) {
     return preparedConfig(
-      prepared.config,
+      withOwnModels(prepared.config, entry),
       entry?.levels ?? {},
       picks,
       entry?.noLevels,
       entry?.speeds,
       entry?.noSpeeds,
+      entry?.rememberedEfforts,
     )
   }
   return entry ? startConfig(entry, picks, { startMode: true, inheritedMode }) : null

@@ -16,30 +16,31 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { SearchIndexing, SessionFindMatch } from '@shared/agent-host'
+import { createImeCompositionGuard, resolveSearchEnterNavigationDelta } from '@shared/ime-guard'
 import { longEnough, queryWords } from '@shared/search-fold'
 import { onAppEvent } from '@renderer/app/events'
 import { IconAction } from '@renderer/components/copy-action'
 import { Spinner } from '@renderer/components/ui/spinner'
+import { useToastCeiling } from '@renderer/components/ui/toast'
 import { usePaneFocused } from '@renderer/features/split/pane-context'
 import { errorCode, errorMessage, host } from '@renderer/lib/host'
 import { clearFindReveal, revealFindEntry, showFind, useFindStore } from '@renderer/stores/find'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { useJumpToMessage } from '../outline/use-jump'
 import type { ThreadJumps } from '../thread'
-import { clearMarks, entryRangesOf, findEntryElement, setMarks } from './find-marks'
+import { drawsDiff, watchDiffs } from './find-diffs'
+import { clearMarks, entryMatchesOf, findEntryElement, setMarks } from './find-marks'
 import {
   occurrenceCountOf,
   pruneDomCounts,
   resolveCursor,
+  sameMatches,
   stepCursor,
   totalOccurrencesOf,
   type FindCursor,
 } from './find-occurrences'
+import { scheduleFind } from './find-schedule'
 
-/** How long the query rests before the host is asked. */
-const REST_MS = 120
-/** How long a change of the thread rests before the same query is asked again. */
-const REFRESH_MS = 600
 /** An answer later than this is slow, and the count shows a spinner. */
 const SLOW_MS = 150
 /** How often the marks are drawn again while the thread scrolls or changes. */
@@ -52,6 +53,9 @@ const PREFILL_CHARS = 100
 const REVEAL_PASSES = 4
 /** How long a reveal waits for async expansion or digested tool loading to render the match text. */
 const PENDING_REVEAL_MS = 2_000
+
+/** The keys of the thread's items that hold entries of their own: runs, lookups, a folded turn. */
+const HOLDS_ENTRIES = /^(?:run|group|turn_steps):/
 
 type Status = 'idle' | 'searching' | 'done' | 'failed' | 'unsupported'
 
@@ -122,24 +126,21 @@ export function FindInSession({
   const [domCounts, setDomCounts] = useState<ReadonlyMap<string, number>>(() => new Map())
   const [target, setTarget] = useState<Target | null>(null)
   const [focusTick, setFocusTick] = useState(0)
+  const [ime] = useState(createImeCompositionGuard)
   const input = useRef<HTMLInputElement>(null)
+  const root = useRef<HTMLDivElement>(null)
   const leftFocus = useRef<HTMLElement | null>(null)
   const nonce = useRef(0)
   const owner = useRef({})
-  // What the last request was for, to tell a new query from the same one asked again.
-  const asked = useRef({ sessionId: '', text: '', version: 0 })
   const foundRef = useRef<Found | null>(null)
   const cursorRef = useRef<FindCursor | null>(null)
   const domCountsRef = useRef<ReadonlyMap<string, number>>(new Map())
   const pendingReveal = useRef<PendingReveal | null>(null)
+  const observer = useRef<MutationObserver | null>(null)
 
   const words = useMemo(() => queryWords(query.trim()), [query])
   const ready = longEnough(words)
   const text = words.join(' ')
-  // Any update to the thread while the bar is open (new entry, plan update, or tool output) refreshes matches.
-  const version = useThreadsStore((s) =>
-    open ? (s.replicas[sessionId]?.seq ?? s.replicas[sessionId]?.state?.order.length ?? 0) : 0,
-  )
   // What a query too short to ask for or belonging to another session leaves behind is not shown.
   const shown = ready && found && found.sessionId === sessionId ? found : null
   const shownStatus: Status = ready ? status : 'idle'
@@ -247,75 +248,81 @@ export function FindInSession({
     input.current?.select()
   }, [open, focusTick])
 
-  // Asks the host once the query rests, and again, more slowly, as the thread changes.
+  // Asks the host once the query rests, and again from time to time while the thread changes.
   useEffect(() => {
     if (!open || !ready) {
-      asked.current = { sessionId: '', text: '', version: 0 }
+      foundRef.current = null
       return
     }
-    const same = asked.current.sessionId === sessionId && asked.current.text === text
-    asked.current = { sessionId, text, version }
-    let live = true
-    const timer = setTimeout(
-      () => {
-        setStatus((now) => (now === 'done' ? now : 'searching'))
-        const slowTimer = setTimeout(() => live && setSlow(true), SLOW_MS)
-        host('sessions.find', { sessionId, query: text })
-          .then((answer) => {
-            if (!live) return
-            const list = answer.matches
-            const requestWords = text ? text.split(' ') : []
-            const prevFound = foundRef.current
-            const nextDomCounts = same
-              ? pruneDomCounts(domCountsRef.current, prevFound?.matches, list)
-              : new Map<string, number>()
-            setActiveDomCounts(nextDomCounts)
-            const nextFound: Found = {
-              sessionId,
-              text,
-              words: requestWords,
-              matches: list,
-              capped: answer.capped,
-              indexing: answer.indexing ?? null,
-            }
-            foundRef.current = nextFound
-            setFound(nextFound)
-            setStatus('done')
-            // The same query asked again keeps the occurrence the reader is at.
-            const cur = cursorRef.current
-            const kept = same && cur ? list.find((m) => m.entryId === cur.entryId) : undefined
-            if (kept && cur) {
-              const maxOccurrence = occurrenceCountOf(kept, nextDomCounts) - 1
-              if (cur.occurrence > maxOccurrence) {
-                setActiveCursor({ entryId: cur.entryId, occurrence: maxOccurrence })
-              }
-              return
-            }
-            const newest = list.at(-1)
-            if (newest) go(newest, 0)
-            else {
-              setActiveCursor(null)
-              setTarget(null)
-            }
-          })
-          .catch((error: unknown) => {
-            if (!live) return
-            setStatus(errorCode(error) === 'unknown_method' ? 'unsupported' : 'failed')
-            setFailure(errorMessage(error))
-          })
-          .finally(() => {
-            clearTimeout(slowTimer)
-            if (live) setSlow(false)
-          })
-      },
-      same ? REFRESH_MS : REST_MS,
-    )
+    const schedule = scheduleFind(async (isLive, refresh) => {
+      if (!refresh) setStatus((now) => (now === 'done' ? now : 'searching'))
+      const slowTimer = setTimeout(() => isLive() && setSlow(true), SLOW_MS)
+      try {
+        const answer = await host('sessions.find', { sessionId, query: text })
+        if (!isLive()) return
+        setStatus('done')
+        const list = answer.matches
+        const indexing = answer.indexing ?? null
+        const prevFound = foundRef.current?.text === text ? foundRef.current : null
+        if (
+          prevFound &&
+          prevFound.capped === answer.capped &&
+          prevFound.indexing === indexing &&
+          sameMatches(prevFound.matches, list)
+        ) {
+          return
+        }
+        const nextDomCounts = pruneDomCounts(domCountsRef.current, prevFound?.matches, list)
+        setActiveDomCounts(nextDomCounts)
+        const nextFound: Found = {
+          sessionId,
+          text,
+          words: text.split(' '),
+          matches: list,
+          capped: answer.capped,
+          indexing,
+        }
+        foundRef.current = nextFound
+        setFound(nextFound)
+        // The same query asked again keeps the occurrence the reader is at.
+        const cur = cursorRef.current
+        const kept = prevFound && cur ? list.find((m) => m.entryId === cur.entryId) : undefined
+        if (kept && cur) {
+          const maxOccurrence = occurrenceCountOf(kept, nextDomCounts) - 1
+          if (cur.occurrence > maxOccurrence) {
+            setActiveCursor({ entryId: cur.entryId, occurrence: maxOccurrence })
+          }
+          return
+        }
+        const newest = list.at(-1)
+        if (newest) go(newest, 0)
+        else {
+          setActiveCursor(null)
+          setTarget(null)
+        }
+      } catch (error) {
+        if (!isLive()) return
+        setStatus(errorCode(error) === 'unknown_method' ? 'unsupported' : 'failed')
+        setFailure(errorMessage(error))
+      } finally {
+        clearTimeout(slowTimer)
+        if (isLive()) setSlow(false)
+      }
+    })
+    // Read outside of rendering, since a reply being written changes the thread many times a second.
+    const versionOf = (state: ReturnType<typeof useThreadsStore.getState>): number => {
+      const replica = state.replicas[sessionId]
+      return replica?.seq ?? replica?.state?.order.length ?? 0
+    }
+    const unsubscribe = useThreadsStore.subscribe((state, before) => {
+      if (versionOf(state) !== versionOf(before)) schedule.changed()
+    })
     return () => {
-      live = false
-      clearTimeout(timer)
+      unsubscribe()
+      schedule.stop()
       setSlow(false)
     }
-  }, [open, ready, text, version, sessionId, attempt, go, setActiveCursor, setActiveDomCounts])
+  }, [open, ready, text, sessionId, attempt, go, setActiveCursor, setActiveDomCounts])
 
   /**
    * Marks the words in the messages near the view, placing only the single active occurrence in
@@ -351,19 +358,21 @@ export function FindInSession({
     const collectEntry = (element: HTMLElement, entryId: string): void => {
       if (seenEntries.has(entryId)) return
       seenEntries.add(entryId)
-      const ranges = entryRangesOf(element, activeWords)
-      if (ranges.length > 0) measured.set(entryId, ranges.length)
-      if (entryId === currentEntry && ranges.length > 0) {
+      watchDiffs(element, observer.current)
+      const found = entryMatchesOf(element, activeWords)
+      // One whose diff is still to be drawn has more to count.
+      if (found.length > 0 && !drawsDiff(element)) measured.set(entryId, found.length)
+      if (entryId === currentEntry && found.length > 0) {
         const alignLast = pending?.entryId === entryId && pending.preferLast
         const activeIdx = alignLast
-          ? ranges.length - 1
-          : Math.max(0, Math.min(currentOccurrence, ranges.length - 1))
-        for (let i = 0; i < ranges.length; i++) {
-          if (i === activeIdx) now.push(ranges[i]!)
-          else others.push(ranges[i]!)
+          ? found.length - 1
+          : Math.max(0, Math.min(currentOccurrence, found.length - 1))
+        for (let i = 0; i < found.length; i++) {
+          if (i === activeIdx) now.push(...found[i]!)
+          else others.push(...found[i]!)
         }
       } else {
-        others.push(...ranges)
+        others.push(...found.flat())
       }
     }
 
@@ -380,7 +389,7 @@ export function FindInSession({
         collectEntry(child, id)
         continue
       }
-      if (!id.startsWith('run:') && !id.startsWith('group:')) continue
+      if (!HOLDS_ENTRIES.test(id)) continue
       const rect = child.getBoundingClientRect()
       const near = rect.bottom >= top && rect.top <= bottom
       for (const nested of child.querySelectorAll<HTMLElement>('[data-entry-id]')) {
@@ -406,8 +415,9 @@ export function FindInSession({
     if (!view || !column || activeWords.length === 0) return false
     const item = findEntryElement(column, entryId)
     if (!item) return false
-    const ranges = entryRangesOf(item, activeWords)
-    if (ranges.length === 0) {
+    watchDiffs(item, observer.current)
+    const found = entryMatchesOf(item, activeWords)
+    if (found.length === 0 || drawsDiff(item)) {
       const rect = item.getBoundingClientRect()
       const box = view.getBoundingClientRect()
       if (rect.height > 0 && (rect.top < box.top + EDGE || rect.bottom > box.bottom - EDGE)) {
@@ -418,14 +428,14 @@ export function FindInSession({
       }
       return false
     }
-    reconcileDomCounts(new Map([[entryId, ranges.length]]))
+    reconcileDomCounts(new Map([[entryId, found.length]]))
     const resolvedIndex = preferLast
-      ? ranges.length - 1
-      : Math.max(0, Math.min(occurrence, ranges.length - 1))
+      ? found.length - 1
+      : Math.max(0, Math.min(occurrence, found.length - 1))
     if (cursorRef.current?.entryId === entryId && cursorRef.current.occurrence !== resolvedIndex) {
       setActiveCursor({ entryId, occurrence: resolvedIndex })
     }
-    const range = ranges[resolvedIndex]!
+    const range = found[resolvedIndex]![0]!
     for (let pass = 0; pass < REVEAL_PASSES; pass++) {
       const rect = range.getBoundingClientRect()
       const box = view.getBoundingClientRect()
@@ -490,6 +500,10 @@ export function FindInSession({
           { instant: true },
         )
         if (!live || !arrived) return
+      } else {
+        // Ends following a reply being written, which would take the thread back to its end.
+        await jumps.reveal(target.entryId)
+        if (!live) return
       }
       pendingReveal.current = {
         entryId: target.entryId,
@@ -510,7 +524,7 @@ export function FindInSession({
       live = false
       if (frame) cancelAnimationFrame(frame)
     }
-  }, [sessionId, target, content])
+  }, [sessionId, target, content, jumps])
 
   // Keeps the marks drawn as the thread scrolls, renders more and grows.
   useEffect(() => {
@@ -550,8 +564,9 @@ export function FindInSession({
     view.addEventListener('wheel', cancelPendingReveal, { passive: true })
     view.addEventListener('touchmove', cancelPendingReveal, { passive: true })
     view.addEventListener('pointerdown', cancelPendingReveal, { passive: true })
-    const observer = new MutationObserver(onMutation)
-    observer.observe(column, { childList: true, subtree: true, characterData: true })
+    const changes = new MutationObserver(onMutation)
+    changes.observe(column, { childList: true, subtree: true, characterData: true })
+    observer.current = changes
     const by = owner.current
     return () => {
       if (timer) clearTimeout(timer)
@@ -559,7 +574,8 @@ export function FindInSession({
       view.removeEventListener('wheel', cancelPendingReveal)
       view.removeEventListener('touchmove', cancelPendingReveal)
       view.removeEventListener('pointerdown', cancelPendingReveal)
-      observer.disconnect()
+      changes.disconnect()
+      observer.current = null
       clearMarks(by)
     }
   }, [viewport, content, matches, activeWords])
@@ -576,17 +592,22 @@ export function FindInSession({
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
-    if (event.nativeEvent.isComposing) return
+    if (ime.isComposingKeyDown(event)) return
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
       close()
-    } else if (event.key === 'Enter' && event.target === input.current) {
-      event.preventDefault()
-      if (shownStatus === 'failed') setAttempt((count) => count + 1)
-      else step(event.shiftKey ? -1 : 1)
+      return
     }
+    if (event.target !== input.current) return
+    const delta = resolveSearchEnterNavigationDelta(event)
+    if (delta === 0) return
+    event.preventDefault()
+    if (shownStatus === 'failed') setAttempt((count) => count + 1)
+    else step(delta)
   }
+
+  useToastCeiling('find', root, open && focused)
 
   if (!open) return null
 
@@ -610,7 +631,7 @@ export function FindInSession({
           : null
 
   return (
-    <div role="search" className="ks-find" onKeyDown={onKeyDown}>
+    <div ref={root} role="search" className="ks-find" onKeyDown={onKeyDown}>
       <div className="ks-find__bar">
         <HugeiconsIcon
           icon={Search01Icon}
@@ -627,6 +648,9 @@ export function FindInSession({
           autoComplete="off"
           className="ks-find__input"
           onChange={(event) => setQuery(event.target.value)}
+          onBlur={() => ime.reset()}
+          onCompositionStart={() => ime.onCompositionStart()}
+          onCompositionEnd={() => ime.onCompositionEnd()}
         />
         <span
           role="status"

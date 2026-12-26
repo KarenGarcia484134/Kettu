@@ -1386,16 +1386,17 @@ describe('an added Google Antigravity agent', () => {
         },
       },
     })
+    let reply = { stdout: teamUsageJson, stderr: '' }
     const runProgram = vi.fn(async (): Promise<ProgramRun> => {
       const output = new TextRing(4096)
-      output.push(teamUsageJson)
+      output.push(reply.stdout + reply.stderr)
       return {
-        code: 0,
+        code: reply.stderr ? 1 : 0,
         signal: null,
         timedOut: false,
         aborted: false,
         output,
-        stdout: teamUsageJson,
+        stdout: reply.stdout,
       }
     })
 
@@ -1422,6 +1423,116 @@ describe('an added Google Antigravity agent', () => {
     // Subsequent non-forced refresh skips polling because administrator-managed plans expose no numeric buckets.
     await agents.refreshLimits('antigravity~work')
     expect(runProgram).toHaveBeenCalledTimes(1)
+
+    // A region refusal names its reason, keeps the sign-in and is not read again unasked (#8021).
+    reply = {
+      stdout: '',
+      stderr:
+        'Account ineligible: Your current account is not eligible for Antigravity, because it is not currently available in your location.\n',
+    }
+    await agents.refreshLimits('antigravity~work', { force: true, probePlan: false })
+    expect(runProgram).toHaveBeenCalledTimes(2)
+    const refused = agents.status('antigravity~work')
+    expect(refused.limitsReason).toBe('region-unavailable')
+    expect(refused.limitsError).toContain('not available in your region')
+    expect(refused.capabilities.reports).toBe(true)
+    expect(refused.signIn).not.toBe('required')
+    await agents.refreshLimits('antigravity~work')
+    expect(runProgram).toHaveBeenCalledTimes(2)
+
+    // A forced read that finds numbers shows them and lets background reads resume (#8829).
+    reply = {
+      stdout: JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.85 }],
+              },
+            ],
+          },
+        },
+      }),
+      stderr: '',
+    }
+    await agents.refreshLimits('antigravity~work', { force: true, probePlan: false })
+    const restored = agents.status('antigravity~work')
+    expect(restored.limits.map((limit) => limit.usedPercent)).toEqual([15])
+    expect(restored.limitsReason).toBeUndefined()
+    expect(restored.limitsError).toBeUndefined()
+    expect(restored.capabilities.reports).toBe(true)
+    expect(agents.cachedUsageLimits('antigravity~work')[0]?.limitsUnsupported).toBe(false)
+
+    await agents.stopAll()
+  })
+
+  it('prunes legacy persisted fabricated 0% Workspace Team limits during restore so startup clears them immediately (#7411)', async () => {
+    const dir = await tempFolder('kettu-agy-team-restore-')
+    const program = path.join(dir, process.platform === 'win32' ? 'agy.cmd' : 'agy')
+    await writeFile(program, '')
+    await chmod(program, 0o755)
+    const folder = await tempFolder('kettu-agy-team-restore-home-')
+
+    const { agents } = await manager(program, folder, { version: '1.6.0' })
+    const now = Date.now()
+    agents.restore({
+      version: 1,
+      agents: {
+        'antigravity~work': {
+          account: {
+            kind: 'account',
+            label: 'Gemini Teams Standard',
+            email: 'dev@company.com',
+          },
+          limits: [
+            {
+              window: 'gemini_models_usage',
+              label: 'Usage · Gemini Models',
+              usedPercent: 0,
+              resetsAt: null,
+              state: 'ok',
+              observedAt: now,
+            },
+            {
+              window: 'third_party_models_usage',
+              label: 'Usage · Third-Party Models',
+              usedPercent: 0,
+              resetsAt: null,
+              state: 'ok',
+              observedAt: now,
+            },
+          ],
+          signIn: 'oauth-personal',
+        },
+        antigravity: {
+          account: {
+            kind: 'account',
+            label: 'Google AI Pro',
+            email: 'personal@example.com',
+          },
+          limits: [
+            {
+              window: 'five_hour_gemini_models',
+              label: '5-hour · Gemini Models',
+              usedPercent: 0,
+              resetsAt: null,
+              state: 'ok',
+              observedAt: now,
+            },
+          ],
+          signIn: 'oauth-personal',
+        },
+      },
+    })
+
+    expect(agents.status('antigravity~work').limits).toEqual([])
+    expect(agents.cachedUsageLimits('antigravity~work')[0]?.limitsReadAt).toBeNull()
+    // Timed consumer 0% buckets remain untouched across restarts.
+    expect(agents.status('antigravity').limits).toHaveLength(1)
+    expect(agents.status('antigravity').limits[0]?.window).toBe('five_hour_gemini_models')
 
     await agents.stopAll()
   })

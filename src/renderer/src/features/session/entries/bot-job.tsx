@@ -8,10 +8,11 @@ import {
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { BotRequest, BotRequestStatus } from '@shared/bots'
+import { isBotRequestWaitingLimit, type BotRequest, type BotRequestStatus } from '@shared/bots'
 import type { BotReceiptJob } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Badge } from '@renderer/components/ui/badge'
+import { useNotCarried } from '@renderer/features/bots/bot-not-carried'
 import { botDeliveryOutcome } from '@renderer/features/bots/bot-tasks'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { botHost } from '@renderer/lib/host'
@@ -44,8 +45,17 @@ function requestStatusBadgeVariant(
 }
 
 /** Semantic status pill for a Bot work request. */
-export function RequestStatusBadge({ status }: { status: BotRequestStatus }) {
+export function RequestStatusBadge({
+  status,
+  continuesAt,
+}: {
+  status: BotRequestStatus
+  continuesAt?: number
+}) {
   const { t } = useTranslation('bots')
+  if (isBotRequestWaitingLimit({ status, continuesAt })) {
+    return <Badge variant="warning">{t('requestStatus.waiting_limit')}</Badge>
+  }
   return <Badge variant={requestStatusBadgeVariant(status)}>{t(`requestStatus.${status}`)}</Badge>
 }
 
@@ -58,6 +68,13 @@ export function JobState({
   request: BotRequest | undefined
 }) {
   const { t } = useTranslation('bots')
+  if (request && isBotRequestWaitingLimit(request)) {
+    return (
+      <span className="ks-botst" data-tone="wait">
+        {t('receipt.status.limit')}
+      </span>
+    )
+  }
   if (status === 'running' || status === 'received') {
     return (
       <span className="ks-botst" data-tone="run">
@@ -127,10 +144,11 @@ export function JobState({
 /** A row of a receipt or notice: opens the job in the Bot's Tasks. */
 export function JobRow({ botId, job: stored }: { botId: string; job: BotReceiptJob }) {
   const { t } = useTranslation('bots')
-  const { job, request } = useLiveJob(stored)
+  const { job, request } = useLiveJob(botId, stored)
   const bot = useBotsStore((s) => s.byId[botId])
   const botHome = useBotsStore((s) => s.homes[botId] ?? null) ?? botHost(botId)
   const targetHostName = useResolvedHostLabel(job.targetHostId, job.targetHostName, botHome)
+  const notCarried = useNotCarried(request, targetHostName)
   const place = job.workspace ? t('tasks.space', { name: bot?.name ?? '' }) : job.projectName
   const level = job.level ? t(`grants.levels.${job.level}`) : null
   const waiting = job.status === 'queued' && Boolean(request ? request.waitsFor : job.waitsFor)
@@ -175,6 +193,13 @@ export function JobRow({ botId, job: stored }: { botId: string; job: BotReceiptJ
             </>
           )}
         </span>
+        {notCarried && (
+          <span className="ks-botrow__meta">
+            <span className="ks-botrow__shrink" title={notCarried}>
+              {notCarried}
+            </span>
+          </span>
+        )}
       </span>
       <span className="ks-botrow__end">
         <JobState status={job.status} request={request} />

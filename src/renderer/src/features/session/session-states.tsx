@@ -1,7 +1,7 @@
-import { useState, type ReactNode } from 'react'
+import { useState, type CSSProperties, type ReactNode, type Ref } from 'react'
 import {
   AlertCircleIcon,
-  Archive01Icon,
+  Archive03Icon,
   ArrowUp02Icon,
   Bug01Icon,
   Download04Icon,
@@ -32,6 +32,7 @@ import { cn } from '@renderer/lib/utils'
 import { agentName, agentsOn, useAgentsStore } from '@renderer/stores/agents'
 import type { OtherHost } from '@renderer/stores/hosts'
 import { openReport } from '@renderer/stores/report'
+import { useSessionsStore } from '@renderer/stores/sessions'
 import { contentAttachments } from './composer/attachments'
 import { SentAttachments, UserContentView } from './entries/user-content'
 import { StatusGlint, TurnDots } from './turn-dots'
@@ -52,7 +53,7 @@ export function ColumnScroller({
   return (
     <div
       className={cn(
-        'ks-column-scroller min-h-0 flex-1 overflow-y-auto scrollbar-thin scrollbar-gutter-stable',
+        'ks-column-scroller min-h-0 flex-1 overflow-y-auto scrollbar-gutter-stable',
         className,
       )}
     >
@@ -74,7 +75,7 @@ export function ThreadSkeleton({ className }: { className?: string }) {
       )}
       aria-hidden
     >
-      <Skeleton className="ml-auto h-[42px] w-2/5 rounded-2xl" />
+      <Skeleton className="ml-auto h-[calc(42px*var(--ui-scale))] w-2/5 rounded-2xl" />
       {/* Bars of 10 px on the prose's 26 px lines, and a folded run's shorter line between. */}
       <div className="flex flex-col gap-4 pt-12">
         <Skeleton className="h-2.5 w-11/12" />
@@ -142,7 +143,7 @@ export function StartingAgent({ agentId, hostId }: { agentId: AgentId; hostId: s
         <StatusGlintLabel text={label} />
       </span>
       {progress.length > 0 && (
-        <div className="flex max-w-[560px] flex-col gap-0.5 font-mono text-meta text-tertiary">
+        <div className="flex max-w-[calc(560px*var(--ui-scale))] flex-col gap-0.5 font-mono text-meta text-tertiary">
           {progress.slice(-3).map((line, i) => (
             <span
               key={`${i}-${line}`}
@@ -226,17 +227,20 @@ export function FirstMessage({
   hostId,
   content,
   startedAt,
+  doing,
 }: {
   agentId: AgentId
   hostId: string | null
   content: UserContent[]
   startedAt?: number
+  /** What goes on until the session shows, where it is not an agent that starts. */
+  doing?: string
 }) {
   const { t } = useTranslation('session')
   const progress = useAgentsStore((s) => agentsOn(s, hostId).byId[agentId]?.progress ?? NO_LINES)
   const state = useAgentsStore((s) => agentsOn(s, hostId).byId[agentId]?.state)
   const sdk = useInstallsSdk(agentId, hostId)
-  const label = startLine(t, state, sdk, agentId, hostId)
+  const label = doing ?? startLine(t, state, sdk, agentId, hostId)
   const attachments = contentAttachments(content)
   const rest = content.filter((c) => c.type !== 'ref' || c.ref.kind !== 'attachment')
   return (
@@ -291,11 +295,13 @@ export function FirstMessage({
  * keeping the exact column width and scrollbar gutter of the live session composer.
  */
 export function StartingComposer({
+  ref,
   agentId,
   hostId,
   error = false,
   gutter,
 }: {
+  ref?: Ref<HTMLDivElement>
   agentId: AgentId
   hostId: string | null
   error?: boolean
@@ -309,9 +315,16 @@ export function StartingComposer({
     ? t('pending.notRunning', { agent: name })
     : startLine(t, state, sdk, agentId, hostId)
   return (
-    <div style={{ paddingRight: gutter }}>
-      <div className="px-8 pb-6">
-        <div data-thread-column="" className="mx-auto w-full max-w-(--thread-column)">
+    <div
+      ref={ref}
+      className="ks-composer-gutter flex max-h-full min-h-0 shrink flex-col"
+      style={{ '--kb-gutter': `${gutter}px` } as CSSProperties}
+    >
+      <div className="ks-composer-gutter__inner flex min-h-0 flex-col px-8 pb-6">
+        <div
+          data-thread-column=""
+          className="ks-composer-column mx-auto flex min-h-0 w-full max-w-(--thread-column) flex-col"
+        >
           <InputGroup variant="composer" data-disabled>
             <InputGroupTextarea
               rows={1}
@@ -343,6 +356,7 @@ export function StartingComposer({
 export function FailedState({
   title,
   message,
+  note,
   detail,
   onRetry,
   report,
@@ -350,6 +364,8 @@ export function FailedState({
 }: {
   title: string
   message: string
+  /** Why it failed and what fixes it, when Kettu knows. */
+  note?: string
   detail?: string
   onRetry?: () => void
   /** What the report carries of where it failed, and the host it failed on. */
@@ -374,6 +390,7 @@ export function FailedState({
           <span className="text-ui wrap-anywhere text-muted-foreground" data-selectable="">
             {message}
           </span>
+          {note && <span className="pt-1 text-ui wrap-anywhere">{note}</span>}
         </div>
       </div>
       {detail && (
@@ -488,6 +505,7 @@ export function InstallCopyButton({ missing }: { missing: MissingCopy }) {
 /** In place of the composer: an archived session stays readable, and takes no further message. */
 export function ArchivedComposer({ sessionId }: { sessionId: string }) {
   const { t } = useTranslation('session')
+  const botMoved = useSessionsStore((s) => s.byId[sessionId]?.botMoved === true)
   const [restoring, setRestoring] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const restore = async () => {
@@ -505,20 +523,22 @@ export function ArchivedComposer({ sessionId }: { sessionId: string }) {
     <div className="flex flex-col gap-2">
       <div className="ks-bar">
         <HugeiconsIcon
-          icon={Archive01Icon}
+          icon={Archive03Icon}
           strokeWidth={1.9}
           aria-hidden
           className="ks-bar__icon size-4 shrink-0"
         />
-        <p>{t('view.archivedComposer')}</p>
-        <Button
-          variant="outline"
-          className="ks-btn"
-          disabled={restoring}
-          onClick={() => void restore()}
-        >
-          {t('view.restore')}
-        </Button>
+        <p>{t(botMoved ? 'view.botMovedComposer' : 'view.archivedComposer')}</p>
+        {!botMoved && (
+          <Button
+            variant="outline"
+            className="ks-btn"
+            disabled={restoring}
+            onClick={() => void restore()}
+          >
+            {t('view.restore')}
+          </Button>
+        )}
       </div>
       {error && (
         <p role="alert" className="min-w-0 px-1 text-xs wrap-anywhere text-danger">
@@ -549,7 +569,7 @@ export function ArchivedProjectComposer({ project }: { project: Project }) {
     <div className="flex flex-col gap-2">
       <div className="ks-bar">
         <HugeiconsIcon
-          icon={Archive01Icon}
+          icon={Archive03Icon}
           strokeWidth={1.9}
           aria-hidden
           className="ks-bar__icon size-4 shrink-0"
@@ -606,7 +626,7 @@ export function HostAway({ host, inline = false }: { host: OtherHost; inline?: b
   return (
     <div
       role="status"
-      className="flex max-w-sm animate-in flex-col items-center gap-1.5 text-center fade-in animation-duration-(--duration-slow)"
+      className="flex max-w-[calc(24rem*var(--ui-scale))] animate-in flex-col items-center gap-1.5 text-center fade-in animation-duration-(--duration-slow)"
     >
       <HugeiconsIcon
         icon={WifiDisconnected01Icon}

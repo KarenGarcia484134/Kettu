@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-  classifyWorkflowUpdateRisk,
   communityUpdateVersion,
   deriveMarketplaceUpdateSummary,
   deriveSidebarMarketplaceSignal,
@@ -12,7 +11,6 @@ import {
 import type { NativePluginRecord } from './native-plugins'
 import type { InstalledKettuPlugin } from './plugins'
 import type { WireWorkflowEntry, Workflow } from './workflow'
-import { diffWorkflows } from './workflow-diff'
 
 function makeWorkflow(overrides: Partial<Workflow> = {}): Workflow {
   return {
@@ -189,43 +187,6 @@ describe('communityUpdateVersion', () => {
   })
 })
 
-describe('classifyWorkflowUpdateRisk', () => {
-  it('treats prompt and description changes without privilege changes as low risk', () => {
-    const prev = makeWorkflow()
-    const next = makeWorkflow({
-      description: 'Updated description',
-      steps: [{ ...prev.steps[0]!, prompt: 'Inspect diff with tighter checklist.' }],
-    })
-    expect(classifyWorkflowUpdateRisk(diffWorkflows(prev, next))).toBe('low')
-  })
-
-  it('requires review when MCP tools, skills, review gates, remote hosts, or baseline change', () => {
-    const prev = makeWorkflow()
-
-    const withNewMcp = makeWorkflow({
-      steps: [{ ...prev.steps[0]!, tools: { mcp: ['github', 'linear'], skills: ['code-review'] } }],
-    })
-    expect(classifyWorkflowUpdateRisk(diffWorkflows(prev, withNewMcp))).toBe('review')
-
-    const withNewSkill = makeWorkflow({
-      steps: [{ ...prev.steps[0]!, tools: { mcp: ['github'], skills: ['code-review', 'deploy'] } }],
-    })
-    expect(classifyWorkflowUpdateRisk(diffWorkflows(prev, withNewSkill))).toBe('review')
-
-    const gateRemoved = makeWorkflow({
-      steps: [{ ...prev.steps[0]!, youReview: false }],
-    })
-    expect(classifyWorkflowUpdateRisk(diffWorkflows(prev, gateRemoved))).toBe('review')
-
-    const hostChanged = makeWorkflow({
-      steps: [{ ...prev.steps[0]!, host: 'build-server' }],
-    })
-    expect(classifyWorkflowUpdateRisk(diffWorkflows(prev, hostChanged))).toBe('review')
-
-    expect(classifyWorkflowUpdateRisk(diffWorkflows(null, prev))).toBe('review')
-  })
-})
-
 describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () => {
   it('returns blank signal when everything is up to date', () => {
     const summary = deriveMarketplaceUpdateSummary({
@@ -239,7 +200,7 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
     expect(deriveSidebarMarketplaceSignal(summary)).toBeNull()
   })
 
-  it('emits quiet blue updates signal across all 6 kinds and excludes deferred native updates', () => {
+  it('counts routine updates across kinds, holds workflow versions and skips deferred natives', () => {
     const summary = deriveMarketplaceUpdateSummary({
       includeLocalNative: true,
       includeLocalThemes: true,
@@ -312,9 +273,11 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
       },
     })
 
+    // A new workflow version is read before it runs, and the approved one works until then.
     expect(summary.attentionCount).toBe(0)
     expect(summary.deferredUpdateCount).toBe(1)
     expect(summary.updateCount).toBe(6)
+    expect(summary.workflowsHeld).toBe(1)
     expect(summary.byKind).toEqual({
       plugins: { attention: 0, updates: 2 },
       skills: { attention: 0, updates: 1 },
@@ -349,20 +312,19 @@ describe('deriveMarketplaceUpdateSummary & deriveSidebarMarketplaceSignal', () =
         makeWorkflowEntry({ id: 'wf-high', approval: 'approved' }),
         makeWorkflowEntry({ id: 'wf-changed', approval: 'changed' }),
       ],
-      workflowUpdateRisks: { 'wf-high': 'review' },
       standings: {
         'wf-listing-1': { state: 'listed', current: '2.0.0', versions: ['1.2.0', '2.0.0'] },
       },
     })
 
-    expect(summary.attentionCount).toBe(4)
-    expect(summary.updateCount).toBe(1)
+    expect(summary.attentionCount).toBe(3)
+    expect(summary.updateCount).toBe(2)
     expect(summary.pluginsHeld).toBe(1)
     expect(summary.workflowsHeld).toBe(1)
     expect(summary.readyUpdateCount).toBe(3)
     expect(summary.byKind.plugins).toEqual({ attention: 2, updates: 1 })
-    expect(summary.byKind.workflows).toEqual({ attention: 2, updates: 0 })
-    expect(deriveSidebarMarketplaceSignal(summary)).toEqual({ kind: 'attention', count: 4 })
+    expect(summary.byKind.workflows).toEqual({ attention: 1, updates: 1 })
+    expect(deriveSidebarMarketplaceSignal(summary)).toEqual({ kind: 'attention', count: 3 })
   })
 })
 

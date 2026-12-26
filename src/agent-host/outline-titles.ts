@@ -5,6 +5,8 @@
 import type { OutlineTitle } from '@shared/agent-host'
 import { loweredLevel } from '@shared/effort'
 import type { ConfigOption } from '@shared/thread'
+import { REMOVAL_WAIT_MS, settledWithin } from './agent-manager/timings'
+import { modelRefusal } from './light-refusals'
 import { LocalizedError } from './localized-error'
 import type { SessionProviderLaunchSpec } from './providers/adapters'
 import { REPORT_TIMEOUT_MS, type HiddenRuntime } from './reports'
@@ -18,7 +20,7 @@ export const TITLE_CHARS = 60
 export const SUMMARY_RETRY_MS = 5 * 60_000
 
 // As words, so Gemini is not taken for a mini model.
-const SMALL_MODEL = /\b(haiku|mini|flash|nano)\b/i
+export const SMALL_MODEL = /\b(haiku|mini|flash|nano)\b/i
 
 const INSTRUCTION =
   "Write a title of at most six words for each message below, in the message's own language. " +
@@ -28,8 +30,7 @@ const modelOption = (config: readonly ConfigOption[]): ConfigOption | undefined 
   config.find((option) => option.category === 'model' && option.type === 'select')
 
 /**
- * Which model a hidden session asks: the first of the agent's small models when `small`, else
- * `model`, null keeping the agent's own. A `pinned` model is the user's pick, so an agent that no
+ * Which model a hidden session asks: a small one of the agent's when `small`, else `model`, null keeping the agent's own. A `pinned` model is the user's pick, so an agent that no
  * longer offers it fails the request rather than asking another.
  */
 export interface ModelPick {
@@ -47,11 +48,46 @@ export function pickModel(config: readonly ConfigOption[], pick: ModelPick): str
     }
     return pick.model
   }
-  if (!pick.small) return pick.model
-  const small = choices.find(
-    (choice) => SMALL_MODEL.test(choice.name) || SMALL_MODEL.test(choice.value),
+  return pick.small ? (smallModels(config, pick.model)[0] ?? null) : pick.model
+}
+
+/** At most this many small models are asked for one request, before the session's own. */
+export const SMALL_MODELS_ASKED = 3
+
+/** What a choice's provider is known by: Pi and OpenCode name it before the model's id. */
+function providerOf(value: string, group: string | undefined): string {
+  const slash = value.indexOf('/')
+  return slash > 0 ? value.slice(0, slash) : (group ?? '')
+}
+
+/**
+ * The models a request for a small one may ask, in order: small ones of the provider the session's
+ * `model` is of, then those of others, and last that model, null standing for the one the hidden
+ * session opened with. Leaves out the small ones known to be refused, and those `tried`.
+ */
+function smallModels(
+  config: readonly ConfigOption[],
+  model: string | null,
+  refused: ReadonlySet<string> = new Set(),
+  tried: ReadonlySet<string> = new Set(),
+): (string | null)[] {
+  const option = modelOption(config)
+  const choices = option?.choices ?? []
+  const own = model ?? (typeof option?.value === 'string' ? option.value : null)
+  const ownGroup = choices.find((choice) => choice.value === own)?.group
+  const provider = own === null ? null : providerOf(own, ownGroup)
+  const small = choices.filter(
+    ({ name, value }) =>
+      (SMALL_MODEL.test(name) || SMALL_MODEL.test(value)) &&
+      !refused.has(value) &&
+      !tried.has(value),
   )
-  return small?.value ?? pick.model
+  const near = small.filter((choice) => providerOf(choice.value, choice.group) === provider)
+  const models: (string | null)[] = [...near, ...small.filter((choice) => !near.includes(choice))]
+    .slice(0, Math.max(0, SMALL_MODELS_ASKED - tried.size))
+    .map((choice) => choice.value)
+  if (own === null || (!models.includes(own) && !tried.has(own))) models.push(model)
+  return models
 }
 
 /** The prompt for the newest SUMMARY_MESSAGES messages, each named by its position and cut short. */
@@ -155,12 +191,52 @@ export interface SmallModelAnswer {
 /**
  * Asks the model the pick names, by default the agent's small one, one prompt in a hidden session
  * of its own, then removes it, and gives the messages it answers with along with the resolved
- * model name. Rejects when the agent cannot open one that leaves no trace, no longer offers a
- * pinned model, fails or takes longer than the timeout.
+ * model name. A small model the account cannot use gives way to the next, two at most, and then to
+ * the session's own model. Rejects when the agent cannot open a session that leaves no trace, no
+ * longer offers a pinned model, fails or takes longer than the timeout.
  */
 export async function askSmallModelWithModel(
   runtime: HiddenRuntime,
   request: SmallModelRequest,
+): Promise<SmallModelAnswer> {
+  // A provider's launch names its one model; `runLightLaunch` is where that one gives way.
+  if (!request.model.small || request.providerLaunch) return askOnce(runtime, request)
+  const refused = runtime.refusedModels?.() ?? new Set<string>()
+  const tried = new Set<string>()
+  const startedAt = Date.now()
+  for (;;) {
+    let models: (string | null)[] = []
+    const choose = (config: readonly ConfigOption[]): string | null => {
+      models = smallModels(config, request.model.model, refused, tried)
+      return models[0] ?? null
+    }
+    // The hard ceiling covers every model asked.
+    const left =
+      request.maxTimeoutMs === undefined
+        ? {}
+        : { maxTimeoutMs: request.maxTimeoutMs - (Date.now() - startedAt) }
+    try {
+      return await askOnce(runtime, { ...request, ...left }, choose)
+    } catch (error) {
+      const [model, next] = models
+      const reason = modelRefusal(error)
+      if (reason === null || typeof model !== 'string' || next === undefined) throw error
+      if (request.signal?.aborted) throw error
+      tried.add(model)
+      refused.add(model)
+      const instead = next === null ? "the agent's own model" : `"${next}"`
+      request.log(
+        `The lightweight model "${model}" was refused for ${request.name} (${reason}); asking ${instead} instead`,
+      )
+    }
+  }
+}
+
+/** One request to one model, which `choose` picks from what the hidden session offers. */
+async function askOnce(
+  runtime: HiddenRuntime,
+  request: SmallModelRequest,
+  choose = (config: readonly ConfigOption[]) => pickModel(config, request.model),
 ): Promise<SmallModelAnswer> {
   const { connection } = runtime
   if (!connection.hiddenSessions) {
@@ -183,12 +259,14 @@ export async function askSmallModelWithModel(
     connection.removeHidden(sessionId, (message) =>
       request.log(`Could not remove the session of ${request.name}: ${message}`),
     )
+  const releaseHidden = runtime.beginHiddenSession?.()
   const opening = connection.newSession(request.dir, {
     hidden: 'titles',
     ...(request.providerLaunch ? { providerLaunch: request.providerLaunch } : {}),
   })
   let sessionId: string | null = null
   let settled = false
+  let timedOutOrAborted = false
   let sawActivity = false
   let idleTimer: ReturnType<typeof setTimeout> | null = null
   let totalTimer: ReturnType<typeof setTimeout> | null = null
@@ -208,6 +286,7 @@ export async function askSmallModelWithModel(
   const abortWith = (error: Error): void => {
     if (settled) return
     settled = true
+    timedOutOrAborted = true
     clearTimers()
     if (sessionId) void connection.cancel(sessionId).catch(() => {})
     failGuard(error)
@@ -252,7 +331,7 @@ export async function askSmallModelWithModel(
     const option = modelOption(setup.config)
     // When launching with a Kettu-managed model provider, providerLaunch already binds the
     // provider endpoint and model; do not let pickModel switch to an official catalog model.
-    const model = request.providerLaunch ? null : pickModel(setup.config, request.model)
+    const model = request.providerLaunch ? null : choose(setup.config)
     let activeConfig: readonly ConfigOption[] = setup.config
     if (option && model !== null && model !== option.value) {
       const updated = await connection.setConfigOption(setup.sessionId, option.id, model)
@@ -282,10 +361,14 @@ export async function askSmallModelWithModel(
         ? (option?.choices?.find((choice) => choice.value === effectiveValue)?.name ??
           effectiveValue)
         : null
-    const messages = activityAware
-      ? await connection.collect(setup.sessionId, request.prompt, { onActivity })
-      : await connection.collect(setup.sessionId, request.prompt)
-    return { messages, model: resolvedModel }
+    const options = activityAware ? { onActivity } : undefined
+    if (!connection.collectWithUsage) {
+      const messages = await connection.collect(setup.sessionId, request.prompt, options)
+      return { messages, model: resolvedModel }
+    }
+    const turn = await connection.collectWithUsage(setup.sessionId, request.prompt, options)
+    runtime.used?.({ ...turn, model: turn.model ?? effectiveValue }, setup.sessionId)
+    return { messages: turn.texts, model: resolvedModel }
   }
   const guard = new Promise<never>((_, reject) => {
     failGuard = reject
@@ -309,7 +392,11 @@ export async function askSmallModelWithModel(
     clearTimers()
     request.signal?.removeEventListener('abort', onAbort)
     try {
-      if (sessionId) await remove(sessionId)
+      if (sessionId) {
+        const removing = remove(sessionId).catch(() => {})
+        if (timedOutOrAborted) await settledWithin(removing, REMOVAL_WAIT_MS)
+        else await removing
+      }
       // One that opens after the timeout goes the same way.
       else
         void opening.then(
@@ -317,6 +404,7 @@ export async function askSmallModelWithModel(
           () => {},
         )
     } finally {
+      releaseHidden?.()
       request.providerLaunch?.bridgeLease?.release()
     }
   }

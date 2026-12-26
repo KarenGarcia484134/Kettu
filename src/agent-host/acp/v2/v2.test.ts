@@ -240,6 +240,25 @@ describe('ACP v2 mapper', () => {
     expect(state.entries()).toMatchObject([{ kind: 'agent', markdown: '' }])
   })
 
+  it('leaves out a reply sent whole again, but not one sent anew once cleared (#10861)', () => {
+    const state = makeTarget()
+    const apply = (update: Parameters<typeof mapV2SessionUpdate>[0]) =>
+      state.target.apply(mapV2SessionUpdate(update, state.context()))
+    const say = (text: string) =>
+      apply({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm1',
+        content: { type: 'text', text },
+      })
+    say('Hello ')
+    say('there, reader.')
+    say('Hello there, reader.')
+    expect(state.entries()).toMatchObject([{ kind: 'agent', markdown: 'Hello there, reader.' }])
+    apply({ sessionUpdate: 'agent_message', messageId: 'm1', content: null })
+    say('Hello there, reader.')
+    expect(state.entries()).toMatchObject([{ kind: 'agent', markdown: 'Hello there, reader.' }])
+  })
+
   it('handles tool_call_update three-state patches, tool_call_content_chunk, and structured diffs', () => {
     const state = makeTarget()
     state.target.apply(
@@ -280,7 +299,7 @@ describe('ACP v2 mapper', () => {
     expect(entry?.kind).toBe('tool')
     if (entry?.kind === 'tool') {
       expect(entry.status).toBe('cancelled')
-      expect(entry.locations).toEqual([{ path: '/repo/b.ts' }])
+      expect(entry.locations).toEqual([{ path: '/repo/a.ts' }, { path: '/repo/b.ts' }])
       expect(entry.content[0]).toMatchObject({ type: 'markdown' })
       if (entry.content[0]?.type === 'markdown') {
         expect(entry.content[0].markdown).toContain('Moved `/repo/a.ts` -> `/repo/b.ts`')
@@ -1277,6 +1296,56 @@ describe('ACP v2 connection end-to-end', () => {
     conn.close()
   })
 
+  it('keeps agy tool content when the last update has only raw output (#8460)', async () => {
+    const updates = [
+      { toolCallId: 'c1', title: 'Run mcp_figma_shot', status: 'in_progress' },
+      { toolCallId: 'c1', status: 'completed', rawOutput: 'plain' },
+      { toolCallId: 'c2', title: 'Run mcp_figma_shot', status: 'in_progress' },
+      { toolCallId: 'c2', status: 'completed', content: null, rawOutput: 'plain' },
+    ]
+    const app = v2Agent({ name: 'agy-v2-content' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'Antigravity ACP Server', version: '1.6.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's' }))
+      .onRequest(v2Methods.agent.session.close, () => ({}))
+      .onRequest(v2Methods.agent.session.prompt, (ctx) => {
+        void (async () => {
+          const send = (update: unknown) =>
+            ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: 's',
+              update: update as never,
+            })
+          await send({ sessionUpdate: 'state_update', state: 'running' })
+          for (const update of updates) {
+            await send({ sessionUpdate: 'tool_call_update', ...update })
+            if (update.status !== 'in_progress') continue
+            await send({
+              sessionUpdate: 'tool_call_content_chunk',
+              toolCallId: update.toolCallId,
+              content: { type: 'content', content: { type: 'text', text: 'rich' } },
+            })
+          }
+          await send({ sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' })
+        })()
+        return { messageId: 'u1' }
+      })
+    const { hooks } = makeHooks({ agentId: 'antigravity', agyCleaner: async () => {} })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    await conn.initialize('1.0.0')
+    const { sessionId } = await conn.newSession('/repo')
+    const state = makeTarget()
+    conn.register(sessionId, state.target)
+    await conn.prompt(sessionId, [{ type: 'text', text: 'go' }])
+    expect(state.entries().filter((entry) => entry.kind === 'tool')).toMatchObject([
+      { status: 'completed', content: [{ type: 'markdown', markdown: 'rich' }] },
+      { status: 'completed', content: [{ type: 'markdown', markdown: 'plain' }] },
+    ])
+    conn.close()
+  })
+
   it('guards Antigravity v2 newSession, setConfigOption, and prompt against empty or placeholder models (#4960)', async () => {
     const setCalls: Array<{ sessionId: string; configId: string; value: unknown }> = []
     const promptCalls: string[] = []
@@ -1715,14 +1784,28 @@ describe('ACP v2 connection end-to-end', () => {
     }
   })
 
-  it('defers fast idle completion and error state_updates arriving before session/prompt responds without running (#6477)', async () => {
+  it('defers fast idle completions before session/prompt responds with or without running (#6477, #8315, #8343)', async () => {
     const unhandled: unknown[] = []
     const onUnhandled = (reason: unknown): void => {
       unhandled.push(reason)
     }
     process.on('unhandledRejection', onUnhandled)
     try {
-      let mode: 'fast-ok' | 'fast-error' | 'fast-bare' | 'stale-then-running' = 'fast-ok'
+      let mode:
+        | 'fast-no-running-ok'
+        | 'fast-no-running-error'
+        | 'fast-no-running-chunk-bare'
+        | 'fast-no-running-tool-bare'
+        | 'fast-no-running-chunk-end-turn'
+        | 'fast-running-ok'
+        | 'fast-running-error'
+        | 'fast-running-bare'
+        | 'fast-repeated-idle'
+        | 'post-accept-ok'
+        | 'post-accept-error'
+        | 'stale-then-running'
+        | 'cancel-with-running'
+        | 'cancel-without-running' = 'fast-no-running-ok'
       let releaseRealTurn!: () => void
       let realTurnPromptAccepted!: () => void
       const realTurnReady = new Promise<void>((resolve) => {
@@ -1731,6 +1814,11 @@ describe('ACP v2 connection end-to-end', () => {
       const realTurnSeen = new Promise<void>((resolve) => {
         realTurnPromptAccepted = resolve
       })
+      let cancelRequested!: () => void
+      let cancelGate = new Promise<void>((resolve) => {
+        cancelRequested = resolve
+      })
+      let chunkSeq = 0
 
       const app = v2Agent({ name: 'v2-fast-idle' })
         .onRequest(v2Methods.agent.initialize, () => ({
@@ -1739,10 +1827,14 @@ describe('ACP v2 connection end-to-end', () => {
           capabilities: { session: {} },
         }))
         .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-fast' }))
+        .onNotification(v2Methods.agent.session.cancel, () => {
+          cancelRequested()
+        })
         .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
-          if (mode === 'fast-ok') {
+          const sid = ctx.params.sessionId
+          if (mode === 'fast-no-running-ok') {
             await ctx.client.notify(v2Methods.client.session.update, {
-              sessionId: ctx.params.sessionId,
+              sessionId: sid,
               update: {
                 sessionUpdate: 'state_update',
                 state: 'idle',
@@ -1750,11 +1842,11 @@ describe('ACP v2 connection end-to-end', () => {
                 usage: { totalTokens: 42, inputTokens: 30, outputTokens: 12 },
               },
             })
-            return { messageId: 'fast-ok-1' }
+            return { messageId: 'fast-no-running-ok-1' }
           }
-          if (mode === 'fast-error') {
+          if (mode === 'fast-no-running-error') {
             await ctx.client.notify(v2Methods.client.session.update, {
-              sessionId: ctx.params.sessionId,
+              sessionId: sid,
               update: {
                 sessionUpdate: 'state_update',
                 state: 'idle',
@@ -1762,27 +1854,195 @@ describe('ACP v2 connection end-to-end', () => {
                 error: { code: -32001, message: 'Immediate fast failure' },
               },
             })
-            return { messageId: 'fast-err-1' }
+            return { messageId: 'fast-no-running-err-1' }
           }
-          if (mode === 'fast-bare') {
+          if (mode === 'fast-no-running-chunk-bare') {
             await ctx.client.notify(v2Methods.client.session.update, {
-              sessionId: ctx.params.sessionId,
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'm-fast-chunk-bare',
+                content: { type: 'text', text: 'Fast reply without running.' },
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'idle' },
+            })
+            return { messageId: 'fast-chunk-bare-1' }
+          }
+          if (mode === 'fast-no-running-tool-bare') {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'fg-tool-1',
+                title: 'Read README.md',
+                status: 'completed',
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'idle' },
+            })
+            return { messageId: 'fast-tool-bare-1' }
+          }
+          if (mode === 'fast-no-running-chunk-end-turn') {
+            const seq = ++chunkSeq
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: `m-fast-seq-${seq}`,
+                content: { type: 'text', text: `Chunked reply ${seq}.` },
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'state_update',
+                state: 'idle',
+                stopReason: 'end_turn',
+              },
+            })
+            return { messageId: `fast-chunk-end-${seq}` }
+          }
+          if (mode === 'fast-running-ok') {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running' },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'state_update',
+                state: 'idle',
+                stopReason: 'end_turn',
+                usage: { totalTokens: 51, inputTokens: 31, outputTokens: 20 },
+              },
+            })
+            return { messageId: 'fast-running-ok-1' }
+          }
+          if (mode === 'fast-running-error') {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running' },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'state_update',
+                state: 'idle',
+                stopReason: 'error',
+                error: { code: -32003, message: 'Fast running failure' },
+              },
+            })
+            return { messageId: 'fast-running-err-1' }
+          }
+          if (mode === 'fast-running-bare') {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running' },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
               update: { sessionUpdate: 'state_update', state: 'idle' },
             })
             return { messageId: 'fast-bare-1' }
           }
+          if (mode === 'fast-repeated-idle') {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running', background: [] },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'state_update',
+                state: 'idle',
+                stopReason: 'max_tokens',
+                usage: { totalTokens: 77, inputTokens: 50, outputTokens: 27 },
+                background: [],
+              },
+            })
+            // A subsequent repeated background-only idle snapshot before RPC settles must not
+            // overwrite the buffered completion's stopReason or usage.
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
+            })
+            return { messageId: 'fast-repeated-1' }
+          }
+          if (mode === 'post-accept-ok') {
+            setTimeout(() => {
+              void ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'state_update',
+                  state: 'idle',
+                  stopReason: 'end_turn',
+                  usage: { totalTokens: 19, inputTokens: 10, outputTokens: 9 },
+                },
+              })
+            }, 0)
+            return { messageId: 'post-accept-ok-1' }
+          }
+          if (mode === 'post-accept-error') {
+            setTimeout(() => {
+              void ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'state_update',
+                  state: 'idle',
+                  stopReason: 'error',
+                  error: { code: -32002, message: 'Post-accept failure' },
+                },
+              })
+            }, 0)
+            return { messageId: 'post-accept-err-1' }
+          }
+          if (mode === 'cancel-with-running') {
+            void cancelGate.then(async () => {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: sid,
+                update: { sessionUpdate: 'state_update', state: 'running' },
+              })
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'state_update',
+                  state: 'idle',
+                  stopReason: 'cancelled',
+                },
+              })
+            })
+            return { messageId: 'cancel-run-1' }
+          }
+          if (mode === 'cancel-without-running') {
+            void cancelGate.then(async () => {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: sid,
+                update: {
+                  sessionUpdate: 'state_update',
+                  state: 'idle',
+                  stopReason: 'cancelled',
+                },
+              })
+            })
+            return { messageId: 'cancel-fast-1' }
+          }
           // Stale idle snapshot arrives first, followed by running before prompt returns.
           await ctx.client.notify(v2Methods.client.session.update, {
-            sessionId: ctx.params.sessionId,
+            sessionId: sid,
             update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
           })
           await ctx.client.notify(v2Methods.client.session.update, {
-            sessionId: ctx.params.sessionId,
+            sessionId: sid,
             update: { sessionUpdate: 'state_update', state: 'running', background: [] },
           })
           void realTurnReady.then(async () => {
             await ctx.client.notify(v2Methods.client.session.update, {
-              sessionId: ctx.params.sessionId,
+              sessionId: sid,
               update: {
                 sessionUpdate: 'state_update',
                 state: 'idle',
@@ -1802,31 +2062,111 @@ describe('ACP v2 connection end-to-end', () => {
         const { sessionId } = await conn.newSession('/repo')
         conn.register(sessionId, state.target)
 
-        // 1. Fast idle end_turn before session/prompt response (no running update).
-        const sentOk: string[] = []
-        const okResult = await conn.prompt(sessionId, [{ type: 'text', text: 'fast ok' }], (id) =>
-          sentOk.push(id),
+        // 1. Fast idle end_turn before session/prompt response WITHOUT running (#6477, #8343).
+        const sentNoRunOk: string[] = []
+        const noRunOkResult = await conn.prompt(
+          sessionId,
+          [{ type: 'text', text: 'fast no-running ok' }],
+          (id) => sentNoRunOk.push(id),
         )
-        expect(sentOk).toEqual(['fast-ok-1'])
-        expect(okResult.stopReason).toBe('end_turn')
-        expect(okResult.tokens).toMatchObject({ total: 42, input: 30, output: 12 })
+        expect(sentNoRunOk).toEqual(['fast-no-running-ok-1'])
+        expect(noRunOkResult.stopReason).toBe('end_turn')
+        expect(noRunOkResult.tokens).toMatchObject({ total: 42, input: 30, output: 12 })
 
-        // 2. Fast idle error before session/prompt response (no running update).
-        mode = 'fast-error'
-        const sentErr: string[] = []
-        const errResult = await conn
-          .prompt(sessionId, [{ type: 'text', text: 'fast error' }], (id) => sentErr.push(id))
+        // 2. Fast idle error before session/prompt response WITHOUT running (#6477, #8343).
+        mode = 'fast-no-running-error'
+        const sentNoRunErr: string[] = []
+        const noRunErrResult = await conn
+          .prompt(sessionId, [{ type: 'text', text: 'fast no-running error' }], (id) =>
+            sentNoRunErr.push(id),
+          )
           .catch((err: unknown) => err)
-        expect(sentErr).toEqual(['fast-err-1'])
-        expect(errResult).toBeInstanceOf(AgentRequestError)
-        expect((errResult as AgentRequestError).message).toContain('Immediate fast failure')
+        expect(sentNoRunErr).toEqual(['fast-no-running-err-1'])
+        expect(noRunErrResult).toBeInstanceOf(AgentRequestError)
+        expect((noRunErrResult as AgentRequestError).message).toContain('Immediate fast failure')
 
-        // 3. Fast idle without stopReason before session/prompt response (no running update).
-        mode = 'fast-bare'
+        // 3. Immediate retry of the same fast idle error without running also rejects without hanging.
+        const retryErrResult = await conn
+          .prompt(sessionId, [{ type: 'text', text: 'fast no-running error retry' }])
+          .catch((err: unknown) => err)
+        expect(retryErrResult).toBeInstanceOf(AgentRequestError)
+        expect((retryErrResult as AgentRequestError).message).toContain('Immediate fast failure')
+
+        // 4. Fast message chunk + bare idle (no running, no stopReason) before session/prompt response.
+        mode = 'fast-no-running-chunk-bare'
+        const chunkBareResult = await conn.prompt(sessionId, [
+          { type: 'text', text: 'fast chunk bare' },
+        ])
+        expect(chunkBareResult.stopReason).toBe('end_turn')
+
+        // 5. Fast foreground tool_call_update + bare idle (no running, no stopReason).
+        mode = 'fast-no-running-tool-bare'
+        const toolBareResult = await conn.prompt(sessionId, [
+          { type: 'text', text: 'fast tool bare' },
+        ])
+        expect(toolBareResult.stopReason).toBe('end_turn')
+
+        // 6. Consecutive chunked turns with identical end_turn and no usage/running settle cleanly.
+        mode = 'fast-no-running-chunk-end-turn'
+        const chunkEnd1 = await conn.prompt(sessionId, [{ type: 'text', text: 'chunk end 1' }])
+        const chunkEnd2 = await conn.prompt(sessionId, [{ type: 'text', text: 'chunk end 2' }])
+        expect(chunkEnd1.stopReason).toBe('end_turn')
+        expect(chunkEnd2.stopReason).toBe('end_turn')
+
+        // 7. Fast running -> idle end_turn, error, and bare idle before session/prompt response.
+        mode = 'fast-running-ok'
+        const runningOk = await conn.prompt(sessionId, [{ type: 'text', text: 'fast running ok' }])
+        expect(runningOk.stopReason).toBe('end_turn')
+        expect(runningOk.tokens).toMatchObject({ total: 51, input: 31, output: 20 })
+
+        mode = 'fast-running-error'
+        const runningErr = await conn
+          .prompt(sessionId, [{ type: 'text', text: 'fast running error' }])
+          .catch((err: unknown) => err)
+        expect(runningErr).toBeInstanceOf(AgentRequestError)
+        expect((runningErr as AgentRequestError).message).toContain('Fast running failure')
+
+        mode = 'fast-running-bare'
         const bareResult = await conn.prompt(sessionId, [{ type: 'text', text: 'fast bare' }])
         expect(bareResult.stopReason).toBe('end_turn')
 
-        // 4. Stale pre-running idle is cleared once running arrives before prompt responds.
+        // 8. Repeated idle snapshot after deferred completion does not clobber stopReason/usage.
+        mode = 'fast-repeated-idle'
+        const repeatedResult = await conn.prompt(sessionId, [
+          { type: 'text', text: 'fast repeated' },
+        ])
+        expect(repeatedResult.stopReason).toBe('max_tokens')
+        expect(repeatedResult.tokens).toMatchObject({ total: 77, input: 50, output: 27 })
+
+        // 9. Post-accept idle with explicit stopReason (without running) settles cleanly.
+        mode = 'post-accept-ok'
+        const postAcceptOk = await conn.prompt(sessionId, [{ type: 'text', text: 'post ok' }])
+        expect(postAcceptOk.stopReason).toBe('end_turn')
+        expect(postAcceptOk.tokens).toMatchObject({ total: 19, input: 10, output: 9 })
+
+        // 10. Post-accept idle error (without running) rejects cleanly.
+        mode = 'post-accept-error'
+        const postAcceptErr = await conn
+          .prompt(sessionId, [{ type: 'text', text: 'post err' }])
+          .catch((err: unknown) => err)
+        expect(postAcceptErr).toBeInstanceOf(AgentRequestError)
+        expect((postAcceptErr as AgentRequestError).message).toContain('Post-accept failure')
+
+        // 11. Consecutive cancellations settle even when the second cancel omits running.
+        mode = 'cancel-with-running'
+        const cancelledTurn1 = conn.prompt(sessionId, [{ type: 'text', text: 'cancel 1' }])
+        await conn.cancel(sessionId)
+        expect((await cancelledTurn1).stopReason).toBe('cancelled')
+
+        cancelGate = new Promise<void>((resolve) => {
+          cancelRequested = resolve
+        })
+        mode = 'cancel-without-running'
+        const cancelledTurn2 = conn.prompt(sessionId, [{ type: 'text', text: 'cancel 2' }])
+        await conn.cancel(sessionId)
+        expect((await cancelledTurn2).stopReason).toBe('cancelled')
+
+        // 12. Stale pre-running idle is cleared once running arrives before prompt responds.
         mode = 'stale-then-running'
         let settledEarly = false
         const runningTurn = conn
@@ -1842,6 +2182,16 @@ describe('ACP v2 connection end-to-end', () => {
         expect(settledEarly).toBe(false)
         releaseRealTurn()
         expect((await runningTurn).stopReason).toBe('max_tokens')
+
+        const delivered = state
+          .entries()
+          .filter((e): e is Extract<typeof e, { kind: 'agent' }> => e.kind === 'agent')
+          .map((e) => e.markdown)
+        expect(delivered).toEqual([
+          'Fast reply without running.',
+          'Chunked reply 1.',
+          'Chunked reply 2.',
+        ])
       } finally {
         conn.close()
       }
@@ -1849,6 +2199,745 @@ describe('ACP v2 connection end-to-end', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled)
     }
+  })
+
+  it('ignores stale idle state_update snapshots during session/prompt round-trip and completes the real turn (#8315)', async () => {
+    let clientCtx: {
+      notify: (method: string, params: unknown) => Promise<void>
+    } | null = null
+    let scenario:
+      | 'stale-background-idle'
+      | 'stale-repeated-stop-reason'
+      | 'previous-error-turn'
+      | 'stale-repeated-error'
+      | 'post-accept-stale-idle'
+      | 'stale-unknown-to-idle'
+      | 'stale-resumed-error'
+      | 'joined-running' = 'stale-background-idle'
+
+    let releaseRealRun!: () => void
+    let promptAccepted!: () => void
+    let realRunGate = new Promise<void>((resolve) => {
+      releaseRealRun = resolve
+    })
+    let acceptedGate = new Promise<void>((resolve) => {
+      promptAccepted = resolve
+    })
+    const resetGates = (): void => {
+      realRunGate = new Promise<void>((resolve) => {
+        releaseRealRun = resolve
+      })
+      acceptedGate = new Promise<void>((resolve) => {
+        promptAccepted = resolve
+      })
+    }
+
+    const app = v2Agent({ name: 'v2-stale-idle' })
+      .onConnect((conn) => {
+        clientCtx = conn.client
+      })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'stale-idle-agent', version: '1.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-stale' }))
+      .onRequest(v2Methods.agent.session.resume, async (ctx) => {
+        await ctx.client.notify(v2Methods.client.session.update, {
+          sessionId: ctx.params.sessionId,
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            stopReason: 'error',
+            error: { code: -32005, message: 'Resumed prior error' },
+            background: [{ type: 'terminal', terminalId: 'bg-term-1' }],
+          },
+        })
+        return {}
+      })
+      .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+        const sid = ctx.params.sessionId
+        if (scenario === 'stale-background-idle') {
+          // Stale background snapshot arrives while idle before session/prompt responds;
+          // real running -> content -> idle arrives only AFTER session/prompt responds.
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
+          })
+          void realRunGate.then(async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running', background: [] },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'bg-tool-1',
+                title: 'Background watcher',
+                status: 'in_progress',
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'm-1',
+                content: { type: 'text', text: 'Real reply after stale background idle.' },
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'state_update',
+                state: 'idle',
+                stopReason: 'end_turn',
+                usage: { totalTokens: 64, inputTokens: 40, outputTokens: 24 },
+                background: [{ type: 'tool_call', toolCallId: 'bg-tool-1' }],
+              },
+            })
+          })
+          return { messageId: 'u-stale-bg' }
+        }
+        if (scenario === 'stale-repeated-stop-reason') {
+          // A listed background tool call finishes while idle and triggers a repeated idle
+          // snapshot carrying Turn 1's stopReason/usage (with null optional fields & updated background).
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'bg-tool-1',
+              status: 'completed',
+            },
+          })
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'state_update',
+              state: 'idle',
+              stopReason: 'end_turn',
+              usage: { inputTokens: 40, outputTokens: 24, totalTokens: 64, thoughtTokens: null },
+              background: [],
+            },
+          })
+          void realRunGate.then(async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running', background: [] },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'm-2',
+                content: { type: 'text', text: 'Reply after repeated stopReason snapshot.' },
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'state_update',
+                state: 'idle',
+                stopReason: 'max_tokens',
+                usage: { totalTokens: 33, inputTokens: 20, outputTokens: 13 },
+                background: [],
+              },
+            })
+          })
+          return { messageId: 'u-stale-stop' }
+        }
+        if (scenario === 'previous-error-turn') {
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: { sessionUpdate: 'state_update', state: 'running', background: [] },
+          })
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'state_update',
+              state: 'idle',
+              stopReason: 'error',
+              error: { code: -32001, message: 'Previous turn error' },
+              background: [],
+            },
+          })
+          return { messageId: 'u-prev-err' }
+        }
+        if (scenario === 'stale-repeated-error') {
+          // Repeated idle snapshot carrying the previous turn's error must not fail the new turn.
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'state_update',
+              state: 'idle',
+              stopReason: 'error',
+              error: { code: -32001, message: 'Previous turn error' },
+              background: [],
+            },
+          })
+          void realRunGate.then(async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running', background: [] },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'm-3',
+                content: { type: 'text', text: 'Recovered reply.' },
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'state_update',
+                state: 'idle',
+                stopReason: 'end_turn',
+                usage: { totalTokens: 18, inputTokens: 10, outputTokens: 8 },
+                background: [],
+              },
+            })
+          })
+          return { messageId: 'u-stale-err' }
+        }
+        if (scenario === 'post-accept-stale-idle') {
+          // Both bare background idle snapshots and repeated pre-prompt completion snapshots
+          // arriving after session/prompt responds but before running starts must be ignored.
+          void realRunGate.then(async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'idle', background: [] },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'state_update',
+                state: 'idle',
+                stopReason: 'end_turn',
+                usage: { totalTokens: 18, inputTokens: 10, outputTokens: 8 },
+                background: [],
+              },
+            })
+            await new Promise((r) => setTimeout(r, 15))
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running', background: [] },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'm-4',
+                content: { type: 'text', text: 'Reply after post-accept background idle.' },
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'state_update',
+                state: 'idle',
+                stopReason: 'end_turn',
+                usage: { totalTokens: 21, inputTokens: 12, outputTokens: 9 },
+                background: [],
+              },
+            })
+          })
+          return { messageId: 'u-post-bg' }
+        }
+        if (scenario === 'stale-unknown-to-idle') {
+          // Recovering from unknown -> idle (bare or repeating the prior completion) before
+          // running starts is not a prompt completion.
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: { sessionUpdate: 'state_update', state: 'idle' },
+          })
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'state_update',
+              state: 'idle',
+              stopReason: 'end_turn',
+              usage: { totalTokens: 21, inputTokens: 12, outputTokens: 9 },
+            },
+          })
+          void realRunGate.then(async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running' },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'm-5',
+                content: { type: 'text', text: 'Reply after unknown-to-idle snapshot.' },
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })
+          return { messageId: 'u-unknown-idle' }
+        }
+        if (scenario === 'stale-resumed-error') {
+          // Repeated idle snapshot matching the current-state snapshot sent during session/resume.
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: sid,
+            update: {
+              sessionUpdate: 'state_update',
+              state: 'idle',
+              stopReason: 'error',
+              error: { code: -32005, message: 'Resumed prior error' },
+              background: [],
+            },
+          })
+          void realRunGate.then(async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: { sessionUpdate: 'state_update', state: 'running', background: [] },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'm-6',
+                content: { type: 'text', text: 'Reply after resumed error snapshot.' },
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: sid,
+              update: {
+                sessionUpdate: 'state_update',
+                state: 'idle',
+                stopReason: 'end_turn',
+                background: [],
+              },
+            })
+          })
+          return { messageId: 'u-resumed-err' }
+        }
+        // Joined already-running turn finishes before session/prompt responds.
+        await ctx.client.notify(v2Methods.client.session.update, {
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'state_update',
+            state: 'idle',
+            stopReason: 'end_turn',
+            usage: { totalTokens: 25, inputTokens: 15, outputTokens: 10 },
+          },
+        })
+        return { messageId: 'u-joined' }
+      })
+
+    const { hooks } = makeHooks()
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    const state = makeTarget()
+    try {
+      await conn.initialize('1.0.0')
+      const { sessionId } = await conn.newSession('/repo')
+      conn.register(sessionId, state.target)
+
+      // 1. Stale background idle snapshot during RPC round-trip must not finish turn empty.
+      let settledEarly = false
+      const turn1 = conn
+        .prompt(sessionId, [{ type: 'text', text: 'turn 1' }], () => promptAccepted())
+        .then((res) => {
+          settledEarly = true
+          return res
+        })
+      await acceptedGate
+      await new Promise((r) => setTimeout(r, 20))
+      expect(settledEarly).toBe(false)
+      expect(state.effects.some((e) => e.kind === 'backgroundRunning')).toBe(true)
+      releaseRealRun()
+      const res1 = await turn1
+      expect(res1.stopReason).toBe('end_turn')
+      expect(res1.tokens).toMatchObject({ total: 64, input: 40, output: 24 })
+      expect(state.effects.filter((e) => e.kind === 'agentTurn')).toEqual([])
+
+      // 2. Stale repeated idle carrying prior stopReason/usage (and background tool completion).
+      scenario = 'stale-repeated-stop-reason'
+      resetGates()
+      settledEarly = false
+      const turn2 = conn
+        .prompt(sessionId, [{ type: 'text', text: 'turn 2' }], () => promptAccepted())
+        .then((res) => {
+          settledEarly = true
+          return res
+        })
+      await acceptedGate
+      await new Promise((r) => setTimeout(r, 20))
+      expect(settledEarly).toBe(false)
+      releaseRealRun()
+      const res2 = await turn2
+      expect(res2.stopReason).toBe('max_tokens')
+      expect(res2.tokens).toMatchObject({ total: 33, input: 20, output: 13 })
+      expect(state.effects.filter((e) => e.kind === 'agentTurn')).toEqual([])
+
+      // 3. Stale repeated idle carrying the previous failed turn's error during RPC round-trip.
+      scenario = 'previous-error-turn'
+      const prevErr = await conn
+        .prompt(sessionId, [{ type: 'text', text: 'failing turn' }])
+        .catch((err: unknown) => err)
+      expect(prevErr).toBeInstanceOf(AgentRequestError)
+      expect((prevErr as AgentRequestError).message).toContain('Previous turn error')
+
+      scenario = 'stale-repeated-error'
+      resetGates()
+      settledEarly = false
+      const turn3 = conn
+        .prompt(sessionId, [{ type: 'text', text: 'turn 3' }], () => promptAccepted())
+        .then((res) => {
+          settledEarly = true
+          return res
+        })
+      await acceptedGate
+      await new Promise((r) => setTimeout(r, 20))
+      expect(settledEarly).toBe(false)
+      releaseRealRun()
+      const res3 = await turn3
+      expect(res3.stopReason).toBe('end_turn')
+      expect(res3.tokens).toMatchObject({ total: 18, input: 10, output: 8 })
+      expect(state.effects.filter((e) => e.kind === 'agentTurn')).toEqual([])
+
+      // 4. Bare and repeated idle snapshots after prompt acceptance but before running starts.
+      scenario = 'post-accept-stale-idle'
+      resetGates()
+      const turn4 = conn.prompt(sessionId, [{ type: 'text', text: 'turn 4' }], () =>
+        promptAccepted(),
+      )
+      await acceptedGate
+      releaseRealRun()
+      const res4 = await turn4
+      expect(res4.stopReason).toBe('end_turn')
+      expect(res4.tokens).toMatchObject({ total: 21, input: 12, output: 9 })
+      expect(state.effects.filter((e) => e.kind === 'agentTurn')).toEqual([])
+
+      // 5. Unknown -> idle snapshots during RPC round-trip must not finish turn empty.
+      await clientCtx!.notify(v2Methods.client.session.update, {
+        sessionId,
+        update: { sessionUpdate: 'state_update', state: 'unknown' },
+      })
+      await new Promise((r) => setTimeout(r, 10))
+      scenario = 'stale-unknown-to-idle'
+      resetGates()
+      settledEarly = false
+      const turn5 = conn
+        .prompt(sessionId, [{ type: 'text', text: 'turn 5' }], () => promptAccepted())
+        .then((res) => {
+          settledEarly = true
+          return res
+        })
+      await acceptedGate
+      await new Promise((r) => setTimeout(r, 20))
+      expect(settledEarly).toBe(false)
+      releaseRealRun()
+      const res5 = await turn5
+      expect(res5.stopReason).toBe('end_turn')
+      expect(state.effects.filter((e) => e.kind === 'agentTurn')).toEqual([])
+
+      // 6. Resumed session's repeated pre-prompt idle error snapshot must not fail the first turn.
+      const resumedState = makeTarget()
+      conn.register('s-resumed-stale', resumedState.target)
+      await conn.resumeSession('s-resumed-stale', '/repo')
+      scenario = 'stale-resumed-error'
+      resetGates()
+      settledEarly = false
+      const turn6 = conn
+        .prompt('s-resumed-stale', [{ type: 'text', text: 'turn after resume' }], () =>
+          promptAccepted(),
+        )
+        .then((res) => {
+          settledEarly = true
+          return res
+        })
+      await acceptedGate
+      await new Promise((r) => setTimeout(r, 20))
+      expect(settledEarly).toBe(false)
+      releaseRealRun()
+      const res6 = await turn6
+      expect(res6.stopReason).toBe('end_turn')
+      expect(
+        resumedState
+          .entries()
+          .filter((e): e is Extract<typeof e, { kind: 'agent' }> => e.kind === 'agent')
+          .map((e) => e.markdown),
+      ).toEqual(['Reply after resumed error snapshot.'])
+
+      // Verify all five real agent replies on the primary session were delivered in order.
+      const agentTexts = state
+        .entries()
+        .filter((e): e is Extract<typeof e, { kind: 'agent' }> => e.kind === 'agent')
+        .map((e) => e.markdown)
+      expect(agentTexts).toEqual([
+        'Real reply after stale background idle.',
+        'Reply after repeated stopReason snapshot.',
+        'Recovered reply.',
+        'Reply after post-accept background idle.',
+        'Reply after unknown-to-idle snapshot.',
+      ])
+
+      // 7. Joining an already-running turn that becomes idle before session/prompt responds.
+      await clientCtx!.notify(v2Methods.client.session.update, {
+        sessionId,
+        update: { sessionUpdate: 'state_update', state: 'running' },
+      })
+      await vi.waitFor(() => {
+        expect(state.effects.filter((e) => e.kind === 'agentTurn').map((e) => e.phase)).toEqual([
+          'started',
+        ])
+      })
+      scenario = 'joined-running'
+      const res7 = await conn.prompt(sessionId, [{ type: 'text', text: 'join turn' }])
+      expect(res7.stopReason).toBe('end_turn')
+      expect(res7.tokens).toMatchObject({ total: 25, input: 15, output: 10 })
+      expect(state.effects.filter((e) => e.kind === 'agentTurn').map((e) => e.phase)).toEqual([
+        'started',
+        'joined',
+      ])
+    } finally {
+      conn.close()
+    }
+  })
+
+  describe('ending a turn on an idle state_update (#8451, #8452)', () => {
+    type Update = Record<string, unknown> & { sessionUpdate: string }
+    const RUNNING: Update = { sessionUpdate: 'state_update', state: 'running' }
+    const DONE: Update = { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' }
+    const failed = (message: string): Update => ({
+      sessionUpdate: 'state_update',
+      state: 'idle',
+      stopReason: 'error',
+      error: { code: -32000, message },
+    })
+    const tool = (toolCallId: string, status: string): Update => ({
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      title: toolCallId,
+      status,
+    })
+    const chunk = (messageId: string): Update => ({
+      sessionUpdate: 'agent_message_chunk',
+      messageId,
+      content: { type: 'text', text: messageId },
+    })
+
+    /** Drives a scripted peer: what it sends before `session/prompt` answers, and how it answers. */
+    async function withPeer(
+      run: (peer: {
+        send(...updates: Update[]): Promise<void>
+        prompt(before: Update[], reject?: string): Promise<{ outcome: string | null }>
+        /** Lets in-flight messages arrive without letting any quiet time pass. */
+        flush(): Promise<void>
+        load(replay: Update[]): Promise<void>
+      }) => Promise<void>,
+    ): Promise<void> {
+      let client!: { notify(method: string, params: unknown): Promise<void> }
+      let script: { before: Update[]; reject?: string } = { before: [] }
+      let replay: Update[] = []
+      let count = 0
+      const send = async (...updates: Update[]): Promise<void> => {
+        for (const update of updates) {
+          await client.notify(v2Methods.client.session.update, { sessionId: 's-idle', update })
+        }
+      }
+      const app = v2Agent({ name: 'v2-idle' })
+        .onConnect((conn) => {
+          client = conn.client as unknown as typeof client
+        })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'idle-agent', version: '1.0.0' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-idle' }))
+        .onRequest(v2Methods.agent.session.resume, async () => {
+          await send(...replay, { sessionUpdate: 'replay_complete' })
+          return {}
+        })
+        .onRequest(v2Methods.agent.session.prompt, async () => {
+          await send(...script.before)
+          if (script.reject) throw new V2RequestError(-32000, script.reject)
+          return { messageId: `u-${++count}` }
+        })
+      const flush = async (): Promise<void> => {
+        for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve))
+      }
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const conn = AcpV2Connection.connect(inProcessTransport(app), makeHooks().hooks)
+      try {
+        await conn.initialize('1.0.0')
+        const { sessionId } = await conn.newSession('/repo')
+        conn.register(sessionId, makeTarget().target)
+        await run({
+          send: async (...updates) => {
+            await send(...updates)
+            await flush()
+          },
+          prompt: async (before, reject) => {
+            script = { before, ...(reject ? { reject } : {}) }
+            const turn: { outcome: string | null } = { outcome: null }
+            void conn.prompt(sessionId, [{ type: 'text', text: 'go' }]).then(
+              (result) => (turn.outcome = result.stopReason),
+              (error: Error) => (turn.outcome = `error: ${error.message}`),
+            )
+            await flush()
+            return turn
+          },
+          flush,
+          load: async (updates) => {
+            replay = updates
+            await conn.loadSession(sessionId, '/repo')
+          },
+        })
+      } finally {
+        conn.close()
+        vi.useRealTimers()
+      }
+    }
+
+    it.each([
+      ['the end of a tool call', tool('t-1', 'completed')],
+      ['a closing chunk', chunk('m-1')],
+      [
+        'a plan',
+        { sessionUpdate: 'plan_update', plan: { type: 'items', planId: 'p', entries: [] } },
+      ],
+    ])('keeps a buffered completion when %s trails it', async (_name, trailing) => {
+      await withPeer(async ({ prompt }) => {
+        const afterRunning = await prompt([RUNNING, tool('t-1', 'in_progress'), DONE, trailing])
+        expect(afterRunning.outcome).toBe('end_turn')
+      })
+      await withPeer(async ({ prompt }) => {
+        const afterOutput = await prompt([chunk('m-1'), DONE, trailing])
+        expect(afterOutput.outcome).toBe('end_turn')
+      })
+      await withPeer(async ({ prompt }) => {
+        const withoutProgress = await prompt([DONE, trailing])
+        await vi.advanceTimersByTimeAsync(15_000)
+        expect(withoutProgress.outcome).toBe('end_turn')
+      })
+    })
+
+    it('lets the real completion win when output follows an idle sent before any', async () => {
+      await withPeer(async ({ prompt, send }) => {
+        const turn = await prompt([DONE, chunk('m-1')])
+        await vi.advanceTimersByTimeAsync(5_000)
+        expect(turn.outcome).toBeNull()
+        await send(chunk('m-2'), { ...DONE, stopReason: 'max_tokens' })
+        expect(turn.outcome).toBe('max_tokens')
+      })
+    })
+
+    it.each([
+      ['omitted', {}],
+      ['null', { background: null }],
+      ['an array', { background: [{ type: 'tool_call', toolCallId: 'bg-1' }] }],
+    ])(
+      'reads late updates of background tools as such when background is %s',
+      async (_n, extra) => {
+        await withPeer(async ({ prompt, send }) => {
+          const listed = { background: [{ type: 'tool_call', toolCallId: 'bg-1' }] }
+          const first = await prompt([RUNNING, tool('bg-1', 'in_progress'), { ...DONE, ...listed }])
+          expect(first.outcome).toBe('end_turn')
+          // Not reporting background work does not say that none is running.
+          const turn = await prompt([
+            { sessionUpdate: 'state_update', state: 'idle', ...extra },
+            tool('bg-1', 'in_progress'),
+            { ...DONE, ...extra },
+          ])
+          await vi.advanceTimersByTimeAsync(1_000)
+          expect(turn.outcome).toBeNull()
+          await send(RUNNING)
+          await vi.advanceTimersByTimeAsync(60_000)
+          expect(turn.outcome).toBeNull()
+          await send({ ...DONE, stopReason: 'max_tokens' })
+          expect(turn.outcome).toBe('max_tokens')
+        })
+      },
+    )
+
+    it("keeps this turn's background tool in the background when a state omits the list", async () => {
+      await withPeer(async ({ prompt, send }) => {
+        const listed = { background: [{ type: 'tool_call', toolCallId: 'bg-1' }] }
+        const idle = { sessionUpdate: 'state_update', state: 'idle' }
+        const turn = await prompt([
+          { ...idle, ...listed },
+          idle,
+          tool('bg-1', 'in_progress'),
+          { ...idle, background: null },
+        ])
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(turn.outcome).toBeNull()
+        await send(RUNNING, DONE)
+        expect(turn.outcome).toBe('end_turn')
+      })
+    })
+
+    it('does not take late updates of finished or replayed tools for the new turn', async () => {
+      await withPeer(async ({ prompt, send, load }) => {
+        await load([tool('old-1', 'completed')])
+        const first = await prompt([RUNNING, tool('t-1', 'completed'), DONE])
+        expect(first.outcome).toBe('end_turn')
+        const turn = await prompt([tool('old-1', 'completed'), tool('t-1', 'completed'), DONE])
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(turn.outcome).toBeNull()
+        await send(RUNNING, chunk('m-1'), { ...DONE, stopReason: 'max_tokens' })
+        expect(turn.outcome).toBe('max_tokens')
+      })
+    })
+
+    it.each(['Rate limit exceeded', 'Authentication required'])(
+      'fails each turn that repeats the same error: %s',
+      async (message) => {
+        await withPeer(async ({ prompt, send }) => {
+          expect((await prompt([RUNNING, failed(message)])).outcome).toContain(message)
+          for (const early of [true, false]) {
+            const turn = await prompt(early ? [failed(message)] : [])
+            if (!early) await send(failed(message))
+            await vi.advanceTimersByTimeAsync(2_000)
+            expect(turn.outcome).toContain(message)
+          }
+        })
+      },
+    )
+
+    it('ignores a stale repeat of a turn that ended without running', async () => {
+      await withPeer(async ({ prompt, send }) => {
+        expect((await prompt([failed('Rate limit exceeded')])).outcome).toContain('Rate limit')
+        const turn = await prompt([failed('Rate limit exceeded')])
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(turn.outcome).toBeNull()
+        await send(RUNNING)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(turn.outcome).toBeNull()
+        await send(chunk('m-1'), DONE)
+        expect(turn.outcome).toBe('end_turn')
+      })
+    })
+
+    it('remembers the last idle when session/prompt fails', async () => {
+      await withPeer(async ({ prompt, send }) => {
+        const refused = await prompt([failed('Rate limit exceeded')], 'Not inserted')
+        expect(refused.outcome).toContain('Not inserted')
+        const turn = await prompt([failed('Rate limit exceeded')])
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(turn.outcome).toBeNull()
+        await send(RUNNING, DONE)
+        expect(turn.outcome).toBe('end_turn')
+
+        // A repeat that was still held when the prompt failed leaves nothing behind either.
+        const again = await prompt([DONE], 'Not inserted')
+        expect(again.outcome).toContain('Not inserted')
+        const next = await prompt([DONE])
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(next.outcome).toBeNull()
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(next.outcome).toBe('end_turn')
+      })
+    })
   })
 
   it('clears fullAccessSessions when leaving full access via config_option_update or partial setConfigOption (#7770)', async () => {
@@ -2512,6 +3601,74 @@ describe('DualAcpConnection protocol negotiation', () => {
       },
     ])
     expect(seenAnswer).toEqual({ action: 'accept', content: { q0: 'reading' } })
+    conn.close()
+  })
+
+  it('rejects antigravity form elicitations with invalidParams over ACP v2 when unsupported (#7704)', async () => {
+    const reason =
+      'Interactive question cards are unavailable during unattended Bot turns; ask in plain text.'
+    let seenError: unknown = null
+    const app = v2Agent({ name: 'Antigravity ACP Server' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'Antigravity ACP Server', version: '1.6.1' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's1' }))
+      .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+        setTimeout(() => {
+          void (async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: 's1',
+              update: { sessionUpdate: 'state_update', state: 'running' },
+            })
+            try {
+              await ctx.client.request(v2Methods.client.elicitation.create, {
+                sessionId: 's1',
+                mode: 'form',
+                toolCallId: 'ask-unsupported',
+                message: 'Questions',
+                requestedSchema: {
+                  type: 'object',
+                  properties: {
+                    q1: {
+                      type: 'string',
+                      title: 'Choose one?',
+                      oneOf: [
+                        { const: '1', title: 'Option A' },
+                        { const: '2', title: 'Option B' },
+                      ],
+                    },
+                  },
+                },
+              } as never)
+            } catch (error) {
+              seenError = error
+            }
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: 's1',
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        }, 0)
+        return { messageId: 'msg-ask-unsupported' }
+      })
+
+    const state = makeTarget({
+      onPermission: async () => ({ unsupported: reason }),
+    })
+    const { hooks } = makeHooks({ agentId: 'antigravity', name: 'Google Antigravity' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    await conn.initialize('1.0.0')
+    const { sessionId } = await conn.newSession('/repo')
+    conn.register(sessionId, state.target)
+
+    const result = await conn.prompt(sessionId, [{ type: 'text', text: 'ask me' }])
+    expect(result.stopReason).toBe('end_turn')
+    expect(seenError).toMatchObject({
+      code: -32602,
+      message: expect.stringContaining(reason),
+    })
     conn.close()
   })
 
@@ -4084,7 +5241,7 @@ describe('DualAcpConnection protocol negotiation', () => {
         await conn.resumeSession('s-2', cwd)
         expect(appliedSnapshots).toEqual([
           [
-            { name: 'cached-skill', description: 'skill' },
+            { name: 'cached-skill', description: 'skill', kind: 'skill' },
             { name: 'plan', description: 'cmd' },
           ],
           [
@@ -4104,118 +5261,538 @@ describe('DualAcpConnection protocol negotiation', () => {
     }
   })
 
-  it('strips leaked Antigravity <SYSTEM_MESSAGE> blocks in ACP v2 streaming, whole messages, and replay only for Antigravity (#7856)', async () => {
-    const leaked = [
-      'user',
-      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
-      '',
-      '<SYSTEM_MESSAGE>',
-      '[Message] timestamp=2026-12-07T13:37:52Z sender=s-v2/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task finished',
-      '</SYSTEM_MESSAGE>',
-    ].join('\n')
-    const fencedExample = ['```text', leaked, '```'].join('\n')
+  it('tags plugin-provided agy skills and _meta skill commands in ACP v2 without scan race (#7234)', async () => {
+    const mappedMeta = mapV2Commands(
+      [
+        { name: 'compact', description: 'Compact', type: 'command' },
+        {
+          name: 'meta-skill',
+          description: 'Meta skill',
+          type: 'command',
+          _meta: { kind: 'skill' },
+        } as unknown as Parameters<typeof mapV2Commands>[0] extends
+          readonly (infer U)[] | null | undefined
+          ? U
+          : never,
+        { name: 'dup-skill', description: 'First copy', type: 'command' },
+        { name: 'dup-skill', description: 'Second copy', type: 'skill' },
+      ],
+      undefined,
+    )
+    expect(mappedMeta).toEqual([
+      { name: 'compact', description: 'Compact' },
+      { name: 'meta-skill', description: 'Meta skill', kind: 'skill' },
+      { name: 'dup-skill', description: 'First copy', kind: 'skill' },
+    ])
 
-    async function runWithAgent(agentId: 'antigravity' | 'gemini') {
-      let promptCalls = 0
-      const app = v2Agent({ name: 'ACP v2 Test Agent' })
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-v2-plugin-skills-'))
+    try {
+      const cwd = path.join(root, 'bot-workspace')
+      const home = path.join(root, 'home')
+      const pluginDir = path.join(home, '.gemini', 'config', 'plugins', 'team-kit')
+      await mkdir(cwd, { recursive: true })
+      await mkdir(path.join(pluginDir, 'skills', 'triage-s'), { recursive: true })
+      await writeFile(path.join(pluginDir, 'plugin.json'), JSON.stringify({ name: 'team-kit' }))
+      await writeFile(
+        path.join(pluginDir, 'skills', 'triage-s', 'SKILL.md'),
+        '---\nname: issue-triage\ndescription: Triage issues\n---\nBody',
+      )
+
+      const app = v2Agent({ name: 'antigravity' })
         .onRequest(v2Methods.agent.initialize, () => ({
           protocolVersion: 2,
-          info: { name: 'ACP v2 Test Agent', version: '2.0.0' },
+          info: { name: 'antigravity', version: '2.0.0' },
           capabilities: { session: {} },
         }))
-        .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-v2-sys' }))
-        .onRequest(v2Methods.agent.session.resume, async (ctx) => {
-          if (ctx.params.replayFrom) {
-            await ctx.client.notify(v2Methods.client.session.update, {
-              sessionId: ctx.params.sessionId,
-              update: {
-                sessionUpdate: 'agent_message',
-                messageId: 'm-replay',
-                content: [{ type: 'text', text: `Replayed text.\n${leaked}` }],
-              },
-            })
-            await ctx.client.notify(v2Methods.client.session.update, {
-              sessionId: ctx.params.sessionId,
-              update: { sessionUpdate: 'replay_complete' },
-            })
-          }
-          return {}
-        })
-        .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
-          promptCalls += 1
-          const call = promptCalls
-          setTimeout(() => {
-            void (async () => {
-              if (call === 1) {
-                const payload = `Done:\n${fencedExample}\n${leaked}`
-                for (let i = 0; i < payload.length; i += 9) {
-                  await ctx.client.notify(v2Methods.client.session.update, {
-                    sessionId: ctx.params.sessionId,
-                    update: {
-                      sessionUpdate: 'agent_message_chunk',
-                      messageId: 'm-1',
-                      content: { type: 'text', text: payload.slice(i, i + 9) },
-                    },
-                  })
-                }
-              } else {
-                await ctx.client.notify(v2Methods.client.session.update, {
-                  sessionId: ctx.params.sessionId,
-                  update: {
-                    sessionUpdate: 'agent_message',
-                    messageId: 'm-2',
-                    content: [{ type: 'text', text: `Whole message.\n${leaked}` }],
-                  },
-                })
-              }
-              await ctx.client.notify(v2Methods.client.session.update, {
-                sessionId: ctx.params.sessionId,
-                update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
-              })
-            })()
-          }, 0)
-          return { messageId: `u-${call}` }
-        })
+        .onRequest(v2Methods.agent.session.new, () => ({
+          sessionId: 's-v2-plug',
+          availableCommands: [
+            { name: 'compact', description: 'Compact', type: 'command' },
+            { name: 'issue-triage', description: 'Triage issues', type: 'command' },
+            { name: 'team-kit:issue-triage', description: 'Qualified triage', type: 'command' },
+          ],
+        }))
 
-      const state = makeTarget()
-      const { hooks } = makeHooks({ agentId })
+      const { hooks } = makeHooks({ agentId: 'antigravity', env: { HOME: home } })
       const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
       try {
         await conn.initialize('2.0.0')
-        const { sessionId } = await conn.newSession('/repo')
-        conn.register(sessionId, state.target)
-        await conn.prompt(sessionId, [{ type: 'text', text: 'turn 1' }])
-        await conn.prompt(sessionId, [{ type: 'text', text: 'turn 2' }])
-
-        const replayState = makeTarget()
-        const replayTarget: SessionTarget = {
-          ...replayState.target,
-          context: () => ({ ...replayState.target.context(), replaying: true }),
-        }
-        conn.register('s-v2-replay', replayTarget)
-        await conn.loadSession('s-v2-replay', '/repo')
-
-        const markdowns = (t: ReturnType<typeof makeTarget>) =>
-          t
-            .entries()
-            .filter((e): e is Extract<typeof e, { kind: 'agent' }> => e.kind === 'agent')
-            .map((e) => e.markdown)
-
-        return { live: markdowns(state), replay: markdowns(replayState) }
+        const { sessionId } = await conn.newSession(cwd)
+        const { target, context } = makeTarget()
+        conn.register(sessionId, target)
+        // Cold newSession already awaited the disk scan, so commands are tagged immediately on register.
+        expect(context().thread.session.commands).toEqual([
+          { name: 'compact', description: 'Compact' },
+          { name: 'issue-triage', description: 'Triage issues', kind: 'skill' },
+          { name: 'team-kit:issue-triage', description: 'Qualified triage', kind: 'skill' },
+        ])
       } finally {
         conn.close()
       }
+    } finally {
+      await rm(root, { recursive: true, force: true })
     }
+  })
 
-    const agyResult = await runWithAgent('antigravity')
-    expect(agyResult.live).toEqual([`Done:\n${fencedExample}`, 'Whole message.'])
-    expect(agyResult.replay).toEqual(['Replayed text.'])
+  it.each([
+    [
+      '<SYSTEM_MESSAGE> blocks (#7856)',
+      [
+        'user',
+        'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+        '',
+        '<SYSTEM_MESSAGE>',
+        '[Message] timestamp=2026-12-07T13:37:52Z sender=s-v2/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task finished',
+        '</SYSTEM_MESSAGE>',
+      ].join('\n'),
+      0,
+    ],
+    [
+      'made-up user turns (#8579)',
+      [
+        '<USER_REQUEST>',
+        'Kettu: the turn (round 1) you asked the Codex session s-fake for has ended.',
+        '</USER_REQUEST>',
+        '<ADDITIONAL_METADATA>',
+        'The current local time is: 2026-01-02T03:04:05+08:00.',
+        '</ADDITIONAL_METADATA>',
+      ].join('\n'),
+      3,
+    ],
+  ])(
+    'strips leaked %s in ACP v2 streaming, whole messages, and replay only for Antigravity',
+    async (_name, leaked, removed) => {
+      const fencedExample = ['```text', leaked, '```'].join('\n')
 
-    const geminiResult = await runWithAgent('gemini')
-    expect(geminiResult.live).toEqual([
-      `Done:\n${fencedExample}\n${leaked}`,
-      `Whole message.\n${leaked}`,
-    ])
-    expect(geminiResult.replay).toEqual([`Replayed text.\n${leaked}`])
+      async function runWithAgent(agentId: 'antigravity' | 'gemini') {
+        let promptCalls = 0
+        const app = v2Agent({ name: 'ACP v2 Test Agent' })
+          .onRequest(v2Methods.agent.initialize, () => ({
+            protocolVersion: 2,
+            info: { name: 'ACP v2 Test Agent', version: '2.0.0' },
+            capabilities: { session: {} },
+          }))
+          .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-v2-sys' }))
+          .onRequest(v2Methods.agent.session.resume, async (ctx) => {
+            if (ctx.params.replayFrom) {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message',
+                  messageId: 'm-replay',
+                  content: [{ type: 'text', text: `Replayed text.\n${leaked}` }],
+                },
+              })
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: { sessionUpdate: 'replay_complete' },
+              })
+            }
+            return {}
+          })
+          .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+            promptCalls += 1
+            const call = promptCalls
+            setTimeout(() => {
+              void (async () => {
+                if (call === 1) {
+                  const payload = `Done:\n${fencedExample}\n${leaked}`
+                  for (let i = 0; i < payload.length; i += 9) {
+                    await ctx.client.notify(v2Methods.client.session.update, {
+                      sessionId: ctx.params.sessionId,
+                      update: {
+                        sessionUpdate: 'agent_message_chunk',
+                        messageId: 'm-1',
+                        content: { type: 'text', text: payload.slice(i, i + 9) },
+                      },
+                    })
+                  }
+                } else {
+                  await ctx.client.notify(v2Methods.client.session.update, {
+                    sessionId: ctx.params.sessionId,
+                    update: {
+                      sessionUpdate: 'agent_message',
+                      messageId: 'm-2',
+                      content: [{ type: 'text', text: `Whole message.\n${leaked}` }],
+                    },
+                  })
+                }
+                await ctx.client.notify(v2Methods.client.session.update, {
+                  sessionId: ctx.params.sessionId,
+                  update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+                })
+              })()
+            }, 0)
+            return { messageId: `u-${call}` }
+          })
+
+        const state = makeTarget()
+        const { hooks, logs } = makeHooks({ agentId })
+        const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+        try {
+          await conn.initialize('2.0.0')
+          const { sessionId } = await conn.newSession('/repo')
+          conn.register(sessionId, state.target)
+          await conn.prompt(sessionId, [{ type: 'text', text: 'turn 1' }])
+          await conn.prompt(sessionId, [{ type: 'text', text: 'turn 2' }])
+
+          const replayState = makeTarget()
+          const replayTarget: SessionTarget = {
+            ...replayState.target,
+            context: () => ({ ...replayState.target.context(), replaying: true }),
+          }
+          conn.register('s-v2-replay', replayTarget)
+          await conn.loadSession('s-v2-replay', '/repo')
+
+          const markdowns = (t: ReturnType<typeof makeTarget>) =>
+            t
+              .entries()
+              .filter((e): e is Extract<typeof e, { kind: 'agent' }> => e.kind === 'agent')
+              .map((e) => e.markdown)
+
+          const counts = logs
+            .filter((entry) => entry.message === 'agy made-up user turns removed')
+            .map((entry) => entry.data?.['count'] as number)
+          expect(JSON.stringify(logs)).not.toContain('s-fake')
+          return {
+            live: markdowns(state),
+            replay: markdowns(replayState),
+            removed: counts.reduce((sum, count) => sum + count, 0),
+          }
+        } finally {
+          conn.close()
+        }
+      }
+
+      const agyResult = await runWithAgent('antigravity')
+      expect(agyResult.live).toEqual([`Done:\n${fencedExample}`, 'Whole message.'])
+      expect(agyResult.replay).toEqual(['Replayed text.'])
+      expect(agyResult.removed).toBe(removed)
+
+      const geminiResult = await runWithAgent('gemini')
+      expect(geminiResult.live).toEqual([
+        `Done:\n${fencedExample}\n${leaked}`,
+        'Whole message.\n' + leaked,
+      ])
+      expect(geminiResult.removed).toBe(0)
+      expect(geminiResult.replay).toEqual([`Replayed text.\n${leaked}`])
+    },
+  )
+
+  it('strips <USER_SETTINGS_CHANGE> in ACP v2, warns once when empty or > 4 KB, and avoids double-counting full snapshots (#11690)', async () => {
+    const settingsBlock = [
+      '<USER_SETTINGS_CHANGE>',
+      'The user changed setting `Model Selection` from None to Gemini.',
+      '</USER_SETTINGS_CHANGE>',
+    ].join('\n')
+    const mediumFlood = `${settingsBlock}\n`.repeat(25) // ~2.8 KB (< 4 KB; double-counting would exceed 4 KB)
+    const bigFlood = `${settingsBlock}\n`.repeat(60) // > 4 KB
+    expect(Buffer.byteLength(mediumFlood, 'utf8')).toBeGreaterThan(2_100)
+    expect(Buffer.byteLength(mediumFlood, 'utf8')).toBeLessThan(4_096)
+    expect(Buffer.byteLength(bigFlood, 'utf8')).toBeGreaterThan(4_096)
+
+    let promptCalls = 0
+    const app = v2Agent({ name: 'ACP v2 Test Agent' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'ACP v2 Test Agent', version: '2.0.0' },
+        capabilities: { session: {} },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-v2-11690' }))
+      .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+        promptCalls += 1
+        const call = promptCalls
+        setTimeout(() => {
+          void (async () => {
+            if (call === 1) {
+              // Stream ~2.8 KB then send a full agent_message snapshot for the SAME messageId.
+              const payload = `Reply 1.\n${mediumFlood}`
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-same',
+                  content: { type: 'text', text: payload },
+                },
+              })
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message',
+                  messageId: 'm-same',
+                  content: [{ type: 'text', text: payload }],
+                },
+              })
+            } else if (call === 2) {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-empty',
+                  content: { type: 'text', text: `${settingsBlock}\n` },
+                },
+              })
+            } else {
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  messageId: 'm-big',
+                  content: { type: 'text', text: `Reply 3.\n${bigFlood}` },
+                },
+              })
+            }
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        }, 0)
+        return { messageId: `u-${call}` }
+      })
+
+    const state = makeTarget()
+    const { hooks } = makeHooks({ agentId: 'antigravity' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    try {
+      await conn.initialize('2.0.0')
+      const { sessionId } = await conn.newSession('/repo')
+      conn.register(sessionId, state.target)
+
+      const warnings = () =>
+        state
+          .entries()
+          .filter(
+            (e): e is Extract<typeof e, { kind: 'notice' }> =>
+              e.kind === 'notice' && e.severity === 'warning',
+          )
+
+      // Turn 1: ~2.8 KB streamed + replaced by same-messageId snapshot stays quiet (not double-counted).
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 1' }])
+      expect(warnings()).toHaveLength(0)
+
+      // Turn 2: stripping leaves nothing -> emits 1 warning notice.
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 2' }])
+      expect(warnings()).toHaveLength(1)
+      expect(warnings()[0]!.description).toContain('/compact')
+
+      // Turn 3: > 4 KB flood alongside reply -> emits 1 warning notice.
+      await conn.prompt(sessionId, [{ type: 'text', text: 'turn 3' }])
+      expect(warnings()).toHaveLength(2)
+      expect(warnings()[1]!.description).toContain('/compact')
+    } finally {
+      conn.close()
+    }
+  })
+
+  it('preserves full PowerShell hook failure command, exit code, and stderr from rawOutput when ACP v2 omits content (#7029)', () => {
+    const state = makeTarget()
+    const fullCommand =
+      'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\\Users\\alice\\hooks\\check-workflow.ps1"'
+    const stderr = 'Execution policy blocked check-workflow.ps1'
+
+    const mapped = mapV2SessionUpdate(
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'v2-hook-fail',
+        title: 'Hook failed: powershell.exe -NoProfile -NonInterac…',
+        kind: 'other',
+        status: 'failed',
+        content: [],
+        rawOutput: {
+          hookEvent: 'PreToolUse',
+          command: fullCommand,
+          exitCode: 1,
+          stderr,
+        },
+      } as unknown as Parameters<typeof mapV2SessionUpdate>[0],
+      state.context(),
+    )
+    state.target.apply(mapped)
+
+    const entry = state.entries()[0]
+    expect(entry).toMatchObject({
+      kind: 'tool',
+      status: 'failed',
+      rawInput: fullCommand,
+    })
+    if (entry?.kind === 'tool') {
+      const markdown = entry.content[0]?.type === 'markdown' ? entry.content[0].markdown : ''
+      expect(markdown).toContain('Hook: PreToolUse')
+      expect(markdown).toContain('Exit code: 1')
+      expect(markdown).toContain(stderr)
+    }
+  })
+
+  it('normalizes Antigravity ACP v2 MCP tool calls with kind execute and empty {} args (#8342)', async () => {
+    const app = v2Agent({ name: 'Antigravity ACP Server' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'Antigravity ACP Server', version: '2.0.0' },
+        capabilities: { session: {}, mcp: { http: {} } },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-v2-mcp' }))
+      .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+        setTimeout(() => {
+          void (async () => {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'v2-mcp-1',
+                name: 'mcp_my_docs_list_pages',
+                title: 'Run mcp_my_docs_list_pages',
+                kind: 'execute',
+                status: 'in_progress',
+                rawInput: {},
+              } as never,
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'v2-mcp-2',
+                name: 'call_mcp_tool',
+                title: 'Run call_mcp_tool',
+                kind: 'execute',
+                status: 'in_progress',
+                rawInput: {
+                  ServerName: 'figma',
+                  ToolName: 'get_file',
+                  Arguments: {},
+                },
+              } as never,
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'v2-mcp-2',
+                kind: 'execute',
+                status: 'completed',
+              } as never,
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        }, 0)
+        return { messageId: 'u-1' }
+      })
+
+    const state = makeTarget()
+    const { hooks } = makeHooks({ agentId: 'antigravity' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    try {
+      await conn.initialize('2.0.0')
+      const { sessionId } = await conn.newSession('/repo', {
+        mcpServers: [{ type: 'http', name: 'my_docs', url: 'http://127.0.0.1:1/mcp', headers: [] }],
+      })
+      conn.register(sessionId, state.target)
+      await conn.prompt(sessionId, [{ type: 'text', text: 'go' }])
+
+      expect(
+        state
+          .entries()
+          .map((entry) =>
+            entry.kind === 'tool'
+              ? { title: entry.title, toolKind: entry.toolKind, rawInput: entry.rawInput }
+              : entry.kind,
+          ),
+      ).toEqual([
+        { title: 'mcp__my_docs__list_pages', toolKind: 'other', rawInput: '{}' },
+        { title: 'mcp__figma__get_file', toolKind: 'other', rawInput: '{}' },
+      ])
+    } finally {
+      conn.close()
+    }
+  })
+
+  it('forwards mcpTool provenance on Antigravity ACP v2 permission requests (#8541)', async () => {
+    const app = v2Agent({ name: 'Antigravity ACP Server' })
+      .onRequest(v2Methods.agent.initialize, () => ({
+        protocolVersion: 2,
+        info: { name: 'Antigravity ACP Server', version: '2.0.0' },
+        capabilities: { session: {}, mcp: { http: {} } },
+      }))
+      .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-v2-mcp-perm' }))
+      .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+        setTimeout(() => {
+          void (async () => {
+            await ctx.client.request(v2Methods.client.session.requestPermission, {
+              sessionId: ctx.params.sessionId,
+              title: 'Run mcp_my_docs_list_pages',
+              subject: {
+                type: 'tool_call',
+                toolCall: {
+                  toolCallId: 'v2-perm-1',
+                  name: 'mcp_my_docs_list_pages',
+                  title: 'Run mcp_my_docs_list_pages',
+                  kind: 'execute',
+                  rawInput: { page: 1 },
+                },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            } as never)
+            await ctx.client.request(v2Methods.client.session.requestPermission, {
+              sessionId: ctx.params.sessionId,
+              title: 'Run call_mcp_tool',
+              subject: {
+                type: 'tool_call',
+                toolCall: {
+                  toolCallId: 'v2-perm-2',
+                  name: 'call_mcp_tool',
+                  title: 'Run call_mcp_tool',
+                  kind: 'execute',
+                  rawInput: {
+                    ServerName: 'figma',
+                    ToolName: 'get_file',
+                    Arguments: { fileKey: 'abc' },
+                  },
+                },
+              },
+              options: [
+                { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
+                { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+              ],
+            } as never)
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+            })
+          })()
+        }, 0)
+        return { messageId: 'u-1' }
+      })
+
+    const state = makeTarget({
+      onPermission: async () => ({ optionId: 'allow' }),
+    })
+    const { hooks } = makeHooks({ agentId: 'antigravity' })
+    const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+    try {
+      await conn.initialize('2.0.0')
+      const { sessionId } = await conn.newSession('/repo', {
+        mcpServers: ['my_docs', 'figma'].map((name) => ({
+          type: 'http' as const,
+          name,
+          url: 'http://127.0.0.1:1/mcp',
+          headers: [],
+        })),
+      })
+      conn.register(sessionId, state.target)
+      await conn.prompt(sessionId, [{ type: 'text', text: 'go' }])
+
+      expect(state.permissions.map((p) => p.mcpTool)).toEqual([
+        { server: 'my_docs', tool: 'list_pages', rawInput: { page: 1 } },
+        { server: 'figma', tool: 'get_file', rawInput: { fileKey: 'abc' } },
+      ])
+    } finally {
+      conn.close()
+    }
   })
 })

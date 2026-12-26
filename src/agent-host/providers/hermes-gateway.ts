@@ -325,6 +325,8 @@ export async function stopLeftoverGateways(
     platform?: Platform
     deps?: Partial<GatewayDeps>
     log?: StopGatewayOptions['log']
+    /** Restricts cleanup to run folder names snapshotted before host:ready. */
+    onlyRuns?: readonly string[]
   } = {},
 ): Promise<number> {
   const deps = gatewayDeps({
@@ -332,12 +334,17 @@ export async function stopLeftoverGateways(
     ...options.deps,
   })
   const root = await realOrResolved(runsFolder, deps.platform)
-  let runs: string[]
-  try {
-    runs = await readdir(root)
-  } catch {
-    return 0
+  let runs: readonly string[]
+  if (options.onlyRuns !== undefined) {
+    runs = options.onlyRuns
+  } else {
+    try {
+      runs = await readdir(root)
+    } catch {
+      return 0
+    }
   }
+  if (runs.length === 0) return 0
   let stopped = 0
   await Promise.all(
     runs.map(async (name) => {
@@ -544,23 +551,20 @@ export function runGatewayStopCommand(
     const clean = Object.fromEntries(
       Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined),
     )
-    const shell = needsShell(command, platform)
-    const { file, args: spawnArgs } = spawnArguments({
-      command,
-      args: [...args],
-      env: {},
-      shell,
-      display: { command, args: [...args], env: {} },
-    })
     let child
     try {
+      const {
+        file,
+        args: spawnArgs,
+        windowsVerbatimArguments,
+      } = spawnArguments({ command, args: [...args], shell: needsShell(command, platform) })
       child = spawnProcess(file, spawnArgs, {
         env: clean,
         cwd,
         stdio: 'ignore',
         detached: platform !== 'win32',
         windowsHide: true,
-        shell,
+        windowsVerbatimArguments,
       })
     } catch {
       resolve()

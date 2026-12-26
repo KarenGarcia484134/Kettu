@@ -3,6 +3,7 @@
 // made inside the 900ms autosave window are never dropped, while isolating saves per version
 // generation so late writes never clobber a newly loaded version or another artifact.
 
+import { KEPT_WHOLE_CHARS } from './artifact-kept'
 import {
   BOOK_KEPT_CHARS,
   type BookKept,
@@ -36,6 +37,8 @@ export interface SheetSaveHandlers {
   write: (baseVersion: number, text: string) => Promise<SheetWriteResult>
   /** Reads the artifact's latest version from the host to resolve unmount/reopen races. */
   readLatest?: () => Promise<SheetLoaded | null>
+  /** Reads one version's text, null when it cannot be had now. */
+  readVersion?: (version: number) => Promise<string | null>
   /** Reports save state transitions and optional kept diff spans to the host window. */
   onSaveState: (
     state: BookSaveState,
@@ -43,7 +46,7 @@ export interface SheetSaveHandlers {
     undo: boolean,
     kept?: BookKept | null,
   ) => void
-  /** Called after Undo writes the baseline back so the viewer reloads the grid. */
+  /** Called when Undo, or Retry of an edit the grid no longer shows, puts another text in it. */
   onRestored?: (loaded: SheetLoaded) => void
 }
 
@@ -66,6 +69,11 @@ export interface SheetSaveController {
   syncLoaded(loaded: SheetLoaded): 'same-version' | 'same-text' | 'load'
   /** Records a user edit in edit mode and resets the debounce timer. */
   markEdited(editable: boolean): void
+  /**
+   * Whether the user is typing in a cell that is still open, which no snapshot holds yet: it is
+   * told as editing until the cell closes.
+   */
+  markTyping(open: boolean): void
   /** Flushes scheduled debounced edits immediately (idempotent, ignores resting failed drafts). */
   flushIfScheduled(): Promise<void>
   /** Flushes urgently on pagehide / unmount before the grid is disposed (idempotent). */
@@ -114,13 +122,14 @@ export function hashWorkbookText(text: string): string {
 
 /**
  * Computes the minimal single changed span between `was` and `now` on `version`, or null when
- * unchanged or larger than `BOOK_KEPT_CHARS`.
+ * unchanged or larger than `BOOK_KEPT_CHARS`; with `long`, one of any length a workbook may have.
  */
 export function bookKeptOf(
   was: string,
   now: string,
   version: number,
   autoSave?: boolean,
+  long = false,
 ): BookKept | null {
   if (was === now || !Number.isSafeInteger(version) || version < 1) return null
   let start = 0
@@ -135,12 +144,14 @@ export function bookKeptOf(
   }
   const before = was.slice(start, was.length - end)
   const after = now.slice(start, now.length - end)
-  if (before.length > BOOK_KEPT_CHARS || after.length > BOOK_KEPT_CHARS) return null
+  const cut = before.length > BOOK_KEPT_CHARS || after.length > BOOK_KEPT_CHARS
+  if (cut && (!long || after.length > KEPT_WHOLE_CHARS)) return null
   return {
     version,
     at: start,
-    was: before,
+    was: cut ? '' : before,
     now: after,
+    ...(cut && { cut: before.length }),
     hash: hashWorkbookText(now),
     ...(autoSave !== undefined && { autoSave }),
   }
@@ -159,16 +170,22 @@ export function applyBookKept(loaded: SheetLoaded, kept: BookKept): SheetKeptRes
   if (
     loaded.version === kept.version &&
     kept.at <= loaded.text.length &&
-    loaded.text.slice(kept.at, kept.at + kept.was.length) === kept.was
+    loaded.text.startsWith(kept.was, kept.at)
   ) {
-    const text =
-      loaded.text.slice(0, kept.at) + kept.now + loaded.text.slice(kept.at + kept.was.length)
+    const end = kept.at + (kept.cut ?? kept.was.length)
+    const text = loaded.text.slice(0, kept.at) + kept.now + loaded.text.slice(end)
     if (hashWorkbookText(text) === kept.hash) {
       return { kind: 'patched', text }
     }
   }
   return { kind: 'conflict' }
 }
+
+/** How many versions after the one an edit was made on are searched for it. */
+const LANDED_VERSIONS = 10
+
+const isUnsaved = (state: BookSaveState | null): boolean =>
+  state === 'failed' || state === 'conflict' || state === 'refused'
 
 export function createSheetSaveController(
   options: SheetSaveControllerOptions,
@@ -179,6 +196,7 @@ export function createSheetSaveController(
     readSnapshot: options.readSnapshot,
     write: options.write,
     readLatest: options.readLatest,
+    readVersion: options.readVersion,
     onSaveState: options.onSaveState,
     onRestored: options.onRestored,
   }
@@ -196,11 +214,16 @@ export function createSheetSaveController(
   // even after the grid is disposed or reloaded with another version.
   let pendingText: string | null = null
   let pendingKept: BookKept | null = null
-  let hadReportedKept = false
-  let queuedWrite: { text: string; generation: number } | null = null
+  // An edit that did not save and that the grid does not show, since it was made on a version
+  // before the one shown. It is told as unsaved until Retry writes it.
+  let stranded: BookKept | null = null
+  // Drafts waiting for the write in flight, oldest first: at most one per generation, each with the
+  // version it was made on.
+  let queued: Array<{ base: SheetLoaded; text: string; generation: number }> = []
   let before: SheetLoaded | null = null
   let saveState: BookSaveState | null = null
   let savedVersion: number | null = null
+  let typing = false
   let disposed = false
 
   function clearTimer(): void {
@@ -216,9 +239,27 @@ export function createSheetSaveController(
     undo: boolean,
     kept?: BookKept | null,
   ): void {
+    if (stranded) {
+      kept = stranded
+      if (next === 'saved') {
+        next = 'conflict'
+        version = null
+        undo = false
+      }
+    }
     saveState = next
-    if (kept !== undefined) hadReportedKept = kept !== null
     if (!disposed) handlers.onSaveState(next, version, undo, kept)
+    if (typing && next === 'saved') reportSave('editing', null, false)
+  }
+
+  function markTyping(open: boolean): void {
+    if (disposed || !shownState || typing === open) return
+    typing = open
+    if (open) {
+      if (saveState !== 'editing') reportSave('editing', null, false)
+    } else if (!scheduled && !busy && saveState === 'editing') {
+      reportSave('saved', savedVersion ?? shownState.version, !!before)
+    }
   }
 
   function readDirtySnapshot(baseline: SheetLoaded): { text: string; unchanged: boolean } | null {
@@ -230,17 +271,33 @@ export function createSheetSaveController(
     return null
   }
 
+  function unqueue(writeGen: number): void {
+    queued = queued.filter((draft) => draft.generation !== writeGen)
+  }
+
+  /** Writes what waited for the write that just ended: queued drafts first, then newer edits. */
+  function drain(): Promise<void> {
+    for (let next = queued.shift(); next; next = queued.shift()) {
+      const current = next.generation === generation
+      const base = current && shownState ? shownState : next.base
+      if (sameText(base.text, next.text)) continue
+      return startWrite(base, next.text, next.generation, { silent: !current || disposed })
+    }
+    if (!again) return Promise.resolve()
+    again = false
+    return disposed ? Promise.resolve() : flushInternal({ force: true })
+  }
+
   function startWrite(
     base: SheetLoaded,
     text: string,
     writeGen: number,
-    optionsArg: { silent?: boolean; keptOnFail?: BookKept | null } = {},
+    optionsArg: { silent?: boolean } = {},
   ): Promise<void> {
-    const keptForAttempt = optionsArg.keptOnFail ?? bookKeptOf(base.text, text, base.version, false)
     busy = true
     inFlightText = text
     inFlightGeneration = writeGen
-    before ??= base
+    if (writeGen === generation) before ??= base
     if (!optionsArg.silent && writeGen === generation) {
       reportSave('saving', null, false)
     }
@@ -276,36 +333,32 @@ export function createSheetSaveController(
             pendingText = null
             pendingKept = null
           }
+          if (stranded && hashWorkbookText(text) === stranded.hash) stranded = null
           reportSave('saved', result.version, true, null)
-        }
-        const followUp = queuedWrite
-        if (followUp && followUp.generation === writeGen) {
-          queuedWrite = null
-          again = false
-          if (!sameText(nextLoaded.text, followUp.text)) {
-            await startWrite(nextLoaded, followUp.text, writeGen, {
-              silent: writeGen !== generation || disposed,
-            })
+          if (pendingText !== null && (scheduled || again || queued.length > 0)) {
+            // Typed on while it saved: what is newer than the version is kept as well.
+            pendingKept = bookKeptOf(text, pendingText, result.version, true, true)
+            reportSave('editing', null, false, pendingKept ?? undefined)
           }
-        } else if (again && writeGen === generation && !disposed) {
-          again = false
-          await flushInternal({ force: true })
-        } else {
-          again = false
-          if (followUp && followUp.generation !== writeGen) queuedWrite = null
         }
+        for (const draft of queued) {
+          if (draft.generation === writeGen) draft.base = nextLoaded
+        }
+        await drain()
         return
       }
 
-      again = false
-      if (queuedWrite?.generation === writeGen) queuedWrite = null
+      unqueue(writeGen)
       if (writeGen === generation) {
+        again = false
         const code: BookSaveState =
           result.code === 'conflict' ? 'conflict' : result.code === 'invalid' ? 'refused' : 'failed'
-        pendingText = text
-        pendingKept = keptForAttempt ? { ...keptForAttempt, autoSave: false } : null
-        reportSave(code, null, false, pendingKept)
+        // Edits made while the write was in flight are newer than what it carried.
+        pendingText ??= text
+        pendingKept = bookKeptOf(base.text, pendingText, base.version, false, true)
+        reportSave(code, null, false, pendingKept ?? undefined)
       }
+      await drain()
     })()
 
     inFlight = promise
@@ -322,6 +375,14 @@ export function createSheetSaveController(
     const base = shownState
     if (!base) {
       scheduled = false
+      if (opts.force) {
+        reportSave(
+          saveState === 'conflict' || saveState === 'refused' ? saveState : 'failed',
+          null,
+          false,
+          pendingKept,
+        )
+      }
       return inFlight ?? Promise.resolve()
     }
     if (!scheduled && !opts.force && opts.explicitText === undefined) {
@@ -335,13 +396,14 @@ export function createSheetSaveController(
           opts.explicitText !== undefined
             ? { text: opts.explicitText, unchanged: sameText(base.text, opts.explicitText) }
             : readDirtySnapshot(base)
-        const differs =
-          snap !== null &&
-          (inFlightText === null ? !snap.unchanged : !sameText(inFlightText, snap.text))
-        if (snap && differs) {
-          queuedWrite = {
-            text: snap.text,
-            generation: inFlightGeneration ?? generation,
+        if (snap) {
+          pendingText = snap.text
+          unqueue(generation)
+          // What is in flight only stands for the grid when it was written from the same version.
+          const landing = inFlightGeneration === generation ? inFlightText : null
+          if (landing === null ? !snap.unchanged : !sameText(landing, snap.text)) {
+            queued.push({ base, text: snap.text, generation })
+            again = false
           }
         }
         scheduled = false
@@ -354,16 +416,32 @@ export function createSheetSaveController(
         ? { text: opts.explicitText, unchanged: sameText(base.text, opts.explicitText) }
         : readDirtySnapshot(base)
     scheduled = false
-    if (!snap) return Promise.resolve()
+    if (!snap) {
+      if (opts.force) {
+        reportSave(
+          saveState === 'conflict' || saveState === 'refused' ? saveState : 'failed',
+          null,
+          false,
+          pendingKept,
+        )
+      }
+      return Promise.resolve()
+    }
     if (snap.unchanged) {
       pendingText = null
       pendingKept = null
       if (saveState === 'editing') {
-        reportSave(savedVersion ? 'saved' : 'editing', savedVersion, !!before, null)
+        reportSave('saved', savedVersion ?? base.version, !!before, null)
+      } else if (
+        opts.force &&
+        (saveState === 'failed' || saveState === 'conflict' || saveState === 'refused')
+      ) {
+        reportSave('saved', savedVersion ?? base.version, !!before, null)
       }
       return Promise.resolve()
     }
 
+    pendingText = snap.text
     return startWrite(base, snap.text, generation, { silent: opts.silent })
   }
 
@@ -378,10 +456,15 @@ export function createSheetSaveController(
       // version so edits are persisted on their own base version and never clobbered.
       void flushInternal({ force: false, urgent: true, silent: true })
     }
+    // The grid loads the new version over an edit that rests unsaved, which stays kept.
+    if (pendingKept && !scheduled && !busy && isUnsaved(saveState)) stranded ??= pendingKept
     clearTimer()
     scheduled = false
+    again = false
     pendingText = null
     pendingKept = null
+    // Undo goes back to the version loaded here, never to one from before the switch.
+    before = null
     generation++
     shownState = loaded
     return 'load'
@@ -396,18 +479,17 @@ export function createSheetSaveController(
       pendingText = null
       pendingKept = null
       if (saveState === 'editing') {
-        reportSave(savedVersion ? 'saved' : 'editing', savedVersion, !!before, null)
+        reportSave('saved', savedVersion ?? shownState.version, !!before, null)
       }
       return
     }
     scheduled = true
     if (snap) {
       pendingText = snap.text
-      pendingKept = bookKeptOf(shownState.text, snap.text, shownState.version, true)
+      pendingKept = bookKeptOf(shownState.text, snap.text, shownState.version, true, true)
     }
-    const nextKept = pendingKept !== null ? pendingKept : hadReportedKept ? null : undefined
-    if (saveState !== 'editing' || nextKept !== undefined) {
-      reportSave('editing', null, false, nextKept)
+    if (saveState !== 'editing' || pendingKept) {
+      reportSave('editing', null, false, pendingKept ?? undefined)
     }
     timer = setTimeout(() => {
       timer = undefined
@@ -423,18 +505,48 @@ export function createSheetSaveController(
     return flushInternal({ force: false, urgent: true, silent: true })
   }
 
-  function retry(): Promise<void> {
-    return flushInternal({ force: true })
+  /** Reads the versions around the one a stranded edit was made on: its text, or that it landed. */
+  async function readStranded(kept: BookKept): Promise<string | 'landed' | null> {
+    const read = handlers.readVersion
+    const head = shownState?.version
+    if (!read || head === undefined) return null
+    const last = Math.min(head, kept.version + LANDED_VERSIONS)
+    for (let version = kept.version + 1; version <= last; version++) {
+      const text = await read(version)
+      if (text !== null && hashWorkbookText(text) === kept.hash) return 'landed'
+    }
+    const text = await read(kept.version)
+    const resolved = text === null ? null : applyBookKept({ version: kept.version, text }, kept)
+    return resolved?.kind === 'patched' ? resolved.text : null
+  }
+
+  function unstrand(): void {
+    stranded = null
+    if (isUnsaved(saveState) && shownState) reportSave('saved', shownState.version, !!before, null)
+  }
+
+  async function retry(): Promise<void> {
+    const kept = stranded
+    // An edit made since goes first.
+    if (!kept || pendingText !== null || scheduled || busy) return flushInternal({ force: true })
+    const text = await readStranded(kept).catch(() => null)
+    if (stranded !== kept || !shownState || scheduled || busy) return
+    if (text === 'landed') return unstrand()
+    if (text === null) return reportSave('conflict', null, false)
+    // The user asked for their own text over the newer version, which stays in the history.
+    handlers.onRestored?.({ version: shownState.version, text })
+    pendingText = text
+    return startWrite(shownState, text, generation)
   }
 
   async function undo(): Promise<void> {
+    // An undo that cannot run leaves the edits waiting to be saved alone.
+    if (!before || !shownState || busy) return
     clearTimer()
     scheduled = false
     again = false
-    queuedWrite = null
     pendingText = null
     pendingKept = null
-    if (!before || !shownState || busy) return
     const target = before
     const baseVersion = shownState.version
     const writeGen = generation
@@ -446,11 +558,13 @@ export function createSheetSaveController(
       result = { ok: false, code: 'failed' }
     }
     busy = false
-    if (writeGen !== generation) return
+    if (result.ok) unqueue(writeGen)
+    if (writeGen !== generation) return drain()
     if (!result.ok) {
       reportSave('failed', null, false)
-      return
+      return drain()
     }
+    again = false
     before = null
     savedVersion = result.version
     shownState = { version: result.version, text: target.text }
@@ -480,8 +594,16 @@ export function createSheetSaveController(
     if (!restoreOptions.isHead) return 'deferred'
     if (!kept.autoSave && !restoreOptions.canEdit) return 'deferred'
     if (resolved.kind === 'conflict') {
-      pendingKept = { ...kept, autoSave: false }
-      reportSave('conflict', null, false, pendingKept)
+      const mine = { ...kept, autoSave: false }
+      stranded = mine
+      reportSave('conflict', null, false)
+      // The last save of a window that closed may have landed unseen, with others after it.
+      void readStranded(mine).then(
+        (text) => {
+          if (text === 'landed' && stranded === mine) unstrand()
+        },
+        () => {},
+      )
       return 'conflict'
     }
     if (!restoreOptions.applyWorkbook(resolved.text)) {
@@ -519,6 +641,7 @@ export function createSheetSaveController(
     shown: () => shownState,
     syncLoaded,
     markEdited,
+    markTyping,
     flushIfScheduled,
     flushUrgent,
     retry,

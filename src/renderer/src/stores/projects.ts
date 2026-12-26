@@ -1,7 +1,9 @@
 import { create } from 'zustand'
 import {
   PINNED_NO_PROJECT_KEY,
+  type HostPinScope,
   type NoProject,
+  type PinnedProjectSortMode,
   type PinnedSessionSortMode,
   type Project,
   type ProjectAddRepositoryResult,
@@ -13,8 +15,18 @@ import {
   type SessionSummary,
 } from '@shared/agent-host'
 import { dissolveProjectGroup, normalizeReorderedGroups } from '@shared/project-groups'
+import type { ProjectOpenCheck } from '@shared/project-move'
+import {
+  findProjectForPath as findCanonicalProjectForPath,
+  findProjectForSession as findCanonicalProjectForSession,
+  ownedProjectFolders,
+  projectFoldersList,
+  projectHasConfiguredFolder,
+  sameProjectPath,
+} from '@shared/project-ownership'
+import type { ProjectFolderLink } from '@shared/files'
 import { reorderPinnedProjectOrder } from '@shared/session-pin'
-import { errorMessage, host, hostAt } from '@renderer/lib/host'
+import { errorCode, errorMessage, host, hostAt } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { mergeStructural } from './settings-store'
 
@@ -25,19 +37,23 @@ export interface ProjectUpdatePatch {
   ignoreRepositories?: string[]
   scripts?: ProjectScript[]
   groupId?: string | null
+  /** The link its one new folder was found through, as `projects.update` checks it. */
+  folderLink?: ProjectFolderLink
 }
 
 /** All source folders associated with a project, primary folder first. */
 export function projectFolders(project: Pick<Project, 'path' | 'folders'>): string[] {
-  return project.folders && project.folders.length > 0 ? project.folders : [project.path]
+  return projectFoldersList(project)
 }
+
+export { ownedProjectFolders }
 
 /** Whether `folderPath` is the project's primary path or one of its additional source folders. */
 export function projectOwnsPath(
   project: Pick<Project, 'path' | 'folders'>,
   folderPath: string,
 ): boolean {
-  return project.path === folderPath || (project.folders?.includes(folderPath) ?? false)
+  return projectHasConfiguredFolder(project, folderPath)
 }
 
 /** Whether a specific source folder of `project` is currently missing on disk. */
@@ -45,57 +61,28 @@ export function isFolderMissing(
   project: Pick<Project, 'path' | 'missing' | 'missingFolders'>,
   folderPath: string,
 ): boolean {
-  if (folderPath === project.path) return project.missing
-  return project.missingFolders?.includes(folderPath) ?? false
+  if (sameProjectPath(folderPath, project.path)) return project.missing
+  return project.missingFolders?.some((missing) => sameProjectPath(missing, folderPath)) ?? false
 }
 
-interface ProjectPathIndex {
-  byPrimary: Map<string, Project>
-  byFolder: Map<string, Project>
-}
-
-const projectPathIndexes = new WeakMap<readonly Project[], ProjectPathIndex>()
-
-function projectPathIndexOf(projects: readonly Project[]): ProjectPathIndex {
-  let index = projectPathIndexes.get(projects)
-  if (index) return index
-  const byPrimary = new Map<string, Project>()
-  const byFolder = new Map<string, Project>()
-  for (const p of projects) {
-    if (!byPrimary.has(p.path)) byPrimary.set(p.path, p)
-    if (p.folders) {
-      for (const folder of p.folders) {
-        if (!byFolder.has(folder)) byFolder.set(folder, p)
-      }
-    }
-  }
-  index = { byPrimary, byFolder }
-  projectPathIndexes.set(projects, index)
-  return index
-}
-
-/** Finds the project that directly owns `folderPath` (primary path preferred, then additional). */
+/**
+ * Finds the project that directly owns `folderPath` (primary path preferred, then additional).
+ * `startedFrom`, the project of the session that works there, is the one while it has the folder.
+ */
 export function findProjectForPath(
   projects: readonly Project[],
   folderPath: string,
+  startedFrom?: string,
 ): Project | undefined {
-  if (projects.length === 0) return undefined
-  const { byPrimary, byFolder } = projectPathIndexOf(projects)
-  return byPrimary.get(folderPath) ?? byFolder.get(folderPath)
+  return findCanonicalProjectForPath(projects, folderPath, startedFrom)
 }
 
 /** Finds the project a session belongs to, preserving association after secondary folder removal. */
 export function findProjectForSession(
   projects: readonly Project[],
-  session: Pick<SessionSummary, 'projectPath' | 'projectOwner'>,
+  session: Pick<SessionSummary, 'projectPath' | 'projectOwner'> & { scratch?: boolean },
 ): Project | undefined {
-  if (projects.length === 0) return undefined
-  const { byPrimary, byFolder } = projectPathIndexOf(projects)
-  return (
-    byPrimary.get(session.projectPath) ??
-    byFolder.get(session.projectPath) ??
-    (session.projectOwner ? byPrimary.get(session.projectOwner) : undefined)
-  )
+  return findCanonicalProjectForSession(projects, session)
 }
 
 /** Whether a project is currently archived (hidden from the sidebar, history kept). */
@@ -156,7 +143,10 @@ interface ProjectsStore {
   /** Sets one host's named project groups, or forgets them with `undefined`. */
   setProjectGroups(hostId: string | null, groups: ProjectGroup[] | undefined): void
   refresh(): Promise<void>
-  add(path: string): Promise<Project>
+  /** The project without its own folder that has this one as an extra folder, to ask about. */
+  lostOwner(path: string): Promise<ProjectOpenCheck['lost']>
+  /** `asNew` opens an extra folder of a project without its own folder as one of its own. */
+  add(path: string, asNew?: boolean): Promise<Project>
   update(path: string, patch: ProjectUpdatePatch): Promise<Project>
   rescan(path: string): Promise<Project>
   deepScan(path: string, scanId?: string): Promise<ProjectDeepScanResult>
@@ -176,10 +166,28 @@ interface ProjectsStore {
   renameGroup(hostId: string | null, id: string, name: string): Promise<ProjectGroup>
   /** Dissolves a project group on `hostId` without removing or archiving any project inside it. */
   deleteGroup(hostId: string | null, id: string): Promise<void>
+  /** Pins or unpins a project group on `hostId` (always in the top Pinned section). */
+  pinGroup(
+    hostId: string | null,
+    id: string,
+    pinned: boolean,
+    pinnedAt?: number,
+  ): Promise<ProjectGroup>
+  /** Pins or unpins a project (or No project when `path` is null) on `hostId`. */
+  pinProject(
+    path: string | null,
+    hostId: string | null,
+    pinned: boolean,
+    scope?: HostPinScope,
+  ): Promise<void>
   /** Saves a new display order for `hostId`'s project groups. */
   reorderGroups(hostId: string | null, ids: readonly string[]): Promise<void>
   /** Saves the user's custom order for pinned projects and No project groups on the local host. */
   setPinnedProjectOrder(order: readonly string[]): Promise<void>
+  /** Updates how Pinned sorts its pinned projects and groups on the local host. */
+  setPinnedProjectSort(sort: PinnedProjectSortMode, order?: readonly string[]): Promise<void>
+  /** Saves the user's custom order for pinned Bots and Bot groups on the local host. */
+  setPinnedBotOrder(order: readonly string[]): Promise<void>
   /** Updates how a project orders its sessions and tasks, optionally persisting a custom order. */
   setProjectSessionSort(
     path: string,
@@ -286,6 +294,30 @@ export interface PinnedFolder {
   project: Project | null
   hostId: string | null
   pinnedAt: number
+  pinScope?: 'sidebar'
+}
+
+/** Whether `hostId` supports sidebar-wide pins (`NoProject.sidebarPins: true`). */
+export function hostSupportsSidebarPins(
+  noProjects: Readonly<Record<string, NoProject>>,
+  hostId: string | null,
+): boolean {
+  return noProjects[noProjectKey(hostId)]?.sidebarPins === true
+}
+
+/** Active sort mode for pinned projects in Pinned (defaults to `custom`). */
+export function pinnedProjectSort(
+  noProjects: Readonly<Record<string, NoProject>>,
+): PinnedProjectSortMode {
+  return noProjects[noProjectKey(null)]?.pinnedProjectSort ?? 'custom'
+}
+
+/** Saved custom order for pinned Bots and Bot groups on the local host, if any. */
+export function pinnedBotOrder(
+  noProjects: Readonly<Record<string, NoProject>>,
+): readonly string[] | undefined {
+  const order = noProjects[noProjectKey(null)]?.pinnedBotOrder
+  return order && order.length > 0 ? order : undefined
 }
 
 /** The stable sidebar key of a pinned folder: its project path, or its host's No project key. */
@@ -313,45 +345,74 @@ export { reorderPinnedProjectOrder }
 
 /**
  * The pinned projects and No project groups of `hosts` (or of every host when `hosts` is null),
- * in the user's custom pinned order once reordered (with newly pinned or unlisted folders after
- * them, in the order they were pinned).
+ * optionally narrowed by scope (`'sidebar'` for top Pinned in By computer, `'host'` for per-host
+ * pins, or `'all'` when computer pins fold into Pinned).
  */
 export function pinnedFolders(
   projects: readonly Project[],
   noProjects: Readonly<Record<string, NoProject>>,
   hosts: readonly (string | null)[] | null = [null],
+  scopeFilter: 'all' | 'sidebar' | 'host' = 'all',
 ): PinnedFolder[] {
+  const matchesScope = (pinScope: 'sidebar' | undefined): boolean => {
+    if (scopeFilter === 'sidebar') return pinScope === 'sidebar'
+    if (scopeFilter === 'host') return pinScope !== 'sidebar'
+    return true
+  }
   const folders: PinnedFolder[] = []
   for (const project of projects) {
     const hostId = hostOfPath(project.path)
     if (
       project.pinnedAt != null &&
       !isProjectArchived(project) &&
-      (hosts === null || hosts.includes(hostId))
+      (hosts === null || hosts.includes(hostId)) &&
+      matchesScope(project.pinScope)
     ) {
-      folders.push({ project, hostId, pinnedAt: project.pinnedAt })
+      folders.push({
+        project,
+        hostId,
+        pinnedAt: project.pinnedAt,
+        ...(project.pinScope === 'sidebar' ? { pinScope: 'sidebar' } : {}),
+      })
     }
   }
   if (hosts === null) {
     for (const [key, entry] of Object.entries(noProjects)) {
-      if (entry.pinnedAt != null) {
-        folders.push({ project: null, hostId: key === '' ? null : key, pinnedAt: entry.pinnedAt })
+      if (entry.pinnedAt != null && matchesScope(entry.pinScope)) {
+        folders.push({
+          project: null,
+          hostId: key === '' ? null : key,
+          pinnedAt: entry.pinnedAt,
+          ...(entry.pinScope === 'sidebar' ? { pinScope: 'sidebar' } : {}),
+        })
       }
     }
   } else {
     for (const hostId of hosts) {
-      const pinnedAt = noProjects[noProjectKey(hostId)]?.pinnedAt
-      if (pinnedAt != null) folders.push({ project: null, hostId, pinnedAt })
+      const entry = noProjects[noProjectKey(hostId)]
+      if (entry?.pinnedAt != null && matchesScope(entry.pinScope)) {
+        folders.push({
+          project: null,
+          hostId,
+          pinnedAt: entry.pinnedAt,
+          ...(entry.pinScope === 'sidebar' ? { pinScope: 'sidebar' } : {}),
+        })
+      }
     }
   }
   const order = pinnedProjectOrder(noProjects)
-  if (!order) {
-    return folders.sort(
-      (a, b) =>
-        a.pinnedAt - b.pinnedAt ||
-        (a.project?.path ?? '').localeCompare(b.project?.path ?? '') ||
-        (a.hostId ?? '').localeCompare(b.hostId ?? ''),
+  const compareBase = (a: PinnedFolder, b: PinnedFolder) => {
+    const hostOrderA = a.pinScope === 'sidebar' ? 0 : 1
+    const hostOrderB = b.pinScope === 'sidebar' ? 0 : 1
+    if (scopeFilter === 'all' && hostOrderA !== hostOrderB) return hostOrderA - hostOrderB
+    return (
+      a.pinnedAt - b.pinnedAt ||
+      (a.project?.path ?? '').localeCompare(b.project?.path ?? '') ||
+      (a.hostId ?? '').localeCompare(b.hostId ?? '')
     )
+  }
+  if (!order) {
+    return folders.sort(compareBase)
   }
   const rank = new Map<string, number>()
   for (const [index, key] of order.entries()) {
@@ -361,11 +422,7 @@ export function pinnedFolders(
     const rankA = rank.get(pinnedFolderKey(a)) ?? Number.POSITIVE_INFINITY
     const rankB = rank.get(pinnedFolderKey(b)) ?? Number.POSITIVE_INFINITY
     if (rankA !== rankB) return rankA - rankB
-    return (
-      a.pinnedAt - b.pinnedAt ||
-      (a.project?.path ?? '').localeCompare(b.project?.path ?? '') ||
-      (a.hostId ?? '').localeCompare(b.hostId ?? '')
-    )
+    return compareBase(a, b)
   })
 }
 
@@ -426,6 +483,9 @@ export function pinnedSessionOrder(
 ): readonly string[] | undefined {
   return noProjects[noProjectKey(null)]?.pinnedSessionOrder
 }
+
+/** Each host's latest project move by `noProjectKey`; an earlier one's failure leaves it alone. */
+const latestMoves = new Map<string, number>()
 
 export const useProjectsStore = create<ProjectsStore>()((set) => ({
   projects: [],
@@ -489,8 +549,17 @@ export const useProjectsStore = create<ProjectsStore>()((set) => ({
       throw error
     }
   },
-  async add(path) {
-    const project = await host('projects.add', { path })
+  async lostOwner(path) {
+    try {
+      return (await host('projects.checkOpen', { path })).lost
+    } catch (error) {
+      // An older host cannot tell, and opens the folder as it always did.
+      if (errorCode(error) === 'unknown_method') return null
+      throw error
+    }
+  },
+  async add(path, asNew = false) {
+    const project = await host('projects.add', { path, ...(asNew ? { asNew } : {}) })
     set((state) => {
       // A host that keeps the user's order puts a new project last; its list follows.
       const listed = state.projects.some((p) => p.path === project.path)
@@ -560,6 +629,10 @@ export const useProjectsStore = create<ProjectsStore>()((set) => ({
     pruneRemotePinnedOrder(path)
   },
   async move(path, before, groupId) {
+    const hostId = hostOfPath(path)
+    const key = noProjectKey(hostId)
+    const request = (latestMoves.get(key) ?? 0) + 1
+    latestMoves.set(key, request)
     const moved = withProjectMoved(useProjectsStore.getState().projects, path, before, groupId)
     set({ projects: moved })
     try {
@@ -569,11 +642,13 @@ export const useProjectsStore = create<ProjectsStore>()((set) => ({
         ...(groupId !== undefined ? { groupId } : {}),
       })
     } catch (error) {
-      // Its host's list comes again unless another change already replaced this one.
-      if (useProjectsStore.getState().projects === moved) {
-        const hostId = hostOfPath(path)
+      // Its host's list comes again unless a later move on the same host replaced this one.
+      if (latestMoves.get(key) === request) {
         void hostAt(hostId, 'projects.list', undefined)
-          .then((projects) => useProjectsStore.getState().setAll(projects, hostId))
+          .then((projects) => {
+            if (latestMoves.get(key) !== request) return
+            useProjectsStore.getState().setAll(projects, hostId)
+          })
           .catch(() => {})
       }
       throw error
@@ -621,27 +696,65 @@ export const useProjectsStore = create<ProjectsStore>()((set) => ({
     try {
       await hostAt(hostId, 'projects.deleteGroup', { id })
     } catch (error) {
-      if (useProjectsStore.getState().projectGroups === nextGroups) {
-        set({ projects: prevState.projects, projectGroups: prevState.projectGroups })
+      // Only what this request took away comes back; other hosts and newer changes stay.
+      if (useProjectsStore.getState().projectGroups[key] === dissolved.groups) {
+        const members = new Set(
+          hostProjects.filter((project) => project.groupId === id).map((project) => project.path),
+        )
+        set((state) => ({
+          projects: state.projects.map((project) =>
+            members.has(project.path) && project.groupId === undefined
+              ? { ...project, groupId: id }
+              : project,
+          ),
+        }))
+        useProjectsStore.getState().setProjectGroups(hostId, prevState.projectGroups[key])
       }
       throw error
     }
+  },
+  async pinGroup(hostId, id, pinned, pinnedAt) {
+    const updated = await hostAt(hostId, 'projects.pinGroup', {
+      id,
+      pinned,
+      ...(pinned && pinnedAt !== undefined ? { pinnedAt } : {}),
+    })
+    set((state) => {
+      const key = noProjectKey(hostId)
+      const current = state.projectGroups[key]
+      if (!current) return {}
+      return {
+        projectGroups: {
+          ...state.projectGroups,
+          [key]: current.map((group) => (group.id === updated.id ? updated : group)),
+        },
+      }
+    })
+    return updated
+  },
+  async pinProject(path, hostId, pinned, scope) {
+    const supportsSidebar = hostSupportsSidebarPins(useProjectsStore.getState().noProjects, hostId)
+    await hostAt(
+      hostId,
+      'projects.pin',
+      pinned && scope !== undefined && supportsSidebar ? { path, pinned, scope } : { path, pinned },
+    )
   },
   async reorderGroups(hostId, ids) {
     const key = noProjectKey(hostId)
     const prevGroups = useProjectsStore.getState().projectGroups
     const current = prevGroups[key] ?? []
     const reordered = normalizeReorderedGroups(current, ids)
-    const optimistic = { ...prevGroups, [key]: reordered }
-    set({ projectGroups: optimistic })
+    set({ projectGroups: { ...prevGroups, [key]: reordered } })
     try {
       const saved = await hostAt(hostId, 'projects.reorderGroups', { ids: [...ids] })
-      set((state) => ({
-        projectGroups: { ...state.projectGroups, [key]: saved },
-      }))
+      // Groups that changed meanwhile are newer than this reply, and the host sends its own list.
+      if (useProjectsStore.getState().projectGroups[key] === reordered) {
+        useProjectsStore.getState().setProjectGroups(hostId, saved)
+      }
     } catch (error) {
-      if (useProjectsStore.getState().projectGroups === optimistic) {
-        set({ projectGroups: prevGroups })
+      if (useProjectsStore.getState().projectGroups[key] === reordered) {
+        useProjectsStore.getState().setProjectGroups(hostId, prevGroups[key])
       }
       throw error
     }
@@ -659,6 +772,54 @@ export const useProjectsStore = create<ProjectsStore>()((set) => ({
     set({ noProjects: optimistic })
     try {
       await hostAt(null, 'projects.setPinnedOrder', { order: nextOrder })
+    } catch (error) {
+      if (useProjectsStore.getState().noProjects === optimistic) {
+        set({ noProjects: prevAll })
+      }
+      throw error
+    }
+  },
+  async setPinnedProjectSort(sort, order) {
+    const key = noProjectKey(null)
+    const prevAll = useProjectsStore.getState().noProjects
+    const prevEntry = prevAll[key] ?? { pinnedAt: null }
+    const nextOrder = order ? [...order] : undefined
+    const resolvedOrder = nextOrder !== undefined ? nextOrder : prevEntry.pinnedProjectOrder
+    const nextEntry: NoProject = {
+      ...prevEntry,
+      pinnedProjectSort: sort,
+      ...(resolvedOrder && resolvedOrder.length > 0
+        ? { pinnedProjectOrder: resolvedOrder }
+        : nextOrder !== undefined
+          ? { pinnedProjectOrder: null }
+          : {}),
+    }
+    const optimistic = { ...prevAll, [key]: nextEntry }
+    set({ noProjects: optimistic })
+    try {
+      await hostAt(null, 'projects.setPinnedProjectSort', {
+        sort,
+        ...(nextOrder !== undefined ? { order: nextOrder } : {}),
+      })
+    } catch (error) {
+      if (useProjectsStore.getState().noProjects === optimistic) {
+        set({ noProjects: prevAll })
+      }
+      throw error
+    }
+  },
+  async setPinnedBotOrder(order) {
+    const key = noProjectKey(null)
+    const prevAll = useProjectsStore.getState().noProjects
+    const prevEntry = prevAll[key] ?? { pinnedAt: null }
+    const nextOrder = [...order]
+    const nextEntry: NoProject = { ...prevEntry }
+    if (nextOrder.length > 0) nextEntry.pinnedBotOrder = nextOrder
+    else delete nextEntry.pinnedBotOrder
+    const optimistic = { ...prevAll, [key]: nextEntry }
+    set({ noProjects: optimistic })
+    try {
+      await hostAt(null, 'projects.setPinnedBotOrder', { order: nextOrder })
     } catch (error) {
       if (useProjectsStore.getState().noProjects === optimistic) {
         set({ noProjects: prevAll })

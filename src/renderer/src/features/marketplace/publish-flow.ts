@@ -12,7 +12,6 @@ import {
   closePublishFlowRecord,
   createPublishFlow,
   markPublishFlowPublished,
-  patchPublishFlow,
   patchPublishFlowEdits,
   pickPublishFlowCandidate,
   reconcilePublishFlowUnmount,
@@ -108,13 +107,80 @@ function clearStaleLastMarketplaceView(id: string): void {
   })
 }
 
-/** Starts a publish under review, and opens its page. */
-export function openPublishReview(init: PublishFlowInit): string {
+/**
+ * Starts a publish under review, and opens its page; `hostId` names the computer the folder is on
+ * when it is not the one the Marketplace shows now.
+ */
+export function openPublishReview(init: PublishFlowInit, hostId?: string | null): string {
+  // An agent's card opened twice shows the page it already has.
+  const asked = init.agentAsk
+  if (asked) {
+    const open = Object.values(useFlows.getState().flows).find(
+      (flow) =>
+        !flow.published &&
+        flow.agentAsk?.sessionId === asked.sessionId &&
+        flow.agentAsk.entryId === asked.entryId,
+    )
+    if (open) {
+      openMarketplace({
+        item: publishItem(open.id),
+        tab: 'published',
+        ...(hostId !== undefined ? { hostId } : {}),
+      })
+      return open.id
+    }
+  }
+  const id = startPublishReview(init)
+  openMarketplace({
+    item: publishItem(id),
+    tab: 'published',
+    ...(hostId !== undefined ? { hostId } : {}),
+  })
+  return id
+}
+
+// The pages that open as others see them, by their item, until each was shown once.
+const previews = new Set<string>()
+
+/** Has the page of `item`, a draft or a listing of the user's own, open as others will see it. */
+export function previewFirst(item: string): void {
+  previews.add(item)
+}
+
+export function opensInPreview(item: string): boolean {
+  return previews.has(item)
+}
+
+export function previewShown(item: string): void {
+  previews.delete(item)
+}
+
+/** Starts a publish under review without its page, for the dialog of a new version. */
+export function startPublishReview(init: PublishFlowInit): string {
   sequence += 1
   const id = `${Date.now().toString(36)}${sequence}`
   useFlows.setState((state) => ({ flows: createPublishFlow(state.flows, id, init).flows }))
-  openMarketplace({ item: publishItem(id), tab: 'published' })
   return id
+}
+
+export interface VersionRequest {
+  /** The listing that gets a new version; null while no dialog asks for one. */
+  listing: string | null
+  /** The feedback it was asked for to settle; null leaves that to what was confirmed. */
+  fixes: string[] | null
+  /** Counts the times it was asked for, so each asking starts over. */
+  asked: number
+}
+
+export const useVersionRequest = create<VersionRequest>(() => ({
+  listing: null,
+  fixes: null,
+  asked: 0,
+}))
+
+/** Opens the dialog of a listing's new version; `fixes` are the pieces of feedback it settles. */
+export function openNewVersion(listing: string, fixes: string[] | null = null): void {
+  useVersionRequest.setState((now) => ({ listing, fixes, asked: now.asked + 1 }))
 }
 
 /**
@@ -142,14 +208,6 @@ export function hasPublishFlow(id: string): boolean {
   return canShowPublishFlow(useFlows.getState().flows, id)
 }
 
-/** Changes what a publish under review works on, such as a staged copy after a conversion. */
-export function updatePublishFlow(id: string, change: Partial<Omit<PublishFlow, 'id'>>): void {
-  useFlows.setState((state) => {
-    const flows = patchPublishFlow(state.flows, id, change)
-    return flows === state.flows ? state : { flows }
-  })
-}
-
 /** Records a `market.checkFolder` result on an active flow, adopting any new staging root. */
 export function adoptPublishFlow(
   id: string,
@@ -173,16 +231,17 @@ export function pickPublishCandidate(id: string, pick: PublishFlowCandidatePick)
   })
 }
 
-/** Updates a flow after plugin conversion, discarding prior staging only when replaced outside it. */
+/** Updates a flow after plugin conversion, preserving staged ownership and discarding superseded staging. */
 export function applyConvertedPublishFlow(
   id: string,
   convertedPath: string,
   localLabel: string,
   discardStaged?: (folder: string) => void,
+  staged = false,
 ): void {
   let discardFolder: string | null = null
   useFlows.setState((state) => {
-    const result = adoptConvertedPublishFlow(state.flows, id, convertedPath, localLabel)
+    const result = adoptConvertedPublishFlow(state.flows, id, convertedPath, localLabel, staged)
     discardFolder = result.discardFolder
     return result.flows === state.flows ? state : { flows: result.flows }
   })

@@ -2,6 +2,7 @@ import {
   useRef,
   useState,
   type ComponentProps,
+  type MouseEvent,
   type ReactNode,
   type Ref,
   type RefObject,
@@ -21,12 +22,19 @@ import {
 import { useTranslation } from 'react-i18next'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Button, css as buttonCss, type ButtonProps } from '@renderer/components/affect/button'
-import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { css as securityCss } from '@renderer/components/affect/settings-security'
+import { ThemedBadge } from '@renderer/components/ui/badge'
+import { Bar } from '@renderer/components/ui/bar'
+import { ThemedSwitch } from '@renderer/components/ui/switch'
+import { ThemedLabelButton } from '@renderer/components/ui/themed-button'
+import { SheetInput } from '@renderer/components/ui/themed-field'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { useUiPart } from '@renderer/components/ui/ui-part'
+import { OriginWords } from '@renderer/features/agents/model-words'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { errorMessage, reloadAppWindow } from '@renderer/lib/host'
 import { usePersistentStyles, type PersistentStyleSheet } from '@renderer/lib/persistent-styles'
-import { LIMIT_FILL, LIMIT_TEXT, type LimitLevel } from '@renderer/lib/plan-limit'
+import { LIMIT_TEXT, type LimitLevel } from '@renderer/lib/plan-limit'
 import { fileManagerName, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { useHostScope } from '@renderer/stores/host-scope'
@@ -34,9 +42,7 @@ import { useSettingsStore } from '@renderer/stores/settings'
 import { LoadingDots } from './loading'
 
 export { LoadingDots, Skel, type SkelShape } from './loading'
-
-/** The width of Settings' confirmations, whose sentences run longer than most. */
-export const CONFIRM = 'data-[size=default]:sm:max-w-105'
+export { Segmented } from './segmented'
 
 /** A field's label above it, as the Cloudflare account and a custom proxy take them. */
 export const FIELD_LABEL = 'k-field'
@@ -102,67 +108,45 @@ export function SettingSwitch({
   checked,
   onChange,
   disabled,
+  tabIndex,
+  alone = false,
 }: {
   label: string
   checked: boolean
   onChange: (checked: boolean) => void
   disabled?: boolean
+  tabIndex?: number
+  /** Keeps a press from what the switch stands on, such as a row that opens something. */
+  alone?: boolean
 }) {
-  return (
+  const themed = useUiPart('ui.switch')
+  const control = {
+    type: 'button',
+    role: 'switch',
+    'data-kettu-slot': 'switch',
+    'aria-checked': checked,
+    'aria-label': label,
+    disabled,
+    tabIndex,
+    onClick: (event: MouseEvent) => {
+      if (alone) event.stopPropagation()
+      onChange(!checked)
+    },
+  } as const
+  const drawn = (
     <>
       <SecurityStyles />
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        aria-label={label}
-        disabled={disabled}
-        className="ui-ss-switch"
-        onClick={() => onChange(!checked)}
-      />
+      <button {...control} className="ui-ss-switch" />
     </>
   )
-}
-
-/** affectUI's Segmented Control; defaults to `lg` (32 px) like the selects beside it. */
-export function Segmented<T extends string | number>({
-  label,
-  value,
-  options,
-  onChange,
-  disabled,
-  size = 'lg',
-  fullWidth,
-  className,
-}: {
-  label: string
-  value: T
-  options: { value: T; label: string; icon?: ReactNode; disabled?: boolean }[]
-  onChange: (value: T) => void
-  disabled?: boolean
-  size?: 'sm' | 'md' | 'lg'
-  fullWidth?: boolean
-  className?: string
-}) {
+  if (!themed) return drawn
   return (
-    <SegmentedControl
-      size={size}
-      variant="tray"
-      fullWidth={fullWidth}
-      className={className}
-      aria-label={label}
+    <ThemedSwitch
+      of={themed}
+      checked={checked}
       disabled={disabled}
-      value={String(value)}
-      options={options.map((o) => ({
-        value: String(o.value),
-        label: o.label,
-        icon: o.icon,
-        disabled: o.disabled,
-      }))}
-      onChange={(next) => {
-        const picked = options.find((o) => String(o.value) === next)
-        if (picked && picked.value !== value) onChange(picked.value)
-      }}
+      render={<button {...control} data-checked={checked ? '' : undefined} />}
+      fallback={drawn}
     />
   )
 }
@@ -187,11 +171,11 @@ export function LinkButton({
   children: ReactNode
 }) {
   usePersistentStyles(BUTTON_STYLES)
-  return (
+  const themed = useUiPart('ui.button')
+  const link = { href, target: '_blank', rel: 'noreferrer' }
+  const drawn = (
     <a
-      href={href}
-      target="_blank"
-      rel="noreferrer"
+      {...link}
       className="ui-buttonc"
       data-variant={variant}
       data-size={size}
@@ -205,6 +189,20 @@ export function LinkButton({
       <span className="ui-buttonc__label">{children}</span>
     </a>
   )
+  if (!themed) return drawn
+  return (
+    <ThemedLabelButton
+      of={themed}
+      variant={variant === 'secondary' ? 'outline' : variant === 'destructive' ? 'danger' : variant}
+      size={size}
+      icon={icon}
+      className="ui-buttonc"
+      render={<a {...link} />}
+      fallback={drawn}
+    >
+      {children}
+    </ThemedLabelButton>
+  )
 }
 
 /** A destructive action, in red on a red hairline, as the settings' danger zone draws it. */
@@ -215,17 +213,32 @@ export function DangerButton({
   disabled,
   ...props
 }: ComponentProps<'button'> & { busy?: boolean }) {
-  return (
-    <button
-      type="button"
-      className={cn('ui-sg-danger', className)}
-      aria-busy={busy || undefined}
-      disabled={disabled || busy}
-      {...props}
-    >
-      {busy && <LoadingDots decorative className="size-3 text-current" />}
+  const themed = useUiPart('ui.button')
+  const control = {
+    type: 'button',
+    'aria-busy': busy || undefined,
+    disabled: disabled || busy,
+    ...props,
+  } as const
+  const mark = busy && <LoadingDots decorative className="size-3 text-current" />
+  const drawn = (
+    <button {...control} className={cn('ui-sg-danger', className)}>
+      {mark}
       {children}
     </button>
+  )
+  if (!themed) return drawn
+  return (
+    <ThemedLabelButton
+      of={themed}
+      variant="danger-outline"
+      busy={busy}
+      className={className}
+      render={<button {...control} />}
+      fallback={drawn}
+    >
+      {children}
+    </ThemedLabelButton>
   )
 }
 
@@ -233,10 +246,13 @@ export function DangerButton({
 export function Pill({
   tone = 'neutral',
   className,
+  title,
   children,
 }: {
-  tone?: 'neutral' | 'attention' | 'success' | 'warning' | 'primary'
+  /** An error takes its red from the class it is given. */
+  tone?: 'neutral' | 'attention' | 'success' | 'warning' | 'error' | 'primary'
   className?: string
+  title?: string
   children: ReactNode
 }) {
   const dataTone =
@@ -244,13 +260,25 @@ export function Pill({
       ? 'ok'
       : tone === 'primary'
         ? 'primary'
-        : tone === 'neutral'
+        : tone === 'neutral' || tone === 'error'
           ? undefined
           : 'warn'
-  return (
-    <span className={cn('ui-ss-badge', className)} data-tone={dataTone}>
+  const themed = useUiPart('ui.badge')
+  const drawn = (
+    <span
+      data-kettu-slot="badge"
+      className={cn('ui-ss-badge', className)}
+      data-tone={dataTone}
+      title={title}
+    >
       {children}
     </span>
+  )
+  if (!themed) return drawn
+  return (
+    <ThemedBadge of={themed} tone={tone} className={className} fallback={drawn} props={{ title }}>
+      {children}
+    </ThemedBadge>
   )
 }
 
@@ -273,16 +301,12 @@ export function Meter({
 }) {
   return (
     <span className="k-meter">
-      <span
-        role="progressbar"
-        aria-label={label}
-        aria-valuenow={Math.round(value)}
-        aria-valuemin={0}
-        aria-valuemax={100}
+      <Bar
         className={cn('k-meter__bar', long && 'k-meter__bar--long')}
-      >
-        <span className={LIMIT_FILL[level]} style={{ width: `${Math.min(100, value)}%` }} />
-      </span>
+        value={value}
+        level={level === 'ok' ? undefined : level}
+        label={label}
+      />
       <span className={cn('k-num k-meter__value', level !== 'ok' && LIMIT_TEXT[level])}>
         {text ?? `${Math.round(value)}%`}
       </span>
@@ -290,11 +314,22 @@ export function Meter({
   )
 }
 
-/** A command as it runs, in the code face on the settings' gray, which can be copied. */
-export function CommandLine({ command, label }: { command: string; label?: string }) {
+/**
+ * A command as it runs, in the code face on the settings' gray, which can be copied. `wrap` shows
+ * all of it, for one that a button beside it runs.
+ */
+export function CommandLine({
+  command,
+  label,
+  wrap = false,
+}: {
+  command: string
+  label?: string
+  wrap?: boolean
+}) {
   const { t } = useTranslation('common')
   return (
-    <span className="k-cmd">
+    <span className={cn('k-cmd', wrap && 'k-cmd--wrap')}>
       <code data-selectable="" title={command}>
         {command}
       </code>
@@ -305,7 +340,7 @@ export function CommandLine({ command, label }: { command: string; label?: strin
 
 /** A field in a row, in the settings' look. */
 export function SetInput({ className, ...props }: ComponentProps<'input'>) {
-  return <input className={cn('ui-sg-input k-input', className)} {...props} />
+  return <SheetInput className={cn('k-input', className)} {...props} />
 }
 
 function isComposingInput(event: Event): boolean {
@@ -351,6 +386,7 @@ export function FindField({
       <input
         ref={ref}
         type="text"
+        data-kettu-slot="input"
         value={shown}
         autoFocus={autoFocus}
         autoComplete="off"
@@ -416,6 +452,7 @@ export function SettingSelect<T extends string>({
   label,
   value,
   options,
+  selected,
   onChange,
   disabled,
   placeholder,
@@ -431,12 +468,21 @@ export function SettingSelect<T extends string>({
     icon?: ReactNode
     /** Quiet inline badge shown next to the chosen value on the trigger (such as a version). */
     meta?: string
+    /** Muted words before the chosen value on the trigger, such as where a model comes from. */
+    lead?: string
     hint?: string
     divider?: boolean
     disabled?: boolean
     /** Red, for a choice that removes a safeguard, as Full access does. */
     danger?: boolean
   }[]
+  /** Trigger display fallback when `value` is intentionally omitted from selectable `options`. */
+  selected?: {
+    label: string
+    icon?: ReactNode
+    meta?: string
+    danger?: boolean
+  }
   onChange: (value: T) => void
   disabled?: boolean
   /** 当前值未匹配到任何选项时展示的占位提示文案。 */
@@ -448,7 +494,9 @@ export function SettingSelect<T extends string>({
   align?: 'start' | 'end'
 }) {
   const chosen = options.find((o) => o.value === value)
-  const isPlaceholder = !chosen && Boolean(placeholder)
+  const shown = chosen ?? selected
+  const lead = chosen?.lead
+  const isPlaceholder = !shown && Boolean(placeholder)
   const isFull = fullWidth || !!className?.split(/\s+/).includes('k-select--full')
   return (
     <>
@@ -470,6 +518,7 @@ export function SettingSelect<T extends string>({
         trigger={({ open, toggle }) => (
           <button
             type="button"
+            data-kettu-slot="select"
             className={cn('ui-ss-select k-select', isFull && 'k-select--full', className)}
             aria-label={label}
             aria-haspopup="menu"
@@ -478,10 +527,11 @@ export function SettingSelect<T extends string>({
             onClick={toggle}
           >
             <SelectFace
-              mark={chosen?.icon}
-              value={chosen?.label ?? placeholder ?? ''}
-              meta={chosen?.meta}
-              danger={chosen?.danger}
+              mark={shown?.icon}
+              {...(lead ? { lead } : {})}
+              value={shown?.label ?? placeholder ?? ''}
+              meta={shown?.meta}
+              danger={shown?.danger}
               placeholder={isPlaceholder}
               chevrons={isFull}
             />
@@ -498,14 +548,20 @@ export function SettingSelect<T extends string>({
  */
 export function SelectFace({
   mark,
+  lead,
   value,
+  title,
   meta,
   danger,
   placeholder,
   chevrons,
 }: {
   mark?: ReactNode
+  /** Muted words before the value, such as where a model comes from; cut before the value is. */
+  lead?: string
   value: string
+  /** The whole of it, for a field too narrow to show both. */
+  title?: string
   meta?: string
   danger?: boolean
   /** 仅展示未选占位提示文案时使用较浅文字色。 */
@@ -517,7 +573,9 @@ export function SelectFace({
     <>
       <SecurityStyles />
       {mark && <span className="k-select__lead">{mark}</span>}
+      {lead && <OriginWords origin={lead} title={title} />}
       <span
+        title={title}
         className={cn(
           'k-select__value',
           danger && 'text-danger',
@@ -587,7 +645,7 @@ export function CopyAction({ text, label }: { text: string | (() => string); lab
       label={label}
       icon={copied ? Tick02Icon : Copy01Icon}
       onClick={() => {
-        void navigator.clipboard.writeText(typeof text === 'function' ? text() : text).then(() => {
+        void copyOrTell(typeof text === 'function' ? text() : text, () => {
           setCopied(true)
           setTimeout(() => setCopied(false), 1500)
         })
@@ -675,6 +733,42 @@ export function PathText({ path, missing }: { path: string; missing?: boolean })
       )}
       <span className={cn('max-w-full shrink-0 truncate', !missing && 'k-path__name')}>{name}</span>
     </span>
+  )
+}
+
+const MIDDLE_PATH_TAIL_CHARS = 10
+
+function splitMiddlePath(value: string, tailChars = MIDDLE_PATH_TAIL_CHARS): [string, string] {
+  const chars = Array.from(value)
+  if (tailChars <= 0 || chars.length <= tailChars + 1) return [value, '']
+  const splitAt = chars.length - tailChars
+  return [chars.slice(0, splitAt).join(''), chars.slice(splitAt).join('')]
+}
+
+/**
+ * Single-line path or filename that stays inside its container, truncates in the middle so the
+ * end of the filename stays visible, and shows the full path on hover.
+ */
+export function MiddlePath({
+  path,
+  title = path,
+  as = 'span',
+  className,
+  tailChars = MIDDLE_PATH_TAIL_CHARS,
+}: {
+  path: string
+  title?: string
+  as?: 'span' | 'code'
+  className?: string
+  tailChars?: number
+}) {
+  const [head, tail] = splitMiddlePath(path, tailChars)
+  const Tag = as
+  return (
+    <Tag title={title} data-selectable="" className={cn('k-mid-path', className)}>
+      <span className="k-mid-path__head">{head}</span>
+      {tail && <span className="k-mid-path__tail">{tail}</span>}
+    </Tag>
   )
 }
 

@@ -7,7 +7,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ZCODE } from '../agents/zcode'
 import { AgentRequestError, type ConnectionHooks, type SessionOptions } from '../connection'
 import type { HostedSpawn, HostedSpawnOptions } from '../driver'
@@ -90,6 +90,7 @@ async function rig(
     failWith?: string
     builtin?: boolean
     providerRuns?: boolean
+    waitForProviderRunsReady?: () => Promise<void>
   } = {},
 ): Promise<Rig> {
   const root = await tempDir()
@@ -146,6 +147,9 @@ async function rig(
       kettuDir,
       spawn,
       ...(options.providerRuns === false ? {} : { providerRuns: runs }),
+      ...(options.waitForProviderRunsReady
+        ? { waitForProviderRunsReady: options.waitForProviderRunsReady }
+        : {}),
     })
     await conn.initialize()
     return conn
@@ -285,8 +289,12 @@ describe('a ZCode session on a model API', () => {
     await connection.closeSession(first.sessionId)
     expect(await readdir(runs)).toHaveLength(1)
     connection.close()
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(await readdir(runs)).toHaveLength(0)
+    await vi.waitFor(
+      async () => {
+        expect(await readdir(runs)).toHaveLength(0)
+      },
+      { timeout: 10_000, interval: 20 },
+    )
   })
 
   it('fails as a refusal of the API, never as the user being signed out, and never names the key', async () => {
@@ -315,6 +323,29 @@ describe('a ZCode session on a model API', () => {
     const { connection } = await rig({ providerRuns: false })
 
     await expect(connection.newSession('/repo', launch())).rejects.toBeInstanceOf(AgentRequestError)
+  })
+
+  it('waits for leftover provider-run recovery before creating a private run', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let waitCalled = false
+    const { connection, runs } = await rig({
+      waitForProviderRunsReady: () => {
+        waitCalled = true
+        return gate
+      },
+    })
+
+    const starting = connection.newSession('/repo', launch())
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(waitCalled).toBe(true)
+    expect(await readdir(runs).catch(() => [])).toHaveLength(0)
+
+    release()
+    await starting
+    expect(await readdir(runs)).toHaveLength(1)
   })
 })
 

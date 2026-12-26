@@ -58,10 +58,14 @@ import {
   type WorkspaceOpenTarget,
 } from '@renderer/lib/workspace-popover'
 import { useProjectsStore } from '@renderer/stores/projects'
-import { runProjectScriptInTerminal, SCRIPT_ICON_GLYPH } from './project-scripts'
+import { useHeaderChip } from './header-chip'
+import { runProjectScriptInTerminal, SCRIPT_ICON_GLYPH, scriptFailed } from './project-scripts'
+import { rowGlide } from '@renderer/lib/row-glide'
 import { useSessionWorkspaceModel, type SessionWorkspaceModel } from './session-header-hooks'
 import { TurnDots } from './turn-dots'
 import { WORKTREE_ICON } from './worktree/worktree-icon'
+
+const glideTargets = rowGlide('.ks-workspace-open-item')
 
 function ScriptIcon({ icon, size = 14 }: { icon?: ProjectScriptIcon; size?: number }) {
   return (
@@ -115,6 +119,7 @@ export function SessionWorkspaceChip({
   onOpenChange?: (open: boolean) => void
 }) {
   const { t } = useTranslation('session')
+  const chip = useHeaderChip()
   const [ownOpen, setOwnOpen] = useState(false)
   const open = controlledOpen ?? ownOpen
   const setOpen = onOpenChange ?? setOwnOpen
@@ -149,7 +154,7 @@ export function SessionWorkspaceChip({
         <TooltipTrigger
           render={
             <PopoverTrigger
-              render={
+              render={chip(
                 <button
                   type="button"
                   data-session-workspace=""
@@ -159,8 +164,16 @@ export function SessionWorkspaceChip({
                     'ks-chip ks-chip--icon ks-workspace-chip app-region-no-drag',
                     model.limitedToCwd && 'ks-chip--warn',
                   )}
-                />
-              }
+                />,
+                {
+                  id: 'workspace',
+                  label: chipHint,
+                  tone: model.limitedToCwd ? 'warning' : undefined,
+                },
+                (size = 14) => (
+                  <Glyph icon={chipIcon} size={size} />
+                ),
+              )}
             />
           }
         >
@@ -281,13 +294,15 @@ export function SessionWorkspacePopoverContent({
   const fmName = fileManagerName()
 
   const openWithTarget = async (target: WorkspaceOpenTarget) => {
+    const externalPath = model.localExternalTarget
+    if (!externalPath) return
     try {
       if (target.kind === 'file-manager') {
-        await window.kettu.shell.showItem(model.targetFolder)
+        await window.kettu.shell.showItem(externalPath)
         writePreferredOpenTarget(FILE_MANAGER_TARGET_ID)
         setPreferredTargetId(FILE_MANAGER_TARGET_ID)
       } else {
-        await window.kettu.editors.open(target.app.id, model.targetFolder)
+        await window.kettu.editors.open(target.app.id, externalPath)
         writePreferredOpenTarget(target.app.id)
         setPreferredTargetId(target.app.id)
         setEditorList((prev) => (prev ? { ...prev, last: target.app.id } : prev))
@@ -300,8 +315,10 @@ export function SessionWorkspacePopoverContent({
   }
 
   const chooseCustomApp = async () => {
+    const externalPath = model.localExternalTarget
+    if (!externalPath) return
     try {
-      const picked = await window.kettu.editors.choose(model.targetFolder)
+      const picked = await window.kettu.editors.choose(externalPath)
       if (!picked) return
       writePreferredOpenTarget(picked.id)
       setPreferredTargetId(picked.id)
@@ -342,7 +359,7 @@ export function SessionWorkspacePopoverContent({
       await runProjectScriptInTerminal(model, projectPath, script)
       onClose?.()
     } catch (failure: unknown) {
-      toast(errorMessage(failure))
+      scriptFailed(script, failure)
     } finally {
       setRunningScriptId(null)
     }
@@ -357,12 +374,20 @@ export function SessionWorkspacePopoverContent({
     toast(t('session:workspace.scripts.deleted', { name: script.name }), {
       label: t('sidebar:row.undo'),
       onClick: () => {
-        if (model.ownerProjectPath) {
-          void useProjectsStore
-            .getState()
-            .update(model.ownerProjectPath, { scripts: previous })
-            .catch((failure: unknown) => toast(errorMessage(failure)))
-        }
+        const owner = model.ownerProjectPath
+        if (!owner) return
+        // Only this script comes back; the others stay as they are by now.
+        const store = useProjectsStore.getState()
+        const now = store.projects.find((item) => item.path === owner)?.scripts ?? []
+        if (now.some((item) => item.id === script.id)) return
+        const scripts = now.toSpliced(
+          previous.findIndex((item) => item.id === script.id),
+          0,
+          script,
+        )
+        void store
+          .update(owner, { scripts })
+          .catch((failure: unknown) => toast(errorMessage(failure)))
       },
     })
   }
@@ -625,7 +650,7 @@ export function SessionWorkspacePopoverContent({
           </div>
 
           {pickerOpen && (
-            <div className="ks-workspace-open-list" data-workspace-open-list="">
+            <div ref={glideTargets} className="ks-workspace-open-list" data-workspace-open-list="">
               <div className="ks-workspace-open-list__group">
                 <div className="ks-workspace-open-list__label">
                   {t('session:workspace.openIn.groupFileManager')}

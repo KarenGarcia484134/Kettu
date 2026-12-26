@@ -26,7 +26,7 @@ function relayLine({ connection }: RelayStatus): string {
     case 'conflict':
       return (
         'stopped: another copy of Kettu signs in as this computer; ' +
-        'Retry in Settings › Remote access, or restart the daemon'
+        'Retry in Settings › Remote control, or restart the daemon'
       )
     case 'retrying':
     case 'refused':
@@ -39,6 +39,7 @@ function relayRows(relay: RelayReport | undefined): [string, string][] {
   if (!relay) return []
   if (relay.state === 'off') return [['Kettu relay', 'off, devices connect directly']]
   if (relay.state === 'signed_out') {
+    if (relay.accountProblem) return [['Kettu relay', 'off, it needs an account']]
     return [['Kettu relay', 'not signed in; kettu login reaches this computer from anywhere']]
   }
   if (relay.relays.length === 0) return [['Kettu relay', 'starting']]
@@ -96,6 +97,7 @@ export function runningReport(status: DaemonStatus, account: string): string {
   return `Kettu daemon ${status.version} ${state} (pid ${status.pid})
 ${rows([
   ['Data folder', status.dataPath],
+  ...(status.settingsWarning ? ([['Settings', status.settingsWarning]] as [string, string][]) : []),
   ['Private key', key],
   ['Agent host', host(status.hosts.agent)],
   ['Terminal host', host(status.hosts.terminal)],
@@ -103,13 +105,19 @@ ${rows([
   ['Connected devices', devices],
   ...(pairedHosts !== null ? ([['Paired hosts', pairedHosts]] as [string, string][]) : []),
   ['Direct connections', directLine(status.direct)],
+  ...(status.proxyWarning ? ([['Proxy', status.proxyWarning]] as [string, string][]) : []),
   ...relayRows(status.relay),
   ...(status.webRemoteAdmin !== undefined
     ? ([
         ['Web remote admin', status.webRemoteAdmin ? 'on (relays, discovery, pairing)' : 'off'],
       ] as [string, string][])
     : []),
-  ['Account', account],
+  [
+    'Account',
+    status.relay?.state === 'signed_out' && status.relay.accountProblem
+      ? `cannot be used: ${status.relay.accountProblem}`
+      : account,
+  ],
 ])}
 ${status.debug ? debugReport(status.debug) : ''}`
 }
@@ -134,6 +142,7 @@ export function stoppedReport(
   dataPath: string,
   account: string,
   activeService?: ActiveSystemdServiceHint | null,
+  settingsWarning?: string | null,
 ): string {
   const stateDetail = activeService
     ? activeService.subState
@@ -144,6 +153,7 @@ export function stoppedReport(
   const entries: [string, string][] = [
     ['Version', version],
     ['Data folder', dataPath],
+    ...(settingsWarning ? ([['Settings', settingsWarning]] as [string, string][]) : []),
     ...(stateDetail
       ? ([['Systemd service', `kettu.service is ${stateDetail}${pidDetail}`]] as [string, string][])
       : []),
@@ -240,8 +250,9 @@ function since(at: number | null, now: number): string {
 /** Whether devices may use the terminal, as Settings › Remote access says it in the app. */
 export function terminalReport(allowed: boolean): string {
   return allowed
-    ? 'Devices may use the terminal: they can run any command on this computer, beyond what an\n' +
-        'agent asks to run. kettu terminal off closes their terminals, which keep running here.\n'
+    ? 'Paired devices may use the terminal: they can run any command on this computer, beyond what\n' +
+        'an agent asks to run. To take access away from a device, find its id with kettu devices and\n' +
+        'run kettu devices remove <id>.\n'
     : 'Devices may not use the terminal. kettu terminal on lets them.\n'
 }
 

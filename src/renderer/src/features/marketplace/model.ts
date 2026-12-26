@@ -2,36 +2,28 @@
 // catalogs, a search, or what Kettu and the agents keep; and the names, lists and command lines
 // its pages build.
 
+import { installedTextOf, listedItem } from './installed-text'
 import {
   displayTitle,
   MARKET_NAME,
   specInputs,
   type CatalogServer,
   type CatalogSkill,
-  type AgentOwnPlugin,
   type MarketCatalog,
   type MarketServer,
   type MarketSkill,
   type McpSpec,
 } from '@shared/marketplace'
-import type { TFunction } from 'i18next'
-import {
-  communityName,
-  listingIdOf,
-  type CommunityItem,
-  type CommunityStanding,
-} from '@shared/market-community'
+import { communityName, listingIdOf, type CommunityStanding } from '@shared/market-community'
+import { resolveCatalogServerEntry } from '@shared/marketplace-discover'
 import { compareVersions } from '@shared/market-publish'
 import { BUILTIN_THEME_ID } from '@shared/themes'
-import { basename } from '@renderer/lib/format'
 import { currentLocale } from '@renderer/lib/i18n'
 import type { HostScope } from '@renderer/stores/host-scope'
 import { useThemesStore } from '@renderer/stores/themes'
 import { workflowsKey, useWorkflowsStore } from '@renderer/stores/workflows'
-import { workflowName } from './workflow-model'
 import { publishedStore } from '@renderer/stores/market-published'
 import { publishedTitle } from './published-keys'
-import { pluginTitle } from './plugin-model'
 
 /** A server as its listing shows it; what only the catalog knows is null for one added by hand. */
 export interface Listing {
@@ -45,6 +37,7 @@ export interface Listing {
   repository: string | null
   website: string | null
   brand: string | null
+  keywords?: readonly string[]
   spec: McpSpec
   source: MarketServer['source']
 }
@@ -75,6 +68,7 @@ export function fromCatalog(server: CatalogServer): Listing {
     repository: server.repository,
     website: server.website,
     brand: server.brand,
+    ...(server.keywords?.length ? { keywords: server.keywords } : {}),
     spec: server.spec,
     source: 'registry',
   }
@@ -100,14 +94,9 @@ export function fromKept(server: MarketServer): Listing {
 
 export { homeShort, parentPath } from '@shared/marketplace-import'
 
-/** The catalog's entry for a server, from its sections or the last search. */
+/** The catalog's entry for a server, from its sections, current/previous search, or opened snapshot. */
 export function catalogEntry(scope: HostScope, id: string): CatalogServer | null {
-  const { catalog, search } = scope.useMarketplaceStore.getState()
-  return (
-    catalogServers(catalog).find((item) => item.id === id) ??
-    search?.result?.items.find((item) => item.id === id) ??
-    null
-  )
+  return resolveCatalogServerEntry(scope.useMarketplaceStore.getState(), id)
 }
 
 /** The listing of `id`: the catalog's entry where there is one, else the server Kettu keeps. */
@@ -162,47 +151,30 @@ export function listingTitle(scope: HostScope, key: string): string | null {
   if (own !== undefined) return own
   const ref = parseItem(key)
   if (!ref) return null
+  const texts = installedTextOf(scope, currentLocale())
   if (ref.kind === 'theme') {
     if (ref.id === BUILTIN_THEME_ID) return 'Kettu'
-    return (
-      useThemesStore.getState().state.installed.find((item) => item.id === ref.id)?.theme.name ??
-      null
-    )
+    const theme = useThemesStore.getState().state.installed.find((item) => item.id === ref.id)
+    return theme ? texts.theme(theme).name : null
   }
   if (ref.kind === 'plugin') {
     const plugin = scope.useMarketplaceStore.getState().plugins?.find((p) => p.id === ref.id)
-    return plugin ? pluginTitle(plugin.contents, currentLocale()) : null
+    return plugin ? texts.plugin(plugin).name : null
   }
   if (ref.kind === 'workflow') {
     const entry = useWorkflowsStore
       .getState()
       .byHost[workflowsKey(scope.hostId)]?.entries.find((e) => e.id === ref.id)
-    return entry ? workflowName(entry, currentLocale()) : null
+    return entry ? texts.workflow(entry).name : null
   }
   const { mcp, skills } = scope.useSettingsStore.getState().settings.marketplace
   if (ref.kind === 'community') {
-    const item = communityItem(scope, ref.id)
+    const item = listedItem(scope.useMarketplaceStore.getState(), ref.id)
     return item ? communityName(item, currentLocale()) : null
   }
   if (ref.kind === 'mcp') return findListing(scope, ref.id, mcp)?.title ?? null
   const name = catalogSkill(scope, ref.id)?.name ?? skills.find((s) => s.id === ref.id)?.name
   return name ? displayTitle(name) : null
-}
-
-/** A listing of the Kettu Marketplace, from its page or the directory the host last gave. */
-export function communityItem(
-  scope: HostScope,
-  id: string,
-): Pick<CommunityItem, 'name' | 'kind' | 'locales'> | null {
-  const { communityPages, communityListings } = scope.useMarketplaceStore.getState()
-  const page = communityListings[id]?.listing
-  if (page?.state === 'listed') return page.listing
-  for (const pages of Object.values(communityPages)) {
-    const found =
-      pages.items.find((item) => item.id === id) ?? pages.yours.find((item) => item.id === id)
-    if (found) return found
-  }
-  return null
 }
 
 /**
@@ -246,31 +218,37 @@ export function pluginName(id: string): string {
 
 /** Whether text matches what the search field holds. */
 export function matchesText(parts: (string | null | undefined)[], query: string): boolean {
-  const needle = query.trim().toLocaleLowerCase()
-  if (!needle) return true
-  return parts.filter(Boolean).join(' ').toLocaleLowerCase().includes(needle)
+  const tokens = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
+  if (tokens.length === 0) return true
+  const haystack = parts.filter(Boolean).join(' ').toLocaleLowerCase()
+  return tokens.every((token) => haystack.includes(token))
 }
 
 export function skillMatches(skill: CatalogSkill | MarketSkill, query: string): boolean {
   return matchesText(
-    [skill.name, 'publisher' in skill ? skill.publisher : null, skill.description],
+    [
+      skill.name,
+      displayTitle(skill.name),
+      'displayName' in skill ? skill.displayName : null,
+      'publisher' in skill ? skill.publisher : null,
+      skill.description,
+    ],
     query,
   )
 }
 
-export function skillFromAnthropic(skill: CatalogSkill): boolean {
-  return /anthropic/i.test(skill.publisher) || skill.id.startsWith('anthropics/skills')
-}
-
-/** Whether a listing matches what the search field holds, by its name, maker and line. */
+/** Whether a listing matches what the search field holds, by its name, maker, aliases and line. */
 export function matchesQuery(listing: Listing, query: string): boolean {
-  const needle = query.trim().toLocaleLowerCase()
-  if (!needle) return true
-  return [listing.title, listing.publisher, listing.description, listing.id]
-    .filter(Boolean)
-    .join(' ')
-    .toLocaleLowerCase()
-    .includes(needle)
+  return matchesText(
+    [
+      listing.title,
+      listing.publisher,
+      listing.description,
+      listing.id,
+      ...(listing.keywords ?? []),
+    ],
+    query,
+  )
 }
 
 /** Whether a name a user typed can be a server's name among the ones Kettu keeps. */
@@ -296,27 +274,3 @@ export function oauthFlow(spec: McpSpec): 'browser' | 'device' | null {
 }
 
 export { splitCommand } from '@shared/mcp-command'
-
-/** Other servers of the catalog to show under a listing: its publisher's, else its sections'. */
-export function relatedServers(id: string, catalog: MarketCatalog | null, limit = 4) {
-  const all = catalogServers(catalog).filter((item) => item.id !== id)
-  const self = catalogServers(catalog).find((item) => item.id === id)
-  const sections = (catalog?.sections ?? []).filter((s) => s.items.some((item) => item.id === id))
-  const categorySections = sections.filter((s) => s.id !== 'featured')
-  const sectionId = categorySections[0]?.id ?? null
-  const same = self ? all.filter((item) => item.publisher === self.publisher) : []
-  if (same.length >= 2) return { byPublisher: true, sectionId, items: same.slice(0, limit) }
-  const preferred = categorySections.length > 0 ? categorySections : sections
-  const near = preferred.flatMap((s) => s.items).filter((item) => item.id !== id)
-  const items = [...new Map((near.length ? near : all).map((item) => [item.id, item])).values()]
-  return { byPublisher: false, sectionId, items: items.slice(0, limit) }
-}
-
-/** Where a plugin is installed: every project, or the one project. */
-export function scopeLine(plugin: AgentOwnPlugin, t: TFunction<'marketplace'>): string {
-  return plugin.scope === 'user'
-    ? t('plugin.scopeUser')
-    : t(plugin.scope === 'local' ? 'plugin.scopeLocalIn' : 'plugin.scopeProjectIn', {
-        project: basename(plugin.projectPath ?? ''),
-      })
-}

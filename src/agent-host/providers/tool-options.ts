@@ -5,14 +5,23 @@
 import type { AgentOptions } from '@shared/agent-host'
 import {
   decodeProviderModelChoice,
+  effectiveDefaultSelection,
   encodeProviderModelChoice,
+  isKettuManagedModelChoice,
+  isKettuManagedModelValue,
   resolveProviderEffortOption,
   resolveProviderRoute,
   supportsModelProviders,
   type AgentProvidersConfig,
 } from '@shared/agent-providers'
 import { harnessOf } from '@shared/agents'
-import type { ModelProvider, ProviderModel } from '@shared/providers'
+import {
+  defaultProviderModelId,
+  offeredProviderModels,
+  providerModelsCleared,
+  type ModelProvider,
+  type ProviderModel,
+} from '@shared/providers'
 import type { AgentId, ConfigOption } from '@shared/thread'
 
 type ModelChoice = NonNullable<ConfigOption['choices']>[number]
@@ -28,21 +37,17 @@ export interface MergeProviderToolOptionsParams {
 
 function resolveDefaultProviderChoice(
   config: AgentProvidersConfig | null | undefined,
+  def: AgentProvidersConfig['defaultSelection'],
   providersById: ReadonlyMap<string, ModelProvider>,
   providerChoices: readonly ModelChoice[],
   seenEncoded: ReadonlySet<string>,
 ): string | null {
-  const def = config?.defaultSelection
   if (def?.kind === 'provider') {
     const binding = config?.bindings.find((item) => item.providerId === def.providerId)
     const provider = binding ? providersById.get(binding.providerId) : undefined
     if (provider && binding) {
       const preferred =
-        def.model?.trim() ||
-        binding.mainModel?.trim() ||
-        provider.models.find((m) => m.enabled && !m.missingUpstream)?.id ||
-        provider.models.find((m) => !m.missingUpstream)?.id ||
-        ''
+        def.model?.trim() || binding.mainModel?.trim() || defaultProviderModelId(provider)
       if (preferred) {
         const encoded = encodeProviderModelChoice(provider.id, preferred)
         if (seenEncoded.has(encoded)) return encoded
@@ -77,16 +82,20 @@ export function mergeProviderToolOptions(
   const providerLevels: Record<string, ConfigOption> = {}
   const providerNoLevels: string[] = []
   const seenEncoded = new Set<string>()
+  const isProviderChoice = (value: string): boolean => decodeProviderModelChoice(value) !== null
+  const knownLevels = excludeOfficial
+    ? Object.fromEntries(
+        Object.entries(cached?.levels ?? {}).filter(([model]) => isProviderChoice(model)),
+      )
+    : cached?.levels
 
   if (config?.bindings.length) {
     for (const binding of config.bindings) {
       const provider = providersById.get(binding.providerId)
-      if (!provider) continue
+      if (!provider || providerModelsCleared(provider)) continue
       if (resolveProviderRoute(harnessId, provider, binding).kind === 'unavailable') continue
 
-      const available = provider.models.filter((model) => !model.missingUpstream)
-      const enabled = available.filter((model) => model.enabled)
-      const candidates = enabled.length > 0 ? enabled : available
+      const candidates = offeredProviderModels(provider)
       const list: Array<
         Pick<ProviderModel, 'id' | 'name' | 'reasoning' | 'reasoningLevels' | 'protocols'>
       > =
@@ -117,7 +126,7 @@ export function mergeProviderToolOptions(
           harnessId,
           providerView: { providerId: provider.id, model: entry.id },
           providerRecord: provider,
-          knownLevels: excludeOfficial ? undefined : cached?.levels,
+          knownLevels,
           fallbackOption: undefined,
           pickedValue: undefined,
         })
@@ -130,14 +139,27 @@ export function mergeProviderToolOptions(
     }
   }
 
-  if (!excludeOfficial && providerChoices.length === 0) return cached
-
   const baseModelOpt = cached?.config.find(
     (option) => option.category === 'model' && option.type === 'select',
   )
-  const officialChoices = excludeOfficial
-    ? []
-    : (baseModelOpt?.choices ?? []).filter((choice) => !choice.value.startsWith('kettu_'))
+  const baseChoices = baseModelOpt?.choices ?? []
+  const nativeChoices = baseChoices.filter((choice) => !isKettuManagedModelChoice(choice))
+  const removedManagedValues = new Set(
+    baseChoices.filter(isKettuManagedModelChoice).map((choice) => choice.value),
+  )
+  // A native model can share its value with a synthetic one, and its cached data stays.
+  for (const choice of nativeChoices) removedManagedValues.delete(choice.value)
+  const isLeakedModel = (value: string): boolean =>
+    isKettuManagedModelValue(value) || removedManagedValues.has(value)
+  const hasLeakedCachedEntries =
+    nativeChoices.length < baseChoices.length ||
+    (typeof baseModelOpt?.value === 'string' && isLeakedModel(baseModelOpt.value)) ||
+    Object.keys(cached?.levels ?? {}).some(isLeakedModel) ||
+    (cached?.noLevels ?? []).some(isLeakedModel)
+
+  if (!excludeOfficial && providerChoices.length === 0 && !hasLeakedCachedEntries) return cached
+
+  const officialChoices = excludeOfficial ? [] : nativeChoices
   const allChoices = [...officialChoices, ...providerChoices]
 
   const keptConfig = (cached?.config ?? []).filter((option) =>
@@ -149,23 +171,30 @@ export function mergeProviderToolOptions(
   )
 
   if (allChoices.length === 0) {
-    if (keptConfig.length === 0) return null
-    const keptIds = new Set(keptConfig.map((option) => option.id))
+    const cleanKeptConfig = hasLeakedCachedEntries
+      ? keptConfig.filter(
+          (option) => option.category !== 'thought_level' && option.category !== 'model_config',
+        )
+      : keptConfig
+    if (cleanKeptConfig.length === 0) return null
+    const keptIds = new Set(cleanKeptConfig.map((option) => option.id))
     const keptRemembered: Record<string, string | boolean> = {}
     for (const [key, value] of Object.entries(cached?.remembered ?? {})) {
       if (keptIds.has(key)) keptRemembered[key] = value
     }
     return {
       agentId,
-      config: keptConfig,
+      config: cleanKeptConfig,
       levels: {},
       remembered: keptRemembered,
       observedAt: cached?.observedAt ?? 0,
     }
   }
 
+  const defaultSelection = effectiveDefaultSelection(config, providers)
   const defaultProvider = resolveDefaultProviderChoice(
     config,
+    defaultSelection,
     providersById,
     providerChoices,
     seenEncoded,
@@ -177,7 +206,7 @@ export function mergeProviderToolOptions(
       : null
   const defaultValue = excludeOfficial
     ? (defaultProvider ?? allChoices[0]!.value)
-    : config?.defaultSelection?.kind === 'provider' && defaultProvider
+    : defaultSelection?.kind === 'provider' && defaultProvider
       ? defaultProvider
       : (baseValue ?? defaultProvider ?? allChoices[0]!.value)
 
@@ -190,12 +219,21 @@ export function mergeProviderToolOptions(
     choices: allChoices,
   }
 
+  const cleanCachedLevels: Record<string, ConfigOption> = {}
+  if (!excludeOfficial && cached?.levels) {
+    for (const [key, value] of Object.entries(cached.levels)) {
+      if (!isLeakedModel(key) && !isProviderChoice(key)) cleanCachedLevels[key] = value
+    }
+  }
+  const cleanCachedNoLevels = excludeOfficial
+    ? []
+    : (cached?.noLevels ?? []).filter((key) => !isLeakedModel(key) && !isProviderChoice(key))
   const mergedLevels: Record<string, ConfigOption> = excludeOfficial
     ? { ...providerLevels }
-    : { ...(cached?.levels ?? {}), ...providerLevels }
+    : { ...cleanCachedLevels, ...providerLevels }
   const mergedNoLevels = excludeOfficial
     ? [...providerNoLevels]
-    : [...new Set([...(cached?.noLevels ?? []), ...providerNoLevels])]
+    : [...new Set([...cleanCachedNoLevels, ...providerNoLevels])]
 
   const providerEncodedValues = providerChoices.map((choice) => choice.value)
   const mergedNoSpeeds = excludeOfficial

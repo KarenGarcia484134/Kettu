@@ -1,6 +1,5 @@
 import type { KeyboardEvent } from 'react'
 import type { BaseUIEvent } from '@base-ui/react/types'
-import { isDefaultAgent } from '@shared/agents'
 import type { SessionPinScope, SessionSummary } from '@shared/agent-host'
 import type { BotWorkVisibility } from '@shared/bots'
 import { canCreateChildSession } from '@shared/delegation'
@@ -24,18 +23,25 @@ export {
 export type SessionMenuItem =
   | 'stop'
   | 'retry'
+  | 'restart'
   | 'open'
   | 'pin'
   | 'pinProject'
   | 'pinGlobal'
   | 'unpin'
   | 'unread'
+  | 'remindMenu'
   | 'rename'
   | 'regenerateTitle'
   | 'fork'
   | 'forkSame'
+  | 'newInWorktree'
   | 'newSubSession'
   | 'subagents'
+  | 'pinMenu'
+  | 'worktreeMenu'
+  | 'copyMenu'
+  | 'referenceInConversation'
   | 'openInSplit'
   | 'pullRequest'
   | 'openInEditor'
@@ -118,6 +124,8 @@ export interface SessionMenuContext {
   canFork: boolean
   /** A pane shows the session already. */
   shown?: boolean
+  /** This session is the currently active session in front (hides Mention in conversation). */
+  current?: boolean
   place?: SessionMenuPlace
   /** Its folder is on this computer, which its file manager and editors open. */
   local: boolean
@@ -131,6 +139,8 @@ export interface SessionMenuContext {
   rename?: boolean
   /** It works in a worktree Kettu made that a fork can share. */
   worktree?: boolean
+  /** Its host supports opening a new top-level session in this live worktree. */
+  newInWorktree?: boolean
   /** Its worktree can be removed now. */
   removeWorktree?: boolean
   /** Its row's badge lists sub-agents, which the menu lists too. */
@@ -143,8 +153,12 @@ export interface SessionMenuContext {
   botWorkVisibility?: BotWorkVisibility | null
   /** True when this Bot work session belongs to a registered project and can toggle visibility. */
   canToggleBotWorkVisibility?: boolean
+  /** Its agent can be restarted, or the menu says why not. */
+  restart?: boolean
   /** The More menu lists the project's scripts. */
   scripts?: boolean
+  /** Its computer keeps reminders. */
+  remind?: boolean
 }
 
 /**
@@ -164,6 +178,7 @@ export function sessionMenuGroups(
   {
     canFork,
     shown = false,
+    current = false,
     place = 'row',
     local,
     terminal,
@@ -171,16 +186,21 @@ export function sessionMenuGroups(
     resume,
     rename = true,
     worktree = false,
+    newInWorktree = false,
     removeWorktree = false,
     subagents = false,
     leave = false,
     botWorkActive = false,
     botWorkVisibility = null,
     canToggleBotWorkVisibility = false,
+    restart = false,
     scripts = false,
+    remind = false,
   }: SessionMenuContext,
 ): SessionMenuItem[][] {
   const running = isRunning(summary)
+  const restartItem: SessionMenuItem[] = restart ? ['restart'] : []
+  const remindItem: SessionMenuItem[] = remind ? ['remindMenu'] : []
   // Its parent archives and deletes a subagent, so its menu opens it, finds it, or stops it.
   // Keep destructive Stop out of the leading slot so touch long-press / More taps cannot hit it.
   if (summary.origin === 'subagent') {
@@ -207,6 +227,8 @@ export function sessionMenuGroups(
       : projectVisible
         ? ['moveToBotPrivate']
         : ['showInProject']
+    const unreadItem: SessionMenuItem[] =
+      projectVisible && summary.archivedAt == null ? ['unread'] : []
     const editItems: SessionMenuItem[] =
       projectVisible && rename ? ['rename', 'regenerateTitle'] : []
     const ending: SessionMenuItem[] = [
@@ -217,21 +239,21 @@ export function sessionMenuGroups(
     const groups: SessionMenuItem[][] =
       place === 'more'
         ? [
-            [...editItems, ...visibilityItem],
+            [...remindItem, ...editItems, ...visibilityItem, ...restartItem],
             ['openInEditor', 'showInFolder'],
-            ['copySessionId', 'exportConversation'],
+            ['copyMenu'],
             ending,
           ]
         : [
-            [...editItems, ...visibilityItem],
+            [...unreadItem, ...remindItem, ...editItems, ...visibilityItem, ...restartItem],
             [
+              ...(projectVisible && !current ? (['referenceInConversation'] as const) : []),
               ...(shown ? [] : (['openInSplit'] as const)),
               ...((summary.prs?.length ?? (summary.pr ? 1 : 0)) > 0
                 ? (['pullRequest'] as const)
                 : []),
-              'copySessionId',
               'showInFolder',
-              'exportConversation',
+              'copyMenu',
             ],
             ending,
           ]
@@ -240,7 +262,8 @@ export function sessionMenuGroups(
       .map((group) => group.filter((item) => !missing.has(item)))
       .filter((group) => group.length > 0)
   }
-  // Bot 主对话归所属 Bot 页面及 Bot 对话菜单管理，侧栏会话行仅保留状态恢复、未读切换、只读导出与停止。
+  // The Bot's page and its chat menu manage a Bot's chat, so its row only recovers it, marks it
+  // unread, regenerates its title, copies or exports it, and stops it.
   if (summary.origin === 'bot_main') {
     const recovery: SessionMenuItem[] =
       !running && (summary.status === 'failed' || summary.status === 'auth_required')
@@ -248,35 +271,19 @@ export function sessionMenuGroups(
         : []
     const groups: SessionMenuItem[][] = [
       recovery,
-      ['unread'],
-      ['copySessionId', 'exportConversation'],
+      ['unread', ...(place === 'row' && rename ? (['regenerateTitle'] as const) : [])],
+      ['copyMenu', ...restartItem],
       running ? ['stop'] : [],
     ]
     return groups.filter((group) => group.length > 0)
   }
   const topLevel = summary.parentId === null && summary.origin !== 'task'
-  const pinScope = sessionPinScope({
-    pinnedAt: summary.pinnedAt ?? null,
-    pinScope: summary.pinScope,
-    scratch: summary.scratch ?? false,
-  })
-  const pinItems: SessionMenuItem[] = !topLevel
-    ? []
-    : supportsProjectPin({
-          parentId: summary.parentId,
-          origin: summary.origin,
-          scratch: summary.scratch ?? false,
-        })
-      ? pinScope === 'project'
-        ? ['unpin', 'pinGlobal']
-        : pinScope === 'global'
-          ? ['unpin', 'pinProject']
-          : ['pinProject', 'pinGlobal']
-      : ['pin']
+  const pinEntry: SessionMenuItem[] = topLevel ? ['pinMenu'] : []
   const canArchive = canArchiveSession(summary)
   const { status } = summary
   const forks: SessionMenuItem[] =
     topLevel && canFork ? (worktree ? ['fork', 'forkSame'] : ['fork']) : []
+  const newInWorktreeItems: SessionMenuItem[] = topLevel && newInWorktree ? ['newInWorktree'] : []
   const newSubSession: SessionMenuItem[] = canCreateChildSession(summary) ? ['newSubSession'] : []
   const ending: SessionMenuItem[] = [
     ...(place === 'row' ? (['closeTerminals'] as const) : []),
@@ -288,11 +295,56 @@ export function sessionMenuGroups(
   ]
   const recovery: SessionMenuItem[] =
     !running && (status === 'failed' || status === 'auth_required') ? ['retry'] : []
+  if (place === 'row') {
+    // The row menu keeps one level within 14 rows: the pin, worktree and copy choices sit in
+    // submenus, and the rare items show only when they apply.
+    const worktreeItems = rowWorktreeItems({
+      topLevel,
+      canFork,
+      worktree,
+      newInWorktree,
+      removeWorktree,
+    })
+    const groups: SessionMenuItem[][] = [
+      running ? ['stop'] : recovery,
+      [...pinEntry, 'unread', ...remindItem, 'rename', 'regenerateTitle'],
+      [
+        ...(summary.origin === 'user' && !current ? (['referenceInConversation'] as const) : []),
+        ...(shown ? [] : (['openInSplit'] as const)),
+        ...((summary.prs?.length ?? (summary.pr ? 1 : 0)) > 0 ? (['pullRequest'] as const) : []),
+        'showInFolder',
+      ],
+      [
+        ...(topLevel && canFork ? (['fork'] as const) : []),
+        ...newSubSession,
+        ...(subagents ? (['subagents'] as const) : []),
+        ...(worktreeItems.length > 0 ? (['worktreeMenu'] as const) : []),
+        'copyMenu',
+        ...restartItem,
+      ],
+      ['closeTerminals', ...(canArchive ? (['archive'] as const) : []), 'delete'],
+    ]
+    const hidden = new Set<SessionMenuItem>([
+      ...(local ? [] : (['showInFolder'] as const)),
+      ...(terminal && hasTerminals ? [] : (['closeTerminals'] as const)),
+      ...(rename ? [] : (['rename', 'regenerateTitle'] as const)),
+    ])
+    return groups
+      .map((group) => group.filter((item) => !hidden.has(item)))
+      .filter((group) => group.length > 0)
+  }
   const groups: SessionMenuItem[][] =
     place === 'more'
       ? [
           recovery,
-          ['rename', 'regenerateTitle', ...pinItems, ...forks],
+          [
+            ...remindItem,
+            'rename',
+            'regenerateTitle',
+            ...pinEntry,
+            ...forks,
+            ...newInWorktreeItems,
+          ],
           [
             'openInEditor',
             'showInFolder',
@@ -300,14 +352,22 @@ export function sessionMenuGroups(
             ...(scripts ? (['projectScripts'] as const) : []),
             'closeTerminals',
           ],
-          ['copyResume', 'copySessionId', 'exportConversation'],
+          ['copyMenu', ...restartItem],
           ending,
         ]
       : [
           recovery,
-          [...pinItems, 'unread', 'rename', 'regenerateTitle'],
-          [...forks, ...newSubSession, ...(subagents ? (['subagents'] as const) : [])],
+          [...pinEntry, 'unread', 'rename', 'regenerateTitle'],
           [
+            ...forks,
+            ...newInWorktreeItems,
+            ...newSubSession,
+            ...(subagents ? (['subagents'] as const) : []),
+          ],
+          [
+            ...(summary.origin === 'user' && !current
+              ? (['referenceInConversation'] as const)
+              : []),
             ...(shown ? [] : (['openInSplit'] as const)),
             ...((summary.prs?.length ?? (summary.pr ? 1 : 0)) > 0
               ? (['pullRequest'] as const)
@@ -316,6 +376,7 @@ export function sessionMenuGroups(
             'copySessionId',
             'showInFolder',
             'exportConversation',
+            ...restartItem,
           ],
           ending,
         ]
@@ -331,17 +392,84 @@ export function sessionMenuGroups(
     .filter((group) => group.length > 0)
 }
 
+/**
+ * A top-level session's pin choices: both scopes for a session in a project, the one it lacks
+ * beside Unpin once pinned, and a plain Pin or Unpin where only the global scope exists.
+ */
+export function sessionPinItems(
+  summary: Pick<SessionSummary, 'parentId' | 'origin'> & {
+    pinnedAt?: number | null
+    pinScope?: SessionPinScope
+    scratch?: boolean
+  },
+): SessionMenuItem[] {
+  if (summary.parentId !== null || summary.origin === 'task') return []
+  const scratch = summary.scratch ?? false
+  if (!supportsProjectPin({ parentId: summary.parentId, origin: summary.origin, scratch })) {
+    return ['pin']
+  }
+  const scope = sessionPinScope({
+    pinnedAt: summary.pinnedAt ?? null,
+    pinScope: summary.pinScope,
+    scratch,
+  })
+  return scope === 'project'
+    ? ['unpin', 'pinGlobal']
+    : scope === 'global'
+      ? ['unpin', 'pinProject']
+      : ['pinProject', 'pinGlobal']
+}
+
+/** What the row menu's Worktree submenu holds: the forks and new sessions that share it, and removing it. */
+export function rowWorktreeItems({
+  topLevel,
+  canFork,
+  worktree,
+  newInWorktree,
+  removeWorktree,
+}: {
+  topLevel: boolean
+  canFork: boolean
+  worktree: boolean
+  newInWorktree: boolean
+  removeWorktree: boolean
+}): SessionMenuItem[] {
+  return [
+    ...(topLevel && canFork && worktree ? (['forkSame'] as const) : []),
+    ...(topLevel && newInWorktree ? (['newInWorktree'] as const) : []),
+    ...(removeWorktree ? (['removeWorktree'] as const) : []),
+  ]
+}
+
+/** What the Copy and export submenu holds. */
+export function rowCopyItems({ resume }: { resume: boolean }): SessionMenuItem[] {
+  return [...(resume ? (['copyResume'] as const) : []), 'copySessionId', 'exportConversation']
+}
+
 export type MultiSessionMenuItem =
-  'stop' | 'read' | 'unread' | 'pin' | 'pinProject' | 'pinGlobal' | 'unpin' | 'archive' | 'delete'
+  | 'referenceInConversation'
+  | 'stop'
+  | 'read'
+  | 'unread'
+  | 'pinMenu'
+  | 'pin'
+  | 'pinProject'
+  | 'pinGlobal'
+  | 'unpin'
+  | 'archive'
+  | 'delete'
 
 export const MULTI_ACCELERATORS: Partial<Record<MultiSessionMenuItem, string>> = {
   stop: 'Mod+.',
+  read: 'U',
+  unread: 'U',
   archive: 'A',
 }
 
 /**
  * The menu for several sessions at once: only what applies to every one of them, so an item never
- * does something to a part of the selection and skips the rest.
+ * does something to a part of the selection and skips the rest. `isProjectBotWork` tells which are
+ * a Bot's work sessions shown in their project, which have an unread state of their own.
  */
 export function multiSessionMenuGroups(
   summaries: readonly (Pick<
@@ -349,12 +477,13 @@ export function multiSessionMenuGroups(
     'status' | 'parentId' | 'origin' | 'attention' | 'pinnedAt'
   > & {
     archivedAt?: number | null
+    manualUnread?: true
     pinScope?: SessionPinScope
     scratch?: boolean
     workPending?: boolean
     stillRunning?: SessionSummary['stillRunning']
   })[],
-  inFront: (index: number) => boolean = () => false,
+  isProjectBotWork: (index: number) => boolean = () => false,
   isActiveBotWork?: (index: number) => boolean,
 ): MultiSessionMenuItem[][] {
   const every = (test: (s: (typeof summaries)[number], index: number) => boolean) =>
@@ -369,41 +498,19 @@ export function multiSessionMenuGroups(
     canArchiveSession(isActiveBotWork?.(index) === true ? { ...s, activeBotRequest: true } : s),
   )
   const running = every(isRunning)
-  const reading: MultiSessionMenuItem[] = every((s) => s.attention === 'unread')
-    ? ['read']
-    : every((s, index) => s.attention !== 'unread' && !inFront(index))
-      ? ['unread']
-      : []
-  const allProject =
-    topLevel &&
-    every((s) =>
-      supportsProjectPin({
-        parentId: s.parentId,
-        origin: s.origin,
-        scratch: s.scratch ?? false,
-      }),
-    )
-  const scopeOf = (s: (typeof summaries)[number]) =>
-    sessionPinScope({
-      pinnedAt: s.pinnedAt,
-      pinScope: s.pinScope,
-      scratch: s.scratch ?? false,
-    })
-  const pinning: MultiSessionMenuItem[] = !topLevel
-    ? []
-    : every((s) => scopeOf(s) !== null)
-      ? allProject && every((s) => scopeOf(s) === 'project')
-        ? ['unpin', 'pinGlobal']
-        : allProject && every((s) => scopeOf(s) === 'global')
-          ? ['unpin', 'pinProject']
-          : ['unpin']
-      : every((s) => scopeOf(s) === null)
-        ? allProject
-          ? ['pinProject', 'pinGlobal']
-          : ['pin']
-        : []
+  const unread = (s: (typeof summaries)[number]) =>
+    s.attention === 'unread' || s.manualUnread === true
+  const canMark = every(
+    (s, index) => s.origin !== 'subagent' && (s.origin !== 'bot_work' || isProjectBotWork(index)),
+  )
+  const reading: MultiSessionMenuItem[] = !canMark ? [] : every(unread) ? ['read'] : ['unread']
+  const pinning: MultiSessionMenuItem[] = topLevel ? ['pinMenu'] : []
+  const canReference = every(
+    (s) => s.origin === 'user' || (s.origin === 'bot_work' && s.parentId === null),
+  )
   const groups: MultiSessionMenuItem[][] = [
-    own ? [...reading, ...pinning] : [],
+    canReference ? ['referenceInConversation'] : [],
+    [...reading, ...pinning],
     [
       ...(running ? (['stop'] as const) : []),
       ...(canArchive ? (['archive'] as const) : []),
@@ -440,39 +547,6 @@ export function canDeleteAtOnce(
 ): boolean {
   if (!work || work.unverified || work.items.length > 0) return false
   return !withChildren && files.every((count) => count === 0)
-}
-
-/**
- * The command that resumes the session in its harness's own CLI, run from its folder as its host
- * writes it, quoted for that host's shell by the path's form; null for a harness without one, or
- * an added agent, whose CLI reads another config folder.
- */
-export function resumeCommand(
-  summary: Pick<SessionSummary, 'agentId' | 'acpSessionId'>,
-  folder: string,
-): string | null {
-  const id = summary.acpSessionId
-  if (!id || !isDefaultAgent(summary.agentId)) return null
-  const windows = /^[a-z]:[\\/]/i.test(folder) || folder.startsWith('\\\\')
-  const quote = windows ? quoteWindows : quotePosix
-  // cmd's cd keeps the shell's drive and refuses a network path; pushd does neither.
-  const cd = `${windows ? 'pushd' : 'cd'} ${quote(folder)} && `
-  switch (summary.agentId) {
-    case 'claude-code':
-      return `${cd}claude --resume ${quote(id)}`
-    case 'codex':
-      return `${cd}codex resume ${quote(id)}`
-    default:
-      return null
-  }
-}
-
-function quotePosix(arg: string): string {
-  return /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, `'\\''`)}'`
-}
-
-function quoteWindows(arg: string): string {
-  return /^[\w@%+=:,./\\-]+$/.test(arg) ? arg : `"${arg.replace(/"/g, '""')}"`
 }
 
 /** Whether a key press is the shortcut, written in `formatShortcut`'s notation. */

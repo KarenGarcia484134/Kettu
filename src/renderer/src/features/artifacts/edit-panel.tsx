@@ -3,7 +3,6 @@ import {
   ArrowRight01Icon,
   Comment01Icon,
   MinusSignIcon,
-  PencilEdit02Icon,
   PlusSignIcon,
   TextAlignCenterIcon,
   TextAlignLeftIcon,
@@ -29,6 +28,9 @@ import { dropUnsaved, keepUnsaved, unsavedAt, unsavedSlot } from '@renderer/stor
 import { useEditorState, type ArtifactEditor, type Picked } from './editor'
 import { expectedDomText, isDomTextMismatch } from './edit-text'
 import { CardHead, KeptNote, Notice, SaveChip, UndoButton } from './tool-parts'
+import { useUnsaved } from './unsaved'
+import { CLIENT } from './viewer-edits'
+import { trackEdits, useViewerEdits } from './viewer-edits'
 import { useEditRun } from './use-edit-run'
 
 const WEIGHTS = [100, 200, 300, 400, 500, 600, 700, 800, 900] as const
@@ -270,6 +272,7 @@ export function EditPanel({
   onAsk,
   onComment,
   onOpenSession,
+  onFollow,
 }: {
   id: string
   /** The version shown, where the element was picked. */
@@ -286,6 +289,7 @@ export function EditPanel({
   onAsk: () => void
   onComment: () => void
   onOpenSession: (sessionId: string) => void
+  onFollow?: (sessionId: string) => void
 }) {
   const { t } = useTranslation('artifacts')
   const { selection } = picked
@@ -417,25 +421,31 @@ export function EditPanel({
   // The last version this card wrote: its own writes keep the element where it starts.
   const wrote = useRef(0)
   const queued = useRef(start)
+  // The fields as the last save that went through wrote them.
+  const landed = useRef<Fields | null>(null)
   const now = useRef({ fields, written, target })
   useEffect(() => {
     now.current = { fields, written, target }
   })
 
   /** Writes what changed from `from` to `snapshot`, after any write already on its way. */
-  const save = (snapshot: Fields, from: Fields, to: Target) => {
-    if (sameFields(snapshot, queued.current)) return
+  const save = (snapshot: Fields, from: Fields, to: Target): Promise<boolean> => {
+    if (sameFields(snapshot, queued.current)) {
+      const existing = changes(from, snapshot)
+      return Promise.resolve(Object.keys(existing.style).length === 0 && existing.text === null)
+    }
     queued.current = snapshot
     const change = changes(from, snapshot)
     if (Object.keys(change.style).length === 0 && change.text === null) {
       run.settle()
-      return
+      return Promise.resolve(true)
     }
     run.pending()
     runStart.current ??= from
     setRan(true)
     resting.current = false
-    writing = writing.then(async () => {
+    let ok = false
+    const done = writing.then(async () => {
       const base = keptBase.current ?? Math.max(to.version, wrote.current)
       try {
         const { version: made } = await host('artifacts.editElement', {
@@ -446,12 +456,15 @@ export function EditPanel({
           offset: to.offset,
           style: Object.keys(change.style).length > 0 ? change.style : null,
           text: change.text,
+          client: CLIENT,
         })
         wrote.current = made
+        landed.current = snapshot
         keptBase.current = null
         dropUnsaved(id, slot)
         run.wrote(made, base)
         if (live.current) setWritten(snapshot)
+        ok = true
       } catch (reason) {
         // Nothing typed is lost: the fields keep it and the chip offers to try again.
         queued.current = from
@@ -474,8 +487,11 @@ export function EditPanel({
           resting.current = sameFields(snapshot, now.current.fields)
           run.failed(reason)
         }
+        ok = false
       }
     })
+    writing = done
+    return done.then(() => ok)
   }
 
   const dirty = !sameFields(fields, written)
@@ -499,7 +515,7 @@ export function EditPanel({
       live.current = false
       const at = now.current
       if (at.target && !resting.current && !sameFields(at.fields, at.written)) {
-        save(at.fields, at.written, at.target)
+        trackEdits(id, save(at.fields, at.written, at.target))
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -515,11 +531,43 @@ export function EditPanel({
     dismiss()
   }, [dirty, failed, id, slot, dismiss])
 
-  const retry = () => {
+  const retry = (): Promise<boolean> => {
     const at = now.current
     queued.current = at.written
-    if (at.target) save(at.fields, at.written, at.target)
+    if (!at.target) return Promise.resolve(false)
+    return save(at.fields, at.written, at.target)
   }
+
+  const discard = () => {
+    const at = now.current
+    resting.current = false
+    keptBase.current = null
+    queued.current = at.written
+    now.current = { ...at, fields: at.written }
+    dropUnsaved(id, slot)
+    run.dismiss()
+    setKept(null)
+    setFields(at.written)
+    editor.resetPreview()
+  }
+
+  useUnsaved(id, failed, {
+    slot,
+    isDirty: run.isFailed,
+    save: retry,
+    discard,
+  })
+  useViewerEdits(id, {
+    pending: () => {
+      const at = now.current
+      return !sameFields(at.fields, at.written)
+    },
+    save: async () => {
+      await writing
+      const { fields: typed } = now.current
+      return landed.current !== null && sameFields(typed, landed.current) ? true : retry()
+    },
+  })
   const undo = run.undo
     ? () => {
         const back = runStart.current
@@ -599,6 +647,11 @@ export function EditPanel({
             <Button variant="secondary" size="sm" onClick={onAsk}>
               {t('edit.askShort')}
             </Button>
+            {heldBy && onFollow && (
+              <Button variant="secondary" size="sm" onClick={() => onFollow(heldBy.sessionId)}>
+                {t('viewer.follow.follow')}
+              </Button>
+            )}
             {heldBy && (
               <Button variant="ghost" size="sm" onClick={() => onOpenSession(heldBy.sessionId)}>
                 {t('ask.openSession')}
@@ -786,9 +839,8 @@ export function EditPanel({
     <aside aria-label={t('edit.title')} className="k-av-side k-vt-card">
       <SettingsStyles />
       <CardHead
-        icon={PencilEdit02Icon}
         title={heldBy ? t(HELD_NAME[heldBy.piece]) : name}
-        sub={
+        line={
           heldBy ? (
             t('edit.heldSub')
           ) : (
@@ -812,7 +864,7 @@ export function EditPanel({
         status={
           <SaveChip
             save={target || run.save?.state === 'undone' ? run.save : null}
-            onRetry={retry}
+            onRetry={() => void retry()}
           />
         }
       >
@@ -940,18 +992,16 @@ export function ColorInput({
 export function HeldCard({
   heldBy,
   onOpenSession,
+  onFollow,
 }: {
   heldBy: HeldBy
   onOpenSession: (sessionId: string) => void
+  onFollow?: (sessionId: string) => void
 }) {
   const { t } = useTranslation('artifacts')
   return (
     <aside aria-label={t('edit.title')} className="k-av-side k-vt-card">
-      <CardHead
-        icon={PencilEdit02Icon}
-        title={t(HELD_NAME[heldBy.piece])}
-        sub={t('edit.heldSub')}
-      />
+      <CardHead title={t(HELD_NAME[heldBy.piece])} line={t('edit.heldSub')} />
       <div className="k-vt-body">
         <Notice
           head={
@@ -969,9 +1019,16 @@ export function HeldCard({
             </>
           }
           actions={
-            <Button variant="ghost" size="sm" onClick={() => onOpenSession(heldBy.sessionId)}>
-              {t('ask.openSession')}
-            </Button>
+            <>
+              {onFollow && (
+                <Button variant="secondary" size="sm" onClick={() => onFollow(heldBy.sessionId)}>
+                  {t('viewer.follow.follow')}
+                </Button>
+              )}
+              <Button variant="ghost" size="sm" onClick={() => onOpenSession(heldBy.sessionId)}>
+                {t('ask.openSession')}
+              </Button>
+            </>
           }
         >
           {t(heldBy.piece === 'page' ? 'edit.heldWhole' : 'edit.held')}

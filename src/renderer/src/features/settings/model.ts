@@ -1,6 +1,6 @@
 import { createContext, type ReactNode } from 'react'
 import type { IconSvgElement } from '@hugeicons/react'
-import { i18n } from '@renderer/lib/i18n'
+import { hasLanguage, i18n } from '@renderer/lib/i18n'
 import type { SettingsPart } from '@renderer/stores/view'
 import type { Platform } from '@shared/platform'
 import {
@@ -10,6 +10,7 @@ import {
   type EntryText,
   type SettingId,
 } from '@shared/settings-catalog'
+import { onSystem } from '@shared/settings-systems'
 import { queryWords as words, wordStarts } from '@shared/word-match'
 import { platform } from '@renderer/lib/platform'
 
@@ -72,6 +73,13 @@ export interface RowDef {
   unsearched?: boolean
   /** This computer's own, in a host's section: it does not show while another host is chosen. */
   here?: boolean
+  /** Sets this window itself, whichever host the page is of, so this computer's system decides. */
+  ofWindow?: boolean
+}
+
+/** Whether a computer's system has a setting, this computer's unless another is named. */
+export function systemHas(setting: SettingId, system: string = platform): boolean {
+  return onSystem(CATALOG[setting], system as Platform)
 }
 
 /** A row's words: its name and description, the words search also finds, and its English name. */
@@ -116,11 +124,13 @@ function descriptionKey(description: RowDef['description']): string {
 }
 
 function resolvedRowText(row: RowDef): CachedRowText {
-  const lang = i18n.resolvedLanguage ?? i18n.language ?? ''
+  const hasEnglish = hasLanguage('en')
+  const lang = `${i18n.resolvedLanguage ?? i18n.language ?? ''}${hasEnglish ? '+en' : ''}`
   if (lang !== cachedLang || !cachedT || !cachedEn) {
     cachedLang = lang
     cachedT = i18n.getFixedT(null, 'settings') as unknown as Words
-    cachedEn = i18n.getFixedT('en', 'settings') as unknown as Words
+    // Another language's window reads the English strings after launch.
+    cachedEn = hasEnglish ? (i18n.getFixedT('en', 'settings') as unknown as Words) : () => ''
     rowTextCache.clear()
   }
   const cacheKey = `${row.setting}\x1f${descriptionKey(row.description)}\x1f${itemKey(row.item)}\x1f${paramsKey(row.params)}`

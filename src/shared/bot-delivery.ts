@@ -1,3 +1,4 @@
+import { cutText } from './whole-text'
 // How a Bot's code change is delivered: what its work session reports once it checked its change,
 // the steps its role file asks for, and what the user chose when the role file says nothing.
 
@@ -33,6 +34,9 @@ export type BotDeliveryChoice = 'discard' | 'push_pr' | 'merge'
 /** What the user may do from a delivery card. */
 export type BotDeliveryAction = BotDeliveryChoice | 'hold' | 'continue'
 
+/** Why a discard was refused: the session runs, or already went on after the delivery. */
+export type BotDeliveryGoesOn = 'running' | 'reworked'
+
 export interface BotDelivery {
   /** What was done, one line. */
   summary: string
@@ -60,6 +64,12 @@ export interface BotDelivery {
    * its worktree; a later report or turn clears it.
    */
   stoppedAt?: number
+  /**
+   * When the user moved on in chat (or the work session was reworked) instead of picking an action
+   * on this waiting delivery card, so it stops waiting for a card click while keeping the worktree
+   * eligible for later merge/cleanup convergence or a newer `report_delivery`.
+   */
+  passedAt?: number
   reportedAt: number
 }
 
@@ -94,7 +104,7 @@ const count = (value: unknown): number | null =>
 const text = (value: unknown, max: number): string | null => {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
-  return trimmed ? trimmed.slice(0, max) : null
+  return trimmed ? cutText(trimmed, max) : null
 }
 
 export function parseBotDeliveryStep(raw: unknown): BotDeliveryStep | null {
@@ -153,6 +163,7 @@ export function parseBotDelivery(raw: unknown): BotDelivery | null {
     ...(typeof o.cleanedAt === 'number' ? { cleanedAt: o.cleanedAt } : {}),
     ...(o.empty === true ? { empty: true as const } : {}),
     ...(typeof o.stoppedAt === 'number' ? { stoppedAt: o.stoppedAt } : {}),
+    ...(typeof o.passedAt === 'number' ? { passedAt: o.passedAt } : {}),
     reportedAt: o.reportedAt,
   }
 }
@@ -186,7 +197,13 @@ export function botDeliveryStuck(
   delivery: BotDelivery | null | undefined,
 ): BotDeliveryStuck | null {
   if (!delivery || delivery.empty || delivery.choice === 'discard') return null
-  if (delivery.cleanedAt !== undefined || botDeliveryMerged(delivery)) return null
+  if (
+    delivery.cleanedAt !== undefined ||
+    delivery.passedAt !== undefined ||
+    botDeliveryMerged(delivery)
+  ) {
+    return null
+  }
   const steps = delivery.steps.filter((step) => step.kind !== 'cleanup')
   const failed = steps.find((step) => step.state === 'failed')
   if (failed) return { step: failed, failed: true }
@@ -205,17 +222,23 @@ export function botDeliveryStuck(
 export function botDeliveryWaits(delivery: BotDelivery | null | undefined): boolean {
   if (!delivery) return false
   if (botDeliveryMerged(delivery)) return false
+  if (delivery.passedAt !== undefined) return false
   const awaitingChoice =
     delivery.empty !== true &&
     delivery.choice === undefined &&
     delivery.cleanedAt === undefined &&
-    (delivery.rule === null || !botDeliveryHasSteps(delivery))
+    !botDeliveryHasSteps(delivery)
   return awaitingChoice || botDeliveryStuck(delivery) !== null
 }
 
 /** The pull request a delivery opened, from its `pr` step. */
 export function botDeliveryPr(delivery: BotDelivery | null | undefined): number | null {
   return delivery?.steps.find((step) => step.kind === 'pr')?.pr ?? null
+}
+
+/** Whether a delivery is behind the work: its change was thrown away, or merged and cleaned up. */
+export function botDeliveryOver(delivery: BotDelivery): boolean {
+  return delivery.cleanedAt !== undefined || delivery.choice === 'discard'
 }
 
 /** Whether a delivery's change is merged, by its `merge` step. */
@@ -230,11 +253,16 @@ export function botDeliveryMerged(delivery: BotDelivery | null | undefined): boo
  */
 export function isBotDeliveryPendingDecision(delivery: BotDelivery | null | undefined): boolean {
   if (!delivery || delivery.empty === true) return false
-  if (delivery.cleanedAt !== undefined || delivery.choice === 'discard') return false
+  if (
+    delivery.cleanedAt !== undefined ||
+    delivery.choice === 'discard' ||
+    delivery.passedAt !== undefined
+  ) {
+    return false
+  }
   if (botDeliveryMerged(delivery)) return false
   if (delivery.held === true) return true
-  const awaitingChoice =
-    delivery.choice === undefined && (delivery.rule === null || !botDeliveryHasSteps(delivery))
+  const awaitingChoice = delivery.choice === undefined && !botDeliveryHasSteps(delivery)
   return awaitingChoice || botDeliveryStuck(delivery) !== null
 }
 
@@ -248,7 +276,8 @@ export function hasPendingBotDelivery(delivery: BotDelivery | null | undefined):
   if (
     delivery.empty === true ||
     delivery.choice === 'discard' ||
-    delivery.cleanedAt !== undefined
+    delivery.cleanedAt !== undefined ||
+    delivery.passedAt !== undefined
   ) {
     return false
   }

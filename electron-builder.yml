@@ -31,6 +31,13 @@ extraResources:
     filter:
       - cua-driver
       - cua-driver.exe
+  # The program Remote Desktop captures the screen with, as tools/install/remote-desktop.mjs fetched
+  # it for the target; a build without it cannot be controlled.
+  - from: resources/remote-desktop
+    to: remote-desktop
+    filter:
+      - kettu-remote-desktop
+      - kettu-remote-desktop.exe
 # The terminal host loads pty.node and starts spawn-helper from the real file system.
 # The session router runs on the user's Node.js, which cannot read inside app.asar.
 asarUnpack:
@@ -60,17 +67,24 @@ mac:
   category: public.app-category.developer-tools
   # Compiled by Xcode 26's actool into Assets.car and an .icns for older macOS.
   icon: build/icon.icon
-  # The text macOS shows when a command an agent or the terminal runs asks for Apple Events, the
-  # camera, the microphone, or protected folders/volumes, since it counts those requests as Kettu's.
+  # The text macOS shows when Kettu or a command an agent or the terminal runs asks for Apple
+  # Events, the camera, the microphone, protected folders/volumes, or local network access, since
+  # macOS counts those requests as Kettu's.
   extendInfo:
+    CFBundleDevelopmentRegion: en
+    CFBundleLocalizations:
+      - en
+      - zh-Hans
+      - zh_CN
     NSAppleEventsUsageDescription: A command that an agent or the terminal runs wants to use AppleScript.
-    NSCameraUsageDescription: A command that an agent or the terminal runs wants to use the camera.
-    NSMicrophoneUsageDescription: A command that an agent or the terminal runs wants to use the microphone.
+    NSCameraUsageDescription: Kettu uses the camera to show a connected iPhone or iPad screen, or for commands run by an agent or the terminal.
+    NSMicrophoneUsageDescription: Kettu uses the microphone to show a connected iPhone or iPad screen, or for commands run by an agent or the terminal.
     NSDesktopFolderUsageDescription: A command that an agent or the terminal runs wants to access files in your Desktop folder.
     NSDocumentsFolderUsageDescription: A command that an agent or the terminal runs wants to access files in your Documents folder.
     NSDownloadsFolderUsageDescription: A command that an agent or the terminal runs wants to access files in your Downloads folder.
     NSRemovableVolumesUsageDescription: A command that an agent or the terminal runs wants to access files on a removable volume.
     NSNetworkVolumesUsageDescription: A command that an agent or the terminal runs wants to access files on a network volume.
+    NSLocalNetworkUsageDescription: Kettu and commands that an agent or the terminal runs want to connect to devices or services on your local network.
     # Persists the selected custom Dock icon after Kettu quits without modifying the signed bundle.
     NSDockTilePlugIn: KettuDockTile.docktileplugin
   # Without a Developer ID the update links to the release, so the dmg is all a release needs.
@@ -100,6 +114,18 @@ mac:
   extraResources:
     - from: node_modules/electron/dist/LICENSES.chromium.html
       to: LICENSES.chromium.html
+    # Loaded by main and the agent host from the real file system (src/main/process-control.ts), and
+    # signed with the app as every binary in it is.
+    - from: out/process-control
+      to: process-control
+    # Localized TCC usage descriptions for macOS permission prompts; also placed in zh_CN.lproj so
+    # zh-Hans-CN systems resolve Chinese strings instead of Electron's empty zh_CN.lproj directory.
+    - from: build/locales/en.lproj/InfoPlist.strings
+      to: en.lproj/InfoPlist.strings
+    - from: build/locales/zh-Hans.lproj/InfoPlist.strings
+      to: zh-Hans.lproj/InfoPlist.strings
+    - from: build/locales/zh-Hans.lproj/InfoPlist.strings
+      to: zh_CN.lproj/InfoPlist.strings
   # Each platform's files holds the whole list, with none at the top level: electron-builder walks
   # a platform's files as a set of its own and gives a set without an inclusion **/*, so an
   # exclusion there copied the whole project folder into app.asar.
@@ -121,6 +147,7 @@ mac:
     # Helpers are shipped outside app.asar via extraResources.
     - '!out/helpers{,/**/*}'
     - '!out/dock-tile{,/**/*}'
+    - '!out/process-control{,/**/*}'
     - '!node_modules/node-pty/prebuilds/win32-*{,/**/*}'
 dmg:
   artifactName: ${productName}-${version}-${arch}.${ext}

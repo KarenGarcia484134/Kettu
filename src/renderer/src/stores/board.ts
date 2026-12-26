@@ -20,6 +20,8 @@ export interface BoardFocusRequest {
   sessionId: string
   section: BoardSectionId
   expandDrawer?: boolean
+  /** A running task or sub-agent of that section to bring into view, a task with its details. */
+  itemId?: string
   seq: number
 }
 
@@ -115,8 +117,12 @@ export function setBoardSectionOrder(order: readonly BoardSectionId[]): void {
   useBoardStore.setState({ sectionOrder: normalized })
 }
 
-export function moveBoardSection(from: number, to: number): void {
-  const current = useBoardStore.getState().sectionOrder
+/** Moves a section; `current` is the order it was dragged in, where a theme gave its own. */
+export function moveBoardSection(
+  from: number,
+  to: number,
+  current: readonly BoardSectionId[] = useBoardStore.getState().sectionOrder,
+): void {
   if (from < 0 || to < 0 || from >= current.length || to >= current.length || from === to) return
   const next = [...current]
   const [moved] = next.splice(from, 1)
@@ -170,16 +176,26 @@ export function openBoardSection(
   if (isBotMain || !hasSessionSidePanel(sessionId)) return
   openSession(sessionId, projectPath)
   toggleBoard(sessionId, true)
-  setBoardSectionOpen(section, true)
   if (options?.expandDrawer) {
     setBoardHistoryOpen(sessionId, section, true)
   }
+  focusBoardSection(sessionId, section, options)
+}
+
+/** Expands `section` and has the session's open board bring it, or one item of it, into view. */
+export function focusBoardSection(
+  sessionId: string,
+  section: BoardSectionId,
+  options?: { expandDrawer?: boolean; itemId?: string },
+): void {
+  setBoardSectionOpen(section, true)
   focusSeq += 1
   useBoardStore.setState({
     focusRequest: {
       sessionId,
       section,
       expandDrawer: options?.expandDrawer,
+      itemId: options?.itemId,
       seq: focusSeq,
     },
   })

@@ -50,19 +50,30 @@ import type {
   RemoteSyncHandoffResult,
   RemoteSyncPeerNotificationWire,
 } from '@shared/host-control'
+import { USER_COMMANDS_DIR } from '../../agent-host/commands/service'
+import { USER_ROLES_DIR } from '../../agent-host/roles/service'
 import { computeHandoffSasCode } from '../../remote-host/sync-relay'
-import { readJsonFile, writeFileAtomic } from '../json-file'
+import { readJsonFile, UnreadFileError, writeFileAtomic } from '../json-file'
+import { noteUnread } from '../unread-files'
 import type { IdentityCipher } from '../remote-identity'
+import { AutoSync, type AutoSyncEnvironment, type AutoSyncOutcome } from './auto-sync'
 import { KettuCloudSyncBackend } from './cloud-backend'
+import { canKeepBoth } from './conflict-copy'
 import {
   encodeRecoveryCode,
   masterKeyFingerprint,
   SafeStorageSyncKeyStore,
   type SyncKeyStore,
 } from './crypto'
-import { ConfigSyncManager, type LocalSyncAdapter, type SyncRunOptions } from './manager'
+import {
+  ConfigSyncManager,
+  type LocalSyncAdapter,
+  type SyncRunOptions,
+  type SyncRunResult,
+} from './manager'
 import type { DesktopBotSyncContext } from './local-adapter'
 import type { LocalBotOwnerIdentity } from './provider'
+import { differingHostKeys } from './ssh-bookmarks'
 
 const CONFIG_FILE_VERSION = 1
 const CONFIG_FILE_MODE = 0o600
@@ -241,6 +252,8 @@ export interface ConfigSyncServiceDeps {
   getAccessToken: () => Promise<string | null>
   /** 账号服务基地址（默认 `https://www.kettu.sh`）。 */
   accountBaseUrl?: string
+  /** Why the official backend cannot be used in this run; absent when it can. */
+  officialUnavailable?: string
   /** 桌面端安全钥匙串加密器（未注入自定义 `keyStore` 时必填）。 */
   identityCipher?: IdentityCipher
   /** 可选自定义密钥存储（用于测试注入内存存储）。 */
@@ -356,14 +369,23 @@ function extractConflictPreview(value: unknown): string {
   return value === null || value === undefined ? '' : String(value)
 }
 
-function conflictTitleOf(conflict: SyncConflictCopy): string {
-  const candidate =
-    (conflict.localValue && typeof conflict.localValue === 'object'
-      ? (conflict.localValue as Record<string, unknown>).name
-      : undefined) ??
-    (conflict.remoteValue && typeof conflict.remoteValue === 'object'
-      ? (conflict.remoteValue as Record<string, unknown>).name
-      : undefined)
+/** The name of an item, the title of a memory, or the alias of an SSH server. */
+function nameIn(value: unknown): unknown {
+  if (!value || typeof value !== 'object') return undefined
+  const { kind, name, title, alias } = value as Record<string, unknown>
+  return name ?? title ?? (kind === 'ssh_bookmark' ? alias : undefined)
+}
+
+function hostKeysOf(conflict: SyncConflictCopy): Pick<ConfigSyncConflictItem, 'hostKeys'> {
+  const keys = differingHostKeys(conflict.localValue, conflict.remoteValue)
+  if (!keys) return {}
+  return { hostKeys: { local: keys.local.fingerprint, remote: keys.remote.fingerprint } }
+}
+
+function conflictTitleOf(
+  conflict: Pick<SyncConflictCopy, 'domain' | 'itemId' | 'localValue' | 'remoteValue'>,
+): string {
+  const candidate = nameIn(conflict.localValue) ?? nameIn(conflict.remoteValue)
   if (typeof candidate === 'string' && candidate.trim().length > 0) {
     if (conflict.domain === 'commands-roles') {
       return conflict.itemId.startsWith('command:') ? `/${candidate}.md` : `${candidate}.md`
@@ -371,6 +393,13 @@ function conflictTitleOf(conflict: SyncConflictCopy): string {
     return candidate
   }
   return conflict.itemId
+}
+
+/** What automatic sync does after a sync that ended this way. */
+function outcomeOf({ status, needsUser }: SyncRunResult): AutoSyncOutcome {
+  if (status === 'ok') return 'ok'
+  if (status === 'disabled') return 'skipped'
+  return status === 'error' && !needsUser ? 'retry' : 'blocked'
 }
 
 export type ConfigSyncServiceErrorCode = typeof SYNC_MASTER_KEY_EXISTS_CODE
@@ -408,6 +437,11 @@ export class ConfigSyncService {
   private lastError: string | null = null
   private lastVaultGeneration = 0
   private syncing = false
+  /** The plugin backend and its settings, as last seen. */
+  private seenPlugin: string | null = null
+  private auto: AutoSync | null = null
+  /** The sync that runs by itself, which one the user asks for follows. */
+  private automaticSync: Promise<void> | null = null
   private enableFreshInFlight = false
   private saveQueue: Promise<void> = Promise.resolve()
   private reconcileQueue: Promise<void> = Promise.resolve()
@@ -444,14 +478,85 @@ export class ConfigSyncService {
 
   /** 启动时加载持久化配置并初始化当前账号上下文的同步管理器（未登录/Free 均安全降级）。 */
   async start(): Promise<void> {
-    await this.ensureLoaded()
+    try {
+      await this.ensureLoaded()
+    } catch (error) {
+      if (!(error instanceof UnreadFileError)) throw error
+      this.deps.log?.warn(`Config sync waits for its settings: ${error.message}`)
+      return
+    }
     await this.reconcileManager()
     await this.emitChanged()
+  }
+
+  /**
+   * Syncs by itself from now on, while sync is on. Each data folder has one process that calls
+   * this: the app for its own, the daemon for the one it keeps apart from the app's.
+   */
+  startAutomatic(environment: AutoSyncEnvironment): void {
+    if (this.stopped || this.auto) return
+    this.auto = new AutoSync({
+      ...environment,
+      folders: [USER_COMMANDS_DIR, USER_ROLES_DIR, 'workflows'].map((folder) =>
+        join(this.deps.userDataPath, folder),
+      ),
+      enabled: () => this.loaded && !this.stopped && this.config.enabled,
+      ready: () => this.canSync(),
+      changes: async () => (await this.manager?.pendingLocalChanges()) ?? null,
+      sync: () => this.syncAutomatically(),
+      warn: (message) => this.deps.log?.warn(message),
+    })
+    this.auto.update()
+  }
+
+  /** The computer woke up, so what others changed meanwhile is fetched. */
+  resumed(): void {
+    this.auto?.request()
+  }
+
+  /** Something in the workspace may have changed; whether it did is looked up once it is quiet. */
+  localChanged(): void {
+    this.auto?.localChanged()
+  }
+
+  /** Before a quit: uploads what still waits, for a few seconds at most, and ends automatic sync. */
+  async flushAutomatic(): Promise<void> {
+    await this.auto?.flush()
+  }
+
+  private async canSync(): Promise<boolean> {
+    const plan = resolveConfigSyncPlan(this.deps.getAccountStatus(), this.deps.isCloudEnabled())
+    if (this.config.backendId === OFFICIAL_BACKEND_ID && plan === 'signedOut') return false
+    return this.keyStore.hasKey(this.storageAccountId())
+  }
+
+  private syncAutomatically(): Promise<void> {
+    this.automaticSync ??= (async () => {
+      let manager: ConfigSyncManager | null
+      try {
+        if (isOwnRelaySyncBackendId(this.config.backendId)) {
+          await this.ensureOwnRelayCapabilitiesIfNeeded()
+        }
+        manager = await this.reconcileManager()
+      } catch (error) {
+        // No sync began that would report this; one that runs by hand reports itself.
+        if (!this.syncing) this.auto?.ended('retry')
+        throw error
+      }
+      // Its relay or plugin is not there yet, which the state already says.
+      if (!manager) this.auto?.ended('retry')
+      else await this.runSyncInternal(manager, { automatic: true })
+      await this.emitChanged()
+    })().finally(() => {
+      this.automaticSync = null
+    })
+    return this.automaticSync
   }
 
   /** 退出应用时停止监听、拒绝未决密钥转交并清理定时器。 */
   stop(): void {
     this.stopped = true
+    this.auto?.stop()
     const prev = this.manager
     this.manager = null
     this.managerKey = null
@@ -479,6 +584,7 @@ export class ConfigSyncService {
     await this.ensureLoaded()
     await this.reconcileManager()
     await this.emitChanged()
+    this.auto?.accountChanged()
   }
 
   /** 在线已配对主机列表变更时刷新 UI 中可选的密钥转交源主机列表。 */
@@ -493,6 +599,14 @@ export class ConfigSyncService {
     await this.ensureLoaded()
     await this.reconcileManager()
     await this.emitChanged()
+    const { backendId } = this.config
+    const plugin = this.deps.listPluginBackends?.().find(({ id }) => id === backendId)
+    const seen = plugin && `${plugin.id} ${plugin.settingsRevision ?? 0}`
+    // Its settings may hold the right password now. Not there, it is being loaded again.
+    if (seen && seen !== this.seenPlugin) {
+      this.seenPlugin = seen
+      this.auto?.accountChanged()
+    }
   }
 
   /** 接收来自 remote-host 的在线热推变更通知并触发本地同步合并。 */
@@ -502,6 +616,7 @@ export class ConfigSyncService {
       !this.config.enabled ||
       !this.config.relayPushEnabled ||
       !this.manager ||
+      this.auto?.waitsForUser ||
       this.resolveConfiguredBackendUnavailableError() !== null
     ) {
       return
@@ -705,7 +820,8 @@ export class ConfigSyncService {
       const plan = resolveConfigSyncPlan(this.deps.getAccountStatus(), this.deps.isCloudEnabled())
       if (this.config.backendId === OFFICIAL_BACKEND_ID && plan === 'signedOut') {
         throw new Error(
-          'Sign in to your Kettu account or choose a self-hosted / plugin sync backend',
+          this.deps.officialUnavailable ??
+            'Sign in to your Kettu account or choose a self-hosted / plugin sync backend',
         )
       }
       if (await this.keyStore.hasKey(this.storageAccountId())) {
@@ -950,6 +1066,7 @@ export class ConfigSyncService {
       enabledDomainsFromConfig(this.config),
       this.config.optionalDomains,
     )
+    this.localChanged()
     return this.emitChanged()
   }
 
@@ -1079,6 +1196,9 @@ export class ConfigSyncService {
     if (!target) {
       throw new Error(`Unknown sync storage backend: ${backendId}`)
     }
+    if (target.id === OFFICIAL_BACKEND_ID && this.deps.officialUnavailable !== undefined) {
+      throw new Error(this.deps.officialUnavailable)
+    }
     if (target.disabled) {
       throw new Error(unavailableBackendErrorMessage(target))
     }
@@ -1108,6 +1228,7 @@ export class ConfigSyncService {
     if (input.rejectIds.length > 0) {
       await manager.rejectExecutables(input.rejectIds)
     }
+    this.localChanged()
     return this.emitChanged()
   }
 
@@ -1116,6 +1237,7 @@ export class ConfigSyncService {
     await this.ensureLoaded()
     const manager = await this.requireManager()
     await manager.resolveConflict(input.id, input.strategy)
+    this.localChanged()
     return this.emitChanged()
   }
 
@@ -1124,6 +1246,7 @@ export class ConfigSyncService {
     await this.ensureLoaded()
     const manager = await this.requireManager()
     await manager.rollback(snapshotId)
+    this.localChanged()
     return this.emitChanged()
   }
 
@@ -1191,6 +1314,15 @@ export class ConfigSyncService {
 
   private async loadConfigInternal(): Promise<void> {
     const read = await readJsonFile(this.configPath)
+    if (read.kind === 'failed') {
+      noteUnread(this.configPath, async () => {
+        await this.ensureLoaded()
+        await this.start()
+        this.auto?.update()
+        return true
+      })
+      throw new UnreadFileError(this.configPath, read.reason)
+    }
     if (read.kind === 'ok' && read.value && typeof read.value === 'object') {
       const parsed = read.value as Partial<PersistedSyncConfig>
       if (parsed.version === CONFIG_FILE_VERSION) {
@@ -1254,6 +1386,7 @@ export class ConfigSyncService {
       name: 'Kettu Cloud',
       kind: 'official',
       requiresPro: false,
+      ...(this.deps.officialUnavailable !== undefined ? { disabled: true } : {}),
     }
     const out: ConfigSyncBackendOption[] = [official]
     const seen = new Set<string>([official.id])
@@ -1382,7 +1515,7 @@ export class ConfigSyncService {
     availableBackends?: readonly ConfigSyncBackendOption[],
   ): string | null {
     const backendId = this.config.backendId
-    if (backendId === OFFICIAL_BACKEND_ID) return null
+    if (backendId === OFFICIAL_BACKEND_ID) return this.deps.officialUnavailable ?? null
     if (isOwnRelaySyncBackendId(backendId)) {
       if (!this.deps.listOwnRelaySyncConfigs && !this.deps.getOwnRelaySyncConfig) {
         return null
@@ -1502,6 +1635,7 @@ export class ConfigSyncService {
       const nextManager = new ConfigSyncManager({
         accountId,
         deviceId: this.deps.getDeviceId(),
+        getDeviceName: this.deps.getDeviceName,
         dataDir: backendDir,
         keyStore: this.keyStore,
         backend,
@@ -1564,11 +1698,15 @@ export class ConfigSyncService {
     manager: ConfigSyncManager,
     options: SyncRunOptions = {},
   ): Promise<void> {
+    if (!options.automatic) await this.automaticSync?.catch(() => {})
     if (this.stopped || !this.config.enabled || this.syncing) return
     this.syncing = true
-    await this.emitChanged()
+    this.auto?.began()
+    let outcome: AutoSyncOutcome = 'retry'
     try {
+      await this.emitChanged()
       const result = await manager.sync(options)
+      outcome = outcomeOf(result)
       if (this.manager !== manager || this.stopped) return
       if (result.status === 'error') {
         this.lastError = result.error ?? 'Config sync failed'
@@ -1583,6 +1721,7 @@ export class ConfigSyncService {
       }
     } finally {
       this.syncing = false
+      this.auto?.ended(outcome)
     }
   }
 
@@ -1599,7 +1738,6 @@ export class ConfigSyncService {
     const stats = manager
       ? await manager.getObjectStats()
       : { objectCount: 0, syncedDomainCount: 0 }
-    const pendingApprovals = manager ? await manager.listPendingApprovals() : []
     const rawConflicts = manager ? await manager.listConflicts() : []
     let snapshots: SyncBackupSnapshot[] = []
     let backupListError: string | null = null
@@ -1612,17 +1750,25 @@ export class ConfigSyncService {
     }
     const remoteBotBackups = manager ? await manager.listRemoteBotBackups() : []
     const localDeviceName = this.deps.getDeviceName()
+    const deviceNames = manager?.deviceNames ?? {}
+    const pendingApprovals = ((await manager?.listPendingApprovals()) ?? []).map((approval) => ({
+      ...approval,
+      sourceDevice: deviceNames[approval.sourceDevice ?? ''] ?? null,
+    }))
 
     const conflicts: ConfigSyncConflictItem[] = rawConflicts.map((c) => ({
+      ...hostKeysOf(c),
       id: c.id,
       domain: c.domain,
       itemId: c.itemId,
+      ...(c.entry ? { entry: c.entry } : {}),
+      canKeepBoth: canKeepBoth(c),
       title: conflictTitleOf(c),
       detectedAt: c.detectedAt,
       localUpdatedAt: c.localUpdatedAt,
       remoteUpdatedAt: c.remoteUpdatedAt,
-      localDeviceName: c.localDeviceId || localDeviceName,
-      remoteDeviceName: c.remoteDeviceId || 'Remote computer',
+      localDeviceName,
+      remoteDeviceName: deviceNames[c.remoteDeviceId ?? ''] ?? '',
       localPreview: extractConflictPreview(c.localValue),
       remotePreview: extractConflictPreview(c.remoteValue),
     }))
@@ -1687,6 +1833,14 @@ export class ConfigSyncService {
       requireExecutableGate: this.config.requireExecutableGate,
       pendingApprovals,
       conflicts,
+      pausedItems: [
+        ...new Map(
+          (summary?.pausedItems ?? []).map(({ domain, itemId, value }) => [
+            itemId,
+            conflictTitleOf({ domain, itemId, localValue: value, remoteValue: null }),
+          ]),
+        ).values(),
+      ],
       snapshots,
       maxSnapshots: SYNC_MAX_BACKUPS,
       handoff: this.activeHandoff ? { ...this.activeHandoff } : null,
@@ -1694,10 +1848,14 @@ export class ConfigSyncService {
       managePlanUrl,
       error:
         (this.config.enabled ? backendUnavailableError : null) ??
+        (this.config.backendId === OFFICIAL_BACKEND_ID ? this.deps.officialUnavailable : null) ??
         this.lastError ??
         summary?.error ??
         backupListError ??
         null,
+      ...(derivedStatus === 'error' && backendUnavailableError === null && summary?.errorCode
+        ? { errorCode: summary.errorCode }
+        : {}),
     }
   }
 
@@ -1714,6 +1872,7 @@ export class ConfigSyncService {
   private async emitChanged(): Promise<ConfigSyncState> {
     const state = await this.buildState()
     if (!this.stopped) this.broadcast(state)
+    this.auto?.update()
     return state
   }
 }

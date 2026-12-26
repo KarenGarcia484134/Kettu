@@ -30,7 +30,10 @@ function withoutHeading<T extends { name: string }>(heading: string, levels: T[]
   const prefix = new RegExp(`^${escapeRegExp(heading)}\\s*:\\s*`, 'i')
   const strip = (name: string) => name.replace(prefix, '')
   if (!levels.every((l) => strip(l.name) !== l.name && strip(l.name) !== '')) return levels
-  return levels.map((l) => ({ ...l, name: strip(l.name) }))
+  return levels.map((l) => {
+    const name = strip(l.name)
+    return { ...l, name: name.charAt(0).toUpperCase() + name.slice(1) }
+  })
 }
 
 /**
@@ -64,8 +67,8 @@ export function dialStops(
 }
 
 /** The level the composer's button shows: none on the agent's Default. */
-export function shownLevel(effort: SelectOption, value: string | undefined): string | null {
+export function shownLevel(effort: SelectOption, value: string | undefined): DialStop | null {
   const { stops, shown } = dialStops(effort, value)
   const stop = stops.find((s) => s.value === shown)
-  return stop && !stop.isDefault ? stop.name : null
+  return stop && !stop.isDefault ? stop : null
 }

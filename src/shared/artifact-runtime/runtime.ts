@@ -13,9 +13,11 @@ import {
   type PageParam,
 } from '../artifact-params'
 import { capabilityNamespace, type CapabilityTransport } from './capabilities'
+import { isContentWrite } from './content'
 import { DECK_REPORT_EVENT } from './deck-sheet'
 import { BOOK_REPORT_EVENT } from './workbook-sheet'
 import { DOC_REPORT_EVENT } from './document-sheet'
+import { attachFollowTracker } from './follow-track'
 import { findMarqueeElements, unionPageBoxes } from './marquee'
 import {
   RUNTIME_PATH,
@@ -27,6 +29,7 @@ import {
   type PageBox,
   type PageSelection,
   PAGE_ERRORS,
+  MODE_KEYS,
   PAGE_KEYS,
   type Pin,
   type RuntimeConfig,
@@ -37,6 +40,10 @@ const SOURCE = 'data-kettu-src'
 const TEXT_CHARS = 200
 /** Minimum interval between live anchor rect sync messages to stay well within host rate limits. */
 const ANCHOR_SYNC_MIN_MS = 16
+/** Minimum interval between throttled scroll reports sent to the host. */
+const SCROLL_REPORT_MIN_MS = 80
+/** Maximum window to keep retrying a clamped scroll restore as async layout settles. */
+const SCROLL_RESTORE_WINDOW_MS = 2_000
 /** How long after the old page left the next version takes its scroll. */
 const SCROLL_KEPT_MS = 10_000
 /** Delay before revoking temporary download Blob URLs in opaque-origin direct web frames. */
@@ -74,6 +81,7 @@ export function openPinForSource(pins: readonly Pin[], src: number | null): numb
 export function start(config: RuntimeConfig): void {
   // Taken before the page's own scripts run, which may replace them.
   const fetch = window.fetch.bind(window)
+  const scrollTo = window.scrollTo.bind(window)
   const stringify = JSON.stringify
   const parse = JSON.parse
   const freeze = Object.freeze
@@ -107,7 +115,7 @@ export function start(config: RuntimeConfig): void {
   }
 
   /** Sends one message and resolves with its one answer. */
-  function request(message: Message): Promise<Answer> {
+  function request(message: Message, forceKeepalive = false): Promise<Answer> {
     if (config.transport === 'port') {
       return new Promise((resolve) => {
         waiting.set(message.id, (answer) => {
@@ -119,10 +127,7 @@ export function start(config: RuntimeConfig): void {
     }
     const body = stringify(message)
     const keepalive =
-      message.kind === 'call' &&
-      message.cap === 'content' &&
-      message.op === 'write' &&
-      utf8Length(body) <= KEEPALIVE_MAX_BYTES
+      (forceKeepalive || isContentWrite(message)) && utf8Length(body) <= KEEPALIVE_MAX_BYTES
     const send = (useKeepalive: boolean): Promise<Answer> =>
       fetch(RUNTIME_PATH, {
         method: 'POST',
@@ -331,17 +336,32 @@ export function start(config: RuntimeConfig): void {
         'border:1.5px solid var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent)}' +
         '.label{position:fixed;display:none;padding:1px 6px;border-radius:4px;' +
         'background:var(--accent);color:white;font:500 11px/16px system-ui,sans-serif;white-space:nowrap}' +
-        '.pin{position:fixed;box-sizing:border-box;width:20px;height:20px;border-radius:50%;' +
+        '.pin{position:fixed;box-sizing:border-box;width:22px;height:22px;border-radius:11px 11px 11px 3px;' +
         'background:var(--pin);color:var(--pin-text);font:600 11px/20px system-ui,sans-serif;' +
-        // A hairline keeps a light badge, as dark mode draws it, apart from a light page.
-        'text-align:center;box-shadow:0 0 0 1px rgb(0 0 0 / 14%),0 1px 3px rgb(0 0 0 / 30%)}' +
-        '.pin.active{background:var(--accent);color:white;' +
+        'border:1.5px solid var(--pin-ground);' +
+        'text-align:center;box-shadow:0 0 0 0.5px rgb(0 0 0 / 14%),0 1px 3px rgb(0 0 0 / 28%)}' +
+        '.pin.held{background:var(--pin-ground);color:var(--pin-muted);border:1.5px dashed var(--pin-border)}' +
+        '.pin.waiting{background:var(--pin-ground);color:var(--pin-muted);border-color:var(--pin-border)}' +
+        '.pin.changing{background:var(--pin);color:var(--pin-text);border-color:transparent}' +
+        '.pin.changing::before{content:"";position:absolute;inset:-4px;border-radius:50%;' +
+        'border:2px solid transparent;border-top-color:var(--pin-attention);border-right-color:var(--pin-attention);' +
+        'animation:kettu-pin-spin 900ms linear infinite}' +
+        '.pin.asks{background:var(--pin);color:var(--pin-text);border-color:var(--pin-ground)}' +
+        '.pin.asks::after{content:"";position:absolute;top:-3px;right:-3px;width:8px;height:8px;' +
+        'border-radius:50%;background:var(--pin-attention);box-shadow:0 0 0 1.5px var(--pin-ground)}' +
+        '.pin.changed{background:var(--pin-ground);color:var(--accent);border-color:var(--accent)}' +
+        '.pin.changed::after{content:"\\2713";position:absolute;right:-6px;top:-6px;width:13px;height:13px;' +
+        'border-radius:50%;background:var(--accent);color:white;font:700 8px/13px system-ui,sans-serif;' +
+        'box-shadow:0 0 0 1.5px var(--pin-ground)}' +
+        '.pin.active{background:var(--accent);color:white;border-color:var(--pin-ground);border-style:solid;' +
         'box-shadow:0 0 0 2px var(--pin-ground),0 6px 16px rgb(0 0 0 / 35%)}' +
         '.pin.lost{background:var(--pin-ground);color:var(--pin);' +
-        'outline:1.5px dashed var(--pin);outline-offset:-1.5px}' +
+        'border:1.5px dashed var(--pin)}' +
         '.pin.done{background:var(--pin-ground);color:var(--pin-done);' +
-        'box-shadow:inset 0 0 0 1.5px var(--pin-done),0 1px 3px rgb(0 0 0 / 20%);line-height:18px}' +
-        '.pin.lost.active,.pin.done.active{background:var(--accent);color:white;outline:none}'
+        'border-color:var(--pin-done);line-height:19px}' +
+        '.pin.lost.active,.pin.done.active{background:var(--accent);color:white;border-color:var(--pin-ground);border-style:solid}' +
+        '@keyframes kettu-pin-spin{to{transform:rotate(360deg)}}' +
+        '@media (prefers-reduced-motion:reduce){.pin.changing::before{animation:none;border-color:var(--pin-attention)}}'
       hoverBox = document.createElement('div')
       hoverBox.className = 'box hover'
       pickedBox = document.createElement('div')
@@ -370,6 +390,9 @@ export function start(config: RuntimeConfig): void {
     '--pin-text': '#ffffff',
     '--pin-ground': '#ffffff',
     '--pin-done': '#2e7550',
+    '--pin-attention': '#fa5615',
+    '--pin-muted': '#5c5c5c',
+    '--pin-border': 'rgba(0, 0, 0, 0.16)',
   }
   let hovered: Element | null = null
   let picked: Element | null = null
@@ -378,9 +401,27 @@ export function start(config: RuntimeConfig): void {
   let marqueeHits: Element[] = []
   let keepScroll = false
   let passKeys = false
+  let passModes = false
+  let scrollTrackOn = false
+  let scrollChannel = ''
+  let scrollListening = false
+  let scrollTimer: ReturnType<typeof setTimeout> | null = null
+  let followTrack: { channel: string; stop: () => void } | null = null
+  let scrollLastSentAt = 0
+  let scrollLastKey: string | null = null
+  let scrollDirty = false
+  let scrollRestoreSeq = -1
+  let pendingScrollRestore: {
+    targetX: number
+    targetY: number
+    placedX: number
+    placedY: number
+    stop: () => void
+  } | null = null
   let pins: Pin[] = []
   // Where each pin was last drawn, for a pick that lands on one.
   let pinBoxes: { n: number; x: number; y: number }[] = []
+  let lastHoverPin: number | null = null
   // The picked element's text as it was before typing in place began.
   let typing: { element: HTMLElement; before: string } | null = null
   let frame = 0
@@ -544,6 +585,239 @@ export function start(config: RuntimeConfig): void {
     sendAnchorReport(true)
   }
 
+  function currentScroll(): { x: number; y: number } {
+    const rx = Math.round(Math.max(0, Number(window.scrollX) || 0) * 100) / 100
+    const ry = Math.round(Math.max(0, Number(window.scrollY) || 0) * 100) / 100
+    return { x: rx === 0 ? 0 : rx, y: ry === 0 ? 0 : ry }
+  }
+
+  function sendScrollReport(urgent: boolean): void {
+    if (!scrollTrackOn || !scrollChannel) return
+    if (pendingScrollRestore !== null) return
+    const { x, y } = currentScroll()
+    const key = `${x},${y}`
+    if (urgent && !scrollDirty) return
+    if (!urgent && key === scrollLastKey) return
+    const now = Date.now()
+    const wait = SCROLL_REPORT_MIN_MS - (now - scrollLastSentAt)
+    if (!urgent && wait > 0) {
+      if (scrollTimer === null) {
+        scrollTimer = setTimeout(() => {
+          scrollTimer = null
+          sendScrollReport(false)
+        }, wait)
+      }
+      return
+    }
+    if (scrollTimer !== null) {
+      clearTimeout(scrollTimer)
+      scrollTimer = null
+    }
+    scrollLastKey = key
+    scrollLastSentAt = now
+    const message: Message = {
+      v: RUNTIME_VERSION,
+      id: nextId(),
+      kind: 'select',
+      channel: scrollChannel,
+      selection: null,
+      scroll: { path: config.path, x, y },
+    }
+    if (config.transport === 'port') viaPort(message)
+    else void request(message, urgent).catch(() => {})
+  }
+
+  const onDocumentScroll = (): void => {
+    const restore = pendingScrollRestore
+    if (restore !== null) {
+      const { x, y } = currentScroll()
+      if (
+        restore.placedY >= 0 &&
+        (Math.abs(x - restore.placedX) > 2 || Math.abs(y - restore.placedY) > 2)
+      ) {
+        restore.stop()
+      } else {
+        return
+      }
+    }
+    scrollDirty = true
+    sendScrollReport(false)
+  }
+
+  const onDocumentScrollEnd = (): void => {
+    if (pendingScrollRestore !== null || !scrollDirty) return
+    sendScrollReport(true)
+  }
+
+  function setScrollTracking(on: boolean, nextChannel?: string): void {
+    if (!on) {
+      scrollTrackOn = false
+      if (scrollTimer !== null) {
+        clearTimeout(scrollTimer)
+        scrollTimer = null
+      }
+      if (scrollListening) {
+        window.removeEventListener('scroll', onDocumentScroll)
+        window.removeEventListener('scrollend', onDocumentScrollEnd)
+        scrollListening = false
+      }
+      return
+    }
+    scrollTrackOn = true
+    if (nextChannel) scrollChannel = nextChannel
+    else if (channel) scrollChannel = channel
+    if (!scrollListening) {
+      window.addEventListener('scroll', onDocumentScroll, { passive: true })
+      window.addEventListener('scrollend', onDocumentScrollEnd, { passive: true })
+      scrollListening = true
+    }
+  }
+
+  function setFollowTracking(on: boolean, nextChannel?: string): void {
+    const ch = nextChannel || channel
+    if (!on || !ch) {
+      followTrack?.stop()
+      followTrack = null
+      return
+    }
+    if (followTrack) {
+      followTrack.channel = ch
+      return
+    }
+    const state = { channel: ch, stop: () => {} }
+    state.stop = attachFollowTracker(
+      () => {
+        const msg: Message = {
+          v: RUNTIME_VERSION,
+          id: nextId(),
+          kind: 'select',
+          channel: state.channel,
+          selection: null,
+          moved: true,
+        }
+        if (config.transport === 'port') viaPort(msg)
+        else void request(msg).catch(() => {})
+      },
+      () => passKeys,
+    )
+    followTrack = state
+  }
+
+  function cancelPendingScrollRestore(): void {
+    pendingScrollRestore?.stop()
+  }
+
+  function startScrollRestore(x: number, y: number, seq: number): void {
+    if (seq === scrollRestoreSeq) return
+    if (typeof location.hash === 'string' && location.hash.length > 1) {
+      cancelPendingScrollRestore()
+      return
+    }
+    scrollRestoreSeq = seq
+    cancelPendingScrollRestore()
+    const targetX = Math.max(0, x)
+    const targetY = Math.max(0, y)
+
+    let settled = false
+    let observer: ResizeObserver | null = null
+    let timeout: ReturnType<typeof setTimeout> | null = null
+    let loadListening = false
+    let domListening = false
+
+    const stop = (): void => {
+      if (settled) return
+      settled = true
+      if (pendingScrollRestore === restore) pendingScrollRestore = null
+      if (timeout !== null) {
+        clearTimeout(timeout)
+        timeout = null
+      }
+      observer?.disconnect()
+      observer = null
+      if (loadListening) {
+        window.removeEventListener('load', onLoad)
+        loadListening = false
+      }
+      if (domListening) {
+        document.removeEventListener('DOMContentLoaded', onDomReady)
+        domListening = false
+      }
+      window.removeEventListener('wheel', stop, true)
+      window.removeEventListener('pointerdown', stop, true)
+      window.removeEventListener('touchstart', stop, true)
+      window.removeEventListener('keydown', stop, true)
+      window.removeEventListener('hashchange', stop)
+    }
+
+    const restore = {
+      targetX,
+      targetY,
+      placedX: -1,
+      placedY: -1,
+      stop,
+    }
+    pendingScrollRestore = restore
+
+    const apply = (): void => {
+      if (settled || pendingScrollRestore !== restore) return
+      if (typeof location.hash === 'string' && location.hash.length > 1) {
+        stop()
+        return
+      }
+      const before = currentScroll()
+      if (
+        restore.placedY >= 0 &&
+        (Math.abs(before.x - restore.placedX) > 2 || Math.abs(before.y - restore.placedY) > 2)
+      ) {
+        stop()
+        return
+      }
+      scrollTo({ left: targetX, top: targetY, behavior: 'instant' })
+      const actual = currentScroll()
+      restore.placedX = actual.x
+      restore.placedY = actual.y
+      scrollLastKey = `${actual.x},${actual.y}`
+      if (Math.abs(actual.x - targetX) <= 1 && Math.abs(actual.y - targetY) <= 1) {
+        stop()
+      }
+    }
+
+    const onDomReady = (): void => {
+      domListening = false
+      apply()
+    }
+    const onLoad = (): void => {
+      loadListening = false
+      apply()
+    }
+
+    window.addEventListener('wheel', stop, { capture: true, passive: true })
+    window.addEventListener('pointerdown', stop, { capture: true, passive: true })
+    window.addEventListener('touchstart', stop, { capture: true, passive: true })
+    window.addEventListener('keydown', stop, true)
+    window.addEventListener('hashchange', stop)
+
+    if (document.readyState === 'loading') {
+      domListening = true
+      document.addEventListener('DOMContentLoaded', onDomReady, { once: true })
+    } else {
+      apply()
+    }
+
+    if (!settled) {
+      if (document.readyState !== 'complete') {
+        loadListening = true
+        window.addEventListener('load', onLoad, { once: true })
+      }
+      if (typeof ResizeObserver === 'function') {
+        observer = new ResizeObserver(apply)
+        if (document.documentElement) observer.observe(document.documentElement)
+        if (document.body) observer.observe(document.body)
+      }
+      timeout = setTimeout(stop, SCROLL_RESTORE_WINDOW_MS)
+    }
+  }
+
   function place(box: HTMLElement, element: Element | null): DOMRect | null {
     if (!element || !element.isConnected) {
       box.style.display = 'none'
@@ -630,14 +904,24 @@ export function start(config: RuntimeConfig): void {
     const shown = pins.map((pin) => {
       const element = pin.src === null ? null : sourceElement(pin.src)
       const rect = element?.getBoundingClientRect() ?? null
-      const x = rect ? Math.min(window.innerWidth - 22, Math.max(2, rect.right - 10)) : 8
-      const y = rect ? Math.min(window.innerHeight - 22, Math.max(2, rect.top - 10)) : 8
+      const pt =
+        !rect && pin.point
+          ? {
+              x: Math.min(window.innerWidth - 22, Math.max(2, pin.point.x * window.innerWidth - 3)),
+              y: Math.min(
+                window.innerHeight - 22,
+                Math.max(2, pin.point.y * window.innerHeight - 20),
+              ),
+            }
+          : null
+      const x = rect ? Math.min(window.innerWidth - 22, Math.max(2, rect.right - 3)) : pt ? pt.x : 8
+      const y = rect ? Math.min(window.innerHeight - 22, Math.max(2, rect.top - 20)) : pt ? pt.y : 8
       const key = `${Math.round(x)},${Math.round(y)}`
       const stacked = at.get(key) ?? 0
       at.set(key, stacked + 1)
       // Pins at an element stack leftwards from its corner; those on the page's own corner go
       // rightwards, so none leaves the page.
-      return { pin, x: Math.max(2, rect ? x - stacked * 22 : x + stacked * 22), y }
+      return { pin, x: Math.max(2, rect || pt ? x - stacked * 22 : x + stacked * 22), y }
     })
     pinBoxes = shown.map(({ pin, x, y }) => ({ n: pin.n, x, y }))
     while (pinLayer!.children.length > shown.length) pinLayer!.lastChild!.remove()
@@ -648,8 +932,16 @@ export function start(config: RuntimeConfig): void {
         pinLayer!.append(el)
       }
       const kind = pin.kind === 'lost' || pin.kind === 'done' ? ` ${pin.kind}` : ''
-      el.className = `pin${pin.answered ? ' answered' : ''}${kind}${pin.active ? ' active' : ''}`
-      el.textContent = pin.kind === 'done' ? '\u2713' : String(pin.n)
+      const stateCls =
+        pin.state === 'waiting' ||
+        pin.state === 'changing' ||
+        pin.state === 'asks' ||
+        pin.state === 'changed'
+          ? ` ${pin.state}`
+          : ''
+      const heldCls = pin.held ? ' held' : ''
+      el.className = `pin${pin.answered ? ' answered' : ''}${kind}${stateCls}${heldCls}${pin.active ? ' active' : ''}`
+      el.textContent = pin.kind === 'done' || pin.state === 'resolved' ? '\u2713' : String(pin.n)
       el.style.left = `${x}px`
       el.style.top = `${y}px`
     })
@@ -757,6 +1049,22 @@ export function start(config: RuntimeConfig): void {
       (pin) => x >= pin.x && x <= pin.x + 20 && y >= pin.y && y <= pin.y + 20,
     )
     return hit ? hit.n : null
+  }
+
+  function sendHoverPin(pin: { n: number; x: number; y: number } | null): void {
+    const next = pin?.n ?? null
+    if (next === lastHoverPin) return
+    lastHoverPin = next
+    const answer: Message = {
+      v: RUNTIME_VERSION,
+      id: nextId(),
+      kind: 'select',
+      channel,
+      selection: null,
+      hoverPin: pin ? { n: pin.n, box: { x: pin.x, y: pin.y, width: 22, height: 22 } } : null,
+    }
+    if (config.transport === 'port') viaPort(answer)
+    else void request(answer).catch(() => {})
   }
 
   function sendPin(pin: number): void {
@@ -979,6 +1287,46 @@ export function start(config: RuntimeConfig): void {
     marqueeHits = []
   }
 
+  function isBlankSpot(element: Element | null): boolean {
+    if (!element || element === document.body || element === document.documentElement) return true
+    if (element.childElementCount === 0) return false
+    const rect = element.getBoundingClientRect()
+    const vw = Math.max(1, document.documentElement.clientWidth || window.innerWidth)
+    const vh = Math.max(1, document.documentElement.clientHeight || window.innerHeight)
+    return rect.width >= vw * 0.8 && rect.height >= vh * 0.8
+  }
+
+  function describePoint(x: number, y: number): PageSelection {
+    const docEl = document.documentElement
+    const body = document.body
+    const pw = Math.max(1, docEl.scrollWidth, body?.scrollWidth ?? 0, window.innerWidth)
+    const ph = Math.max(1, docEl.scrollHeight, body?.scrollHeight ?? 0, window.innerHeight)
+    const clamp01 = (v: number): number => Math.max(0, Math.min(1, v))
+    const point = {
+      x: Math.round(clamp01((x + window.scrollX) / pw) * 1000) / 1000,
+      y: Math.round(clamp01((y + window.scrollY) / ph) * 1000) / 1000,
+    }
+    return {
+      path: config.path,
+      src: null,
+      tag: 'body',
+      text: '',
+      textOnly: false,
+      style: {
+        color: null,
+        background: null,
+        fontSize: null,
+        fontWeight: null,
+        textAlign: null,
+        padding: null,
+        radius: null,
+      },
+      box: { x, y, width: 1, height: 1 },
+      point,
+      ...(typeof config.version === 'number' ? { version: config.version } : {}),
+    }
+  }
+
   function pick(element: Element | null, tell: boolean): void {
     if (picked !== element) {
       stopTyping(false)
@@ -1029,6 +1377,9 @@ export function start(config: RuntimeConfig): void {
             ['text', '--pin-text'],
             ['ground', '--pin-ground'],
             ['done', '--pin-done'],
+            ['attention', '--pin-attention'],
+            ['muted', '--pin-muted'],
+            ['border', '--pin-border'],
           ] as const) {
             const value = sent[key]
             if (typeof value === 'string' && CSS.supports('color', value)) next[name] = value
@@ -1047,15 +1398,49 @@ export function start(config: RuntimeConfig): void {
         }
         redraw()
         return
-      case 'select-point':
+      case 'select-point': {
         if (!mode) return
+        if (mode === 'comment') {
+          const hit = pinBoxes.findLast(
+            (pin) =>
+              message.x >= pin.x &&
+              message.x <= pin.x + 22 &&
+              message.y >= pin.y &&
+              message.y <= pin.y + 22,
+          )
+          sendHoverPin(hit ?? null)
+        } else if (lastHoverPin !== null) {
+          sendHoverPin(null)
+        }
         hovered = elementAt(message.x, message.y)
         redraw()
         return
+      }
       case 'select-leave':
+        if (lastHoverPin !== null) sendHoverPin(null)
         hovered = null
         redraw()
         return
+      case 'select-repin': {
+        if (mode !== 'comment' || !Number.isSafeInteger(message.n)) return
+        const element = elementAt(message.x, message.y)
+        const selection = isBlankSpot(element)
+          ? describePoint(message.x, message.y)
+          : element
+            ? describe(element)
+            : null
+        const answer: Message = {
+          v: RUNTIME_VERSION,
+          id: nextId(),
+          kind: 'select',
+          channel,
+          selection: null,
+          repinned: { n: message.n, selection },
+        }
+        if (config.transport === 'port') viaPort(answer)
+        else void request(answer).catch(() => {})
+        return
+      }
       case 'select-pick': {
         if (!mode) return
         const pin = pinAt(message.x, message.y)
@@ -1064,12 +1449,21 @@ export function start(config: RuntimeConfig): void {
           return
         }
         const element = elementAt(message.x, message.y)
-        if (mode === 'comment' && element) {
+        if (mode === 'comment' && element && !isBlankSpot(element)) {
           const openPin = openPinForSource(pins, sourceOffset(element))
           if (openPin !== null) {
             sendPin(openPin)
             return
           }
+        }
+        if (mode === 'comment' && isBlankSpot(element)) {
+          stopTyping(true)
+          clearMarquee()
+          pickedMany = []
+          picked = null
+          report(describePoint(message.x, message.y))
+          redraw()
+          return
         }
         if (typing && typing.element.contains(element)) return
         stopTyping(true)
@@ -1135,6 +1529,7 @@ export function start(config: RuntimeConfig): void {
         return
       }
       case 'select-reveal': {
+        cancelPendingScrollRestore()
         const replyChannel =
           typeof message.channel === 'string' && message.channel !== '' ? message.channel : null
         if (replyChannel) channel = replyChannel
@@ -1184,6 +1579,7 @@ export function start(config: RuntimeConfig): void {
         return
       }
       case 'select-scroll-anchor': {
+        cancelPendingScrollRestore()
         const target =
           message.target === 'picked' ||
           (typeof message.target === 'number' && Number.isSafeInteger(message.target))
@@ -1202,11 +1598,40 @@ export function start(config: RuntimeConfig): void {
       }
       case 'select-scroll':
         if (Number.isFinite(message.dx) && Number.isFinite(message.dy)) {
+          cancelPendingScrollRestore()
           window.scrollBy({ left: message.dx, top: message.dy, behavior: 'instant' })
           redraw()
           scheduleAnchorSync()
+          scrollDirty = true
+          sendScrollReport(false)
         }
         return
+      case 'select-scroll-track': {
+        const replyChannel =
+          typeof message.channel === 'string' && message.channel !== '' ? message.channel : channel
+        setScrollTracking(message.on === true, replyChannel)
+        return
+      }
+      case 'select-follow': {
+        const replyChannel =
+          typeof message.channel === 'string' && message.channel !== '' ? message.channel : channel
+        setFollowTracking(message.on === true, replyChannel)
+        return
+      }
+      case 'select-scroll-restore': {
+        if (
+          message.path === config.path &&
+          typeof message.x === 'number' &&
+          Number.isFinite(message.x) &&
+          typeof message.y === 'number' &&
+          Number.isFinite(message.y) &&
+          typeof message.seq === 'number' &&
+          Number.isSafeInteger(message.seq)
+        ) {
+          startScrollRestore(message.x, message.y, message.seq)
+        }
+        return
+      }
       case 'select-up': {
         if (!mode || !picked) return
         let up: Element | null = picked
@@ -1321,6 +1746,7 @@ export function start(config: RuntimeConfig): void {
       case 'select-keys':
         if (typeof message.channel === 'string' && message.channel !== '') channel = message.channel
         passKeys = message.on === true
+        passModes = message.modes === true
         return
       case 'select-doc':
       case 'select-deck':
@@ -1352,20 +1778,28 @@ export function start(config: RuntimeConfig): void {
   window.addEventListener(BOOK_REPORT_EVENT, passReport('book'))
 
   // Keys the viewer steps with, once the user clicked into the page; typing in a field keeps them,
-  // as does an element of the page marked data-kettu-keys, such as a selection it moves by keys.
+  // as does an element of the page marked data-kettu-keys, such as a selection it moves by keys. A
+  // page marked data-kettu-mode-keys takes no typing though its focus rests in an editable element,
+  // as in a sheet that is only looked at, so the mode keys go on from there.
   window.addEventListener(
     'keydown',
     (event) => {
-      if (!passKeys || !channel || event.metaKey || event.ctrlKey || event.altKey) return
-      const key = event.key.length === 1 ? event.key.toLowerCase() : event.key
-      if (!(PAGE_KEYS as readonly string[]).includes(key)) return
+      if (!channel || event.metaKey || event.ctrlKey || event.altKey) return
+      const pressed = event.key.length === 1 ? event.key.toLowerCase() : event.key
+      // By the key's place, as the viewer reads them; only a real press counts, none a script made.
+      const mode =
+        passModes && event.isTrusted && !event.shiftKey && !event.isComposing && !event.repeat
+          ? MODE_KEYS.find((k) => event.code === `Key${k.toUpperCase()}`)
+          : undefined
+      const key = mode ?? (passKeys ? PAGE_KEYS.find((k) => k === pressed) : undefined)
+      if (!key) return
       const target = event.target as HTMLElement | null
-      if (
-        target?.closest?.(
-          'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [data-kettu-keys]',
-        )
-      ) {
-        return
+      if (target?.closest?.('input, textarea, select, [data-kettu-keys]')) return
+      if (target?.closest?.('[contenteditable]:not([contenteditable="false"])')) {
+        if (!mode || !target.closest('[data-kettu-mode-keys]')) return
+        // Or the element would take the letter as well.
+        event.preventDefault()
+        event.stopImmediatePropagation()
       }
       const message: Message = {
         v: RUNTIME_VERSION,
@@ -1407,7 +1841,6 @@ export function start(config: RuntimeConfig): void {
   // after. A frame on an opaque origin, as the web client's are, has no storage and starts at top.
   const KEPT = 'kettu-scroll'
   const file = location.pathname.replace(/\/v\/\d+\//, '/')
-  const scrollTo = window.scrollTo.bind(window)
   const storage = (() => {
     try {
       return window.sessionStorage
@@ -1437,6 +1870,9 @@ export function start(config: RuntimeConfig): void {
     // A page may have written the key itself; it starts at the top then.
   }
   window.addEventListener('pagehide', () => {
+    if (scrollTrackOn && scrollDirty && pendingScrollRestore === null) {
+      sendScrollReport(true)
+    }
     if (!keepScroll) return
     const at = Date.now()
     try {

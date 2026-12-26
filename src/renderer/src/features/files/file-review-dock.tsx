@@ -11,21 +11,30 @@ import { Button } from '@renderer/components/affect/button'
 import { toast } from '@renderer/components/ui/toast'
 import { NEW_SESSION, sendToSession } from '@renderer/features/artifacts/send-targets'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
-import { errorMessage } from '@renderer/lib/host'
+import { sendErrorMessage } from '@renderer/lib/send-once'
+import { mayHaveArrived } from '@shared/pending-send'
 import {
   clearFileReviews,
   editFileReview,
+  fileReviewTabId,
   hoverFileReview,
   removeFileReview,
+  reviewsOf,
   useFileReviews,
   type FileReviewItem,
 } from '@renderer/stores/file-reviews'
-import { openFile } from '@renderer/stores/files'
 import { addComment } from '@renderer/stores/reply-comments'
 import { panelSession } from '@renderer/stores/view'
-import { formatFileReviewsPrompt, lineRef } from './file-quote'
+import { formatFileReviewsPrompt } from './file-quote'
+import {
+  jumpToFileReview,
+  reviewDockRowLabels,
+  reviewItemToDraftComment,
+} from './file-review-actions'
 import { quoteInComposer } from './mention-lines'
-import { nameOf } from './paths'
+import { rowGlide } from '@renderer/lib/row-glide'
+
+const REVIEWS_GLIDE = rowGlide('.kp-review-dock__row')
 
 interface FileReviewDockProps {
   panel: string
@@ -45,26 +54,12 @@ export function FileReviewDock({ panel, projectPath }: FileReviewDockProps) {
 
   if (reviews.length === 0) return null
 
-  const fileCount = new Set(reviews.map((item) => item.path)).size
+  const fileCount = new Set(reviews.map((item) => fileReviewTabId(item))).size
 
   const putInComposer = () => {
     if (sessionId) {
       for (const item of reviews) {
-        addComment(sessionId, {
-          id: item.id,
-          entryId: `file:${item.path}`,
-          passage: lineRef(item.path, [item.startLine, item.endLine]),
-          start: item.startLine,
-          end: item.endLine,
-          comment: item.comment,
-          file: {
-            projectPath: item.projectPath,
-            path: item.path,
-            startLine: item.startLine,
-            endLine: item.endLine,
-            text: item.text,
-          },
-        })
+        addComment(sessionId, reviewItemToDraftComment(item))
       }
       clearFileReviews(panel)
       toast(t('files:review.movedToComposer', { count: reviews.length }))
@@ -83,7 +78,11 @@ export function FileReviewDock({ panel, projectPath }: FileReviewDockProps) {
     try {
       const prompt = formatFileReviewsPrompt(reviews)
       const target = sessionId ?? NEW_SESSION
-      const how = await sendToSession(projectPath, target, prompt)
+      const how = await sendToSession(projectPath, target, prompt, [], {
+        onArrived: () => {
+          if (formatFileReviewsPrompt(reviewsOf(panel)) === prompt) clearFileReviews(panel)
+        },
+      })
       clearFileReviews(panel)
       toast(
         how === 'sent'
@@ -91,12 +90,17 @@ export function FileReviewDock({ panel, projectPath }: FileReviewDockProps) {
           : t('files:review.movedToComposer', { count: reviews.length }),
       )
     } catch (error: unknown) {
+      // It may have arrived: in the composer it would be another message, sent twice.
+      if (mayHaveArrived(error)) {
+        toast(sendErrorMessage(error))
+        return
+      }
       const missed = sessionId ? quoteInComposer(sessionId, formatFileReviewsPrompt(reviews)) : null
       if (missed === null && sessionId) {
         clearFileReviews(panel)
         toast(t('files:review.movedToComposer', { count: reviews.length }))
       } else {
-        toast(errorMessage(error))
+        toast(sendErrorMessage(error))
       }
     } finally {
       setSending(false)
@@ -106,14 +110,18 @@ export function FileReviewDock({ panel, projectPath }: FileReviewDockProps) {
   return (
     <section className="kp-review-dock" aria-label={t('files:review.dockLabel')}>
       {expanded && (
-        <ol className="kp-review-dock__list" onPointerLeave={() => hoverFileReview(null)}>
+        <ol
+          ref={REVIEWS_GLIDE}
+          className="kp-review-dock__list"
+          onPointerLeave={() => hoverFileReview(null)}
+        >
           {reviews.map((item, index) => (
             <ReviewDockRow
               key={item.id}
               panel={panel}
               item={item}
               number={index + 1}
-              onJump={() => openFile(item.projectPath, item.path, item.startLine)}
+              onJump={() => jumpToFileReview(item)}
             />
           ))}
         </ol>
@@ -170,7 +178,7 @@ function ReviewDockRow({
 }) {
   const { t } = useTranslation('files')
   const [editing, setEditing] = useState<string | null>(null)
-  const refLabel = lineRef(nameOf(item.path), [item.startLine, item.endLine])
+  const { label: refLabel, title: refTitle } = reviewDockRowLabels(item)
 
   const commit = () => {
     const trimmed = editing?.trim()
@@ -197,12 +205,7 @@ function ReviewDockRow({
         {number}
       </span>
       <div className="min-w-0 flex-1">
-        <button
-          type="button"
-          className="kp-review-dock__ref"
-          title={lineRef(item.path, [item.startLine, item.endLine])}
-          onClick={onJump}
-        >
+        <button type="button" className="kp-review-dock__ref" title={refTitle} onClick={onJump}>
           {refLabel}
         </button>
         {editing === null ? (

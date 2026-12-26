@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto'
 import { lstat, stat, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import type { CommitSummary, GitStatus } from '@shared/git'
+import { GIT_STATUS_COMMIT_LIMIT, type CommitSummary, type GitStatus } from '@shared/git'
 import {
   CommandError,
   expectOk,
@@ -31,6 +31,11 @@ import {
   type PorcelainEntries,
   type PorcelainStatus,
 } from './parse'
+import {
+  countUntrackedFileLines,
+  UNTRACKED_LINE_COUNT_LIMIT,
+  type UntrackedLineCacheEntry,
+} from './untracked-lines'
 
 export interface RepoInfo {
   root: string
@@ -47,6 +52,8 @@ export interface CachedRefsState {
   baseRef: string | null
   base: GitStatus['base']
   commits: CommitSummary[]
+  headPushed?: boolean
+  headMerge?: boolean
 }
 
 /** What survives between refreshes of one project. */
@@ -54,10 +61,11 @@ export interface RepoCache {
   repo: RepoInfo | null
   config: { signature: string; entries: [string, string][] } | null
   refs: CachedRefsState | null
+  untrackedLines: Map<string, UntrackedLineCacheEntry>
 }
 
 export function createRepoCache(): RepoCache {
-  return { repo: null, config: null, refs: null }
+  return { repo: null, config: null, refs: null, untrackedLines: new Map() }
 }
 
 export interface StatusContext {
@@ -75,7 +83,7 @@ export interface StatusContext {
   lstat?: (path: string) => Promise<{ size: number; mtimeMs: number }>
 }
 
-const COMMIT_LIMIT = 20
+const COMMIT_LIMIT = GIT_STATUS_COMMIT_LIMIT
 // Bounds the list of unpushed commits; the newest ones are all that can be on screen.
 const UNPUSHED_LIMIT = 1000
 const NOT_A_REPOSITORY = /not a git repository|must be run in a work tree/i
@@ -92,7 +100,16 @@ export function emptyStatus(projectPath: string, now: number): GitStatus {
     head: { branch: null, oid: null, detached: false },
     upstream: null,
     base: null,
-    changes: { staged: 0, unstaged: 0, untracked: 0, conflicted: 0, insertions: 0, deletions: 0 },
+    changes: {
+      staged: 0,
+      unstaged: 0,
+      untracked: 0,
+      untrackedExact: true,
+      conflicted: 0,
+      changed: 0,
+      insertions: 0,
+      deletions: 0,
+    },
     operation: null,
     commits: [],
     remote: null,
@@ -105,7 +122,7 @@ export function emptyStatus(projectPath: string, now: number): GitStatus {
 }
 
 export const GIT_CONFIG_PATTERN =
-  '^(remote\\..+\\.url|branch\\..+\\.(remote|merge|pushremote)|remote\\.pushdefault|push\\.default)$'
+  '^(remote\\..+\\.(url|pushurl|gh-resolved)|url\\..+\\.(insteadof|pushinsteadof)|branch\\..+\\.(remote|merge|pushremote)|remote\\.pushdefault|push\\.default)$'
 
 /** Remote branch inferred from `refs/remotes/<remote>/<branch>` when no upstream is configured. */
 export interface InferredUpstream {
@@ -208,7 +225,7 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
   const statusStartedAt = ctx.now()
   const [statusResult, operation, lastFetchedAt, config, repoGlabHosts] = await Promise.all([
     git(ctx, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal']),
-    readOperation(info.gitDir),
+    readOperation(ctx, info),
     readLastFetchedAt(info),
     readConfig(ctx, info),
     readGlabConfigFileHosts(join(info.commonDir, 'glab-cli', 'config.yml')),
@@ -217,10 +234,9 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
   const porcelain = expectOk('git status', statusResult).stdout
   const parsed = parsePorcelainStatus(porcelain)
   const entries = parsePorcelainEntries(porcelain)
-  const changedCount = entries.paths.length + entries.untrackedPaths.length + entries.folders.length
   const unborn = parsed.oid === null
-  // An unborn branch has a name in git's output but no commit to show or compare.
-  const branch = unborn ? null : parsed.branch
+  // Keep the branch name git reports even on an unborn repository (oid === null).
+  const branch = parsed.branch
 
   const knownHosts =
     repoGlabHosts.length > 0
@@ -235,7 +251,7 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
     gitlab: parseGitlabRemote(remoteInfo.url, gitlabOptions),
   }
 
-  let push = branch === null ? null : resolvePushTarget(config, branch, gitlabOptions)
+  let push = unborn || branch === null ? null : resolvePushTarget(config, branch, gitlabOptions)
   let upstream =
     parsed.upstream !== null && parsed.ahead !== null
       ? { name: parsed.upstream, ahead: parsed.ahead, behind: parsed.behind }
@@ -269,18 +285,22 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
 
   const hasTrackedChanges = parsed.staged + parsed.unstaged + parsed.conflicted > 0
   let diffStat: { insertions: number; deletions: number }
-  let fingerprint: string
+  let fingerprintRead: FingerprintRead
   let baseRef: string | null
   let base: GitStatus['base']
   let commits: CommitSummary[]
+  let headMeta: { pushed?: boolean; merge?: boolean }
 
   if (unborn) {
     ctx.cache.refs = null
-    diffStat = { insertions: 0, deletions: 0 }
     baseRef = null
     base = null
     commits = []
-    fingerprint = await readFingerprint(ctx, info, entries)
+    headMeta = {}
+    ;[diffStat, fingerprintRead] = await Promise.all([
+      parsed.staged > 0 ? readStagedShortstat(ctx) : { insertions: 0, deletions: 0 },
+      readFingerprint(ctx, info, entries),
+    ])
   } else {
     const baseKey = refsCacheBaseKey(
       info,
@@ -307,15 +327,19 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
 
     if (cachedRefs) {
       // 引用纪元与 HEAD/分支/上游计数均未变化，跳过 resolveBaseRef/readBase/readCommits 子进程。
-      ;[diffStat, fingerprint] = await Promise.all([
+      ;[diffStat, fingerprintRead] = await Promise.all([
         hasTrackedChanges ? readShortstat(ctx) : { insertions: 0, deletions: 0 },
         readFingerprint(ctx, info, entries),
       ])
       baseRef = cachedRefs.baseRef
       base = cachedRefs.base
       commits = cachedRefs.commits
+      headMeta = {
+        ...(cachedRefs.headPushed !== undefined ? { pushed: cachedRefs.headPushed } : {}),
+        ...(cachedRefs.headMerge !== undefined ? { merge: cachedRefs.headMerge } : {}),
+      }
     } else {
-      ;[diffStat, baseRef, fingerprint] = await Promise.all([
+      ;[diffStat, baseRef, fingerprintRead] = await Promise.all([
         hasTrackedChanges ? readShortstat(ctx) : { insertions: 0, deletions: 0 },
         resolveBaseRef(ctx, remote?.name ?? null),
         readFingerprint(ctx, info, entries),
@@ -323,27 +347,69 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
       const onBase =
         baseRef !== null && branch !== null && branch === branchOfRef(baseRef, remote?.name)
       const comparedBase = onBase ? null : baseRef
-      ;[base, commits] = await Promise.all([
+      ;[base, commits, headMeta] = await Promise.all([
         comparedBase === null ? null : readBase(ctx, comparedBase),
         readCommits(ctx, comparedBase, upstream, upstreamRef),
+        readHeadMeta(ctx, parsed.oid!),
       ])
       const finalFilesSig = ctx.watcherAlive
         ? null
         : baseRef === priorBaseRef
           ? filesSig
           : await readBaseRefsSignature(info, remote?.name ?? null, baseRef)
-      ctx.cache.refs = { baseKey, filesSig: finalFilesSig, baseRef, base, commits }
+      ctx.cache.refs = {
+        baseKey,
+        filesSig: finalFilesSig,
+        baseRef,
+        base,
+        commits,
+        ...(headMeta.pushed !== undefined ? { headPushed: headMeta.pushed } : {}),
+        ...(headMeta.merge !== undefined ? { headMerge: headMeta.merge } : {}),
+      }
     }
   }
+
+  if (
+    fingerprintRead.untrackedExact &&
+    fingerprintRead.untracked.length > 0 &&
+    fingerprintRead.untracked.length <= UNTRACKED_LINE_COUNT_LIMIT
+  ) {
+    const untrackedCounts = await countUntrackedFileLines(info.root, fingerprintRead.untracked, {
+      cache: ctx.cache.untrackedLines,
+    })
+    let added = 0
+    for (const count of untrackedCounts.values()) {
+      if (count !== null) added += count
+    }
+    if (added > 0) {
+      diffStat = { insertions: diffStat.insertions + added, deletions: diffStat.deletions }
+    }
+  } else {
+    ctx.cache.untrackedLines.clear()
+  }
+
+  const changedCount = entries.paths.length + fingerprintRead.untrackedCount
 
   return {
     status: {
       projectPath: ctx.projectPath,
       repo: { root: info.root, gitDir: info.gitDir },
-      head: { branch, oid: parsed.oid, detached: parsed.detached },
+      head: {
+        branch,
+        oid: parsed.oid,
+        detached: parsed.detached,
+        ...(headMeta.pushed !== undefined ? { pushed: headMeta.pushed } : {}),
+        ...(headMeta.merge !== undefined ? { merge: headMeta.merge } : {}),
+      },
       upstream,
       base,
-      changes: changeCounts(parsed, diffStat),
+      changes: changeCounts(
+        parsed,
+        diffStat,
+        fingerprintRead.untrackedCount,
+        fingerprintRead.untrackedExact,
+        changedCount,
+      ),
       operation,
       commits,
       remote,
@@ -354,21 +420,33 @@ export async function readStatus(ctx: StatusContext): Promise<StatusRead> {
       stale: false,
     },
     inferredUpstream,
-    fingerprint,
+    fingerprint: fingerprintRead.fingerprint,
     statusDurationMs,
     changedCount,
   }
 }
 
+interface FingerprintRead {
+  fingerprint: string
+  untracked: string[]
+  untrackedCount: number
+  untrackedExact: boolean
+}
+
 function changeCounts(
   parsed: PorcelainStatus,
   stat: { insertions: number; deletions: number },
+  untrackedCount: number,
+  untrackedExact: boolean,
+  changedCount: number,
 ): GitStatus['changes'] {
   return {
     staged: parsed.staged,
     unstaged: parsed.unstaged,
-    untracked: parsed.untracked,
+    untracked: untrackedCount,
+    untrackedExact,
     conflicted: parsed.conflicted,
+    changed: changedCount,
     insertions: stat.insertions,
     deletions: stat.deletions,
   }
@@ -399,8 +477,9 @@ async function readFingerprint(
   ctx: StatusContext,
   info: RepoInfo,
   entries: PorcelainEntries,
-): Promise<string> {
+): Promise<FingerprintRead> {
   let untracked = entries.untrackedPaths
+  let untrackedExact = true
   if (entries.folders.length > 0) {
     // Status lists an untracked folder as one entry, so its files come from their own listing.
     const listed = await ctx.exec('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
@@ -408,10 +487,17 @@ async function readFingerprint(
       timeoutMs: GIT_TIMEOUT_MS,
       maxBuffer: UNTRACKED_LIST_MAX_BUFFER,
     })
-    untracked =
+    const expanded =
       listed.failure === null && listed.code === 0
         ? listed.stdout.split('\0').filter(Boolean)
-        : [...untracked, ...entries.folders]
+        : null
+    if (expanded !== null && expanded.length > 0) {
+      untracked = expanded
+      untrackedExact = !expanded.some((entry) => entry.endsWith('/'))
+    } else {
+      untracked = [...untracked, ...entries.folders]
+      untrackedExact = false
+    }
   }
   const paths = [...entries.paths, ...untracked]
   const statFile = ctx.lstat ?? lstat
@@ -433,7 +519,12 @@ async function readFingerprint(
       .update(i < looked.length ? looked[i]! : '')
       .update('\0')
   }
-  return hash.digest('hex')
+  return {
+    fingerprint: hash.digest('hex'),
+    untracked: untrackedExact ? untracked : [],
+    untrackedCount: untracked.length,
+    untrackedExact,
+  }
 }
 
 function git(ctx: StatusContext, args: string[]): Promise<ExecResult> {
@@ -514,8 +605,10 @@ async function readBaseRefsSignature(
     join(info.commonDir, 'packed-refs'),
     join(info.commonDir, 'refs', 'heads', 'main'),
     join(info.commonDir, 'refs', 'heads', 'master'),
+    join(info.commonDir, 'refs', 'remotes'),
   ])
   if (remoteName !== null) {
+    paths.add(join(info.commonDir, 'refs', 'remotes', remoteName))
     paths.add(join(info.commonDir, 'refs', 'remotes', remoteName, 'HEAD'))
     paths.add(join(info.commonDir, 'refs', 'remotes', remoteName, 'main'))
     paths.add(join(info.commonDir, 'refs', 'remotes', remoteName, 'master'))
@@ -579,6 +672,13 @@ async function readShortstat(
   ctx: StatusContext,
 ): Promise<{ insertions: number; deletions: number }> {
   const result = await git(ctx, ['diff', '--shortstat', '--no-ext-diff', 'HEAD', '--'])
+  return parseShortstat(expectOk('git diff', result).stdout)
+}
+
+async function readStagedShortstat(
+  ctx: StatusContext,
+): Promise<{ insertions: number; deletions: number }> {
+  const result = await git(ctx, ['diff', '--shortstat', '--no-ext-diff', '--cached', '--'])
   return parseShortstat(expectOk('git diff', result).stdout)
 }
 
@@ -646,6 +746,26 @@ async function readBase(ctx: StatusContext, baseRef: string): Promise<GitStatus[
   return { name: baseRef, ahead: right, behind: left }
 }
 
+/** Reports whether HEAD is a merge commit and whether any remote ref already reaches it. */
+async function readHeadMeta(
+  ctx: StatusContext,
+  oid: string,
+): Promise<{ pushed?: boolean; merge?: boolean }> {
+  const [parentsResult, unpushedResult] = await Promise.all([
+    git(ctx, ['show', '-s', '--no-show-signature', '--format=%P', oid, '--']),
+    git(ctx, ['rev-list', '-n', '1', oid, '--not', '--remotes']),
+  ])
+  const meta: { pushed?: boolean; merge?: boolean } = {}
+  if (parentsResult.failure === null && parentsResult.code === 0) {
+    const raw = parentsResult.stdout.trim()
+    meta.merge = raw !== '' && raw.split(/\s+/).length >= 2
+  }
+  if (unpushedResult.failure === null && unpushedResult.code === 0) {
+    meta.pushed = unpushedResult.stdout.trim() === ''
+  }
+  return meta
+}
+
 // Without a base, or on the base itself, the commits worth listing are the unpushed ones.
 async function readCommits(
   ctx: StatusContext,
@@ -683,28 +803,128 @@ async function readCommits(
   }))
 }
 
-async function readOperation(gitDir: string): Promise<GitStatus['operation']> {
-  const has = (name: string): Promise<boolean> => exists(join(gitDir, name))
-  const [rebaseMerge, rebaseApply, applying, merge, cherryPick, revert] = await Promise.all([
-    has('rebase-merge'),
-    has('rebase-apply'),
-    has(join('rebase-apply', 'applying')),
-    has('MERGE_HEAD'),
-    has('CHERRY_PICK_HEAD'),
-    has('REVERT_HEAD'),
+const SEQUENCER_OID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
+const SEQUENCER_TODO_LINE_RE = /^(pick|revert)\s+[0-9a-f]{4,64}\b/i
+
+function parseSequencerTodo(content: string): {
+  kind: 'cherry-pick' | 'revert' | null
+  count: number
+} {
+  let kind: 'cherry-pick' | 'revert' | null = null
+  let count = 0
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line === '' || line.startsWith('#')) continue
+    const match = SEQUENCER_TODO_LINE_RE.exec(line)
+    if (!match) continue
+    if (kind === null) {
+      kind = match[1]!.toLowerCase() === 'revert' ? 'revert' : 'cherry-pick'
+    }
+    count += 1
+  }
+  return { kind, count }
+}
+
+async function readSequencerDone(ctx: StatusContext, seqHead: string): Promise<number> {
+  if (!SEQUENCER_OID_RE.test(seqHead)) return 0
+  try {
+    const result = await git(ctx, ['rev-list', '--count', `${seqHead}..HEAD`, '--'])
+    if (result.failure !== null || result.code !== 0) return 0
+    const parsed = Number.parseInt(result.stdout.trim(), 10)
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
+  } catch {
+    return 0
+  }
+}
+
+async function readSequencerStep(
+  ctx: StatusContext,
+  gitDir: string,
+  expectedKind: 'cherry-pick' | 'revert',
+): Promise<[number, number] | undefined> {
+  const [todoRaw, headRaw] = await Promise.all([
+    readFile(join(gitDir, 'sequencer', 'todo'), 'utf8').catch(() => ''),
+    readFile(join(gitDir, 'sequencer', 'head'), 'utf8').catch(() => ''),
   ])
-  if (rebaseMerge) return rebase(await readStep(gitDir, 'rebase-merge', 'msgnum', 'end'))
+  const { kind, count } = parseSequencerTodo(todoRaw)
+  if (count <= 0 || (kind !== null && kind !== expectedKind)) return undefined
+  const done = await readSequencerDone(ctx, headRaw.trim())
+  const total = done + count
+  return total > 1 ? [done + 1, total] : undefined
+}
+
+async function readPendingSequencer(
+  ctx: StatusContext,
+  gitDir: string,
+): Promise<GitStatus['operation']> {
+  const [todoRaw, headRaw, safetyRaw, currentHead] = await Promise.all([
+    readFile(join(gitDir, 'sequencer', 'todo'), 'utf8').catch(() => ''),
+    readFile(join(gitDir, 'sequencer', 'head'), 'utf8').catch(() => ''),
+    readFile(join(gitDir, 'sequencer', 'abort-safety'), 'utf8').catch(() => ''),
+    git(ctx, ['rev-parse', '--verify', '--quiet', 'HEAD']).catch(() => null),
+  ])
+  const { kind, count } = parseSequencerTodo(todoRaw)
+  if (kind === null || count <= 0) return null
+  const safety = safetyRaw.trim().toLowerCase()
+  const headOid =
+    currentHead && currentHead.failure === null && currentHead.code === 0
+      ? currentHead.stdout.trim().toLowerCase()
+      : ''
+  // After a manual `git commit` of a resolved conflict, git keeps that commit at the top of
+  // `sequencer/todo` until `--continue` advances past it, while HEAD moves past `abort-safety`.
+  const remaining =
+    SEQUENCER_OID_RE.test(safety) && SEQUENCER_OID_RE.test(headOid) && headOid !== safety
+      ? count - 1
+      : count
+  if (remaining <= 0) return null
+  const done = await readSequencerDone(ctx, headRaw.trim())
+  const total = done + remaining
+  const step: [number, number] | undefined = total > 1 ? [done + 1, total] : undefined
+  return { kind, ...(step ? { step } : {}) }
+}
+
+async function readOperation(ctx: StatusContext, info: RepoInfo): Promise<GitStatus['operation']> {
+  const { gitDir } = info
+  const has = (name: string): Promise<boolean> => exists(join(gitDir, name))
+  const [rebaseMerge, rebaseApply, applying, merge, cherryPick, revert, sequencerTodo] =
+    await Promise.all([
+      has('rebase-merge'),
+      has('rebase-apply'),
+      has(join('rebase-apply', 'applying')),
+      has('MERGE_HEAD'),
+      has('CHERRY_PICK_HEAD'),
+      has('REVERT_HEAD'),
+      has(join('sequencer', 'todo')),
+    ])
+  if (rebaseMerge) return readRebase(gitDir, 'rebase-merge', 'msgnum', 'end')
   // rebase-apply is also where `git am` keeps its state, which is not an operation we show.
-  if (rebaseApply && !applying)
-    return rebase(await readStep(gitDir, 'rebase-apply', 'next', 'last'))
+  if (rebaseApply && !applying) return readRebase(gitDir, 'rebase-apply', 'next', 'last')
   if (merge) return { kind: 'merge' }
-  if (cherryPick) return { kind: 'cherry-pick' }
-  if (revert) return { kind: 'revert' }
+  if (cherryPick) {
+    const step = sequencerTodo ? await readSequencerStep(ctx, gitDir, 'cherry-pick') : undefined
+    return { kind: 'cherry-pick', ...(step ? { step } : {}) }
+  }
+  if (revert) {
+    const step = sequencerTodo ? await readSequencerStep(ctx, gitDir, 'revert') : undefined
+    return { kind: 'revert', ...(step ? { step } : {}) }
+  }
+  if (sequencerTodo) return readPendingSequencer(ctx, gitDir)
   return null
 }
 
-function rebase(step: [number, number] | undefined): GitStatus['operation'] {
-  return step ? { kind: 'rebase', step } : { kind: 'rebase' }
+async function readRebase(
+  gitDir: string,
+  dir: string,
+  currentFile: string,
+  totalFile: string,
+): Promise<GitStatus['operation']> {
+  const [step, headName] = await Promise.all([
+    readStep(gitDir, dir, currentFile, totalFile),
+    readFile(join(gitDir, dir, 'head-name'), 'utf8').catch(() => ''),
+  ])
+  // A rebase of a detached head writes "detached HEAD" there.
+  const branch = /^refs\/heads\/(.+)$/.exec(headName.trim())?.[1]
+  return { kind: 'rebase', ...(step && { step }), ...(branch && { branch }) }
 }
 
 async function readStep(

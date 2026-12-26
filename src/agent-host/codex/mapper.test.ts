@@ -145,13 +145,21 @@ describe('output speed', () => {
     )
     expect(thread.session.speed).toEqual({
       basis: 'overall',
-      last: { tokens: 1_000, ms: 10_000, approx: false, firstTokenMs: 7_000 },
+      // The 700 reasoning tokens never showed, so they came before the first output.
+      last: {
+        tokens: 1_000,
+        ms: 10_000,
+        approx: false,
+        firstTokenMs: 7_000,
+        streamedTokens: 300,
+      },
       recent: [
         { rate: 60, approx: false, tokens: 300 },
         { rate: 100, approx: false, tokens: 1_000 },
       ],
       turn: { since: 1_000, tokens: 1_300, ms: 15_000, requests: 2, approx: 0 },
       session: { tokens: 1_300, ms: 15_000, requests: 2, approx: 0 },
+      firstToken: { ms: 10_000, requests: 2 },
     })
   })
 
@@ -176,7 +184,7 @@ describe('output speed', () => {
       { turnStartedAt: 1_000 },
     )
     expect(thread.session.speed).toMatchObject({
-      last: { tokens: 400, ms: 4_000, firstTokenMs: 1_000 },
+      last: { tokens: 400, ms: 4_000, firstTokenMs: 1_000, streamedTokens: 400 },
       recent: [
         { rate: 36.3, tokens: 900 },
         { rate: 100, tokens: 400 },
@@ -490,7 +498,7 @@ describe('diffs', () => {
       }),
     ])
     expect(entries[0]).toMatchObject({
-      locations: [{ path: '/p/b' }, { path: '/p/c' }],
+      locations: [{ path: '/p/a' }, { path: '/p/b' }, { path: '/p/c' }],
       content: [
         { type: 'diff', path: '/p/b', oldStart: 1, newStart: 1, oldText: '1', newText: '2' },
         { type: 'diff', path: '/p/c', oldText: 'gone\n', newText: '' },
@@ -519,6 +527,16 @@ describe('the plan tool', () => {
       completed(call('b', 'other', 'set_plan')),
     ])
     expect(entries.map((entry) => entry.id)).toEqual(['t:b'])
+  })
+
+  it('keeps the file a result links to', () => {
+    const link = { type: 'resource_link', uri: 'file:///out/fox.png', name: 'fox.png' }
+    const { entries } = run([
+      completed({ ...call('a', 'pics', 'generate_image'), result: { content: [link] } }),
+    ])
+    expect(entries[0]).toMatchObject({
+      content: [{ type: 'ref', ref: { kind: 'link', uri: link.uri, name: link.name } }],
+    })
   })
 
   it('shows no row for a memory write, unless it failed and so wrote nothing', () => {
@@ -1319,6 +1337,17 @@ describe('imageGeneration', () => {
     })
   })
 
+  it('rejects stray padding and characters outside the Base64 alphabet', () => {
+    const png = Buffer.concat([PNG_HEAD, Buffer.alloc(16)]).toString('base64')
+    for (const bad of ['=', '==', `${png}===`, `${png.slice(0, 8)}=${png.slice(8)}`, `${png}-`]) {
+      expect(parseImageGenerationResult(bad)).toEqual({ ok: false, reason: 'invalid' })
+    }
+    expect(parseImageGenerationResult(`${png.slice(0, 30)}==`)).toMatchObject({
+      ok: true,
+      mimeType: 'image/png',
+    })
+  })
+
   it('surfaces non-silent notices for malformed, non-image, oversized, or missing results', () => {
     const oversized = Buffer.concat([
       PNG_HEAD,
@@ -1788,5 +1817,122 @@ describe('subagent titles', () => {
         description: 'Prompt fallback must not overwrite formal title',
       },
     ])
+  })
+})
+
+describe('leading <thinking> extraction in Codex agentMessage (#10978)', () => {
+  const delta = (itemId: string, text: string): [string, unknown] => [
+    'item/agentMessage/delta',
+    { ...at, itemId, delta: text },
+  ]
+  const startMsg = (id: string, text = '') =>
+    started({ type: 'agentMessage', id, text, phase: 'commentary' })
+  const endMsg = (id: string, text: string) =>
+    completed({ type: 'agentMessage', id, text, phase: 'commentary' })
+
+  it('routes a split leading <thinking>...</thinking> into a thought entry without flashing body text', () => {
+    const { entries, patches } = run([
+      startMsg('m1'),
+      delta('m1', '<thin'),
+      delta('m1', 'king>**Checking '),
+      delta('m1', 'files**</thin'),
+      delta('m1', 'king>\n\nNow editing.'),
+      endMsg('m1', '<thinking>**Checking files**</thinking>\n\nNow editing.'),
+    ])
+
+    expect(
+      entries.map((e) => ({ kind: e.kind, markdown: 'markdown' in e ? e.markdown : null })),
+    ).toEqual([
+      { kind: 'thought', markdown: '**Checking files**' },
+      { kind: 'agent', markdown: 'Now editing.' },
+    ])
+    // Ensure no agent patch ever contained a partial or full leading <thinking> tag.
+    for (const patch of patches) {
+      if (patch.op === 'entry.add' && patch.entry.kind === 'agent') {
+        expect(patch.entry.markdown).not.toContain('<thin')
+        expect(patch.entry.markdown).not.toContain('</thin')
+      }
+      if (patch.op === 'entry.appendText' && !patch.id.includes('#thought')) {
+        expect(patch.text).not.toContain('<thin')
+        expect(patch.text).not.toContain('</thin')
+      }
+    }
+  })
+
+  it('drops leading <thinking>[reasoning unavailable]</thinking> without creating thought or agent entries', () => {
+    const { entries } = run([
+      startMsg('m2'),
+      delta('m2', '<thin'),
+      delta('m2', 'king>[reasoning '),
+      delta('m2', 'unavailable]</thinking>'),
+      endMsg('m2', '<thinking>[reasoning unavailable]</thinking>'),
+    ])
+    expect(entries).toEqual([])
+  })
+
+  it('restores false-alarm prefixes verbatim without losing characters', () => {
+    const { entries } = run([
+      startMsg('m3'),
+      delta('m3', '<thin'),
+      delta('m3', 'k>keep every char'),
+      endMsg('m3', '<think>keep every char'),
+    ])
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({ kind: 'agent', markdown: '<think>keep every char' })
+  })
+
+  it('preserves <thinking> in mid-body text, inline code, and fenced code blocks verbatim', () => {
+    const mid = 'Discuss <thinking>tag</thinking> here.'
+    const inline = '`<thinking>inline</thinking>` is code.'
+    const fencedText = '```xml\n<thinking>code block</thinking>\n```'
+    const { entries } = run([endMsg('m4', mid), endMsg('m5', inline), endMsg('m6', fencedText)])
+    expect(entries.map((e) => (e.kind === 'agent' ? e.markdown : null))).toEqual([
+      mid,
+      inline,
+      fencedText,
+    ])
+  })
+
+  it('splits replayed agentMessage items with the exact same rule', () => {
+    const { entries } = run(
+      [
+        endMsg('r1', '<thinking>**Inspecting**</thinking>'),
+        endMsg('r2', '<thinking>[reasoning unavailable]</thinking>\n\nVisible reply.'),
+      ],
+      { replaying: true },
+    )
+    expect(
+      entries.map((e) => ({ kind: e.kind, markdown: 'markdown' in e ? e.markdown : null })),
+    ).toEqual([
+      { kind: 'thought', markdown: '**Inspecting**' },
+      { kind: 'agent', markdown: 'Visible reply.' },
+    ])
+  })
+})
+
+describe('round boundary for live steered userMessage', () => {
+  const userMsg = (id: string, text: string) =>
+    completed({ type: 'userMessage', id, content: [{ type: 'text', text, text_elements: [] }] })
+
+  it('emits roundResumed after a completed final_answer, but not after commentary', () => {
+    const afterFinal = run([
+      completed({
+        type: 'agentMessage',
+        id: 'm1',
+        text: 'Finished answer.',
+        phase: 'final_answer',
+      }),
+      started({ type: 'userMessage', id: 'u2', content: [] }),
+      userMsg('u2', 'Steered report'),
+    ])
+    expect(afterFinal.effects.filter((effect) => effect.kind === 'roundResumed')).toEqual([
+      { kind: 'roundResumed', background: false },
+    ])
+
+    const afterCommentary = run([
+      completed({ type: 'agentMessage', id: 'm2', text: 'Checking files...', phase: 'commentary' }),
+      userMsg('u3', 'Steered note'),
+    ])
+    expect(afterCommentary.effects.filter((effect) => effect.kind === 'roundResumed')).toEqual([])
   })
 })

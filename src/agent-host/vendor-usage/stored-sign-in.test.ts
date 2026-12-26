@@ -1,13 +1,16 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { holdingLimit, selectActiveModelLimit, summarizeAgentPlanLimits } from '@shared/plan-limits'
 import {
   parseCodebuddyBillingTime,
   parseCodebuddyPackageExpiries,
   readCodebuddyUsage,
   resolveCodebuddyOrigin,
 } from './codebuddy'
+import { readClineUsage } from './cline'
 import { codebuddyCredentialFile, codebuddyLogoutMarkerFile } from '../codebuddy/credentials'
 import {
   decodePowerShellSecretResponse,
@@ -16,7 +19,15 @@ import {
   readCursorUsage,
   type CursorPlace,
 } from './cursor'
-import { askVendor, readerOpen, UsageReadError, type SignInPlace } from './stored-sign-in'
+import { parseKiroUsage, readKiroUsage } from './kiro'
+import { storedSignInReader } from './readers'
+import {
+  askVendor,
+  readerOpen,
+  RenewalDueError,
+  UsageReadError,
+  type SignInPlace,
+} from './stored-sign-in'
 
 const SECRET = 'sk-stored-secret-123'
 
@@ -112,10 +123,25 @@ describe('readerOpen', () => {
     expect(readerOpen(reader, '2.6.3')).toBe(true)
     expect(readerOpen(reader, '3.0.0')).toBe(true)
     expect(readerOpen(reader, '2.6.1')).toBe(false)
+    expect(readerOpen(reader, '2.6.2-beta.1')).toBe(false)
     expect(readerOpen(reader, null)).toBe(false)
     const devin = { version: '3000.11.228', read: vi.fn() }
     expect(readerOpen(devin, '3000.12.1')).toBe(true)
     expect(readerOpen(devin, '3000.11.200')).toBe(false)
+  })
+
+  it('opens Cursor reader for same-day and newer builds regardless of commit hash (#8402)', () => {
+    const cursor = storedSignInReader('cursor')
+    expect(cursor).not.toBeNull()
+    expect(readerOpen(cursor!, '2026.10.22-27dcf5f')).toBe(true)
+    expect(readerOpen(cursor!, '2026.10.22-1f9e8d7')).toBe(true)
+    expect(readerOpen(cursor!, '2026.10.22-9999999')).toBe(true)
+    expect(readerOpen(cursor!, '2026.10.22-0000000')).toBe(true)
+    expect(readerOpen(cursor!, '2026.10.22-aaaaaaa')).toBe(true)
+    expect(readerOpen(cursor!, '2026.10.22')).toBe(true)
+    expect(readerOpen(cursor!, '2026.10.23-0000000')).toBe(true)
+    expect(readerOpen(cursor!, '2026.10.21-fffffff')).toBe(false)
+    expect(readerOpen(cursor!, null)).toBe(false)
   })
 })
 
@@ -830,6 +856,7 @@ describe('Codebuddy Code stored sign-in usage reader (#7735)', () => {
       expect(call.headers.get('x-product')).toBe('SaaS')
     }
     expect(usage).toEqual({
+      accountId: expect.stringMatching(/^[0-9a-f]{64}$/),
       tier: 'Codebuddy Pro',
       limits: [
         {
@@ -886,6 +913,7 @@ describe('Codebuddy Code stored sign-in usage reader (#7735)', () => {
 
     const usage = await readCodebuddyUsage({ env: {}, home, platform, now: NOW, fetch })
     expect(usage).toEqual({
+      accountId: expect.stringMatching(/^[0-9a-f]{64}$/),
       tier: 'Codebuddy 体验版',
       limits: [
         {
@@ -936,6 +964,7 @@ describe('Codebuddy Code stored sign-in usage reader (#7735)', () => {
       fetch: finiteFetch,
     })
     expect(finiteUsage).toEqual({
+      accountId: expect.stringMatching(/^[0-9a-f]{64}$/),
       limits: [
         {
           window: 'monthly',
@@ -959,6 +988,7 @@ describe('Codebuddy Code stored sign-in usage reader (#7735)', () => {
       fetch: unlimitedFetch,
     })
     expect(unlimitedUsage).toEqual({
+      accountId: expect.stringMatching(/^[0-9a-f]{64}$/),
       limits: [
         {
           window: 'unlimited',
@@ -1077,5 +1107,345 @@ describe('Codebuddy Code stored sign-in usage reader (#7735)', () => {
 
     // 7. parseCodebuddyPackageExpiries rejects non-zero envelope codes cleanly.
     expect(parseCodebuddyPackageExpiries([{ code: 1, msg: 'err' }], NOW)).toBeNull()
+  })
+})
+
+// Every case uses a made-up sign-in in a temporary home.
+describe('a short-lived token past its time', () => {
+  const NOW = Date.UTC(2026, 11, 24)
+  const dirs: string[] = []
+  afterEach(async () => {
+    await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+  })
+
+  const harnesses = {
+    Cline: {
+      read: readClineUsage,
+      file: (home: string) => path.join(home, '.cline', 'data', 'settings', 'providers.json'),
+      stored: (auth: Record<string, unknown>) => ({ providers: { cline: { settings: { auth } } } }),
+    },
+    Codebuddy: {
+      read: readCodebuddyUsage,
+      file: (home: string) => codebuddyCredentialFile({}, home, 'linux'),
+      stored: (auth: Record<string, unknown>) => ({
+        auth: { domain: 'www.codebuddy.ai', ...auth },
+        account: { uid: 'u1' },
+      }),
+    },
+  }
+
+  async function failure(
+    name: keyof typeof harnesses,
+    auth: Record<string, unknown>,
+    fetch: typeof globalThis.fetch,
+  ): Promise<{ error: unknown; kept: boolean }> {
+    const { read, file, stored } = harnesses[name]
+    const home = await mkdtemp(path.join(os.tmpdir(), 'kettu-renewal-'))
+    dirs.push(home)
+    const text = JSON.stringify(stored({ accessToken: SECRET, ...auth }))
+    await mkdir(path.dirname(file(home)), { recursive: true })
+    await writeFile(file(home), text)
+    const error = await read({ env: {}, home, platform: 'linux', now: NOW, fetch }).catch(
+      (caught: unknown) => caught,
+    )
+    return { error, kept: (await readFile(file(home), 'utf8')) === text }
+  }
+
+  describe.each(['Cline', 'Codebuddy'] as const)('of %s', (name) => {
+    const refreshToken = 'fake-refresh'
+
+    it('waits for the next run, without asking the vendor or touching the sign-in', async () => {
+      const fetch = reply('{}')
+      const { error, kept } = await failure(name, { refreshToken, expiresAt: NOW - 1 }, fetch)
+      expect(error).toBeInstanceOf(RenewalDueError)
+      expect(fetch).not.toHaveBeenCalled()
+      expect(kept).toBe(true)
+    })
+
+    it.each([
+      ['no refresh token is left', { expiresAt: NOW - 1 }],
+      ['the vendor refuses one still in its time', { refreshToken, expiresAt: NOW + 60_000 }],
+    ])('has expired when %s', async (_case, auth) => {
+      const { error } = await failure(name, auth, reply('{}', 401))
+      expect(error).toBeInstanceOf(UsageReadError)
+      expect(error).not.toBeInstanceOf(RenewalDueError)
+      expect((error as Error).message).toMatch(/sign-in has expired/)
+    })
+  })
+
+  it('has expired when the refresh token of Codebuddy ran out too', async () => {
+    const auth = { refreshToken: 'fake', expiresAt: NOW - 2, refreshExpiresAt: NOW - 1 }
+    const { error } = await failure('Codebuddy', auth, reply('{}'))
+    expect(error).not.toBeInstanceOf(RenewalDueError)
+    expect((error as Error).message).toMatch(/sign-in has expired/)
+  })
+})
+
+describe('Kiro CLI credits', () => {
+  const NOW = Date.UTC(2026, 11, 20)
+  const RESET = Date.UTC(2027, 0, 1)
+  const ENDS = Date.UTC(2027, 1, 1)
+  const dirs: string[] = []
+  afterEach(async () => {
+    await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+  })
+
+  const answer = (credits: Record<string, unknown> = {}, root: Record<string, unknown> = {}) => ({
+    nextDateReset: RESET / 1000,
+    subscriptionInfo: { subscriptionTitle: 'KIRO PRO' },
+    usageBreakdownList: [
+      {
+        resourceType: 'CREDIT',
+        currentUsage: 12,
+        currentUsageWithPrecision: 12.5,
+        usageLimit: 1000,
+        usageLimitWithPrecision: 1000,
+        ...credits,
+      },
+    ],
+    ...root,
+  })
+  const bonus = {
+    displayName: 'Welcome bonus',
+    status: 'ACTIVE',
+    currentUsage: 100,
+    usageLimit: 500,
+    expiresAt: ENDS / 1000,
+  }
+
+  it('reads the plan, the credits and active bonus credits as a resource_pack without duplicating them in balances', () => {
+    expect(parseKiroUsage(answer({ bonuses: [bonus] }), NOW)).toMatchObject({
+      tier: 'KIRO PRO',
+      limits: [
+        {
+          window: 'monthly',
+          amount: { used: 12.5, total: 1000, unit: 'credits' },
+          resetsAt: RESET,
+        },
+        {
+          window: 'resource_pack',
+          label: 'Resource pack',
+          amount: { used: 100, total: 500, unit: 'credits' },
+          resetsAt: ENDS,
+          state: 'ok',
+        },
+      ],
+      balances: [{ label: 'Balance', amount: 987.5, currency: 'credits' }],
+    })
+  })
+
+  it('keeps Kiro active via resource_pack when monthly credits reach 0%, aggregates active bonuses, and ignores expired or depleted bonuses (#11739)', () => {
+    const LATER = Date.UTC(2027, 2, 1)
+    const EXPIRED = Date.UTC(2026, 11, 1)
+
+    // 1. Monthly exhausted + active bonus -> extraUsage on monthly + active resource_pack; not treated as exhausted.
+    const covered = parseKiroUsage(
+      answer({
+        currentUsage: 1000,
+        currentUsageWithPrecision: 1000,
+        bonuses: [
+          {
+            displayName: 'Kiro bonus',
+            status: 'ACTIVE',
+            currentUsageWithPrecision: 546.18,
+            usageLimitWithPrecision: 10000,
+            expiresAt: LATER / 1000,
+          },
+          {
+            displayName: 'Earlier bonus',
+            status: 'ACTIVE',
+            currentUsageWithPrecision: 100,
+            usageLimitWithPrecision: 500,
+            expiresAt: ENDS / 1000,
+          },
+          {
+            displayName: 'Expired bonus',
+            status: 'ACTIVE',
+            currentUsageWithPrecision: 10,
+            usageLimitWithPrecision: 500,
+            expiresAt: EXPIRED / 1000,
+          },
+          {
+            displayName: 'Inactive bonus',
+            status: 'EXHAUSTED',
+            currentUsageWithPrecision: 0,
+            usageLimitWithPrecision: 500,
+            expiresAt: LATER / 1000,
+          },
+          {
+            displayName: 'Depleted bonus',
+            status: 'ACTIVE',
+            currentUsageWithPrecision: 300,
+            usageLimitWithPrecision: 300,
+            expiresAt: ENDS / 1000,
+          },
+        ],
+      }),
+      NOW,
+    )
+    expect(covered?.limits).toMatchObject([
+      {
+        window: 'monthly',
+        state: 'reached',
+        extraUsage: true,
+        amount: { used: 1000, total: 1000, unit: 'credits' },
+      },
+      {
+        window: 'resource_pack',
+        label: 'Resource pack',
+        state: 'ok',
+        resetsAt: ENDS,
+        amount: { used: 646.18, total: 10500, unit: 'credits' },
+      },
+    ])
+    expect(covered?.balances).toEqual([{ label: 'Balance', amount: 0, currency: 'credits' }])
+    expect(holdingLimit(covered!.limits, undefined, NOW)).toBeNull()
+    expect(
+      summarizeAgentPlanLimits(covered!.limits, { harnessId: 'kiro', now: NOW }).primary?.window,
+    ).toBe('resource_pack')
+    expect(selectActiveModelLimit(covered!.limits, NOW)?.window).toBe('resource_pack')
+
+    // 2. Monthly exhausted + only expired/depleted bonuses -> no resource_pack, no extraUsage, still exhausted.
+    const exhausted = parseKiroUsage(
+      answer({
+        currentUsage: 1000,
+        currentUsageWithPrecision: 1000,
+        bonuses: [
+          {
+            displayName: 'Expired',
+            status: 'ACTIVE',
+            currentUsageWithPrecision: 0,
+            usageLimitWithPrecision: 500,
+            expiresAt: EXPIRED / 1000,
+          },
+          {
+            displayName: 'Spent',
+            status: 'ACTIVE',
+            currentUsageWithPrecision: 500,
+            usageLimitWithPrecision: 500,
+            expiresAt: LATER / 1000,
+          },
+        ],
+      }),
+      NOW,
+    )
+    expect(exhausted?.limits).toHaveLength(1)
+    expect(exhausted?.limits[0]).toMatchObject({ window: 'monthly', state: 'reached' })
+    expect(exhausted?.limits[0]?.extraUsage).toBeUndefined()
+    expect(holdingLimit(exhausted!.limits, undefined, NOW)).toMatchObject({
+      limit: { window: 'monthly' },
+      reached: true,
+    })
+  })
+
+  it('reads a reply without bonuses, and tells when paid overage is on', () => {
+    expect(parseKiroUsage(answer(), NOW)?.balances).toEqual([
+      { label: 'Balance', amount: 987.5, currency: 'credits' },
+    ])
+    const paid = parseKiroUsage(
+      answer(
+        { currentUsageWithPrecision: 1010, overageCharges: 0.4, currency: 'USD' },
+        { overageConfiguration: { overageStatus: 'ENABLED' } },
+      ),
+      NOW,
+    )
+    expect(paid?.limits).toMatchObject([{ state: 'reached', extraUsage: true }])
+    expect(paid?.balances).toEqual([
+      { label: 'Balance', amount: 0, currency: 'credits' },
+      { label: 'Paid overage on', amount: 0.4, currency: 'USD' },
+    ])
+  })
+
+  it('leaves out what it does not know', () => {
+    const plain = parseKiroUsage(answer({ bonuses: [bonus] }), NOW)
+    const more = answer({ bonuses: [{ ...bonus, tint: { a: 1 } }], tint: [1] }, { tint: 'x' })
+    more.usageBreakdownList.unshift({ resourceType: 'TINT', currentUsage: 3 } as never)
+    expect(parseKiroUsage(more, NOW)).toEqual(plain)
+    expect(parseKiroUsage({ tint: 1 }, NOW)).toBeNull()
+  })
+
+  /** A CLI database of the test's own with this social sign-in; none without one. */
+  async function kiroPlace(
+    token: Record<string, unknown> | null,
+    fetch: typeof globalThis.fetch,
+  ): Promise<SignInPlace> {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-kiro-usage-'))
+    dirs.push(dir)
+    const file = path.join(dir, 'data.sqlite3')
+    const db = new DatabaseSync(file)
+    db.exec('CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT)')
+    if (token) {
+      db.prepare('INSERT INTO auth_kv VALUES (?, ?)').run(
+        'kirocli:social:token',
+        JSON.stringify(token),
+      )
+    }
+    db.close()
+    return { env: { KIRO_TEST_DB_PATH: file }, home: dir, platform: 'linux', now: NOW, fetch }
+  }
+  const signIn = {
+    access_token: SECRET,
+    refresh_token: 'never-sent',
+    expires_at: '2026-12-21T00:00:00Z',
+    region: 'us-east-1',
+  }
+
+  it("sends the token only to AWS in the sign-in's region", async () => {
+    const profile_arn = 'arn:aws:codewhisperer:eu-central-1:123456789012:profile/ABC'
+    for (const [token, host] of [
+      [signIn, 'q.us-east-1.amazonaws.com'],
+      [{ ...signIn, profile_arn }, 'q.eu-central-1.amazonaws.com'],
+    ] as const) {
+      const fetch = reply(JSON.stringify(answer()))
+      const usage = await readKiroUsage(await kiroPlace(token, fetch))
+      expect(usage.tier).toBe('KIRO PRO')
+      expect(fetch).toHaveBeenCalledTimes(1)
+      const [url, init] = vi.mocked(fetch).mock.calls[0]!
+      expect(url).toBe(`https://${host}/`)
+      expect(init?.redirect).toBe('error')
+      expect(JSON.stringify(init)).not.toContain('never-sent')
+    }
+    const fetch = reply('{}')
+    const elsewhere = { ...signIn, region: 'evil.example/#' }
+    await expect(readKiroUsage(await kiroPlace(elsewhere, fetch))).rejects.toThrow(UsageReadError)
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('waits for Kiro CLI to renew when only access_token expired and refresh_token is valid', async () => {
+    const unsent = reply('{}')
+    const place = await kiroPlace({ ...signIn, expires_at: '2026-12-19T00:00:00Z' }, unsent)
+    const dbFile = place.env.KIRO_TEST_DB_PATH!
+    const beforeBytes = await readFile(dbFile)
+    const error = await readKiroUsage(place).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(RenewalDueError)
+    expect(unsent).not.toHaveBeenCalled()
+    expect((await readFile(dbFile)).equals(beforeBytes)).toBe(true)
+  })
+
+  it('asks for Kiro CLI to be run when the sign-in is missing, long-lived token expired or refused', async () => {
+    const unsent = reply('{}')
+    const noRefresh = {
+      access_token: SECRET,
+      expires_at: '2026-12-19T00:00:00Z',
+      region: 'us-east-1',
+    }
+    const expiredRefresh = {
+      ...signIn,
+      expires_at: '2026-12-19T00:00:00Z',
+      refresh_expires_at: '2026-12-19T12:00:00Z',
+    }
+    for (const token of [null, noRefresh, expiredRefresh]) {
+      const error = await readKiroUsage(await kiroPlace(token, unsent)).catch((e: unknown) => e)
+      expect(error).toBeInstanceOf(UsageReadError)
+      expect(error).not.toBeInstanceOf(RenewalDueError)
+      expect((error as Error).message).toMatch(/Run Kiro CLI once/)
+    }
+    expect(unsent).not.toHaveBeenCalled()
+    const refused = reply(`{"message":"${SECRET}"}`, 403)
+    const error = await readKiroUsage(await kiroPlace(signIn, refused)).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(UsageReadError)
+    expect(error).not.toBeInstanceOf(RenewalDueError)
+    expect((error as Error).message).toMatch(/Run Kiro CLI once/)
+    expect((error as Error).message).not.toContain(SECRET)
   })
 })

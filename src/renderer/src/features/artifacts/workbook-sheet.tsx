@@ -1,14 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
   Add01Icon,
+  ArrowDown01Icon,
   ArrowExpandIcon,
   BorderAll02Icon,
   ChartColumnIcon,
-  Clock01Icon,
   Comment01Icon,
   FilterIcon,
   FunctionIcon,
-  MoreHorizontalIcon,
   PaintBucketIcon,
   PercentIcon,
   SortingAZ01Icon,
@@ -16,51 +15,72 @@ import {
   TextItalicIcon,
   Undo02Icon,
 } from '@hugeicons/core-free-icons'
+import type { IconSvgElement } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
 import type { CommentAnchor, CommentThread } from '@shared/artifact-comments'
 import { ARTIFACT_ENTRY } from '@shared/artifact-files'
 import { RUNTIME_VERSION } from '@shared/artifact-runtime/page-messages'
 import {
-  BOOK_INPUT_CHARS,
   BOOK_TRACKED,
   type BookBox,
   type BookFormat,
-  type BookKept,
   type BookReport,
-  type BookSaveState,
   type BookState,
   type BookTrack,
 } from '@shared/artifact-runtime/workbook-sheet'
-import { cellName, parseCell, parseRange, SHEET_FILLS } from '@shared/artifact-sheet'
-import { Dropdown, Icon, type MenuItem } from '@renderer/components/affect/app-shell'
 import {
-  dropPendingSheet,
-  dropUnsaved,
-  keepPendingSheet,
-  keepUnsaved,
-  useArtifactUnsavedStore,
-} from '@renderer/stores/artifact-unsaved'
+  shownSheetIndex,
+  cellName,
+  parseCell,
+  parseRange,
+  SHEET_FILLS,
+} from '@shared/artifact-sheet'
+import { editedCellText, overCell, shownCellText, type OverCell } from '@shared/cell-edit'
+import { Icon, type MenuItem } from '@renderer/components/affect/app-shell'
+import { dropUnsaved, useArtifactUnsavedStore } from '@renderer/stores/artifact-unsaved'
 import type { ViewerMode } from '@renderer/stores/artifact-viewer'
 import { ArtifactIframe } from './artifact-iframe'
-import { cellSoFar, useFollowScroll, type AgentFollow } from './agent-follow-model'
+import {
+  cellSoFar,
+  useFollowScroll,
+  useFrameFollowStop,
+  type AgentFollow,
+} from './agent-follow-model'
+import { showHeldLockToast } from './held-lock'
+import { WriterBadge } from './row-marks'
+import { toast } from '@renderer/components/ui/toast'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { rangeKey, type PlaceAsk, type SheetWalk } from './change-walk'
-import { matchingOpenThread, threadNumbers } from './comment-threads'
+import { CommentPin } from './comment-pin'
+import { useCommentSurface } from './comment-surface-context'
+import { commentPinState, matchingOpenThread, threadNumbers } from './comment-threads'
+import { ListCard, type ContentsRow } from './contents-parts'
 import { FrameLink } from './frame-link'
+import { useModeKeys } from './mode-keys'
 import { Waiting } from './page-frame'
-import type { SheetAgent } from './page-sheet'
+import { copyFromSheet } from './sheet-copy'
 import { sheetSave } from './sheet-save'
-import { SaveChip } from './tool-parts'
-import { useUnsaved } from './unsaved'
+import { useSheetUnsaved } from './unsaved'
+import { CLIENT } from './viewer-edits'
+import { useFrameKept } from './use-frame-kept'
 import { pageUrl, type ShownVersion } from './use-artifact'
 import { rangeAnchor, type WorkbookOutline } from './use-workbook'
-import { DockButton, DockRule, ViewerSlot } from './viewer-shell'
-import { useShell } from './viewer-shell-context'
+import {
+  DockButton,
+  DockMenu,
+  ViewerDock,
+  ViewerZoom,
+  type DockAsk,
+  type DockTool,
+} from './viewer-dock'
+import { useBarSave, useShell } from './viewer-shell-context'
 import './document-sheet.css'
 import './workbook-sheet.css'
 
-const PIN = 26
+/** The sizes the grid can be looked at in. */
+const ZOOMS = [0.5, 0.75, 1, 1.25, 1.5, 2]
+const PIN = 22
 /** The keys the agent's cells, and the cell it is at, are tracked by. */
 const AGENT_RANGE = 'agent'
 const AGENT_CELL = 'agent-cell'
@@ -77,6 +97,13 @@ export interface BookComments {
     close: () => void,
     onNewThread?: (() => void) | null,
   ) => ReactNode
+}
+
+/** The sheets that have a tab, by their index in the workbook, and the way to one. */
+export interface BookPlaces {
+  sheets: readonly { index: number; name: string }[]
+  current: number
+  go: (index: number) => void
 }
 
 interface Draft {
@@ -102,8 +129,7 @@ function popLeft(x: number): string {
 
 /**
  * A sheet artifact in the viewer: Kettu's formula bar on top, the grid in the sheet's own viewer
- * in a frame the window drives, the sheet tabs and the selection's sum under it, and the tools in
- * the dock. The frame reports the selection, where pinned cells lie, cells picked and how an edit
+ * in a frame the window drives, the sheet tabs and the selection's sum under it. The frame reports the selection, where pinned cells lie, cells picked and how an edit
  * saves, and nothing it reports is more than data.
  */
 /** A value that reads as a number, which a cell aligns right. */
@@ -121,15 +147,15 @@ export function WorkbookSheet({
   book,
   walk,
   comments,
-  agent,
+  ask,
   onAsk,
   asked,
   onAsked,
   focusThread,
-  endRef,
-  pillRef,
+  followThread = null,
+  held = null,
   follow = null,
-  onSheet,
+  onPlaces,
   writerOf,
 }: {
   id: string
@@ -141,10 +167,11 @@ export function WorkbookSheet({
   latest: boolean
   mode: ViewerMode
   book: WorkbookOutline | null
-  /** What changed, which the grid tints and the viewer's pill walks. */
+  /** What changed, which the grid tints until it was seen. */
   walk: SheetWalk | null
   comments: BookComments
-  agent: SheetAgent | null
+  /** Asking an agent, last among the tools; they ask about the cells selected. */
+  ask: DockAsk | null
   /** Asks the agent about the workbook, or cells of it. */
   onAsk: ((anchor: CommentAnchor) => void) | null
   /** Cells asked for by a link, a card or the pill, until they are shown. */
@@ -152,52 +179,106 @@ export function WorkbookSheet({
   onAsked: (seq: number) => void
   /** A thread chosen in the comments card, to go to and open. */
   focusThread: { thread: string; seq: number } | null
-  /** Takes the place at the formula bar's end where the viewer puts its mode. */
-  endRef?: (el: HTMLElement | null) => void
-  /** Takes the place in the formula bar where the viewer puts its pill. */
-  pillRef?: (el: HTMLElement | null) => void
+  /** Active comment thread spot to bring into view while following without opening it. */
+  followThread?: { sheet: number; range: string | null; key: string } | null
+  /** Agent holding the workbook during its running turn (blocks direct edits; comments stay open). */
+  held?: { sessionId: string; name: string; live: boolean; onFollow?: () => void } | null
   /** The agent writing it, for its cursor and Follow. */
   follow?: AgentFollow | null
-  /** The sheet shown, from 0, which a CSV export writes. */
-  onSheet?: (index: number) => void
+  /** The sheets and the one shown, for the bar and a CSV export. */
+  onPlaces: (places: BookPlaces) => void
   /** Who wrote a version, for a changed cell's card; null for the user or one not known. */
   writerOf?: (version: number) => { name: string; mark: ReactNode } | null
 }) {
   const { t } = useTranslation('artifacts')
   const { tier } = useShell()
+  const surface = useCommentSurface()
+  const gridRef = useRef<HTMLDivElement>(null)
+  const hitSeq = useRef(0)
+  const pendingHits = useRef(
+    new Map<number, (hit: { sheet: number; cell: string | null }) => void>(),
+  )
+  const [zoom, setZoom] = useState(1)
   const version = shown.version
-  const [sheet, setSheet] = useState(0)
+  const [askedSheet, setSheet] = useState(0)
   const [layout, setLayout] = useState<Layout | null>(null)
   const [save, setSave] = useState<Save | null>(null)
   const [select, setSelect] = useState<BookState['select']>(null)
   const [hover, setHover] = useState<Hover | null>(null)
-  const pendingKeptRef = useRef<BookKept | null>(null)
-  const saveStateRef = useRef<BookSaveState | null>(null)
-  useUnsaved(id, !!save && ['failed', 'conflict', 'refused'].includes(save.state))
+  // How often the frame turned typed text down; the bar then shows the cell afresh.
+  const [unwritten, setUnwritten] = useState(0)
+  const sayUnwritten = useCallback(
+    (cell: string) => toast(t('sheet.unwritten', { cell }), undefined, { tone: 'warning' }),
+    [t],
+  )
+  // What was typed in the bar and is too long for its cell, by sheet and cell, until it is shortened
+  // or dropped: the bar shows it again with the cell.
+  const [tooLong] = useState(() => new Map<string, { cell: string; text: string }>())
+  const sayTooLong = useCallback(
+    (cell: string, over: OverCell, dropped = false) =>
+      toast(
+        t(dropped ? 'sheet.typedTooLongDropped' : 'sheet.typedTooLong', {
+          cell,
+          length: numberText(over.length),
+          max: numberText(over.max),
+        }),
+        undefined,
+        { tone: 'warning' },
+      ),
+    [t],
+  )
+  const sayDropped = useRef(sayTooLong)
+  useEffect(() => {
+    sayDropped.current = sayTooLong
+  })
+  useEffect(
+    () => () => {
+      for (const { cell, text } of tooLong.values()) {
+        const over = overCell(text)
+        if (over) sayDropped.current(cell, over, true)
+      }
+      tooLong.clear()
+    },
+    [tooLong],
+  )
+  const { place, frameKept, frame, renewFrame } = useFrameKept(id, 'sheet')
   // A change edited in an earlier frame that failed or was flushed on unmount, to verify or restore.
   const kept = useArtifactUnsavedStore((s) => {
     const failed = s.byId[id]?.sheet
-    if (failed?.kind === 'sheet') return failed.kept
+    if (failed?.kind === 'sheet') return failed.from === frame ? null : failed.kept
     return s.pendingSheets[id] ?? null
   })
   const sheets = useMemo(() => layout?.sheets ?? book?.sheets ?? [], [layout?.sheets, book?.sheets])
+  const hidden = useMemo(
+    () => new Set(layout ? layout.hidden : book?.hidden),
+    [layout, book?.hidden],
+  )
+  // A hidden sheet has no tab: asking for it shows the nearest one that has.
+  const sheet = hidden.has(askedSheet)
+    ? shownSheetIndex(
+        sheets.map((_, i) => ({ hidden: hidden.has(i) })),
+        askedSheet,
+      )
+    : askedSheet
   const selectedRange = layout?.selection?.range ?? null
   const sheetName = sheets[sheet] ?? null
-  useEffect(() => onSheet?.(sheet), [onSheet, sheet])
 
   // What changed, tinted on the sheet shown and marked on the tabs of the sheets it touched. An
   // older card lands on the latest version, where its cells are still where they were.
-  const marking = !!walk && latest && version >= walk.to && walk.changes.kind === 'ranges'
+  const walked = !!walk && latest && version >= walk.to
+  const marking = walked && walk.marking && walk.changes.kind === 'ranges'
   const changedRanges = useMemo(
-    () => (marking && walk.changes.kind === 'ranges' ? walk.changes.ranges : []),
-    [marking, walk],
+    () => (walked && walk.changes.kind === 'ranges' ? walk.changes.ranges : []),
+    [walked, walk],
   )
   const marks = useMemo(
     () =>
-      changedRanges
-        .filter((r) => r.sheet.toLowerCase() === sheetName?.toLowerCase())
-        .map((r) => r.range),
-    [changedRanges, sheetName],
+      marking
+        ? changedRanges
+            .filter((r) => r.sheet.toLowerCase() === sheetName?.toLowerCase())
+            .map((r) => r.range)
+        : [],
+    [marking, changedRanges, sheetName],
   )
   const changedSheets = useMemo(
     () => new Set(changedRanges.map((r) => r.sheet.toLowerCase())),
@@ -221,7 +302,7 @@ export function WorkbookSheet({
     return typed && typed.cell === agentCell ? typed.value : null
   }, [follow, agentCell])
 
-  // Pins: the open threads on the sheet shown, numbered as their cards are.
+  // Pins: open threads count on the sheets list; shown pins follow the active tab (open/resolved).
   const numbered = useMemo(() => {
     const all = comments.threads ?? []
     const numbers = threadNumbers(all)
@@ -229,10 +310,19 @@ export function WorkbookSheet({
       .filter((thread) => thread.resolvedAt === null)
       .map((thread) => ({ thread, n: numbers.get(thread.id) ?? 0 }))
   }, [comments.threads])
+  const visibleNumbered = useMemo(() => {
+    const all = comments.threads ?? []
+    const numbers = threadNumbers(all)
+    return all
+      .filter((thread) =>
+        surface.showResolved ? thread.resolvedAt !== null : thread.resolvedAt === null,
+      )
+      .map((thread) => ({ thread, n: numbers.get(thread.id) ?? 0 }))
+  }, [comments.threads, surface.showResolved])
   const pins = useMemo(
     () =>
       comments.shown && latest
-        ? numbered.filter(
+        ? visibleNumbered.filter(
             ({ thread: { anchor } }) =>
               anchor.path === ARTIFACT_ENTRY &&
               anchor.page?.number === sheet + 1 &&
@@ -240,7 +330,7 @@ export function WorkbookSheet({
               parseRange(anchor.text) !== null,
           )
         : [],
-    [comments.shown, latest, numbered, sheet],
+    [comments.shown, latest, visibleNumbered, sheet],
   )
   const [draft, setDraft] = useState<Draft | null>(null)
   const [openThread, setOpenThread] = useState<string | null>(null)
@@ -258,12 +348,36 @@ export function WorkbookSheet({
     }
     return out.slice(0, BOOK_TRACKED)
   }, [pins, draft, sheet, selectedRange, agentRange, agentCell, agentSheet])
-  const placeOf = (key: string) => layout?.places.find((p) => p.key === key)?.box ?? null
+  // The frame says where cells lie in its own pixels, which the zoom scales.
+  const scaled = (box: BookBox): BookBox => ({
+    x: box.x * zoom,
+    y: box.y * zoom,
+    width: box.width * zoom,
+    height: box.height * zoom,
+  })
+  const placeOf = (key: string) => {
+    const box = layout?.places.find((p) => p.key === key)?.box ?? null
+    return box && scaled(box)
+  }
 
   // The sheet's frame, loaded once for the artifact; versions come in through the viewer.
   const origin = url.slice(0, -1)
   const [src] = useState(() => pageUrl(url, shown.version))
   const link = useMemo(() => new FrameLink(origin, () => {}), [origin])
+  useModeKeys(link)
+  useFrameFollowStop(link)
+  const { reportSaveState, resetUnsaved } = useSheetUnsaved({
+    id,
+    slot: 'sheet',
+    version: Math.max(version, save?.version ?? 0),
+    failed: !!save && ['failed', 'conflict', 'refused'].includes(save.state),
+    onRetry: () => link.post({ v: RUNTIME_VERSION, kind: 'select-book-do', do: 'retry' }),
+    onDiscard: () => {
+      frameKept.reset()
+      setSave(null)
+      dropUnsaved(id, 'sheet')
+    },
+  })
   const [loaded, setLoaded] = useState(false)
   const [prevReloads, setPrevReloads] = useState(reloads)
   if (reloads !== prevReloads) {
@@ -276,6 +390,7 @@ export function WorkbookSheet({
 
   useEffect(() => {
     const state: BookState = {
+      client: CLIENT,
       sheet,
       mode: latest ? mode : 'view',
       version,
@@ -284,23 +399,18 @@ export function WorkbookSheet({
       select,
       before: marking ? walk.from : null,
       kept,
+      copies: true,
     }
     link.post({ v: RUNTIME_VERSION, kind: 'select-book', channel: link.channel, state })
   }, [link, sheet, latest, mode, version, track, marks, select, marking, walk?.from, kept])
 
-  // Keep any in-progress edit diff as an unmount/reload safety net in case the iframe's flush
-  // cannot complete before teardown (for example large workbooks or offline failures).
+  // An edit still on its way to be saved is kept as the frame goes or loads again, since its last
+  // save may not get through.
   useEffect(() => {
-    pendingKeptRef.current = null
-    saveStateRef.current = null
-    return () => {
-      const pending = pendingKeptRef.current
-      const currentState = saveStateRef.current
-      if (pending && (currentState === 'editing' || currentState === 'saving')) {
-        keepPendingSheet(id, { ...pending, autoSave: true })
-      }
-    }
-  }, [id, reloads])
+    frameKept.reset()
+    resetUnsaved()
+    return () => frameKept.leave(place)
+  }, [frameKept, place, reloads, resetUnsaved])
 
   const onReport = useRef<(report: BookReport) => void>(() => {})
   useEffect(() => {
@@ -322,31 +432,44 @@ export function WorkbookSheet({
             setOpenThread(existing.id)
           } else {
             setOpenThread(null)
-            setDraft({ sheet: report.sheet, range: report.range, box: report.box })
+            setDraft({ sheet: report.sheet, range: report.range, box: scaled(report.box) })
           }
           return
         }
         case 'save':
           setSave(report)
-          saveStateRef.current = report.state
-          if (report.state === 'saved' || report.kept === null) {
-            pendingKeptRef.current = null
-            dropUnsaved(id, 'sheet')
-          } else if (
-            report.state === 'failed' ||
-            report.state === 'conflict' ||
-            report.state === 'refused'
-          ) {
-            const unsaved = report.kept ?? pendingKeptRef.current
-            pendingKeptRef.current = unsaved
-            dropPendingSheet(id)
-            if (unsaved) keepUnsaved(id, { kind: 'sheet', kept: { ...unsaved, autoSave: false } })
-          } else if (report.kept) {
-            pendingKeptRef.current = report.kept
+          frameKept.report(place, report)
+          reportSaveState(report.state)
+          if (held && latest && (report.state === 'refused' || report.state === 'conflict')) {
+            showHeldLockToast(t, {
+              agent: held.name,
+              where: sheetName || null,
+              live: held.live,
+              action: 'edit',
+              onFollow: held.onFollow ?? null,
+            })
           }
           return
+        case 'kept':
+          frameKept.long(place, report.seq, report.kept)
+          return
         case 'hover':
-          setHover(report.cell === null ? null : report)
+          setHover(report.cell === null ? null : { ...report, box: scaled(report.box) })
+          return
+        case 'unwritten':
+          setUnwritten((n) => n + 1)
+          sayUnwritten(report.cell)
+          return
+        case 'copy':
+          void copyFromSheet(link.shown(), report)
+          return
+        case 'hit': {
+          const resolve = pendingHits.current.get(report.seq)
+          if (resolve) {
+            pendingHits.current.delete(report.seq)
+            resolve({ sheet: report.sheet, cell: report.cell })
+          }
+        }
       }
     }
   })
@@ -360,11 +483,53 @@ export function WorkbookSheet({
     (range: string) => setSelect((was) => ({ range, seq: (was?.seq ?? 0) + 1 })),
     [],
   )
-  const showSheet = useCallback((index: number) => {
+  const walkHomeRef = useRef({ sheet, range: selectedRange })
+  useEffect(() => {
+    walkHomeRef.current = { sheet, range: selectedRange }
+  })
+  const registerWalkHome = surface.registerWalkHome
+  const cancelWalkHome = surface.cancelWalkHome
+  useEffect(() => {
+    registerWalkHome({
+      capture: () => ({ ...walkHomeRef.current }),
+      restore: (snap) => {
+        const saved = snap as { sheet: number; range: string | null } | null
+        if (!saved) return
+        setSheet(saved.sheet)
+        if (saved.range) goTo(saved.range)
+      },
+    })
+    return () => registerWalkHome(null)
+  }, [registerWalkHome, goTo])
+
+  /** Programmatic sheet switch (follow/walk) that preserves walk-home state. */
+  const selectSheet = useCallback((index: number) => {
     setSheet(index)
     setDraft(null)
     setOpenThread(null)
   }, [])
+
+  const showSheet = useCallback(
+    (index: number) => {
+      cancelWalkHome()
+      selectSheet(index)
+    },
+    [cancelWalkHome, selectSheet],
+  )
+
+  const namesKey = JSON.stringify(sheets.flatMap((name, i) => (hidden.has(i) ? [] : [[i, name]])))
+  useEffect(
+    () =>
+      onPlaces({
+        sheets: (JSON.parse(namesKey) as [number, string][]).map(([index, name]) => ({
+          index,
+          name,
+        })),
+        current: sheet,
+        go: showSheet,
+      }),
+    [onPlaces, namesKey, sheet, showSheet],
+  )
 
   // Follow: the agent's cells out of sight show the chip, and a reveal goes to them.
   const followScroll = useFollowScroll(follow)
@@ -387,9 +552,18 @@ export function WorkbookSheet({
     const { range, sheet: at } = agentAt.current
     if (!revealSeq || !range || at < 0) return
     markRevealed()
-    showSheet(at)
+    selectSheet(at)
     goTo(range)
-  }, [revealSeq, markRevealed, showSheet, goTo])
+  }, [revealSeq, markRevealed, selectSheet, goTo])
+  const [followThreadSeen, setFollowThreadSeen] = useState('')
+  if (followThread && followThreadSeen !== followThread.key) {
+    setFollowThreadSeen(followThread.key)
+    if (followThread.sheet >= 0) selectSheet(followThread.sheet)
+    if (followThread.range && parseRange(followThread.range)) goTo(followThread.range)
+  }
+  useEffect(() => {
+    if (followThreadSeen) markRevealed()
+  }, [followThreadSeen, markRevealed])
   const movedByUser = followScroll.moved
   const lastSheet = useRef(sheet)
   useEffect(() => {
@@ -413,7 +587,7 @@ export function WorkbookSheet({
       ? sheets.findIndex((name) => name.toLowerCase() === landing.sheet!.toLowerCase())
       : 0
     showSheet(Math.max(0, index))
-    goTo(index >= 0 && landing.range ? landing.range : 'A1')
+    goTo(index >= 0 && !hidden.has(index) && landing.range ? landing.range : 'A1')
   }
   useEffect(() => {
     if (askedSeen > 0) onAsked(askedSeen)
@@ -458,8 +632,6 @@ export function WorkbookSheet({
 
   const editing = mode === 'edit' && latest
   const selection = layout?.selection ?? null
-  const ask =
-    onAsk && agent ? { label: t('sheet.ask', { agent: agent.name }), mark: agent.mark } : null
   const askCells = () => {
     if (!onAsk) return
     onAsk(
@@ -468,50 +640,107 @@ export function WorkbookSheet({
         : rangeAnchor(version, sheet, sheetName, 'A1'),
     )
   }
-  const format = (value: BookFormat, color?: string) =>
+  const format = (value: BookFormat, color?: string) => {
+    if (held && latest) {
+      showHeldLockToast(t, {
+        agent: held.name,
+        where: sheetName || null,
+        live: held.live,
+        action: 'edit',
+        onFollow: held.onFollow ?? null,
+      })
+      return
+    }
     link.post({
       v: RUNTIME_VERSION,
       kind: 'select-book-format',
       format: value,
       ...(color && { color }),
     })
+  }
+
+  // The sheets as the contents card lists them, with what changed and who comments on them.
+  const commented = new Map<number, number>()
+  for (const { thread } of numbered) {
+    const at = thread.anchor.page?.number
+    if (at) commented.set(at - 1, (commented.get(at - 1) ?? 0) + 1)
+  }
+  const rows = sheets.flatMap((name, i): ContentsRow[] => {
+    if (hidden.has(i)) return []
+    const last = changedRanges.filter((each) => each.sheet.toLowerCase() === name.toLowerCase())
+    const changedIn = Math.max(
+      0,
+      ...last.map((each) => walk?.marks.get(rangeKey(each.sheet, each.range)) ?? walk?.to ?? 0),
+    )
+    return [
+      {
+        id: String(i),
+        name,
+        changed: last.length > 0,
+        mark: marking && last.length > 0 ? t('pages.version', { version: changedIn }) : null,
+        comments: commented.get(i) ?? 0,
+        writer:
+          follow && i === agentSheet ? (
+            <WriterBadge agentId={follow.agentId} hostId={follow.hostId} name={follow.name} />
+          ) : null,
+      },
+    ]
+  })
+  const [tall, setTall] = useState(false)
+  // The sheet the bar's cell is on, which the sheet asked for is not until the frame shows it.
+  const shownSheet = layout?.sheets[layout.sheet] ?? null
+  const barCell = `${shownSheet ?? ''}:${selection?.cell ?? ''}`
 
   return (
     <>
       <div className="awb" data-tier={tier}>
         <FormulaBar
-          key={`${sheet}:${selection?.cell ?? ''}:${selection?.input ?? ''}`}
+          key={`${unwritten}:${barCell}:${selection?.input ?? ''}`}
           cell={selection?.cell ?? null}
           input={selection?.input ?? ''}
+          cut={selection?.cut ?? false}
           editable={editing}
-          save={
-            save?.state === 'saved' && save.version !== null && save.version < version
-              ? null
-              : editing || (save && save.state !== 'saved')
-                ? save
-                : null
-          }
+          tall={tall}
+          onTall={setTall}
           onGo={(address) => goTo(address)}
-          onInput={(text) =>
+          onInput={(cell, text) =>
             link.post({
               v: RUNTIME_VERSION,
               kind: 'select-book-input',
-              text: text.slice(0, BOOK_INPUT_CHARS),
+              cell,
+              text,
+              sheet: shownSheet ?? '',
+              was: selection?.input ?? '',
             })
           }
-          onRetry={() => link.post({ v: RUNTIME_VERSION, kind: 'select-book-do', do: 'retry' })}
-          onUndo={() => link.post({ v: RUNTIME_VERSION, kind: 'select-book-do', do: 'undo' })}
-          endRef={endRef}
-          pillRef={pillRef}
+          onUnwritten={sayUnwritten}
+          draft={tooLong.get(barCell)?.text ?? null}
+          onDraft={(cell, text) => {
+            if (text === null) tooLong.delete(barCell)
+            else tooLong.set(barCell, { cell, text })
+          }}
+          onTooLong={sayTooLong}
         />
-        <div className="awb-grid">
+        <div ref={gridRef} className="awb-grid">
           <ArtifactIframe
             iframeRef={(el) => link.attach(el)}
             src={src}
             reloadSeq={reloads}
             title={sheetName ?? title}
-            onPortReady={() => link.loaded()}
+            onPortReady={() => {
+              renewFrame()
+              link.loaded()
+            }}
             onLoad={() => setLoaded(true)}
+            style={
+              zoom === 1
+                ? undefined
+                : {
+                    width: `${100 / zoom}%`,
+                    height: `${100 / zoom}%`,
+                    transform: `scale(${zoom})`,
+                  }
+            }
             className="awb-frame"
             dataLoaded={loaded}
           />
@@ -519,31 +748,68 @@ export function WorkbookSheet({
             const box = placeOf(`p${i}`)
             if (!box) return null
             const active = openThread === thread.id
+            const dropOnCell = async (cx: number, cy: number): Promise<boolean> => {
+              const rect = gridRef.current?.getBoundingClientRect()
+              if (!rect || cx < rect.left || cx > rect.right || cy < rect.top || cy > rect.bottom) {
+                surface.warnNowhereToPin()
+                return false
+              }
+              const seq = ++hitSeq.current
+              const hit = await new Promise<{ sheet: number; cell: string | null }>((resolve) => {
+                const timer = setTimeout(() => {
+                  pendingHits.current.delete(seq)
+                  resolve({ sheet, cell: null })
+                }, 400)
+                pendingHits.current.set(seq, (value) => {
+                  clearTimeout(timer)
+                  resolve(value)
+                })
+                link.post({
+                  v: RUNTIME_VERSION,
+                  kind: 'select-book-hit',
+                  seq,
+                  x: (cx - rect.left) / zoom,
+                  y: (cy - rect.top) / zoom,
+                })
+              })
+              if (!hit.cell) {
+                surface.warnNowhereToPin()
+                return false
+              }
+              return surface.repin(
+                thread.id,
+                rangeAnchor(version, hit.sheet, sheets[hit.sheet] ?? null, hit.cell),
+              )
+            }
             return (
-              <button
+              <CommentPin
                 key={thread.id}
-                type="button"
-                className="ads-pin"
-                data-active={active || undefined}
-                style={{ left: box.x + box.width - PIN / 2, top: Math.max(0, box.y - PIN / 2) }}
-                aria-label={t('doc.pin', { number: n })}
-                aria-expanded={active}
-                onClick={() => {
+                thread={thread}
+                n={n}
+                state={commentPinState(thread, surface.activeThreadIds)}
+                held={surface.heldIds.has(thread.id)}
+                active={active}
+                hovered={surface.hoveredThreadId === thread.id}
+                draggable={surface.canRepin && latest}
+                style={{ left: box.x + box.width - 3, top: Math.max(0, box.y - PIN + 2) }}
+                onOpen={() => {
                   setDraft(null)
                   setOpenThread(active ? null : thread.id)
                 }}
-              >
-                {n}
-              </button>
+                onHover={(on) => surface.onHoverThread(on ? thread.id : null)}
+                onDragDrop={dropOnCell}
+              />
             )
           })}
           {open &&
             (() => {
               const box = placeOf(`p${pins.indexOf(open)}`)
+              const pinLeft = box ? box.x + box.width - 3 : 8
+              const pinTop = box ? Math.max(8, box.y - PIN + 2) : 40
               return (
                 <div
                   className="ads-pop"
-                  style={{ left: popLeft(box?.x ?? 8), top: box ? box.y + box.height + 8 : 40 }}
+                  style={{ left: popLeft(pinLeft + PIN + 10), top: Math.round(pinTop) }}
                 >
                   {comments.thread(
                     open.thread,
@@ -573,23 +839,25 @@ export function WorkbookSheet({
               writerOf={writerOf}
             />
           )}
-          {draft && draft.sheet === sheet && (
-            <div
-              key={`${draft.sheet}:${draft.range}`}
-              className="ads-pop"
-              style={{
-                left: popLeft((placeOf('draft') ?? draft.box).x),
-                top: (() => {
-                  const box = placeOf('draft') ?? draft.box
-                  return box.y + box.height + 8
-                })(),
-              }}
-            >
-              {comments.draft(rangeAnchor(version, sheet, sheetName, draft.range), () =>
-                setDraft(null),
-              )}
-            </div>
-          )}
+          {draft &&
+            draft.sheet === sheet &&
+            (() => {
+              const box = placeOf('draft') ?? draft.box
+              return (
+                <div
+                  key={`${draft.sheet}:${draft.range}`}
+                  className="ads-pop"
+                  style={{
+                    left: popLeft(box.x + box.width + 12),
+                    top: Math.round(Math.max(8, box.y)),
+                  }}
+                >
+                  {comments.draft(rangeAnchor(version, sheet, sheetName, draft.range), () =>
+                    setDraft(null),
+                  )}
+                </div>
+              )
+            })()}
           {follow &&
             (() => {
               const cells = placeOf(AGENT_RANGE)
@@ -663,28 +931,30 @@ export function WorkbookSheet({
                 showSheet(sheets.length)
               }}
             >
-              <Icon icon={Add01Icon} size={15} />
+              <Icon icon={Add01Icon} size={16} />
             </button>
           )}
-          {sheets.map((name, i) => (
-            <button
-              key={`${i}:${name}`}
-              type="button"
-              role="tab"
-              aria-selected={i === sheet}
-              className="awb-tab"
-              data-on={i === sheet || undefined}
-              data-changed={changedSheets.has(name.toLowerCase()) || undefined}
-              onClick={() => showSheet(i)}
-            >
-              {follow && i === agentSheet && i !== sheet && (
-                <span aria-hidden className="k-agf-tabmark">
-                  {follow.mark}
-                </span>
-              )}
-              {name}
-            </button>
-          ))}
+          {sheets.map((name, i) =>
+            hidden.has(i) ? null : (
+              <button
+                key={`${i}:${name}`}
+                type="button"
+                role="tab"
+                aria-selected={i === sheet}
+                className="awb-tab"
+                data-on={i === sheet || undefined}
+                data-changed={(marking && changedSheets.has(name.toLowerCase())) || undefined}
+                onClick={() => showSheet(i)}
+              >
+                {follow && i === agentSheet && i !== sheet && (
+                  <span aria-hidden className="k-agf-tabmark">
+                    {follow.mark}
+                  </span>
+                )}
+                {name}
+              </button>
+            ),
+          )}
           {follow?.writing.live && agentRange ? (
             <span className="awb-status k-agf-status" aria-live="polite">
               <TurnDots phase="working" />
@@ -715,11 +985,27 @@ export function WorkbookSheet({
           )}
         </div>
       </div>
-      <BookDock
+      {rows.length > 1 && (
+        <ListCard
+          artifactId={id}
+          label={t('sheet.sheets')}
+          rows={rows}
+          current={String(sheet)}
+          onPick={(at) => showSheet(Number(at))}
+        />
+      )}
+      <BookTools
         editing={editing}
-        narrow={tier === 'narrow'}
-        changes={changedRanges.length > 0 ? changedRanges.length : null}
-        ask={ask}
+        save={
+          save?.state === 'saved' && save.version !== null && save.version < version
+            ? null
+            : editing || (save && save.state !== 'saved')
+              ? save
+              : null
+        }
+        onRetry={() => link.post({ v: RUNTIME_VERSION, kind: 'select-book-do', do: 'retry' })}
+        onUndo={() => link.post({ v: RUNTIME_VERSION, kind: 'select-book-do', do: 'undo' })}
+        ask={ask && (onAsk ? { ...ask, onAsk: askCells } : ask)}
         commentOn={mode === 'comment'}
         onFormat={format}
         onComment={() => {
@@ -728,48 +1014,97 @@ export function WorkbookSheet({
           setOpenThread(null)
           setDraft({ sheet, range: selection.range, box })
         }}
-        onChanges={() => {
-          const first = changedRanges[0]
-          if (!first) return
-          const index = sheets.findIndex((name) => name.toLowerCase() === first.sheet.toLowerCase())
-          if (index >= 0) showSheet(index)
-          goTo(first.range)
-        }}
-        onAsk={ask ? askCells : null}
+      />
+      <ViewerZoom
+        label={t('canvas.zoom', { percent: Math.round(zoom * 100) })}
+        name={t('tools.zoom')}
+        onStep={(direction) =>
+          setZoom(
+            (was) =>
+              (direction > 0 ? ZOOMS.find((z) => z > was) : ZOOMS.findLast((z) => z < was)) ?? was,
+          )
+        }
+        items={ZOOMS.map((z) => ({
+          label: t('canvas.zoom', { percent: Math.round(z * 100) }),
+          checked: z === zoom,
+          onSelect: () => setZoom(z),
+        }))}
       />
     </>
   )
 }
 
-/** The cell's address, fx and what the cell holds, typed into in Edit; the save state at its end. */
+/**
+ * The cell's address, fx and what the cell holds, typed into in Edit.
+ * It is one line high and opens to show more; Alt+Enter breaks the line and Enter submits.
+ */
 function FormulaBar({
   cell,
   input,
+  cut,
   editable,
-  save,
+  tall,
+  onTall,
   onGo,
   onInput,
-  onRetry,
-  onUndo,
-  endRef,
-  pillRef,
+  onUnwritten,
+  draft,
+  onDraft,
+  onTooLong,
 }: {
   cell: string | null
   input: string
+  /** Whether `input` is only the start of what the cell holds, which is then not edited here. */
+  cut: boolean
   editable: boolean
-  save: Save | null
+  tall: boolean
+  onTall: (tall: boolean) => void
   onGo: (address: string) => void
-  onInput: (text: string) => void
-  onRetry: () => void
-  onUndo: () => void
-  endRef?: (el: HTMLElement | null) => void
-  pillRef?: (el: HTMLElement | null) => void
+  onInput: (cell: string, text: string) => void
+  /** What was typed for `cell` is gone, since another cell or text took its place in the bar. */
+  onUnwritten: (cell: string) => void
+  /** What was typed for `cell` before and is too long for it. */
+  draft: string | null
+  /** Keeps what is typed for `cell` while it is too long, or lets go of it. */
+  onDraft: (cell: string, text: string | null) => void
+  onTooLong: (cell: string, over: OverCell) => void
 }) {
   const { t } = useTranslation('artifacts')
+  const cutId = useId()
   const [address, setAddress] = useState(cell ?? '')
-  const [text, setText] = useState(input)
+  const [text, setText] = useState(() => draft ?? shownCellText(input))
+  const writable = editable && !cut && cell !== null && parseCell(cell) !== null
+  const over = writable ? overCell(editedCellText(input, text)) : null
+  // What the cell was last given, so leaving the bar after Enter does not write it again.
+  const given = useRef(input)
+  const cancelled = useRef(false)
+  const submit = () => {
+    if (!writable || cancelled.current) return
+    const next = editedCellText(input, text)
+    if (next === given.current) return
+    given.current = next
+    if (over) onTooLong(cell, over)
+    else onInput(cell, next)
+  }
+  const cancel = (field: HTMLTextAreaElement) => {
+    given.current = input
+    setText(shownCellText(input))
+    if (cell) onDraft(cell, null)
+    // Leaving the bar submits, and would still see the text just dropped.
+    cancelled.current = true
+    field.blur()
+    cancelled.current = false
+  }
+  // Typed and not submitted when the bar turns to another cell, as right after a quick switch.
+  const dropped = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    dropped.current = () => {
+      if (writable && !over && editedCellText(input, text) !== given.current) onUnwritten(cell)
+    }
+  })
+  useEffect(() => () => dropped.current?.(), [])
   return (
-    <div className="awb-fbar">
+    <div className="awb-fbar" data-tall={tall || undefined}>
       <input
         className="awb-ref"
         value={address}
@@ -777,6 +1112,8 @@ function FormulaBar({
         spellCheck={false}
         onChange={(event) => setAddress(event.target.value.toUpperCase())}
         onFocus={(event) => event.target.select()}
+        // The address beside the text is that of the cell the text is written to, never one half typed.
+        onBlur={() => setAddress(cell ?? '')}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing) return
           if (event.key === 'Enter') {
@@ -791,48 +1128,66 @@ function FormulaBar({
         }}
       />
       <span className="awb-fx" aria-hidden>
-        <Icon icon={FunctionIcon} size={15} />
+        <Icon icon={FunctionIcon} size={16} />
       </span>
-      <input
+      <textarea
         className="awb-formula"
-        value={text}
-        readOnly={!editable || cell === null || parseCell(cell) === null}
+        value={writable ? text : shownCellText(input)}
+        rows={1}
+        wrap={tall ? 'soft' : 'off'}
+        readOnly={!writable}
         aria-label={t('sheet.formula')}
         spellCheck={false}
-        maxLength={BOOK_INPUT_CHARS}
-        onChange={(event) => setText(event.target.value)}
+        aria-invalid={over !== null || undefined}
+        onChange={(event) => {
+          const next = event.target.value
+          setText(next)
+          if (writable) onDraft(cell, overCell(editedCellText(input, next)) ? next : null)
+        }}
         onKeyDown={(event) => {
-          if (event.nativeEvent.isComposing) return
-          if (event.key === 'Enter' && editable) {
+          // The Enter that picks what an input method offers, which Safari sends as 229.
+          if (event.nativeEvent.isComposing || event.keyCode === 229) {
+            if (event.key === 'Escape') event.stopPropagation()
+            return
+          }
+          if (event.key === 'Enter') {
             event.preventDefault()
-            if (text !== input) onInput(text)
+            // Typed as the browser would, so undo takes it back.
+            if (!event.altKey) submit()
+            else if (writable) document.execCommand('insertText', false, '\n')
           } else if (event.key === 'Escape') {
             event.stopPropagation()
-            setText(input)
-            event.currentTarget.blur()
+            cancel(event.currentTarget)
           }
         }}
-        onBlur={() => {
-          if (editable && text !== input) onInput(text)
-        }}
+        aria-describedby={cut || over ? cutId : undefined}
+        onBlur={submit}
       />
-      {pillRef && <span ref={pillRef} className="awb-fbar__pill" />}
-      {save && (
-        <span className="awb-fbar__end">
-          <SaveChip save={sheetSave(save, t)} onRetry={onRetry} />
-          <button
-            type="button"
-            className="awb-undo"
-            aria-label={t('doc.undo')}
-            title={t('doc.undo')}
-            disabled={!save.undo || save.state === 'saving'}
-            onClick={onUndo}
-          >
-            <Icon icon={Undo02Icon} size={14} />
-          </button>
+      {cut && (
+        <span id={cutId} className="awb-cut" title={t('sheet.inputCut')}>
+          {t('sheet.inputCut')}
         </span>
       )}
-      {endRef && <span ref={endRef} className="awb-fbar__end" />}
+      {over && (
+        <span id={cutId} role="status" className="awb-cut awb-over">
+          {t('sheet.typedLength', {
+            length: numberText(over.length),
+            max: numberText(over.max),
+          })}
+        </span>
+      )}
+      <button
+        type="button"
+        className="awb-undo awb-tall"
+        aria-expanded={tall}
+        aria-label={t(tall ? 'sheet.formulaLess' : 'sheet.formulaMore')}
+        title={t(tall ? 'sheet.formulaLess' : 'sheet.formulaMore')}
+        // Keeps the caret in the formula.
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => onTall(!tall)}
+      >
+        <Icon icon={ArrowDown01Icon} size={12} />
+      </button>
     </div>
   )
 }
@@ -880,34 +1235,53 @@ function ChangedCell({
   )
 }
 
-/** The tools: formats while editing; what changed and the filter while viewing; comment and ask. */
-function BookDock({
+/** The tools: undo, the formats and the charts while editing; the filter and comment always. */
+function BookTools({
   editing,
-  narrow,
-  changes,
+  save,
   ask,
   commentOn,
   onFormat,
   onComment,
-  onChanges,
-  onAsk,
+  onRetry,
+  onUndo,
 }: {
   editing: boolean
-  narrow: boolean
-  changes: number | null
-  ask: { label: string; mark: ReactNode } | null
+  save: Save | null
+  ask: DockAsk | null
   commentOn: boolean
   onFormat: (format: BookFormat, color?: string) => void
   onComment: () => void
-  onChanges: () => void
-  onAsk: (() => void) | null
+  onRetry: () => void
+  onUndo: () => void
 }) {
   const { t } = useTranslation('artifacts')
+  useBarSave(save ? sheetSave(save, t) : null, onRetry)
+  const undo = {
+    label: t('doc.undo'),
+    icon: Undo02Icon,
+    disabled: !save?.undo || save.state === 'saving',
+  }
+  const does = (id: BookFormat, group: string, label: string, icon: IconSvgElement): DockTool => ({
+    id,
+    group,
+    node: <DockButton label={label} icon={icon} onClick={() => onFormat(id)} />,
+    more: [{ label, icon, onSelect: () => onFormat(id) }],
+  })
+  const picks = (
+    id: string,
+    group: string,
+    label: string,
+    icon: IconSvgElement,
+    items: MenuItem[],
+  ): DockTool => ({
+    id,
+    group,
+    node: <DockMenu label={label} icon={icon} items={items} />,
+    more: [{ label, icon, submenu: items }],
+  })
   const numberItems: MenuItem[] = (['plain', 'number', 'currency', 'percent'] as const).map(
-    (f) => ({
-      label: t(`sheet.format.${f}`),
-      onSelect: () => onFormat(f),
-    }),
+    (f) => ({ label: t(`sheet.format.${f}`), onSelect: () => onFormat(f) }),
   )
   const fillItems: MenuItem[] = [
     ...SHEET_FILLS.map((fill) => ({
@@ -923,127 +1297,47 @@ function BookDock({
   const chartItems: MenuItem[] = (
     ['chart-column', 'chart-bar', 'chart-line', 'chart-area', 'chart-pie'] as const
   ).map((f) => ({ label: t(`sheet.chart.${f}`), onSelect: () => onFormat(f) }))
-  const menu = (
-    label: string,
-    icon: Parameters<typeof Icon>[0]['icon'],
-    items: MenuItem[],
-    words?: string,
-  ) => (
-    <Dropdown
-      side="top"
-      align="start"
-      items={items}
-      trigger={({ open, toggle }) => (
-        <button
-          type="button"
-          aria-label={words ? undefined : label}
-          title={label}
-          aria-expanded={open}
-          aria-haspopup="menu"
-          onClick={toggle}
-          className="avs-dock__btn"
-          data-text={words ? '' : undefined}
-        >
-          <Icon icon={icon} size={15} />
-          {words}
-        </button>
-      )}
-    />
-  )
-  const askButton = ask && onAsk && (
-    <button
-      type="button"
-      title={ask.label}
-      onClick={onAsk}
-      className="avs-dock__btn aps-ask"
-      data-text=""
-    >
-      <span className="aps-ask__mark" aria-hidden>
-        {ask.mark}
-      </span>
-      {!narrow && ask.label}
-    </button>
-  )
-  const comment = (
-    <DockButton
-      label={t('sheet.comment')}
-      icon={Comment01Icon}
-      pressed={commentOn}
-      onClick={onComment}
-    />
-  )
-  if (!editing) {
-    return (
-      <ViewerSlot slot="dock">
-        {changes !== null && (
-          <DockButton label={t('doc.changes')} icon={Clock01Icon} onClick={onChanges}>
-            {narrow ? undefined : t('doc.changes')}
-          </DockButton>
-        )}
-        <DockButton
-          label={t('sheet.filter')}
-          icon={FilterIcon}
-          onClick={() => onFormat('filter')}
-        />
-        <DockRule />
-        {comment}
-        {askButton}
-      </ViewerSlot>
-    )
-  }
-  if (narrow) {
-    const more: MenuItem[] = [
-      ...numberItems,
-      { label: t('sheet.bold'), divider: true, onSelect: () => onFormat('bold') },
-      { label: t('sheet.italic'), onSelect: () => onFormat('italic') },
-      { label: t('sheet.merge'), onSelect: () => onFormat('merge') },
-      { label: t('sheet.sortAsc'), divider: true, onSelect: () => onFormat('sort-asc') },
-      { label: t('sheet.sortDesc'), onSelect: () => onFormat('sort-desc') },
-      ...chartItems.map((item, i) => (i === 0 ? { ...item, divider: true } : item)),
-    ]
-    return (
-      <ViewerSlot slot="dock">
-        {menu(t('viewer.more'), MoreHorizontalIcon, more)}
-        {menu(t('sheet.fill.label'), PaintBucketIcon, fillItems)}
-        {menu(t('sheet.border.label'), BorderAll02Icon, borderItems)}
-        <DockRule />
-        {comment}
-        {askButton}
-      </ViewerSlot>
-    )
-  }
+  const sortItems: MenuItem[] = [
+    { label: t('sheet.sortAsc'), onSelect: () => onFormat('sort-asc') },
+    { label: t('sheet.sortDesc'), onSelect: () => onFormat('sort-desc') },
+  ]
   return (
-    <ViewerSlot slot="dock">
-      {menu(t('sheet.format.label'), PercentIcon, numberItems, t('sheet.format.label'))}
-      <DockButton
-        label={t('sheet.format.percent')}
-        icon={PercentIcon}
-        onClick={() => onFormat('percent')}
-      />
-      <DockRule />
-      <DockButton label={t('sheet.bold')} icon={TextBoldIcon} onClick={() => onFormat('bold')} />
-      <DockButton
-        label={t('sheet.italic')}
-        icon={TextItalicIcon}
-        onClick={() => onFormat('italic')}
-      />
-      {menu(t('sheet.fill.label'), PaintBucketIcon, fillItems)}
-      {menu(t('sheet.border.label'), BorderAll02Icon, borderItems)}
-      <DockButton
-        label={t('sheet.merge')}
-        icon={ArrowExpandIcon}
-        onClick={() => onFormat('merge')}
-      />
-      <DockRule />
-      {menu(t('sheet.sort'), SortingAZ01Icon, [
-        { label: t('sheet.sortAsc'), onSelect: () => onFormat('sort-asc') },
-        { label: t('sheet.sortDesc'), onSelect: () => onFormat('sort-desc') },
-      ])}
-      <DockButton label={t('sheet.filter')} icon={FilterIcon} onClick={() => onFormat('filter')} />
-      {menu(t('sheet.chart.label'), ChartColumnIcon, chartItems)}
-      <DockRule />
-      {comment}
-      {askButton}
-    </ViewerSlot>
+    <ViewerDock
+      ask={ask}
+      tools={[
+        (editing || save) && {
+          id: 'undo',
+          group: 'save',
+          node: <DockButton {...undo} onClick={onUndo} />,
+          more: [{ ...undo, onSelect: onUndo }],
+        },
+        ...(editing
+          ? [
+              does('bold', 'text', t('sheet.bold'), TextBoldIcon),
+              does('italic', 'text', t('sheet.italic'), TextItalicIcon),
+              picks('number', 'cells', t('sheet.format.label'), PercentIcon, numberItems),
+              picks('fill', 'cells', t('sheet.fill.label'), PaintBucketIcon, fillItems),
+              picks('border', 'cells', t('sheet.border.label'), BorderAll02Icon, borderItems),
+              does('merge', 'cells', t('sheet.merge'), ArrowExpandIcon),
+              picks('sort', 'data', t('sheet.sort'), SortingAZ01Icon, sortItems),
+            ]
+          : []),
+        does('filter', 'data', t('sheet.filter'), FilterIcon),
+        editing && picks('chart', 'data', t('sheet.chart.label'), ChartColumnIcon, chartItems),
+        {
+          id: 'comment',
+          group: 'comment',
+          node: (
+            <DockButton
+              label={t('sheet.comment')}
+              icon={Comment01Icon}
+              pressed={commentOn}
+              onClick={onComment}
+            />
+          ),
+          more: [{ label: t('sheet.comment'), icon: Comment01Icon, onSelect: onComment }],
+        },
+      ]}
+    />
   )
 }

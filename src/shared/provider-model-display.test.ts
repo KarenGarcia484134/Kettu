@@ -5,8 +5,8 @@ import {
   formatInlineModelPrice,
   formatModelPriceAmount,
   modelIdNamespace,
-  resolveModelDisambiguators,
-  resolveModelRowAction,
+  resolveFloatingTooltipPosition,
+  resolveModelOrigins,
 } from './provider-model-display'
 
 describe('provider-model-display', () => {
@@ -80,65 +80,6 @@ describe('provider-model-display', () => {
     })
   })
 
-  describe('resolveModelRowAction', () => {
-    it('always provides an edit entry for models with a known context length', () => {
-      expect(resolveModelRowAction({ contextWindow: 256_000, price: null }, true)).toEqual({
-        showEditAction: true,
-        editKind: 'edit',
-        contextLabel: '256K',
-        priceLabel: null,
-      })
-    })
-
-    it('exposes both context and inline price tags when configured', () => {
-      expect(
-        resolveModelRowAction(
-          { contextWindow: 256_000, price: { input: 2.5, output: 10, currency: 'USD' } },
-          true,
-        ),
-      ).toEqual({
-        showEditAction: true,
-        editKind: 'edit',
-        contextLabel: '256K',
-        priceLabel: '$2.5 / $10',
-      })
-    })
-
-    it('keeps the fill-context prompt when context length is unknown', () => {
-      expect(resolveModelRowAction({ contextWindow: null, price: null }, true)).toEqual({
-        showEditAction: true,
-        editKind: 'fill-context',
-        contextLabel: null,
-        priceLabel: null,
-      })
-      expect(
-        resolveModelRowAction(
-          { contextWindow: null, price: { input: 1, output: 4, currency: 'CNY' } },
-          true,
-        ),
-      ).toEqual({
-        showEditAction: true,
-        editKind: 'fill-context',
-        contextLabel: null,
-        priceLabel: '¥1 / ¥4',
-      })
-    })
-
-    it('hides the edit trigger when the picker is not editable', () => {
-      expect(
-        resolveModelRowAction(
-          { contextWindow: 256_000, price: { input: 2.5, output: 10, currency: 'USD' } },
-          false,
-        ),
-      ).toEqual({
-        showEditAction: false,
-        editKind: 'edit',
-        contextLabel: '256K',
-        priceLabel: '$2.5 / $10',
-      })
-    })
-  })
-
   describe('modelIdNamespace', () => {
     it('extracts the prefix before the last slash and returns null without a namespace', () => {
       expect(modelIdNamespace('sjb-cpa/minimax-m4')).toBe('sjb-cpa')
@@ -152,263 +93,177 @@ describe('provider-model-display', () => {
     })
   })
 
-  describe('resolveModelDisambiguators', () => {
-    it('leaves rows without a display-name clash untouched', () => {
-      const result = resolveModelDisambiguators([
-        {
-          key: 'a',
-          displayName: 'MiniMax-M4',
-          modelId: 'sjb-cpa/minimax-m4',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
-        {
-          key: 'b',
-          displayName: 'DeepSeek-V4',
-          modelId: 'sjb-cpa/deepseek-v4',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
+  describe('resolveModelOrigins', () => {
+    const row = (
+      sourceName: string,
+      modelId: string,
+      displayName: string,
+      sourceId = sourceName,
+      sourceHint?: string,
+    ) => ({
+      key: `${sourceId}:${modelId}`,
+      displayName,
+      modelId,
+      sourceId,
+      sourceName,
+      ...(sourceHint ? { sourceHint } : {}),
+    })
+    const read = (items: ReturnType<typeof row>[]): string[] =>
+      [...resolveModelOrigins(items).values()].map(({ source, upstream }) =>
+        [source, upstream].filter(Boolean).join(' · '),
+      )
+
+    it('names the source and the upstream of every model of a gateway with several (#11168)', () => {
+      const items = [
+        row('Magpie', 'opencode/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash'),
+        row('Magpie', 'workbuddy/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash'),
+        row('Magpie', 'workbuddy/minimax-m4', 'MiniMax-M4'),
+        row('Magpie', 'auto', 'Auto'),
+        row('DeepSeek', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash'),
+      ]
+      expect(read(items)).toEqual([
+        'Magpie · opencode',
+        'Magpie · workbuddy',
+        'Magpie · workbuddy',
+        'Magpie',
+        'DeepSeek',
       ])
-      expect(result.size).toBe(0)
+      // A model reads the same whichever others are listed.
+      expect(read(items.slice(2))).toEqual(['Magpie · workbuddy', 'Magpie', 'DeepSeek'])
     })
 
-    it('uses the namespace prefix for same-source rows with distinct namespaces', () => {
-      const result = resolveModelDisambiguators([
-        {
-          key: 'a',
-          displayName: 'MiniMax-M4',
-          modelId: 'sjb-cpa/minimax-m4',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
-        {
-          key: 'b',
-          displayName: 'MiniMax-M4',
-          modelId: 'cpa-2/minimax-m4',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
-        {
-          key: 'c',
-          displayName: 'GLM-5',
-          modelId: 'sjb-cpa/glm-5',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
+    it('leaves out the upstream of a source with one', () => {
+      expect(
+        read([
+          row('Fireworks', 'accounts/fireworks/models/glm-5', 'GLM-5'),
+          row('Fireworks', 'accounts/fireworks/models/kimi-k3', 'Kimi K3'),
+          row('Claude Ultra', 'claude-opus-5-6', 'Opus 5.6', ''),
+          row('OpenRouter', 'openrouter/anthropic/claude-opus-5.6', 'Opus 5.6'),
+          row('OpenRouter', 'openrouter/z-ai/glm-5', 'GLM-5'),
+        ]),
+      ).toEqual([
+        'Fireworks',
+        'Fireworks',
+        'Claude Ultra',
+        'OpenRouter · anthropic',
+        'OpenRouter · z-ai',
       ])
-      expect(result.get('a')).toBe('sjb-cpa')
-      expect(result.get('b')).toBe('cpa-2')
-      expect(result.has('c')).toBe(false)
     })
 
-    it('falls back to full model ID for same-source rows without namespaces or sharing a namespace', () => {
-      const noNs = resolveModelDisambiguators([
-        {
-          key: 'a',
-          displayName: 'MiniMax-M4',
-          modelId: 'minimax-m4-preview',
-          sourceId: 'p-custom',
-          sourceName: 'Custom',
-        },
-        {
-          key: 'b',
-          displayName: 'MiniMax-M4',
-          modelId: 'minimax-m4-202606',
-          sourceId: 'p-custom',
-          sourceName: 'Custom',
-        },
+    it('tells apart models of one name and one upstream or source', () => {
+      expect(
+        read([
+          row('Magpie', 'qoder/m4-fast', 'MiniMax-M4'),
+          row('Magpie', 'qoder/m4-pro', 'MiniMax-M4'),
+          row('Magpie', 'wb/m4', 'MiniMax-M4'),
+          row('Proxy', 'glm-5', 'GLM-5', 'p1', 'a.example.com'),
+          row('proxy', 'glm-5', 'GLM-5', 'p2', 'b.example.com'),
+          row('Relay', 'glm-5', 'GLM-5', 'r1', 'c.example.com'),
+          row('Relay', 'glm-5', 'GLM-5', 'r2', 'c.example.com'),
+        ]),
+      ).toEqual([
+        'Magpie · qoder/m4-fast',
+        'Magpie · qoder/m4-pro',
+        'Magpie · wb',
+        'Proxy · a.example.com',
+        'proxy · b.example.com',
+        'Relay · r1',
+        'Relay · r2',
       ])
-      expect(noNs.get('a')).toBe('minimax-m4-preview')
-      expect(noNs.get('b')).toBe('minimax-m4-202606')
+    })
+  })
 
-      const mixedAndSharedNs = resolveModelDisambiguators([
-        {
-          key: 'a',
-          displayName: 'MiniMax-M4',
-          modelId: 'sjb-cpa/minimax-m4-fast',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
-        {
-          key: 'b',
-          displayName: 'MiniMax-M4',
-          modelId: 'sjb-cpa/minimax-m4-pro',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
-        {
-          key: 'c',
-          displayName: 'MiniMax-M4',
-          modelId: 'cpa-2/minimax-m4',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
-        {
-          key: 'd',
-          displayName: 'MiniMax-M4',
-          modelId: 'minimax-m4',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
-      ])
-      expect(mixedAndSharedNs.get('a')).toBe('sjb-cpa/minimax-m4-fast')
-      expect(mixedAndSharedNs.get('b')).toBe('sjb-cpa/minimax-m4-pro')
-      expect(mixedAndSharedNs.get('c')).toBe('cpa-2')
-      expect(mixedAndSharedNs.get('d')).toBe('minimax-m4')
+  describe('resolveFloatingTooltipPosition', () => {
+    it('places the tooltip below the chip when room permits', () => {
+      expect(
+        resolveFloatingTooltipPosition(
+          { top: 200, bottom: 224, left: 160, right: 240 },
+          { width: 220, height: 80 },
+          { width: 1200, height: 800 },
+        ),
+      ).toEqual({
+        top: 230,
+        left: 160,
+        placement: 'bottom',
+      })
     })
 
-    it('falls back to full model ID when a namespace prefix equals another row bare ID', () => {
-      const result = resolveModelDisambiguators([
-        {
-          key: 'a',
-          displayName: 'Model X',
-          modelId: 'foo/bar',
-          sourceId: 'p-1',
-          sourceName: 'Gateway',
-        },
-        {
-          key: 'b',
-          displayName: 'Model X',
-          modelId: 'foo',
-          sourceId: 'p-1',
-          sourceName: 'Gateway',
-        },
-      ])
-      expect(result.get('a')).toBe('foo/bar')
-      expect(result.get('b')).toBe('foo')
+    it('flips above the chip near the bottom of the viewport to prevent scroll overflow', () => {
+      expect(
+        resolveFloatingTooltipPosition(
+          { top: 710, bottom: 734, left: 320, right: 410 },
+          { width: 240, height: 84 },
+          { width: 1200, height: 788 },
+        ),
+      ).toEqual({
+        top: 620,
+        left: 320,
+        placement: 'top',
+      })
     })
 
-    it('uses the source name when colliding models come from distinct sources', () => {
-      const result = resolveModelDisambiguators([
-        {
-          key: 'official',
-          displayName: 'Sonnet 4.6',
-          modelId: 'claude-sonnet-4-6',
-          sourceId: '',
-          sourceName: 'Official login',
-        },
-        {
-          key: 'magpie',
-          displayName: 'Sonnet 4.6',
-          modelId: 'sjb-cpa/claude-sonnet-4-6',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
-      ])
-      expect(result.get('official')).toBe('Official login')
-      expect(result.get('magpie')).toBe('Magpie')
+    it('clamps horizontally inside viewport edges for wide tooltips', () => {
+      expect(
+        resolveFloatingTooltipPosition(
+          { top: 180, bottom: 204, left: 1050, right: 1140 },
+          { width: 280, height: 80 },
+          { width: 1200, height: 800 },
+        ),
+      ).toEqual({
+        top: 210,
+        left: 912,
+        placement: 'bottom',
+      })
+
+      expect(
+        resolveFloatingTooltipPosition(
+          { top: 180, bottom: 204, left: -20, right: 60 },
+          { width: 220, height: 80 },
+          { width: 1200, height: 800 },
+        ),
+      ).toEqual({
+        top: 210,
+        left: 8,
+        placement: 'bottom',
+      })
     })
 
-    it('combines source name and namespace/ID when one source repeats or multiple sources share a name', () => {
-      const multiInOneSource = resolveModelDisambiguators([
-        {
-          key: 'm1',
-          displayName: 'MiniMax-M4',
-          modelId: 'sjb-cpa/minimax-m4',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
-        {
-          key: 'm2',
-          displayName: 'MiniMax-M4',
-          modelId: 'cpa-2/minimax-m4',
-          sourceId: 'p-magpie',
-          sourceName: 'Magpie',
-        },
-        {
-          key: 'or',
-          displayName: 'MiniMax-M4',
-          modelId: 'minimax/minimax-m4',
-          sourceId: 'p-or',
-          sourceName: 'OpenRouter',
-        },
-      ])
-      expect(multiInOneSource.get('m1')).toBe('Magpie · sjb-cpa')
-      expect(multiInOneSource.get('m2')).toBe('Magpie · cpa-2')
-      expect(multiInOneSource.get('or')).toBe('OpenRouter')
+    it('respects top chrome clearance and picks the roomier side in tight viewports', () => {
+      expect(
+        resolveFloatingTooltipPosition(
+          { top: 60, bottom: 84, left: 100, right: 180 },
+          { width: 220, height: 90 },
+          { width: 800, height: 150, topPadding: 40 },
+        ),
+      ).toEqual({
+        top: 52,
+        left: 100,
+        placement: 'bottom',
+      })
 
-      const sameSourceName = resolveModelDisambiguators([
-        {
-          key: 'p1',
-          displayName: 'MiniMax-M4',
-          modelId: 'sjb-cpa/minimax-m4',
-          sourceId: 'prov-1',
-          sourceName: 'Magpie',
-        },
-        {
-          key: 'p2',
-          displayName: 'MiniMax-M4',
-          modelId: 'cpa-2/minimax-m4',
-          sourceId: 'prov-2',
-          sourceName: 'Magpie',
-        },
-      ])
-      expect(sameSourceName.get('p1')).toBe('Magpie · sjb-cpa')
-      expect(sameSourceName.get('p2')).toBe('Magpie · cpa-2')
+      expect(
+        resolveFloatingTooltipPosition(
+          { top: 110, bottom: 134, left: 100, right: 180 },
+          { width: 220, height: 90 },
+          { width: 800, height: 150, topPadding: 40 },
+        ),
+      ).toEqual({
+        top: 40,
+        left: 100,
+        placement: 'top',
+      })
     })
 
-    it('breaks ties with sourceHint or sourceId when different sources share both name and model ID', () => {
-      const withHint = resolveModelDisambiguators([
-        {
-          key: 'p1',
-          displayName: 'MiniMax-M4',
-          modelId: 'minimax-m4',
-          sourceId: 'prov-1',
-          sourceName: 'Proxy',
-          sourceHint: 'a.example.com',
-        },
-        {
-          key: 'p2',
-          displayName: 'MiniMax-M4',
-          modelId: 'minimax-m4',
-          sourceId: 'prov-2',
-          sourceName: 'Proxy',
-          sourceHint: 'b.example.com',
-        },
-      ])
-      expect(withHint.get('p1')).toBe('Proxy · a.example.com')
-      expect(withHint.get('p2')).toBe('Proxy · b.example.com')
-
-      const withoutHint = resolveModelDisambiguators([
-        {
-          key: 'p1',
-          displayName: 'MiniMax-M4',
-          modelId: 'minimax-m4',
-          sourceId: 'prov-1',
-          sourceName: 'Proxy',
-        },
-        {
-          key: 'p2',
-          displayName: 'MiniMax-M4',
-          modelId: 'minimax-m4',
-          sourceId: 'prov-2',
-          sourceName: 'Proxy',
-        },
-      ])
-      expect(withoutHint.get('p1')).toBe('Proxy · prov-1')
-      expect(withoutHint.get('p2')).toBe('Proxy · prov-2')
-    })
-
-    it('detects collisions case-insensitively and ignores surrounding whitespace', () => {
-      const result = resolveModelDisambiguators([
-        {
-          key: 'a',
-          displayName: ' MiniMax-M4 ',
-          modelId: 'sjb-cpa/minimax-m4',
-          sourceId: 'p-1',
-          sourceName: 'Magpie',
-        },
-        {
-          key: 'b',
-          displayName: 'minimax-m4',
-          modelId: 'cpa-2/minimax-m4',
-          sourceId: 'p-1',
-          sourceName: 'Magpie',
-        },
-      ])
-      expect(result.get('a')).toBe('sjb-cpa')
-      expect(result.get('b')).toBe('cpa-2')
+    it('handles non-finite coordinates defensively without returning NaN', () => {
+      const pos = resolveFloatingTooltipPosition(
+        { top: Number.NaN, bottom: Number.NaN, left: Number.POSITIVE_INFINITY, right: 0 },
+        { width: Number.NaN, height: -10 },
+        { width: 800, height: 600, topPadding: 40 },
+      )
+      expect(Number.isFinite(pos.top)).toBe(true)
+      expect(Number.isFinite(pos.left)).toBe(true)
+      expect(pos.top).toBeGreaterThanOrEqual(40)
+      expect(pos.left).toBeGreaterThanOrEqual(8)
     })
   })
 })

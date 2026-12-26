@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { continueResends, stoppedTurn, type StoppedTurnInput } from './continue-turn'
 import {
   applyPatchInPlace,
   applyPatches,
@@ -8,16 +9,21 @@ import {
   entryMessageId,
   failedAfterTurnEnd,
   failedTurnRetryContent,
+  fenceToolOutput,
   hasTrailingRetryableNotice,
+  isAttachment,
   isDiffHunk,
   isKettuDividerEvent,
   isLatestLimitContinueNotice,
   isMemoryProposal,
   isMemoryStep,
+  isOptimisticSendingId,
   isThreadEntry,
   isToolAutoReview,
   isToolContent,
   lastVisibleEntry,
+  OUTPUT_FENCE_RUN,
+  kettuEventFrom,
   latestErrorNotice,
   outOfCreditTurn,
   parseAgyInlineWarning,
@@ -718,6 +724,8 @@ describe('isThreadEntry', () => {
       after: 'm:1',
     },
     { kind: 'compaction', id: 'c:1', status: 'completed', summary: '' },
+    { kind: 'compaction', id: 'c:2', status: 'completed', summary: '', trigger: 'idle' },
+    { kind: 'compaction', id: 'c:3', status: 'completed', summary: '', trigger: 'user' },
     { kind: 'turn_end', id: 'e:4', stopReason: 'end_turn', durationMs: 5 },
     { kind: 'turn_end', id: 'e:8', stopReason: 'cancelled', durationMs: 5, after: 't:1' },
     { kind: 'git', id: 'g:1', event: 'commit', commits: [{ oid: 'a', subject: 'b' }], more: 0 },
@@ -1162,6 +1170,9 @@ describe('isThreadEntry', () => {
     expect(isThreadEntry({ ...botTargetAccess, registerProjectOnly: false })).toBe(false)
     expect(isThreadEntry({ ...botTargetAccess, unregisterProjectOnly: true })).toBe(true)
     expect(isThreadEntry({ ...botTargetAccess, unregisterProjectOnly: false })).toBe(false)
+    const handoff = { botId: 'bot-2', name: 'Ops', handle: 'ops', text: 'Restart staging' }
+    expect(isThreadEntry({ ...botTargetAccess, handoff })).toBe(true)
+    expect(isThreadEntry({ ...botTargetAccess, handoff: { ...handoff, text: 1 } })).toBe(false)
     expect(
       isThreadEntry({
         ...botTargetAccess,
@@ -1699,6 +1710,70 @@ describe('retryableTurn', () => {
   })
 })
 
+describe('a turn that stopped early (#9357)', () => {
+  const input = (overrides: Partial<StoppedTurnInput> = {}): StoppedTurnInput => ({
+    status: 'ready',
+    origin: 'user',
+    lastTurn: { reason: 'cancelled', endedAt: 5 },
+    ...overrides,
+  })
+
+  it('is one that was stopped, failed, hit a limit or was cut by a restart', () => {
+    expect(stoppedTurn(input())?.reason).toBe('cancelled')
+    expect(stoppedTurn(input({ lastTurn: { reason: 'failed', endedAt: 5 } }))?.reason).toBe(
+      'failed',
+    )
+    expect(stoppedTurn(input({ lastTurn: { reason: 'limit', endedAt: 5 } }))).toEqual({
+      key: 'limit:5',
+      reason: 'limit',
+      continuesAt: null,
+    })
+    expect(
+      stoppedTurn(input({ lastTurn: null, interrupted: { at: 7, reason: 'update' } }))?.reason,
+    ).toBe('interrupted')
+  })
+
+  it('is none that ended normally, still runs or waits for the user', () => {
+    expect(stoppedTurn(input({ lastTurn: { reason: 'end_turn', endedAt: 5 } }))).toBeNull()
+    expect(stoppedTurn(input({ lastTurn: undefined }))).toBeNull()
+    for (const status of ['running', 'awaiting_permission', 'starting'] as const) {
+      expect(stoppedTurn(input({ status }))).toBeNull()
+    }
+  })
+
+  it('leaves the button to Send once the composer holds a message', () => {
+    expect(stoppedTurn(input({ holdsMessage: true }))).toBeNull()
+  })
+
+  it('names the planned time, unless another agent takes over', () => {
+    const lastTurn = { reason: 'limit', endedAt: 5, continuesAt: 900 } as const
+    expect(stoppedTurn(input({ lastTurn }))?.continuesAt).toBe(900)
+    expect(stoppedTurn(input({ lastTurn, hasPendingSwitch: true }))?.continuesAt).toBeNull()
+  })
+
+  it('needs a session that takes a message', () => {
+    expect(stoppedTurn(input({ origin: 'subagent' }))).toBeNull()
+    expect(stoppedTurn(input({ heldOutside: true }))).toBeNull()
+    expect(stoppedTurn(input({ mustSwitch: true }))).toBeNull()
+    expect(stoppedTurn(input({ mustSwitch: true, hasPendingSwitch: true }))).not.toBeNull()
+    expect(stoppedTurn(input({ status: 'auth_required' }))).toBeNull()
+    expect(stoppedTurn(input({ status: 'auth_required', hasPendingSwitch: true }))).not.toBeNull()
+  })
+
+  it('sends the message again only when the failed turn left no work', () => {
+    const failed: ThreadEntry = {
+      kind: 'notice',
+      id: 'e:9',
+      severity: 'error',
+      title: 'The turn failed',
+      cause: 'turn_failed',
+    }
+    expect(continueResends(state([user, failed]))).toBe(true)
+    expect(continueResends(state([user, agent, failed]))).toBe(false)
+    expect(continueResends(state([user, agent]))).toBe(false)
+  })
+})
+
 describe('turnFailedNoticeState and dismissal eligibility (#5765)', () => {
   const user: ThreadEntry = {
     kind: 'user',
@@ -1829,6 +1904,9 @@ describe('entryMessageId', () => {
     expect(entryMessageId('e:12')).toBeNull()
     expect(entryMessageId('t:call_1')).toBeNull()
     expect(entryMessageId('sm:msg_1')).toBeNull()
+    expect(entryMessageId('')).toBeNull()
+    expect(entryMessageId(null)).toBeNull()
+    expect(entryMessageId(undefined)).toBeNull()
   })
 })
 
@@ -2008,6 +2086,45 @@ describe("a Bot's message origin", () => {
 })
 
 describe("Kettu's event on a message origin", () => {
+  it('keeps a work stall event with whole minutes only (#8518)', () => {
+    expect(parseFromKettuEvent({ kind: 'work_stall', minutes: 5, extra: 1 })).toEqual({
+      kind: 'work_stall',
+      minutes: 5,
+    })
+    for (const minutes of [0, -1, 1.5, Number.NaN, '5', undefined]) {
+      expect(parseFromKettuEvent({ kind: 'work_stall', minutes })).toBeUndefined()
+    }
+  })
+
+  it('reads a stall notice stored before it carried an event (#8518)', () => {
+    const from = { sessionId: 'work-1', title: 'Render', report: false as const }
+    const notice = (sessionId: string, silence: string) => [
+      {
+        type: 'text' as const,
+        text: [
+          '[Bot work stall notice \u2014 sub-session still running with no activity]',
+          `- [req-1] "Render" on Mac / app (sessionId=${sessionId}, running)`,
+          `Emitted a final assistant reply, then produced no output or tool activity for ${silence}.`,
+          '',
+          'This notice is non-destructive: the sub-session has NOT been stopped.',
+        ].join('\n'),
+      },
+    ]
+    expect(kettuEventFrom({ from, content: notice('work-1', '7 minutes') })).toEqual({
+      kind: 'work_stall',
+      minutes: 7,
+    })
+    expect(kettuEventFrom({ from, content: notice('work-1', '30 seconds') })).toEqual({
+      kind: 'work_stall',
+      minutes: 1,
+    })
+    // Text the user typed, or another session's message that only quotes a notice, stays a message.
+    expect(kettuEventFrom({ content: notice('work-1', '7 minutes') })).toBeUndefined()
+    expect(kettuEventFrom({ from, content: notice('work-2', '7 minutes') })).toBeUndefined()
+    const event = { kind: 'work_stall' as const, minutes: 9 }
+    expect(kettuEventFrom({ from: { ...from, event }, content: [] })).toEqual(event)
+  })
+
   it('keeps a known event and caps its label', () => {
     expect(
       parseFromSession({
@@ -2437,6 +2554,27 @@ describe('structured diff protocol guards', () => {
           { oldStart: 4, newStart: 4, oldText: 'd\ne\n', newText: 'd\nE\n' },
         ],
       },
+      {
+        type: 'diff',
+        path: 'unknown-create.ts',
+        oldText: null,
+        newText: 'const x = 1\n',
+        beforeUnknown: true,
+      },
+      {
+        type: 'diff',
+        path: 'crlf.ts',
+        oldText: 'a\nb\n',
+        newText: 'a\nc\n',
+        oldEol: 'crlf',
+      },
+      {
+        type: 'diff',
+        path: 'mixed.ts',
+        oldText: 'a\nb\nc\n',
+        newText: 'a\nB\nc\n',
+        oldEol: '1c1l1c',
+      },
     ]
 
     for (const diff of validDiffs) {
@@ -2447,6 +2585,12 @@ describe('structured diff protocol guards', () => {
 
   it('rejects malformed structured diff fields, partial ranges, and invalid hunk arrays', () => {
     const invalidDiffs: unknown[] = [
+      // beforeUnknown and oldEol constraints
+      { type: 'diff', path: 'a.ts', oldText: null, newText: 'b\n', beforeUnknown: false },
+      { type: 'diff', path: 'a.ts', oldText: 'a\n', newText: 'b\n', beforeUnknown: true },
+      { type: 'diff', path: 'a.ts', oldText: null, newText: 'b\n', oldEol: 'crlf' },
+      { type: 'diff', path: 'a.ts', oldText: 'a\n', newText: 'b\n', oldEol: 'invalid' },
+      { type: 'diff', path: 'a.ts', oldText: 'a\n', newText: 'b\n', oldEol: '0c' },
       // 单 Hunk 缺对、非法行号或 oldText 为 null
       { type: 'diff', path: 'a.ts', oldText: 'a\n', newText: 'b\n', oldStart: 5 },
       { type: 'diff', path: 'a.ts', oldText: 'a\n', newText: 'b\n', newStart: 5 },
@@ -2783,6 +2927,13 @@ describe('pendingInterSession read-only task projection (#5015)', () => {
           },
         },
         {
+          id: 'r-stall',
+          content: [{ type: 'text', text: 'Passive stall notice' }],
+          at: 150,
+          from: { sessionId: 'child-2', title: 'Child 2', report: false },
+          interSessionKind: 'notification',
+        },
+        {
           id: 't-1',
           content: [
             {
@@ -2792,6 +2943,7 @@ describe('pendingInterSession read-only task projection (#5015)', () => {
           ],
           at: 200,
           from: { sessionId: 'main-1', title: 'Main Session', hostName: 'Mac Studio' },
+          interSessionKind: 'directive',
         },
         {
           id: 'r-event',
@@ -2958,5 +3110,200 @@ describe('isUsageExemptWorkflowContainer (#6560)', () => {
         children,
       ),
     ).toBe(false)
+  })
+})
+
+describe('isAttachment animated flag validation (#6688)', () => {
+  const base = {
+    id: 'att-1',
+    type: 'image' as const,
+    name: 'demo.gif',
+    uri: 'file:///tmp/demo.gif',
+    mimeType: 'image/gif',
+    size: 4096,
+    sent: 'linked' as const,
+    thumb: 'data:image/webp;base64,AAAA',
+    blob: 'a'.repeat(64),
+  }
+
+  it('accepts omitted animated or animated: true and rejects invalid values', () => {
+    expect(isAttachment(base)).toBe(true)
+    expect(isAttachment({ ...base, animated: true })).toBe(true)
+    expect(isAttachment({ ...base, animated: false })).toBe(false)
+    expect(isAttachment({ ...base, animated: 'true' })).toBe(false)
+  })
+})
+
+describe('null or empty entry ID guards (#8539)', () => {
+  it('rejects null, missing, and empty entry IDs in isThreadEntry', () => {
+    expect(
+      isThreadEntry({ kind: 'agent', id: null, markdown: 'hi', attachments: [], streaming: false }),
+    ).toBe(false)
+    expect(
+      isThreadEntry({ kind: 'agent', id: '', markdown: 'hi', attachments: [], streaming: false }),
+    ).toBe(false)
+  })
+
+  it('guards optimistic sending id checks against null, undefined, and non-strings', () => {
+    expect(isOptimisticSendingId('sending-1')).toBe(true)
+    expect(isOptimisticSendingId('m:msg_1')).toBe(false)
+    expect(isOptimisticSendingId('')).toBe(false)
+    expect(isOptimisticSendingId(null)).toBe(false)
+    expect(isOptimisticSendingId(undefined)).toBe(false)
+    expect(isOptimisticSendingId(42)).toBe(false)
+  })
+
+  it('drops entries and patches with null or empty IDs across snapshot and patch reducers', () => {
+    const valid = {
+      kind: 'agent' as const,
+      id: 'm:ok',
+      markdown: 'ok',
+      attachments: [],
+      streaming: false,
+    }
+    const nullEntry = {
+      kind: 'agent' as const,
+      id: null as unknown as string,
+      markdown: 'broken',
+      attachments: [],
+      streaming: false,
+    }
+    const emptyEntry = {
+      kind: 'agent' as const,
+      id: '',
+      markdown: 'empty',
+      attachments: [],
+      streaming: false,
+    }
+
+    const fromSnap = threadFromSnapshot({
+      session,
+      entries: [valid, nullEntry, emptyEntry],
+      seq: 1,
+    })
+    expect(fromSnap.order).toEqual(['m:ok'])
+    expect(Object.keys(fromSnap.byId)).toEqual(['m:ok'])
+
+    const patched = applyPatches(fromSnap, [
+      { op: 'entry.add', entry: nullEntry },
+      { op: 'entry.add', entry: emptyEntry },
+      { op: 'entry.appendText', id: null as unknown as string, text: 'x' },
+      { op: 'entry.update', id: null as unknown as string, changes: { streaming: false } },
+    ])
+    expect(patched).toBe(fromSnap)
+
+    const owned = threadFromSnapshot({ session, entries: [valid], seq: 1 })
+    applyPatchInPlace(owned, { op: 'entry.add', entry: nullEntry })
+    applyPatchInPlace(owned, { op: 'entry.appendText', id: null as unknown as string, text: 'x' })
+    expect(owned.order).toEqual(['m:ok'])
+    expect(Object.keys(owned.byId)).toEqual(['m:ok'])
+
+    expect(prependEntries(fromSnap, [nullEntry, emptyEntry])).toBe(fromSnap)
+    expect(insertEntriesBefore(fromSnap, 'm:ok', [nullEntry, emptyEntry])).toBe(fromSnap)
+    expect(replacePrefixBefore(fromSnap, 'm:ok', [nullEntry, emptyEntry])).toBe(fromSnap)
+  })
+})
+
+describe('PendingPermission mcpTool validation (#8541)', () => {
+  const baseTool = {
+    kind: 'tool' as const,
+    id: 't1',
+    title: 'Run mcp_localops_query_status',
+    toolKind: 'execute' as const,
+    status: 'pending' as const,
+    locations: [],
+    content: [],
+    permissionResult: null,
+  }
+
+  it('accepts valid permission.mcpTool and rejects malformed values on tool and bot_work_request entries', () => {
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        permission: {
+          requestId: 'req-1',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          mcpTool: { server: 'localops', tool: 'query_status' },
+        },
+      }),
+    ).toBe(true)
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        permission: {
+          requestId: 'req-1',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          mcpTool: { server: '', tool: 'query_status' },
+        },
+      }),
+    ).toBe(false)
+    expect(
+      isThreadEntry({
+        ...baseTool,
+        permission: {
+          requestId: 'req-1',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          mcpTool: { server: 'localops', tool: 123 },
+        },
+      }),
+    ).toBe(false)
+
+    const baseWorkReq = {
+      kind: 'bot_work_request' as const,
+      id: 'bwr-1',
+      workSessionId: 'ws-1',
+      workSessionTitle: 'Task',
+      workAgentId: 'claude-code' as const,
+      workHostId: null,
+      workHostName: null,
+      toolTitle: 'Run mcp_localops_query_status',
+      toolKind: 'execute' as const,
+      locations: [],
+      permissionResult: null,
+      after: null,
+    }
+    expect(
+      isThreadEntry({
+        ...baseWorkReq,
+        permission: {
+          requestId: 'req-2',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          mcpTool: { server: 'localops', tool: 'query_status' },
+        },
+      }),
+    ).toBe(true)
+    expect(
+      isThreadEntry({
+        ...baseWorkReq,
+        permission: {
+          requestId: 'req-2',
+          options: [{ id: 'allow', name: 'Allow', kind: 'allow_once' }],
+          mcpTool: 'localops:query_status',
+        },
+      }),
+    ).toBe(false)
+  })
+})
+
+describe('fenceToolOutput', () => {
+  it.each([
+    ['plain text', 'a\nb', 3],
+    ['a fence of the same length', '```\na\n```', 4],
+    ['an indented fence after blank lines', 'a\n\n \t\n  `````\nb', 6],
+    ['a fence after each kind of line end', 'a\r```\u2028````\u2029`````\r\n``````', 7],
+    ['backticks inside a line', 'a ````` b', 3],
+    ['blank lines alone', '\n'.repeat(50), 3],
+  ])('puts a fence longer than any it holds around %s', (_name, text, length) => {
+    const fence = '`'.repeat(length)
+    expect(fenceToolOutput(text)).toBe(`${fence}\n${text.replace(/\n$/, '')}\n${fence}`)
+  })
+
+  it('reads each blank line once in its search for a fence', () => {
+    // An attempt starts at every line, so one that went on into the next lines would make output
+    // of blank lines take the square of its length.
+    for (const blank of ['\n', '  \n', '\t\n', '\r\n']) {
+      const [match] = `${blank.repeat(1_000)}  \`\`\``.matchAll(OUTPUT_FENCE_RUN)
+      expect(match?.[0]).toBe('  ```')
+    }
   })
 })

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import {
   Add01Icon,
   ArrowRight01Icon,
@@ -11,19 +11,20 @@ import {
   UserIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { CommunityWorkflow } from '@shared/market-community'
 import type { AgentId } from '@shared/thread'
-import type { StepPick, Workflow } from '@shared/workflow'
+import { withStepRoles, type StepPick, type Workflow } from '@shared/workflow'
 import { Button } from '@renderer/components/ui/button'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
+import { itemKey } from '@renderer/features/marketplace/model'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { TurnDots } from '../turn-dots'
 import { errorMessage, hostAt } from '@renderer/lib/host'
+import { prepareWorkflowForHostSave } from '@renderer/lib/workflow-host-save'
 import { cn } from '@renderer/lib/utils'
 import { openMarketplace, openWorkflowEditor } from '@renderer/stores/view'
 import { useHostWorkflows, useWorkflowsStore } from '@renderer/stores/workflows'
-import { WorkflowBlueprint } from './workflow-blueprint'
+import { WorkflowBlueprint, type WorkflowBlueprintHandle } from './workflow-blueprint'
 import {
   chooseWorkflowSelection,
   getWorkflowDraftOverrides,
@@ -38,6 +39,7 @@ import {
   workflowDraftScopeKey,
 } from './workflow-choice'
 import { stepChain, WORKFLOW_ICON, workflowBlocked, workflowName } from './workflow-picks'
+import { WorkflowRolePanel } from './workflow-role-panel'
 import { WorkflowSwitcher } from './workflow-switcher'
 
 const CARD_TONES = [
@@ -45,6 +47,17 @@ const CARD_TONES = [
   'bg-[color-mix(in_srgb,var(--thread-done)_12%,transparent)] text-(--thread-done)',
   'bg-[color-mix(in_srgb,var(--agent-teal)_12%,transparent)] text-(--agent-teal)',
 ] as const
+
+/** The workflow as the blueprint draws it, with the roles chosen for this launch. */
+function useDrawnWorkflow(
+  workflow: Workflow | null,
+  stepRoles: Record<string, string | null>,
+): Workflow | null {
+  return useMemo(
+    () => (workflow ? withStepRoles(workflow, stepRoles) : null),
+    [workflow, stepRoles],
+  )
+}
 
 /**
  * 新建会话页 Workflow 模式下的主承载区（A+B 组合）：
@@ -90,51 +103,24 @@ export function WorkflowLaunchCard({
   const draftStepPins = useWorkflowChoice(
     (s) => getWorkflowDraftOverrides(s.draftOverrides, draftScopeKey).stepPins,
   )
+  const draftStepRoles = useWorkflowChoice(
+    (s) => getWorkflowDraftOverrides(s.draftOverrides, draftScopeKey).stepRoles,
+  )
+  const blueprint = useRef<WorkflowBlueprintHandle>(null)
   const sortedLibrary = useMemo(
     () => sortLibraryWorkflows(workflows.entries, recentIds),
     [workflows.entries, recentIds],
   )
 
-  // 选中 Marketplace 模板时拉取其解析后的 Workflow Schema 用于蓝图展示。
-  const marketListingId = selection?.kind === 'market' ? selection.listingId : null
-  const [marketFlowState, setMarketFlowState] = useState<{
-    id: string
-    flow: CommunityWorkflow | null
-    error: string | null
-  } | null>(null)
-  useEffect(() => {
-    if (!marketListingId) return
-    let active = true
-    hostAt(hostId, 'market.communityWorkflow', { id: marketListingId })
-      .then((flow) => {
-        if (active) setMarketFlowState({ id: marketListingId, flow, error: null })
-      })
-      .catch((error: unknown) => {
-        if (active)
-          setMarketFlowState({ id: marketListingId, flow: null, error: errorMessage(error) })
-      })
-    return () => {
-      active = false
-    }
-  }, [hostId, marketListingId])
-
   const libraryEntry =
     selection?.kind === 'library'
       ? (workflows.entries.find((e) => e.id === selection.workflowId) ?? null)
       : null
-  const marketWorkflow =
-    marketListingId && marketFlowState?.id === marketListingId ? marketFlowState.flow : null
-  const marketError =
-    marketListingId && marketFlowState?.id === marketListingId ? marketFlowState.error : null
-  const marketLoading =
-    marketListingId !== null && (marketFlowState === null || marketFlowState.id !== marketListingId)
-
   const activeWorkflow: Workflow | null =
-    selection?.kind === 'library'
-      ? (libraryEntry?.workflow ?? null)
-      : selection?.kind === 'market'
-        ? (marketWorkflow?.workflow ?? null)
-        : null
+    selection?.kind === 'library' ? (libraryEntry?.workflow ?? null) : null
+
+  const plannedWorkflow = selection?.kind === 'ai' ? (aiDraft?.workflow ?? null) : activeWorkflow
+  const drawnWorkflow = useDrawnWorkflow(plannedWorkflow, draftStepRoles)
 
   const blocked = libraryEntry ? workflowBlocked(libraryEntry) : null
 
@@ -158,10 +144,12 @@ export function WorkflowLaunchCard({
     if (!aiDraft || openingEditor) return
     setOpeningEditor(true)
     try {
+      const prepared = prepareWorkflowForHostSave(aiDraft.yaml, hostId)
       const saved = await hostAt(hostId, 'workflows.save', {
-        text: aiDraft.yaml,
+        text: prepared.text,
         approve: true,
       })
+      prepared.notifyIfStripped()
       await useWorkflowsStore.getState().load(hostId)
       chooseWorkflowSelection(projectPath, { kind: 'library', workflowId: saved.entry.id })
       openWorkflowEditor(saved.entry.id, hostId)
@@ -243,7 +231,7 @@ export function WorkflowLaunchCard({
                 <span className="truncate text-meta font-medium text-primary">
                   {t('newSession.workflow.aiGenerateLabel')}
                 </span>
-                <span className="shrink-0 rounded-full bg-[color-mix(in_srgb,var(--agent-violet)_11%,transparent)] px-1.5 py-0.5 text-[10.5px] font-medium text-(--agent-violet)">
+                <span className="shrink-0 rounded-full bg-[color-mix(in_srgb,var(--agent-violet)_11%,transparent)] px-1.5 py-0.5 text-[calc(10.5px*var(--ui-scale))] font-medium text-(--agent-violet)">
                   AI
                 </span>
               </span>
@@ -281,7 +269,7 @@ export function WorkflowLaunchCard({
                       {workflowName(entry)}
                     </span>
                     {count > 0 && (
-                      <span className="shrink-0 rounded-full bg-subtle px-1.5 py-0.5 text-[10.5px] font-medium text-tertiary tabular-nums">
+                      <span className="shrink-0 rounded-full bg-subtle px-1.5 py-0.5 text-[calc(10.5px*var(--ui-scale))] font-medium text-tertiary tabular-nums">
                         {t('newSession.workflow.stepCountShort', { count })}
                       </span>
                     )}
@@ -416,8 +404,18 @@ export function WorkflowLaunchCard({
             {planError && <p className="text-small text-danger">{planError}</p>}
           </div>
 
-          <WorkflowBlueprint
+          <WorkflowRolePanel
             workflow={aiDraft.workflow}
+            workflowId={null}
+            hostId={hostId}
+            draftScopeKey={draftScopeKey}
+            workflowPins={{}}
+            onShowStep={(stepId) => blueprint.current?.showStep(stepId)}
+          />
+
+          <WorkflowBlueprint
+            ref={blueprint}
+            workflow={drawnWorkflow ?? aiDraft.workflow}
             workflowId={null}
             workflowLabel={aiDraft.workflow.name}
             hostId={hostId}
@@ -447,7 +445,7 @@ export function WorkflowLaunchCard({
                   aria-pressed={on}
                   onClick={() => toggleWorkflowAiPref(key)}
                   className={cn(
-                    'inline-flex h-6 items-center gap-1 rounded-full px-2 text-[11px] transition-colors',
+                    'inline-flex h-6 items-center gap-1 rounded-full px-2 text-[calc(11px*var(--ui-scale))] transition-colors',
                     on
                       ? 'bg-surface font-medium text-primary shadow-(--thread-card-shadow)'
                       : 'bg-transparent text-tertiary hover:bg-hover hover:text-primary',
@@ -497,36 +495,35 @@ export function WorkflowLaunchCard({
     )
   }
 
-  // ==================== 态② - 已选工作流 / 市场模板：P1 精工竖版执行蓝图 ====================
-  if (marketLoading) {
-    return (
-      <div className="kettu-wf-blueprint mt-3.5 flex w-full flex-col items-center gap-3 rounded-2xl p-6">
-        <Skeleton className="h-16 w-[360px] max-w-full rounded-xl" />
-        <Skeleton className="h-16 w-[360px] max-w-full rounded-xl" />
-        <Skeleton className="h-16 w-[360px] max-w-full rounded-xl" />
-      </div>
-    )
-  }
-
+  // ==================== 态② - 已选工作流：P1 精工竖版执行蓝图 ====================
   if (!activeWorkflow) {
+    // A library not read says nothing of the workflow's file.
+    if (!libraryEntry && !workflows.loaded) return <Skeleton className="mt-3.5 h-24 w-full" />
+    if (!libraryEntry && workflows.error) {
+      return (
+        <div className="mt-3.5 flex w-full flex-col items-center gap-2 rounded-2xl bg-surface px-4 py-4 text-center text-meta text-secondary shadow-(--thread-card-shadow)">
+          <span>{t('newSession.workflow.libraryUnread', { error: workflows.error })}</span>
+          <Button
+            size="xs"
+            variant="secondary"
+            onClick={() => void useWorkflowsStore.getState().load(hostId)}
+          >
+            {t('common:actions.retry')}
+          </Button>
+        </div>
+      )
+    }
     return (
       <div className="mt-3.5 w-full rounded-2xl bg-surface px-4 py-4 text-center text-meta text-danger shadow-(--thread-card-shadow)">
-        {marketError ?? t('newSession.workflow.unreadableHint')}
+        {t('newSession.workflow.unreadableHint')}
       </div>
     )
   }
 
-  const workflowLabel =
-    selection.kind === 'market'
-      ? selection.name
-      : libraryEntry
-        ? workflowName(libraryEntry)
-        : activeWorkflow.name
+  const workflowLabel = libraryEntry ? workflowName(libraryEntry) : activeWorkflow.name
 
   return (
     <div className="flex w-full flex-col items-center">
-      {/* Only show error banner when the workflow YAML itself cannot be parsed; unapproved/changed
-          workflows are approved seamlessly when clicking Start. */}
       {blocked === 'unreadable' && libraryEntry && (
         <div className="mt-3 flex w-full items-center justify-between gap-2 rounded-xl bg-(--danger-tint) px-3.5 py-2 text-small text-danger">
           <span className="min-w-0 truncate">
@@ -534,9 +531,39 @@ export function WorkflowLaunchCard({
           </span>
         </div>
       )}
+      {/* A new session never approves a workflow: one remembered from before that is no longer
+          approved is approved on its own page, where its flow, or what changed, is shown. */}
+      {(blocked === 'approval' || blocked === 'changed') && libraryEntry && (
+        <div className="mt-3 flex w-full items-center justify-between gap-3 rounded-xl bg-(--warning-tint) px-3.5 py-2 text-small text-warning">
+          <span className="min-w-0">{t('newSession.workflow.needsApprovalHint')}</span>
+          <Button
+            size="xs"
+            variant="secondary"
+            onClick={() =>
+              openMarketplace({
+                item: itemKey({ kind: 'workflow', id: libraryEntry.id }),
+                tab: 'installed',
+                ...(hostId !== null ? { hostId } : {}),
+              })
+            }
+          >
+            {t('newSession.workflow.approveOnPage')}
+          </Button>
+        </div>
+      )}
+
+      <WorkflowRolePanel
+        workflow={activeWorkflow}
+        workflowId={libraryEntry?.id ?? null}
+        hostId={hostId}
+        draftScopeKey={draftScopeKey}
+        workflowPins={libraryEntry?.pins ?? {}}
+        onShowStep={(stepId) => blueprint.current?.showStep(stepId)}
+      />
 
       <WorkflowBlueprint
-        workflow={activeWorkflow}
+        ref={blueprint}
+        workflow={drawnWorkflow ?? activeWorkflow}
         workflowId={selection.kind === 'library' ? selection.workflowId : null}
         workflowLabel={workflowLabel}
         hostId={hostId}

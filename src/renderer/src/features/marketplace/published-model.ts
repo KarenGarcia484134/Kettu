@@ -1,7 +1,12 @@
 // What Marketplace › Published works out from what the host answered: its item keys, a listing's
 // tile, where a version came from, the days of its installs and asking an agent to publish.
 
-import { Globe02Icon, SquareLock02Icon, ViewOffSlashIcon } from '@hugeicons/core-free-icons'
+import {
+  Globe02Icon,
+  SquareLock02Icon,
+  ViewOffSlashIcon,
+  Link01Icon,
+} from '@hugeicons/core-free-icons'
 import type { IconSvgElement } from '@hugeicons/react'
 import type {
   ListingVisibility,
@@ -10,9 +15,11 @@ import type {
   PublishHarness,
   PublishKind,
 } from '@shared/market-publish'
+import { communityName } from '@shared/market-community'
 import type { HarnessId } from '@shared/thread'
 import { currentNewSessionDraft } from '@renderer/app/actions'
 import { emitAppEvent } from '@renderer/app/events'
+import { currentLocale } from '@renderer/lib/i18n'
 import { flushDraft, readDraft, writeDraft } from '@renderer/features/session/composer/drafts'
 import { hostPath, onHost } from '@renderer/lib/host-paths'
 import { AGENT_NAMES } from '@renderer/stores/agents'
@@ -23,10 +30,11 @@ import { homeShort } from './model'
 import type { ItemKind } from './rows'
 import { communitySubject, type TileSubject } from './tile-art'
 
-export { KETTU_ITEM, publishedIdOf, publishedItem } from './published-keys'
+export { publishedIdOf, publishedItem } from './published-keys'
 
 export const VISIBILITY_ICON: Record<ListingVisibility, IconSvgElement> = {
   public: Globe02Icon,
+  link: Link01Icon,
   private: SquareLock02Icon,
   unlisted: ViewOffSlashIcon,
 }
@@ -68,6 +76,11 @@ export function listingSubject(
 /** A Claude Code or Codex plugin the account published, which takes no new versions. */
 export function isClosed(listing: Pick<MineListing, 'kind' | 'installable'>): boolean {
   return listing.kind === 'plugin' || listing.installable === false
+}
+
+/** Its name as the reader sees it, in the interface's language when it has one. */
+export function mineName(listing: Pick<MineListing, 'name' | 'locales' | 'language'>): string {
+  return communityName(listing, currentLocale())
 }
 
 export function listingName(listing: Pick<MineListing, 'handle' | 'slug'>): string {
@@ -163,15 +176,6 @@ export function releaseDays(
 /** The date of the day at `index` of `length` days that end today. */
 export function dayAt(index: number, length: number, now = Date.now()): number {
   return (utcDay(now) - (length - 1 - index)) * DAY_MS
-}
-
-/** Round grid lines for a bar chart whose tallest bar is `top`: the step, and the plot's height. */
-export function chartScale(top: number): { step: number; max: number } {
-  const half = Math.max(top, 1) / 2
-  // Installs are whole numbers, so the grid never steps by less than one.
-  const power = Math.max(1, 10 ** Math.floor(Math.log10(half)))
-  const step = [1, 2, 5, 10].map((m) => m * power).find((s) => s >= half) ?? half
-  return { step, max: Math.max(top, step * 2) * 1.15 }
 }
 
 /** New session with a message asking the agent to publish, in the project given or the selected one. */

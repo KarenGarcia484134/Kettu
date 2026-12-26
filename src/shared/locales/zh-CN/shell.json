@@ -4,17 +4,51 @@
     "board": "看板",
     "files": "文件",
     "closePane": "关闭窗格",
-    "leaveSession": "离开会话",
-    "sideChatNews": "有新回答"
+    "leaveSession": "离开会话"
   },
   "hostBanner": {
     "restarting": "正在重启智能体后台进程，会话会自动恢复。",
     "reconnecting": "正在重连电脑…",
+    "reconnectingTo": "正在重连 {{name}}…",
     "stopped": "智能体后台进程已停止，且无法重启。",
     "windowRevoked": "当前窗口已断开连接，后台运行中的任务不受影响，重新加载窗口即可恢复。",
     "reloadWindow": "重新加载窗口",
     "restart": "重启",
     "reportProblem": "报告问题"
+  },
+  "unreadable": {
+    "sessions": {
+      "entries_other": "有 {{count}} 个会话没能读出来",
+      "whole": "会话列表没能读出来"
+    },
+    "botRequests": {
+      "entries_other": "有 {{count}} 条 Bot 工作请求没能读出来",
+      "whole": "Bot 的工作请求没能读出来"
+    },
+    "botHandoffs": {
+      "entries_other": "有 {{count}} 条 Bot 转交记录没能读出来",
+      "whole": "Bot 的转交记录没能读出来"
+    },
+    "botRecords": {
+      "entries_other": "有 {{count}} 条 Bot 记录没能读出来",
+      "whole": "Bot 的对话和工作请求没能读出来"
+    },
+    "providers": {
+      "entries_other": "有 {{count}} 个模型服务商没能读出来",
+      "whole": "模型服务商列表没能读出来"
+    },
+    "copy": "原文件保留在 {{path}}",
+    "copyName": "原文件保留为 {{name}}",
+    "untouched": "{{path}} 没有改动，在能够读取它之前不会保存更改",
+    "untouchedName": "{{name}} 没有改动，在能够读取它之前不会保存更改",
+    "show": "在文件夹中显示"
+  },
+  "unread": {
+    "settings": "Kettu 没能读取你的设置",
+    "settingsKept": "设置文件没有改动。Kettu 暂时使用默认设置，这期间的更改不会保存。",
+    "files": "Kettu 有几个文件没能读取",
+    "filesKept": "这些文件没有改动。Kettu 暂时不使用它们，也不会往里保存：{{files}}",
+    "read": "Kettu 又能读取这些文件了"
   },
   "openProjectFailed": "无法打开项目：{{error}}",
   "launch": {
@@ -24,7 +58,7 @@
   "shortcuts": {
     "title": "键盘快捷键",
     "search": "搜索快捷键",
-    "customize": "自定义快捷键…",
+    "customize": "自定义快捷键",
     "noMatch": "没有匹配的快捷键。",
     "newSession": "新会话",
     "newSessionNoProject": "新建无项目会话",
@@ -32,6 +66,7 @@
     "openProject": "打开项目",
     "settings": "设置",
     "toggleSidebar": "显示或隐藏侧边栏",
+    "toggleSidePanel": "显示或隐藏侧边面板",
     "toggleAlwaysOnTop": "切换窗口置顶",
     "toggleWindow": "呼出或隐藏 Kettu",
     "back": "后退",
@@ -40,6 +75,8 @@
     "zoomIn": "放大",
     "zoomOut": "缩小",
     "resetZoom": "实际大小",
+    "wheelZoom": "在对话上缩放",
+    "wheel": "滚轮",
     "showShortcuts": "本列表",
     "close": "关闭标签或离开会话",
     "quit": "退出 Kettu",
@@ -58,17 +95,23 @@
     "focusComposer": "聚焦输入框",
     "addFiles": "添加文件或照片",
     "addMenu": "打开 + 菜单",
+    "captureArea": "截取区域到输入框",
     "stashPrompt": "暂存草稿或展开暂存列表",
     "toggleTerminal": "显示或隐藏终端",
     "newTerminal": "新建终端",
     "askSelection": "询问选中的内容",
+    "gitCommit": "提交",
+    "gitCommitAndPush": "提交并推送",
+    "gitNextChange": "下一处改动",
+    "gitPreviousChange": "上一处改动",
     "groups": {
       "general": "通用",
       "sessions": "会话",
       "composer": "输入框",
-      "terminal": "终端"
+      "terminal": "终端",
+      "git": "Git"
     },
-    "sideChat": "打开、聚焦或收起侧聊"
+    "sideChat": "打开或收起侧聊"
   },
   "topBar": {
     "showSidebar": "显示侧边栏",
@@ -121,8 +164,10 @@
       "task": "需求",
       "marketplace": "市场",
       "marketplaceItem": "市场 › {{item}}",
+      "pluginPage": "插件页面",
       "settings": "设置 › {{section}}",
-      "settingsItem": "设置 › {{section}} › {{item}}"
+      "settingsItem": "设置 › {{section}} › {{item}}",
+      "botSettings": "{{name}} › 设置 › {{page}}"
     }
   },
   "debugMode": {
@@ -163,10 +208,8 @@
       "devices": "移动设备",
       "files": "文件",
       "git": "Git",
-      "gitGraph": "分支图",
       "board": "看板",
       "swarm": "Swarm",
-      "sideChat": "侧聊",
       "requests": "请求",
       "computer": "电脑",
       "artifact": "产物",
@@ -186,7 +229,7 @@
         "computer": "智能体用电脑时"
       }
     },
-    "reference": "在对话中引用",
+    "reference": "@ 到当前对话",
     "keep": "保留",
     "uncommitted": "未提交的更改",
     "stopSharing": "收回 {{agent}} 的使用",
@@ -198,6 +241,7 @@
   },
   "turnNotice": {
     "open": "打开",
+    "dismissAll": "全部关闭",
     "finished_other": "{{count}} 个会话已结束",
     "waiting_other": "{{count}} 个会话需要你看一下",
     "andMore_other": "{{names}} 等另外 {{count}} 个会话"

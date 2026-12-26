@@ -1,4 +1,5 @@
 import type { McpInstallEntry } from '@shared/mcp-discovery'
+import { isProjectMoves, type ProjectFolderMove } from '@shared/project-move'
 import type { DeviceCall, DeviceCallAnswer } from '@shared/device-agent'
 import type { TerminalCall, TerminalCallAnswer } from '@shared/terminal-agent'
 import { isAbsolute, join } from 'node:path'
@@ -18,12 +19,8 @@ import {
 } from '@shared/artifacts'
 import type { AttachmentGrant } from '@shared/attachments'
 import type { BotRemoteAnswer, BotRemoteCall, BotRemoteEvent } from '@shared/bots'
-import type {
-  ArchivedBotWorkPruneOptions,
-  ArchivedBotWorkPruneSummary,
-} from '@shared/storage-cleanup'
 import type { HostBridgeAnswer, HostBridgeCall, HostBridgeEvent } from '@shared/host-dispatch'
-import { formatPortErrorMessage } from '@shared/port-rpc'
+import { formatPortErrorMessage, type PortError } from '@shared/port-rpc'
 import {
   isOriginDecision,
   type BrowserCallAnswer,
@@ -38,6 +35,7 @@ import {
   isArtifactTypeName,
 } from '@shared/artifact-types'
 import type { SheetResults } from '@shared/artifact-sheet'
+import type { DiagramExportPictures } from '@shared/diagram-embed'
 import type {
   HostSyncApplyRequest,
   HostSyncApplyResult,
@@ -46,6 +44,7 @@ import type {
 import type {
   ArtifactBrief,
   ArtifactContentResult,
+  ArtifactEmbeddedDiagramsResult,
   ArtifactExportResult,
   BackgroundWork,
   BusyCounts,
@@ -78,6 +77,8 @@ import type {
   PluginSyncBackendCall,
   PluginSyncBackendInfo,
 } from '@shared/plugin-sync'
+import type { PluginRecallList } from '@shared/plugin-recalls'
+import type { Platform } from '@shared/platform'
 import type { PortDevice } from '@shared/remote/device'
 import { reportBuildResult, type ReportBuildResult } from '@shared/report'
 import type { HostSettings } from '@shared/settings'
@@ -98,6 +99,7 @@ import threadWorkerPath from '../agent-host/threads/worker?modulePath'
 import usageWorkerPath from '../agent-host/usage/worker?modulePath'
 import { processControl, stopTrees, type ProcessId } from '../agent-host/process-tree'
 import { ContentCache } from './artifacts/content-cache'
+import type { BrowserOriginStore } from './browser/origins'
 import { computerHostOptions } from './computer-use'
 import { copyProtectedAttachmentInMain, fullDiskAccessStatus, pickAndCopyFile } from './file-access'
 import { saveFileAccessReopen } from '../agent-host/file-access/reopen'
@@ -105,8 +107,17 @@ import { GrantRequests } from './grant-requests'
 import type { MarketKeysPush } from './market-keys'
 import { marketCallOf } from './market-api'
 import { t } from './i18n'
+import { IslandHostPort } from './island/host-port'
+import type { AgentStatus } from '@shared/agent-host'
+import { withoutDesktop, type PluginSystemEvent } from '@shared/plugin-system'
 import { createLogger } from './log'
+import { processControlPath } from './process-control'
+import { ChangeHandover } from './sync/change-handover'
+import { readRecallList } from '../agent-host/plugins/recall-match'
 import { protocolBridgeFailure } from './native-plugins/protocol-bridge'
+import type { PluginSystem } from './plugin-system'
+import type { SettingsStore } from './settings'
+import type { TerminalHost } from './terminal-host'
 import { updaterUserAgent } from './update-sources'
 import {
   queryUtilityHostBusy,
@@ -186,6 +197,8 @@ export interface AgentHostDeps {
   onSshAudit?(record: SshAuditRecord): void
   /** Persists Managed SSH probe results emitted by agent-host into ssh-servers.json. */
   onSshProbeResults?(results: SshTestResult[]): void
+  /** Something cloud sync covers may have changed in the agent host's stores. */
+  onSyncedDataChanged?(): void
   /** The host asks to keep or clear a server's OAuth sign-in; main checks it against the settings. */
   onMarketOAuth?(serverId: unknown, state: unknown): void
   /** The Kettu account the Marketplace tools publish with, which follows init at each start. */
@@ -210,6 +223,8 @@ export interface AgentHostDeps {
   openBrowser?: (url: string) => Promise<void>
   /** Brings the main desktop window back to the foreground after a browser OAuth callback settles. */
   focusWindow?: () => void
+  /** Makes what does the things plugins ask of the system; `tell` says what the user did then. */
+  pluginSystem?: (tell: (event: PluginSystemEvent) => void) => PluginSystem
   /** Renders a decision card's HTML or artifact frame preview to a PNG in main. */
   renderDecisionPreview?: (
     target:
@@ -219,7 +234,7 @@ export interface AgentHostDeps {
   /** Relaunches Kettu to apply a newly granted macOS Full Disk Access permission. */
   reopenForFileAccess?: () => boolean
   /** An agent's settings tool reads or changes the settings. */
-  settingsCall?: (call: unknown) => SettingsCallAnswer
+  settingsCall?: (call: unknown) => SettingsCallAnswer | Promise<SettingsCallAnswer>
   /** An agent's extension tools list, install, or undo themes via ThemeStore. */
   themeCall?: (call: unknown) => Promise<ThemeCallAnswer>
   /** Keeps a plugin's secret in the key store, or clears it; null once the store holds it. */
@@ -231,11 +246,15 @@ export interface AgentHostDeps {
   botWebhookSecret?: (entryId: unknown, value: unknown) => Promise<string | null>
   botChannelSecret?: (connectionId: unknown, values: unknown) => Promise<string | null>
   /** 保存或清除（null）模型服务商 API Key；成功落盘后返回 null。 */
-  providerKey?: (providerId: unknown, value: unknown) => Promise<string | null>
+  providerKey?: (providerId: unknown, value: unknown, addresses: unknown) => Promise<string | null>
   /** The host's first start found the programs of these harnesses; main adds their agents. */
   onFirstStart?(harnesses: unknown): void
+  /** The user started a session with this agent, or switched one to it. */
+  onAgentUsed?(agentId: unknown): void
   /** The themes plugins bring changed, so main reads them again. */
   onPluginThemes?(): void
+  /** The recalls of malicious plugins, for the native ones this process runs. */
+  onPluginRecalls?(list: PluginRecallList): void
   /** 已启用插件的同步后端列表或动态权限快照变化时通知主进程。 */
   onPluginStateChanged?(): void
   /** 插件被禁用或卸载时通知主进程关闭其归属的全部活跃端口隧道。 */
@@ -259,6 +278,8 @@ export interface AgentHostDeps {
   onMediaGrant(grant: MediaGrantRecord): void
   /** A session's grants are gone, or every grant for null, as when the host stopped. */
   onMediaRevoke(sessionId: string | null): void
+  /** Projects given another folder: what this process stored by the old one follows. */
+  onProjectMoves(moves: ProjectFolderMove[]): void
   /** Whether any routine run is starting or running, for keeping the computer awake. */
   onRoutinesWorking(working: boolean): void
   onBotWorkWorking(working: boolean): void
@@ -437,6 +458,26 @@ function failedExport(message = t('agentHost.down')): ArtifactExportResult {
   return { kind: 'failed', message }
 }
 
+function isEmbeddedDiagramsResult(value: unknown): value is ArtifactEmbeddedDiagramsResult {
+  if (typeof value !== 'object' || value === null) return false
+  const { kind, resolved, message } = value as Record<string, unknown>
+  if (kind === 'not_found') return true
+  if (kind === 'failed') return typeof message === 'string'
+  if (kind !== 'resolved' || typeof resolved !== 'object' || resolved === null) return false
+  const r = resolved as Record<string, unknown>
+  return (
+    typeof r.snapshots === 'object' &&
+    r.snapshots !== null &&
+    !Array.isArray(r.snapshots) &&
+    Array.isArray(r.svgs) &&
+    typeof r.digest === 'string'
+  )
+}
+
+function failedEmbeddedDiagrams(message = t('agentHost.down')): ArtifactEmbeddedDiagramsResult {
+  return { kind: 'failed', message }
+}
+
 function isBrief(value: unknown): value is ArtifactBrief {
   if (typeof value !== 'object' || value === null) return false
   const { id, version, createdAt, updatedAt, deleted, ownerAccountId } = value as Record<
@@ -512,12 +553,31 @@ function isBackgroundWork(value: unknown): value is BackgroundWork {
   )
 }
 
+/** Tells what this process stores by a project's folder that projects got another one. */
+export function followProjectMoves(
+  settings: Pick<SettingsStore, 'followMoves'>,
+  browserOrigins: Pick<BrowserOriginStore, 'projectsMoved'>,
+  terminalHost: Pick<TerminalHost, 'projectsMoved'>,
+): (moves: ProjectFolderMove[]) => void {
+  const platform = process.platform as Platform
+  return (moves) => {
+    settings.followMoves(moves, platform)
+    browserOrigins.projectsMoved(moves, platform)
+    terminalHost.projectsMoved(moves)
+  }
+}
+
 /** Main's side of the agent host: supervision, ports, and what the host asks main to do. */
 export class AgentHost {
   private readonly host: UtilityHost<MainToHost, HostToMain>
   private agentProcesses: ProcessId[] = []
   private readonly busyRequests = new Map<number, (result: BusyQueryResult<BusySession>) => void>()
   private nextBusyId = 1
+  private readonly deviceLeaseReconcileRequests = new Map<
+    number,
+    (endedSessionIds: string[] | null) => void
+  >()
+  private nextDeviceLeaseReconcileId = 1
   private readonly updateResumeRequests = new Map<
     number,
     (sessions: UpdateResumeSession[]) => void
@@ -529,6 +589,9 @@ export class AgentHost {
     (snapshot: HostSyncSnapshot | null) => void
   >()
   private nextSyncSnapshotId = 1
+  readonly syncedChanges = new ChangeHandover((requestId) =>
+    this.host.post({ type: 'host:sync-changes-request', requestId }),
+  )
   /** 等待 agent-host 回复的云同步落盘应用请求。 */
   private readonly syncApplyRequests = new Map<
     number,
@@ -547,12 +610,6 @@ export class AgentHost {
     (result: { ok: boolean; error?: string }) => void
   >()
   private nextRebuildSearchId = 1
-  /** Pending archived bot_work retention prune requests answered by host:storage-prune-bot-work. */
-  private readonly pruneBotWorkRequests = new Map<
-    number,
-    (result: { ok: boolean; summary?: ArchivedBotWorkPruneSummary; error?: string }) => void
-  >()
-  private nextPruneBotWorkId = 1
   /** 最近一次由 agent-host 同步上来的插件同步后端列表与权限快照。 */
   private pluginSyncBackends: PluginSyncBackendInfo[] = []
   private pluginPermissions: Record<string, string[]> = {}
@@ -572,6 +629,11 @@ export class AgentHost {
   private nextImportId = 1
   private readonly exportRequests = new Map<number, (result: ArtifactExportResult) => void>()
   private nextExportId = 1
+  private readonly embeddedDiagramsRequests = new Map<
+    number,
+    (result: ArtifactEmbeddedDiagramsResult) => void
+  >()
+  private nextEmbeddedDiagramsId = 1
   private readonly listRequests = new Map<number, (list: ArtifactBrief[] | null) => void>()
   private nextListId = 1
   private readonly runtimeRequests = new Map<number, (answer: RuntimeAnswer) => void>()
@@ -583,8 +645,13 @@ export class AgentHost {
   private readonly windowPaces = new Map<number, number>()
   private liveActivityEnabled: boolean
 
+  private readonly pluginSystem: PluginSystem | undefined
+
   constructor(private readonly deps: AgentHostDeps) {
     this.liveActivityEnabled = deps.liveActivityEnabled?.() ?? true
+    this.pluginSystem = deps.pluginSystem?.((event) =>
+      this.host.post({ type: 'plugin-system-event', event }),
+    )
     this.host = new UtilityHost<MainToHost, HostToMain>({
       label: 'agent-host',
       channel: 'agent-host',
@@ -612,6 +679,9 @@ export class AgentHost {
         mcpBridgePath: app.isPackaged
           ? join(process.resourcesPath, 'helpers', mcpBridgeFile(process.platform))
           : join(app.getAppPath(), 'out', 'helpers', mcpBridgeFile(process.platform)),
+        processControlPath: processControlPath(),
+        appImagePath:
+          app.isPackaged && process.platform === 'linux' ? (process.env.APPIMAGE ?? null) : null,
         settings: deps.settings(),
         computer: computerHostOptions(),
         userAgent: updaterUserAgent(app.getVersion(), process.platform, process.arch),
@@ -655,6 +725,10 @@ export class AgentHost {
       shutdownMessage: { type: 'host:shutdown' },
       readyType: 'host:ready',
       stoppedType: 'host:stopped',
+      renewingType: 'host:renewing',
+      slowStartType: 'host:slow-start',
+      progressType: 'host:startup-progress',
+      stuckType: 'host:stuck',
       onMessage: (message) => this.receive(message),
       onReady: () => this.deps.onReady?.(),
       onExit: (clean) => this.exited(clean),
@@ -733,6 +807,24 @@ export class AgentHost {
     port1.close()
     port2.close()
     return null
+  }
+
+  /** The agents' statuses as the host has them now, asked over a port of main's own. */
+  async agentStatuses(): Promise<AgentStatus[]> {
+    const port = this.connectMain([])
+    if (!port) throw new Error(t('island.hostNotConnected'))
+    const client = new IslandHostPort(
+      port,
+      () => {},
+      () => {},
+    )
+    try {
+      return await client.request('agents.list', undefined)
+    } catch (error) {
+      throw new Error((error as PortError).message, { cause: error })
+    } finally {
+      client.close()
+    }
   }
 
   restart(): void {
@@ -822,6 +914,32 @@ export class AgentHost {
   async busy(timeoutMs: number): Promise<BusySession[]> {
     const result = await this.queryBusy(timeoutMs)
     return result.ok ? result.items : []
+  }
+
+  /**
+   * Asks the agent host which persisted device lease holders are archived, deleted, or ended.
+   * Returns null while the agent host is not ready or fails to answer in time.
+   */
+  reconcileDeviceLeases(sessionIds: string[], timeoutMs = 5_000): Promise<string[] | null> {
+    if (sessionIds.length === 0) return Promise.resolve([])
+    if (this.host.state !== 'ready') return Promise.resolve(null)
+    const requestId = this.nextDeviceLeaseReconcileId++
+    return new Promise((resolve) => {
+      const done = (result: string[] | null): void => {
+        clearTimeout(timer)
+        this.deviceLeaseReconcileRequests.delete(requestId)
+        resolve(result)
+      }
+      const timer = setTimeout(() => {
+        log.warn(`No device lease reconcile answer within ${timeoutMs} ms`)
+        done(null)
+      }, timeoutMs)
+      timer.unref?.()
+      this.deviceLeaseReconcileRequests.set(requestId, done)
+      if (!this.host.post({ type: 'host:reconcile-device-leases', requestId, sessionIds })) {
+        done(null)
+      }
+    })
   }
 
   /**
@@ -924,41 +1042,6 @@ export class AgentHost {
     })
   }
 
-  /** Asks agent-host to prune expired archived `bot_work` history safely beyond retention. */
-  pruneArchivedBotWork(
-    options?: ArchivedBotWorkPruneOptions,
-    timeoutMs = 120_000,
-  ): Promise<ArchivedBotWorkPruneSummary> {
-    if (this.host.state !== 'ready') {
-      return Promise.reject(new Error('Agent host is not ready'))
-    }
-    const requestId = this.nextPruneBotWorkId++
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pruneBotWorkRequests.delete(requestId)
-        reject(new Error(`Archived bot_work retention prune timed out after ${timeoutMs} ms`))
-      }, timeoutMs)
-      this.pruneBotWorkRequests.set(requestId, (result) => {
-        clearTimeout(timer)
-        if (result.ok && result.summary) resolve(result.summary)
-        else reject(new Error(result.error ?? 'Failed to prune archived bot_work history'))
-      })
-      if (
-        !this.host.post({
-          type: 'host:storage-prune-bot-work-request',
-          requestId,
-          ...(options ? { options } : {}),
-        })
-      ) {
-        this.pruneBotWorkRequests.get(requestId)?.({
-          ok: false,
-          error: 'Agent host is not ready',
-        })
-        this.pruneBotWorkRequests.delete(requestId)
-      }
-    })
-  }
-
   /** 返回当前已启用插件的权限与标题快照，供 remote-host 同步鉴权使用。 */
   pluginPermissionSnapshot(): {
     permissions: Record<string, string[]>
@@ -1019,6 +1102,11 @@ export class AgentHost {
       channel,
       payload,
     })
+  }
+
+  /** Ends the protocol bridge the host runs, whose component was recalled. */
+  stopProtocolBridge(): void {
+    this.host.post({ type: 'protocol-bridge-stop' })
   }
 
   /** The floating label's buttons and the stop shortcut, for the session holding the computer. */
@@ -1276,6 +1364,7 @@ export class AgentHost {
     format: ArtifactExportFormat,
     sheet?: number,
     results?: unknown,
+    diagrams?: DiagramExportPictures,
   ): Promise<ArtifactExportResult> {
     if (this.host.state !== 'ready') return Promise.resolve(failedExport())
     const requestId = this.nextExportId++
@@ -1298,10 +1387,42 @@ export class AgentHost {
           format,
           ...(sheet !== undefined && { sheet }),
           ...(results !== undefined && { results: results as SheetResults }),
+          ...(diagrams !== undefined && { diagrams }),
         })
       ) {
         this.exportRequests.get(requestId)?.(failedExport())
         this.exportRequests.delete(requestId)
+      }
+    })
+  }
+
+  /** Resolved embedded diagrams of a document or slide version for print, thumbnails, export and publishing. */
+  artifactEmbeddedDiagrams(
+    id: string,
+    version: number | null,
+  ): Promise<ArtifactEmbeddedDiagramsResult> {
+    if (this.host.state !== 'ready') return Promise.resolve(failedEmbeddedDiagrams())
+    const requestId = this.nextEmbeddedDiagramsId++
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.embeddedDiagramsRequests.delete(requestId)
+        log.warn(`No embedded diagrams answer within ${CONTENT_TIMEOUT_MS} ms`)
+        resolve(failedEmbeddedDiagrams(t('agentHost.silent')))
+      }, CONTENT_TIMEOUT_MS)
+      this.embeddedDiagramsRequests.set(requestId, (result) => {
+        clearTimeout(timer)
+        resolve(result)
+      })
+      if (
+        !this.host.post({
+          type: 'host:artifact-embedded-diagrams-request',
+          requestId,
+          id,
+          version,
+        })
+      ) {
+        this.embeddedDiagramsRequests.get(requestId)?.(failedEmbeddedDiagrams())
+        this.embeddedDiagramsRequests.delete(requestId)
       }
     })
   }
@@ -1322,6 +1443,11 @@ export class AgentHost {
       }
       case 'host:plugin-themes': {
         this.deps.onPluginThemes?.()
+        break
+      }
+      case 'host:plugin-recalls': {
+        const list = readRecallList(message.list)
+        if (list) this.deps.onPluginRecalls?.(list)
         break
       }
       case 'host:plugin-state': {
@@ -1495,6 +1621,14 @@ export class AgentHost {
         if (!Number.isSafeInteger(callId)) break
         void openExternalHttpUrl(url, this.deps.openBrowser).then((ok) =>
           this.host.post({ type: 'open-browser-result', callId, ok }),
+        )
+        break
+      }
+      case 'host:plugin-system': {
+        const { callId, call } = message
+        if (!Number.isSafeInteger(callId)) break
+        void (this.pluginSystem?.run(call) ?? Promise.resolve(withoutDesktop(call))).then(
+          (answer) => this.host.post({ type: 'plugin-system-result', callId, answer }),
         )
         break
       }
@@ -1676,7 +1810,7 @@ export class AgentHost {
         const run = this.deps.providerKey
         void (
           run
-            ? run(message.providerId, message.value)
+            ? run(message.providerId, message.value, message.addresses)
             : Promise.resolve('This build keeps no API keys for model providers.')
         ).then((error) => this.host.post({ type: 'provider-key-result', callId, error }))
         break
@@ -1685,11 +1819,13 @@ export class AgentHost {
         const { callId } = message
         if (!Number.isSafeInteger(callId)) break
         const run = this.deps.settingsCall
-        this.host.post({
-          type: 'settings-result',
-          callId,
-          answer: run ? run(message.call) : { error: 'This build keeps no settings for agents.' },
-        })
+        void Promise.resolve(
+          run ? run(message.call) : { error: 'This build keeps no settings for agents.' },
+        )
+          .catch((error: unknown): SettingsCallAnswer => ({
+            error: error instanceof Error ? error.message : String(error),
+          }))
+          .then((answer) => this.host.post({ type: 'settings-result', callId, answer }))
         break
       }
       case 'host:theme-call': {
@@ -1748,6 +1884,12 @@ export class AgentHost {
           )
         }
         break
+      case 'host:sync-local-changed':
+        this.deps.onSyncedDataChanged?.()
+        break
+      case 'host:sync-changes':
+        this.syncedChanges.answered(message.requestId)
+        break
       case 'host:projects':
         if (isStringList(message.paths)) this.deps.onProjects(message.paths)
         break
@@ -1766,6 +1908,9 @@ export class AgentHost {
         break
       case 'host:first-start':
         this.deps.onFirstStart?.(message.harnesses)
+        break
+      case 'host:agent-used':
+        this.deps.onAgentUsed?.(message.agentId)
         break
       case 'host:artifacts-changed':
         this.contents.clear()
@@ -1869,17 +2014,6 @@ export class AgentHost {
         resolve({ ok: message.ok, ...(message.error ? { error: message.error } : {}) })
         break
       }
-      case 'host:storage-prune-bot-work': {
-        const resolve = this.pruneBotWorkRequests.get(message.requestId)
-        if (!resolve) break
-        this.pruneBotWorkRequests.delete(message.requestId)
-        resolve({
-          ok: message.ok,
-          ...(message.summary ? { summary: message.summary } : {}),
-          ...(message.error ? { error: message.error } : {}),
-        })
-        break
-      }
       case 'host:granted':
         this.grants.answered(message.requestId)
         break
@@ -1911,6 +2045,15 @@ export class AgentHost {
         resolve(isExportResult(message.result) ? message.result : failedExport())
         break
       }
+      case 'host:artifact-embedded-diagrams': {
+        const resolve = this.embeddedDiagramsRequests.get(message.requestId)
+        if (!resolve) break
+        this.embeddedDiagramsRequests.delete(message.requestId)
+        resolve(
+          isEmbeddedDiagramsResult(message.result) ? message.result : failedEmbeddedDiagrams(),
+        )
+        break
+      }
       case 'host:artifact-import': {
         const resolve = this.importRequests.get(message.requestId)
         if (!resolve) break
@@ -1931,6 +2074,9 @@ export class AgentHost {
       case 'host:media-grant':
         if (isMediaGrant(message.grant)) this.deps.onMediaGrant(message.grant)
         break
+      case 'host:project-moves':
+        if (isProjectMoves(message.moves)) this.deps.onProjectMoves(message.moves)
+        break
       case 'host:media-revoke':
         if (message.sessionId === null || typeof message.sessionId === 'string') {
           this.deps.onMediaRevoke(message.sessionId)
@@ -1945,6 +2091,12 @@ export class AgentHost {
         ) {
           this.deps.onOriginDecided?.(sessionId, requestId, decision)
         }
+        break
+      }
+      case 'host:device-leases-reconciled': {
+        const resolve = this.deviceLeaseReconcileRequests.get(message.requestId)
+        if (!resolve) break
+        resolve(isStringList(message.endedSessionIds) ? message.endedSessionIds : [])
         break
       }
       case 'host:device-turn-ended':
@@ -2074,10 +2226,13 @@ export class AgentHost {
       resolve({ ok: false, reason: 'unavailable' })
     }
     this.busyRequests.clear()
+    for (const resolve of this.deviceLeaseReconcileRequests.values()) resolve(null)
+    this.deviceLeaseReconcileRequests.clear()
     for (const resolve of this.updateResumeRequests.values()) resolve([])
     this.updateResumeRequests.clear()
     for (const resolve of this.syncSnapshotRequests.values()) resolve(null)
     this.syncSnapshotRequests.clear()
+    this.syncedChanges.end()
     for (const resolve of this.syncApplyRequests.values()) resolve(null)
     this.syncApplyRequests.clear()
     for (const resolve of this.syncBackendRequests.values()) {
@@ -2092,10 +2247,6 @@ export class AgentHost {
       resolve({ ok: false, error: 'The agent host stopped before answering' })
     }
     this.rebuildSearchRequests.clear()
-    for (const resolve of this.pruneBotWorkRequests.values()) {
-      resolve({ ok: false, error: 'The agent host stopped before answering' })
-    }
-    this.pruneBotWorkRequests.clear()
     const hadPluginState =
       this.pluginSyncBackends.length > 0 || Object.keys(this.pluginPermissions).length > 0
     this.pluginSyncBackends = []
@@ -2110,6 +2261,8 @@ export class AgentHost {
     this.importRequests.clear()
     for (const resolve of this.exportRequests.values()) resolve(failedExport())
     this.exportRequests.clear()
+    for (const resolve of this.embeddedDiagramsRequests.values()) resolve(failedEmbeddedDiagrams())
+    this.embeddedDiagramsRequests.clear()
     for (const resolve of this.listRequests.values()) resolve(null)
     this.listRequests.clear()
     for (const deliver of [...this.runtimeRequests.values()]) {
@@ -2125,6 +2278,7 @@ export class AgentHost {
     for (const resolve of this.frameRequests.values()) resolve(null)
     this.frameRequests.clear()
     this.deps.onComputerHold?.(null)
+    this.pluginSystem?.hostStopped()
     this.deps.onDown?.()
     const roots = this.agentProcesses
     this.agentProcesses = []

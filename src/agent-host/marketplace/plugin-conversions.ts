@@ -3,7 +3,7 @@
 // conversion left out is kept for the publish card of the folder it wrote.
 
 import path from 'node:path'
-import type { MarketCall, MarketResults } from '@shared/market-publish'
+import { PUBLISH_LIMITS, type MarketCall, type MarketResults } from '@shared/market-publish'
 import type { Platform } from '@shared/platform'
 import type { PluginConversion, PluginConverted } from '@shared/plugin-convert'
 import { HostError } from '../errors'
@@ -12,6 +12,7 @@ import { pathKey } from '../paths'
 import { convertFolder, convertHarnessPlugin, harnessOf, writeConverted } from '../plugins/convert'
 import type { PackageFile } from '../plugins/package'
 import { checkFileList, matches, modeOf } from './community'
+import type { PublishStaging } from './publish-staging'
 import { MarketCallError, hostFailure } from './publish-tools'
 
 const PARALLEL = 4
@@ -25,6 +26,9 @@ export interface PluginConverterDeps {
   /** Where a listing's conversion is written, in a folder of its own for each. */
   folder: string
   platform?: Platform
+  /** Managed temporary staging for GitHub/archive publishes; staged sources convert into staging. */
+  staging?: Pick<PublishStaging, 'isStagedPath' | 'stageFiles' | 'discard'> &
+    Partial<Pick<PublishStaging, 'githubOf' | 'keepGithub'>>
 }
 
 export class PluginConverter {
@@ -46,8 +50,22 @@ export class PluginConverter {
     return this.made.get(this.keyOf(folder)) ?? null
   }
 
-  /** Writes a Kettu plugin next to a harness plugin's folder, which stays as it is. */
+  /**
+   * Writes a Kettu plugin from a harness plugin's folder. Sources inside managed publish staging
+   * are converted into a fresh tracked staging directory (and the superseded staging root is
+   * discarded); regular user folders write `<dir>-kettu` next to the source as before.
+   */
   async folder(source: string): Promise<PluginConverted> {
+    const staging = this.deps.staging
+    if (staging?.isStagedPath(source)) {
+      const converted = await convertFolder(source, this.deps.appVersion, {
+        write: (files) => staging.stageFiles(files),
+      })
+      const github = staging.githubOf?.(source)
+      if (github) staging.keepGithub?.(converted.path, { ...github, folder: null })
+      await staging.discard(source)
+      return this.remember({ ...converted, staged: true })
+    }
     return this.remember(await convertFolder(source, this.deps.appVersion))
   }
 
@@ -87,7 +105,24 @@ export class PluginConverter {
       while (next < listed.files.length) {
         const at = next++
         const file = listed.files[at]!
-        const answer = await this.deps.call({ kind: 'file', id, version, path: file.path })
+        let answer: MarketResults['file']
+        try {
+          answer = await this.deps.call({
+            kind: 'file',
+            id,
+            version,
+            path: file.path,
+            maxBytes: Math.min(file.size, PUBLISH_LIMITS.bytes),
+          })
+        } catch (error) {
+          if (error instanceof MarketCallError && error.failure.code === 'too_large') {
+            throw new HostError(
+              'invalid_params',
+              t('marketCommunity.mismatch', { path: file.path }),
+            )
+          }
+          throw error
+        }
         const data = Buffer.from(answer.data, 'base64')
         if (!matches(file, data, answer.sha256)) {
           throw new HostError('invalid_params', t('marketCommunity.mismatch', { path: file.path }))

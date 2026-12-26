@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable, Writable } from 'node:stream'
+import type { ToolCallUpdate as V1ToolCallUpdate } from '@agentclientprotocol/sdk/unstable'
 import {
   client,
   ContentBlock,
@@ -29,6 +30,7 @@ import {
 } from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import { isFullAccessMode } from '@shared/agents'
 import { clampConfigThoughtLevel } from '@shared/effort'
+import { isTransientOrProxyNetworkError } from '../../proxy-health'
 import {
   harnessOf,
   parseAgyInlineWarning,
@@ -42,6 +44,7 @@ import {
   AgentRequestError,
   optionAnswer,
   SideQuestionUnsupported,
+  UnsupportedQuestionError,
   type AgentConnection,
   type AgentInit,
   type CollectedTurn,
@@ -52,6 +55,7 @@ import {
   type ModelTokens,
   type OpenedSession,
   type PermissionAnswer,
+  type PermissionRequest,
   type PromptBlock,
   type PromptResult,
   ForkSubagentUnsupportedError,
@@ -82,8 +86,10 @@ import {
   addTokenTotals,
   findMessageEntryId,
   findToolEntryId,
+  hasToolContent,
   isStopReason,
   mergeConfig,
+  previewContext,
   type MapperOutput,
 } from '../../session-updates'
 import { AcpMetrics } from '../acp-metrics'
@@ -112,7 +118,8 @@ import {
   WAIT_EXIT_META,
   type AgySessionCleaner,
 } from '../agy-clean'
-import { scanAgySkillsOnDisk } from '../agy-context'
+import { readAgyMcpState } from '../../sessions/mcp-bridge-fallback'
+import { agySkillCommandNames, scanAgySkillsOnDisk } from '../agy-context'
 import {
   AGY_FORK_MIN_VERSION,
   acpDeclaresForkAtMessage,
@@ -128,7 +135,19 @@ import {
 } from '../agy-media-budget'
 import { agyStore, agyStoreFile, agyStoreFileInGeminiDir } from '../agy-subagents'
 import { AgyStreamRetryWatcher, type ModelRetryEffect } from '../agy-stream-retry'
-import { AgySystemMessageStripper, stripAgySystemMessage } from '../agy-system-message'
+import {
+  AgySystemMessageStripper,
+  reportAgyStrippedTurn,
+  stripAgySystemMessage,
+} from '../agy-system-message'
+import {
+  fromAgy,
+  mcpServerNames,
+  permissionMcpTool,
+  resolveAgyMcpIdentity,
+  titledMcpTool,
+  unwrapAgyMcpTool,
+} from '../agy-tools'
 import { addModels } from '../agy-steering'
 import {
   AGY_APP_DATA_DIR_FLAG,
@@ -140,6 +159,8 @@ import {
   SESSION_ARGS_META,
 } from '../agy-store'
 import {
+  CODEBUDDY_CLIENT_META,
+  codebuddyCallSpeed,
   codebuddyModelSelection,
   isCodebuddyModelDependentOption,
   type CodebuddyInitialModel,
@@ -152,6 +173,8 @@ import {
   type CursorBooleanSelectEncoding,
 } from '../cursor-config'
 import { runWithCursorWorkspaceTrust } from '../cursor-trust'
+import { resolveCrowMcpSessionError } from '../crow-mcp'
+import { nameDevinModels } from '../devin-models'
 import { forkPointMeta, forksAtMessage } from '../fork-point'
 import {
   describeHiddenDeniedTool,
@@ -200,6 +223,7 @@ import {
   mapV2AuthMethod,
   mapV2Commands,
   mapV2Config,
+  mapV2PermissionOptions,
   mapV2PermissionRequest,
   mapV2SessionUpdate,
   mapV2TokenTotals,
@@ -247,6 +271,11 @@ const V2_CURSOR_CLIENT_CAPABILITIES = {
   },
 }
 
+const V2_CODEBUDDY_CLIENT_CAPABILITIES = {
+  ...V2_CLIENT_CAPABILITIES,
+  _meta: { ...V2_CLIENT_CAPABILITIES._meta, ...CODEBUDDY_CLIENT_META },
+}
+
 /** Client capabilities advertised during an ACP v2 `initialize` handshake for `agentId`. */
 export function v2ClientCapabilities(agentId?: AgentId): Record<string, unknown> {
   const harness = agentId ? harnessOf(agentId) : undefined
@@ -255,15 +284,26 @@ export function v2ClientCapabilities(agentId?: AgentId): Record<string, unknown>
   if (harness === 'droid') return V2_DROID_CLIENT_CAPABILITIES
   if (harness === 'goose') return V2_GOOSE_CLIENT_CAPABILITIES
   if (harness === 'cursor') return V2_CURSOR_CLIENT_CAPABILITIES
+  if (harness === 'codebuddy') return V2_CODEBUDDY_CLIENT_CAPABILITIES
   return V2_CLIENT_CAPABILITIES
 }
 
 type IdleOutcome =
   { kind: 'ok'; result: PromptResult } | { kind: 'error'; error: AgentRequestError }
 
+/** Quiet time after which an idle that repeats the pre-prompt state ends the turn anyway. */
+const REPEATED_IDLE_QUIET_MS = 2_000
+
+/** The longer quiet time once output followed an idle, since the turn may still be working. */
+const ACTIVITY_AFTER_IDLE_QUIET_MS = 15_000
+
 interface DeferredIdle {
   update: IdleStateUpdate & { state: 'idle' }
   receivedAt: number
+  /** Whether foreground progress preceded it, so later updates can only be trailing ones. */
+  afterProgress: boolean
+  /** How long the session must stay quiet before it ends the turn; 0 ends it at once. */
+  quietMs: number
 }
 
 interface PendingPrompt {
@@ -274,8 +314,15 @@ interface PendingPrompt {
 }
 
 interface ActivePrompt {
+  /** The session's prompt count, which tells this turn's tool calls from earlier ones. */
+  turn: number
   accepted: boolean
+  sawActive: boolean
+  sawActivity: boolean
+  cancelRequested: boolean
+  prePromptIdleSignature: string | null
   deferredIdle: DeferredIdle | null
+  settleTimer: ReturnType<typeof setTimeout> | undefined
   resolve(result: PromptResult): void
   reject(error: unknown): void
 }
@@ -291,6 +338,14 @@ interface SessionRunState {
   activePrompt: ActivePrompt | null
   agentTurnActive: boolean
   agentTurnStartedAt: number | null
+  /** Prompts sent in this session so far. */
+  turn: number
+  /** Canonical completion signature of the last observed non-bare idle snapshot. */
+  lastIdleSignature: string | null
+  /** Tool call IDs listed in the latest `state_update` that reported background work. */
+  backgroundToolCalls: Set<string>
+  /** The turn each tool call first appeared in, replayed history included. */
+  toolCallTurns: Map<string, number>
   /** Message IDs submitted by Kettu in the current live session, to avoid duplicate user rows. */
   echoedUserMessages: Set<string>
   /** Commands received in `session/new` / `session/resume` before `register` ran. */
@@ -314,6 +369,10 @@ function newRunState(): SessionRunState {
     activePrompt: null,
     agentTurnActive: false,
     agentTurnStartedAt: null,
+    turn: 0,
+    lastIdleSignature: null,
+    backgroundToolCalls: new Set(),
+    toolCallTurns: new Map(),
     echoedUserMessages: new Set(),
     setupCommands: null,
     cancelableTools: new Set(),
@@ -322,6 +381,84 @@ function newRunState(): SessionRunState {
     replay: null,
     agyTurnNotice: null,
   }
+}
+
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeJson(item))
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    const record = value as Record<string, unknown>
+    for (const key of Object.keys(record).sort()) {
+      const entry = record[key]
+      if (entry === undefined) continue
+      out[key] = canonicalizeJson(entry)
+    }
+    return out
+  }
+  return value
+}
+
+/**
+ * Canonical completion signature for an `idle` `state_update` (excluding `background`),
+ * used to distinguish idempotent repeated pre-prompt idle snapshots from fresh completions.
+ */
+function idleCompletionSignature(update: IdleStateUpdate & { state: 'idle' }): string | null {
+  if (update.stopReason == null || IdleStateUpdate.isNone(update)) return null
+  const normalized: Record<string, unknown> = {}
+  const record = update as Record<string, unknown>
+  for (const key of Object.keys(record).sort()) {
+    if (key === 'sessionUpdate' || key === 'state' || key === 'background') continue
+    const value = record[key]
+    if (value === undefined) continue
+    if ((key === 'usage' || key === '_meta') && value === null) continue
+    if (key === 'usage' && typeof value === 'object') {
+      const usage: Record<string, unknown> = {}
+      const usageRecord = value as Record<string, unknown>
+      for (const usageKey of Object.keys(usageRecord).sort()) {
+        const usageValue = usageRecord[usageKey]
+        if (usageValue === undefined || usageValue === null) continue
+        usage[usageKey] = canonicalizeJson(usageValue)
+      }
+      if (Object.keys(usage).length > 0) normalized.usage = usage
+      continue
+    }
+    normalized[key] = canonicalizeJson(value)
+  }
+  return JSON.stringify(normalized)
+}
+
+function isTerminalToolCallUpdate(update: SessionUpdate): boolean {
+  return (
+    SessionUpdate.isToolCallUpdate(update) &&
+    (update.status === 'completed' || update.status === 'failed' || update.status === 'cancelled')
+  )
+}
+
+function isForegroundActivityUpdate(
+  run: SessionRunState,
+  active: ActivePrompt,
+  update: SessionUpdate,
+): boolean {
+  if (
+    SessionUpdate.isAgentMessageChunk(update) ||
+    SessionUpdate.isAgentMessage(update) ||
+    SessionUpdate.isAgentThoughtChunk(update) ||
+    SessionUpdate.isAgentThought(update) ||
+    SessionUpdate.isPlanUpdate(update) ||
+    SessionUpdate.isCompactionUpdate(update) ||
+    SessionUpdate.isCompactionSummaryChunk(update)
+  ) {
+    return true
+  }
+  if (SessionUpdate.isToolCallUpdate(update) || SessionUpdate.isToolCallContentChunk(update)) {
+    return (
+      !run.backgroundToolCalls.has(update.toolCallId) &&
+      run.toolCallTurns.get(update.toolCallId) === active.turn
+    )
+  }
+  return false
 }
 
 function v2Transport(transport: AcpTransport | AgentTransport): { stream: Stream; close(): void } {
@@ -555,6 +692,8 @@ export class AcpV2Connection implements AgentConnection {
   private readonly agyHidden = new Set<string>()
   private readonly agyDirtyHidden = new Set<string>()
   private readonly cursorBooleanSelects = new Map<string, CursorBooleanSelectEncoding>()
+  /** The effort options of Devin's models, by model id, as its sessions showed them. */
+  private readonly devinEfforts = new Map<string, ConfigOption>()
   private readonly agyCleaner: AgySessionCleaner | null = null
   private readonly agyAppDataDirs = new Map<string, string>()
   private readonly agyListedAppDataDirs = new Map<string, string>()
@@ -565,10 +704,18 @@ export class AcpV2Connection implements AgentConnection {
   private readonly agyPoisonedSessions = new Set<string>()
   /** Working directory of each agy session for disk-based skill tagging. */
   private readonly agySkillCwds = new Map<string, string>()
+  /** Configured MCP server names per agy session for accurate `mcp_<server>_<tool>` splitting. */
+  private readonly agyMcpServers = new Map<string, readonly string[]>()
+  /** Servers seen in agy's own configuration, kept once seen since a running agy keeps them. */
+  private readonly agyConfigServers = new Set<string>()
+  kettuMcpDisabled = false
   /** Skill names discovered on disk per agy working directory, to tag skills as stackable. */
-  private readonly agySkillNames = new Map<string, ReadonlySet<string>>()
+  private readonly agySkillNames = new Map<
+    string,
+    { names: ReadonlySet<string>; scannedAt: number }
+  >()
   /** In-flight disk skill scans per agy working directory, to avoid duplicate concurrent scans. */
-  private readonly agySkillScans = new Map<string, Promise<void>>()
+  private readonly agySkillScans = new Map<string, Promise<ReadonlySet<string> | undefined>>()
   /** Latest raw commands received per agy session, re-mapped once disk skill scan finishes. */
   private readonly agyRawCommands = new Map<
     string,
@@ -618,6 +765,8 @@ export class AcpV2Connection implements AgentConnection {
   private readonly signInRequests = new Map<string, SignInClient>()
   private hasAuthMethods = false
   private supportsAdditionalDirectories = false
+  /** Whether a crow-cli session-open RPC has already been attempted on this connection. */
+  private hasAttemptedCrowSession = false
   private supportsSystemPrompt = false
   private mcpSupport = { stdio: false, http: false }
 
@@ -725,18 +874,47 @@ export class AcpV2Connection implements AgentConnection {
           baseContext.platform !== undefined || this.hooks.platform === undefined
             ? baseContext
             : { ...baseContext, platform: this.hooks.platform }
-        const mapped = mapV2PermissionRequest(ctx.params, context, {
-          sessionId: ctx.params.sessionId,
-          terminals: this.terminals,
-          echoedUserMessages: run.echoedUserMessages,
-        })
+        let permissionParams = ctx.params
+        let unwrappedTool: V1ToolCallUpdate | null = null
+        if (this.agy) await this.readAgyConfigServers()
+        if (ctx.params.subject && RequestPermissionSubject.isToolCall(ctx.params.subject)) {
+          const rawTool = ctx.params.subject.toolCall as unknown as V1ToolCallUpdate
+          if (this.agy) {
+            unwrappedTool = unwrapAgyMcpTool(rawTool, context.scope)
+            const shapedTool = fromAgy(unwrappedTool, this.agyMcpServersFor(ctx.params.sessionId))
+            permissionParams = {
+              ...ctx.params,
+              subject: {
+                ...ctx.params.subject,
+                toolCall: shapedTool as unknown as typeof ctx.params.subject.toolCall,
+              },
+            }
+          } else {
+            unwrappedTool = rawTool
+          }
+        }
+        let mcpTool: PermissionRequest['mcpTool']
+        if (unwrappedTool) {
+          mcpTool = this.agy
+            ? permissionMcpTool(
+                unwrappedTool,
+                resolveAgyMcpIdentity(unwrappedTool, this.agyMcpServersFor(ctx.params.sessionId)),
+              )
+            : titledMcpTool(unwrappedTool, unwrappedTool.title)
+        }
         if (this.isSessionFullAccess(ctx.params.sessionId, target)) {
+          const mappedOptions = mapV2PermissionOptions(permissionParams.options)
           const allowOption =
-            mapped.options.find((option) => option.kind === 'allow_once') ??
-            mapped.options.find((option) => option.kind === 'allow_always')
+            mappedOptions.find((option) => option.kind === 'allow_once') ??
+            mappedOptions.find((option) => option.kind === 'allow_always')
           if (allowOption) {
             // Respect PLUG-7: permission plugins may still deny before auto-allowing.
             if (target.hasPermissionPlugins?.() && target.checkPermissionPlugin) {
+              const mapped = mapV2PermissionRequest(permissionParams, previewContext(context), {
+                sessionId: ctx.params.sessionId,
+                terminals: this.terminals,
+                echoedUserMessages: run.echoedUserMessages,
+              })
               const denied = await target.checkPermissionPlugin(
                 {
                   toolCallId: mapped.toolCallId,
@@ -757,6 +935,11 @@ export class AcpV2Connection implements AgentConnection {
             return { outcome: { outcome: 'selected' as const, optionId: allowOption.id } }
           }
         }
+        const mapped = mapV2PermissionRequest(permissionParams, context, {
+          sessionId: ctx.params.sessionId,
+          terminals: this.terminals,
+          echoedUserMessages: run.echoedUserMessages,
+        })
         let answer: PermissionAnswer
         try {
           answer = await target.requestPermission(
@@ -765,6 +948,7 @@ export class AcpV2Connection implements AgentConnection {
               toolEntryId: mapped.entryId,
               output: mapped.output,
               options: mapped.options,
+              ...(mcpTool !== undefined ? { mcpTool } : {}),
               ...(mapped.reason ? { reason: mapped.reason } : {}),
             },
             ctx.signal,
@@ -780,11 +964,19 @@ export class AcpV2Connection implements AgentConnection {
         const sessionId = (ctx.params as { sessionId?: unknown }).sessionId
         const asked = typeof sessionId === 'string' ? this.targets.get(sessionId) : undefined
         if (this.agy && asksQuestions(this.version) && asked && typeof sessionId === 'string') {
-          const answer = await this.openAsks.run(ctx.params, ctx.signal, (signal) =>
-            askInCard(ctx.params, asked, signal, (message) =>
-              hooks.log('info', message, { sessionId }),
-            ),
-          )
+          let answer
+          try {
+            answer = await this.openAsks.run(ctx.params, ctx.signal, (signal) =>
+              askInCard(ctx.params, asked, signal, this.version, (message) =>
+                hooks.log('info', message, { sessionId }),
+              ),
+            )
+          } catch (error) {
+            if (error instanceof UnsupportedQuestionError) {
+              throw RequestError.invalidParams(undefined, error.message)
+            }
+            throw error
+          }
           if (answer) return toV2ElicitationResponse(answer)
           if (ctx.params.mode === 'form') {
             const info = describeAgyForm(ctx.params)
@@ -801,13 +993,29 @@ export class AcpV2Connection implements AgentConnection {
             return { action: 'decline' as const }
           }
         }
+        if (
+          this.agy &&
+          asksQuestions(this.version) &&
+          !asked &&
+          typeof sessionId === 'string' &&
+          this.collectors.has(sessionId) &&
+          ctx.params.mode === 'form'
+        ) {
+          const detail =
+            'Interactive question cards are unavailable in hidden sessions; ask in plain text instead.'
+          hooks.log('info', `agy hidden session ${sessionId} form elicitation rejected`)
+          throw RequestError.invalidParams(undefined, detail)
+        }
         if (this.omp && asked && typeof sessionId === 'string') {
-          const ompResponse = await this.handleOmpElicitation(
-            sessionId,
-            ctx.params,
-            asked,
-            ctx.signal,
-          )
+          let ompResponse
+          try {
+            ompResponse = await this.handleOmpElicitation(sessionId, ctx.params, asked, ctx.signal)
+          } catch (error) {
+            if (error instanceof UnsupportedQuestionError) {
+              throw RequestError.invalidParams(undefined, error.message)
+            }
+            throw error
+          }
           if (ompResponse) return toV2ElicitationResponse(ompResponse)
           if (ctx.params.mode === 'form') {
             const info = describeOmpForm(ctx.params)
@@ -818,15 +1026,23 @@ export class AcpV2Connection implements AgentConnection {
           }
         }
         if (this.droid && asked && typeof sessionId === 'string') {
-          const answer = await this.openAsks.run(ctx.params, ctx.signal, (signal) =>
-            askDroidInCard(ctx.params, {
-              fallbackToolCallId: `droid-elicit-${++this.droidElicitationSeq}`,
-              target: asked,
-              signal,
-              agentName: this.hooks.name,
-              log: (message) => hooks.log('info', message, { sessionId }),
-            }),
-          )
+          let answer
+          try {
+            answer = await this.openAsks.run(ctx.params, ctx.signal, (signal) =>
+              askDroidInCard(ctx.params, {
+                fallbackToolCallId: `droid-elicit-${++this.droidElicitationSeq}`,
+                target: asked,
+                signal,
+                agentName: this.hooks.name,
+                log: (message) => hooks.log('info', message, { sessionId }),
+              }),
+            )
+          } catch (error) {
+            if (error instanceof UnsupportedQuestionError) {
+              throw RequestError.invalidParams(undefined, error.message)
+            }
+            throw error
+          }
           if (answer) return toV2ElicitationResponse(answer)
           if (ctx.params.mode === 'form') {
             const info = describeDroidForm(ctx.params)
@@ -888,6 +1104,7 @@ export class AcpV2Connection implements AgentConnection {
     this.connection = app.connect(this.tap(transport.stream))
     this.acpMetrics = new AcpMetrics({
       target: (id) => this.targets.get(id),
+      ...(hooks.requestLog ? { log: hooks.requestLog } : {}),
     })
     void this.connection.closed.then(() => {
       this.agyStreamRetry?.stop()
@@ -912,8 +1129,16 @@ export class AcpV2Connection implements AgentConnection {
     return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'cursor'
   }
 
+  private get devin(): boolean {
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'devin'
+  }
+
   private get gemini(): boolean {
     return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'gemini'
+  }
+
+  private get crow(): boolean {
+    return this.hooks.agentId !== undefined && harnessOf(this.hooks.agentId) === 'crow-cli'
   }
 
   private async handleOmpElicitation(
@@ -951,6 +1176,7 @@ export class AcpV2Connection implements AgentConnection {
     const mapped = mapV2Config(options)
     if (this.cursor) return normalizeCursorConfig(mapped, this.cursorBooleanSelects)
     if (this.agy) return sanitizeAgyModelChoices(mapped)
+    if (this.devin) return nameDevinModels(mapped, this.devinEfforts)
     return mapped
   }
 
@@ -1055,18 +1281,34 @@ export class AcpV2Connection implements AgentConnection {
         run.agyTurnNotice = null
       }
     }
-    const skills = this.agySkillsFor(sessionId)
+    if (this.agy && SessionUpdate.isToolCallUpdate(effectiveUpdate)) {
+      const shaped = fromAgy(
+        unwrapAgyMcpTool(effectiveUpdate as unknown as V1ToolCallUpdate, context.scope),
+        this.agyMcpServersFor(sessionId),
+        // A null content clears the call's, so only an omitted one keeps it.
+        effectiveUpdate.content === undefined &&
+          hasToolContent(context, effectiveUpdate.toolCallId),
+      ) as unknown as typeof effectiveUpdate
+      if (typeof shaped.title === 'string' && shaped.title !== '') {
+        run.toolTitles.set(shaped.toolCallId, shaped.title)
+      }
+      effectiveUpdate = shaped
+    }
+    const cwd = this.agy ? this.agySkillCwdOf(sessionId) : undefined
+    const skills = cwd ? this.agySkillsForCwd(cwd) : undefined
     if (this.agy && SessionUpdate.isAvailableCommandsUpdate(effectiveUpdate)) {
       this.agyRawCommands.set(sessionId, {
         commands: effectiveUpdate.availableCommands,
         skills,
       })
+      if (cwd) this.refreshAgySkillsIfStale(cwd)
     }
     const mapped = mapV2SessionUpdate(effectiveUpdate, context, {
       sessionId,
       terminals: this.terminals,
       echoedUserMessages: run.echoedUserMessages,
       ...(skills ? { skills } : {}),
+      ...(this.hooks.stackableCommands ? { stackable: this.hooks.stackableCommands } : {}),
     })
     if (
       this.agy &&
@@ -1147,6 +1389,9 @@ export class AcpV2Connection implements AgentConnection {
     if (text === '') return
     const run = this.runOf(sessionId)
     const baseContext = target.context()
+    if (!baseContext.replaying) {
+      this.agySystemStrippers.get(sessionId)?.stripper.noteVisibleText(text)
+    }
     const context =
       baseContext.platform !== undefined || this.hooks.platform === undefined
         ? baseContext
@@ -1170,6 +1415,7 @@ export class AcpV2Connection implements AgentConnection {
     if (!state) return
     const messageId = state.messageId
     const text = state.stripper.flushBoundary()
+    state.stripper.commitMessageStats()
     state.messageId = null
     if (text !== '' && target) this.emitStrippedAgyText(sessionId, target, text, messageId)
   }
@@ -1186,6 +1432,9 @@ export class AcpV2Connection implements AgentConnection {
     const text = state.stripper.finish(mode)
     state.messageId = null
     if (text !== '' && target) this.emitStrippedAgyText(sessionId, target, text, messageId)
+    reportAgyStrippedTurn(state.stripper, mode, sessionId, target, this.hooks.log, {
+      afterAgent: false,
+    })
   }
 
   private deliverToTarget(
@@ -1210,10 +1459,16 @@ export class AcpV2Connection implements AgentConnection {
             run.agyTurnNotice = null
           }
           if (clean === '') return
+          if (!target.context().replaying) state.stripper.noteVisibleText(clean)
           effectiveUpdate = {
             ...update,
             content: { ...update.content, text: clean },
           }
+        }
+      } else if (SessionUpdate.isAgentMessageChunk(update)) {
+        this.flushAgySystemBoundary(sessionId, target)
+        if (!target.context().replaying) {
+          this.agySystemStripperOf(sessionId).stripper.noteVisibleOutput()
         }
       } else if (SessionUpdate.isAgentMessage(update)) {
         const existingState = this.agySystemStrippers.get(sessionId)
@@ -1222,6 +1477,7 @@ export class AcpV2Connection implements AgentConnection {
             this.flushAgySystemBoundary(sessionId, target)
           } else if (update.content !== undefined) {
             existingState.stripper.reset()
+            existingState.stripper.discardMessageStats()
             existingState.messageId = null
           } else {
             this.flushAgySystemBoundary(sessionId, target)
@@ -1241,10 +1497,18 @@ export class AcpV2Connection implements AgentConnection {
               const clean = state.stripper.push(block.text)
               if (clean !== '') {
                 emittedAnyText = true
+                if (!target.context().replaying) state.stripper.noteVisibleText(clean)
                 blocks.push({ ...block, text: clean })
               }
             } else {
               hasNonText = true
+              if (!target.context().replaying) state.stripper.noteVisibleOutput()
+              // Held text belongs before this block, not at the end of the message.
+              const held = state.stripper.flushBoundary()
+              if (held !== '') {
+                if (!target.context().replaying) state.stripper.noteVisibleText(held)
+                blocks.push({ type: 'text', text: held })
+              }
               blocks.push(block)
             }
           }
@@ -1278,6 +1542,7 @@ export class AcpV2Connection implements AgentConnection {
       run.agyTurnNotice = null
       if (active) {
         run.activePrompt = null
+        clearTimeout(active.settleTimer)
         active.reject(closedError)
       }
       if (run.agentTurnActive) {
@@ -1314,6 +1579,14 @@ export class AcpV2Connection implements AgentConnection {
 
   private deliver(sessionId: string, update: SessionUpdate): void {
     const run = this.runOf(sessionId)
+    const replaying = this.isReplayInProgress(sessionId, run)
+
+    if (
+      (SessionUpdate.isToolCallUpdate(update) || SessionUpdate.isToolCallContentChunk(update)) &&
+      !run.toolCallTurns.has(update.toolCallId)
+    ) {
+      run.toolCallTurns.set(update.toolCallId, run.turn)
+    }
 
     // Track entity metadata needed for cancellation, background task labels and subagents.
     if (SessionUpdate.isToolCallUpdate(update)) {
@@ -1351,10 +1624,19 @@ export class AcpV2Connection implements AgentConnection {
       this.finishAgySystem(sessionId, this.targets.get(sessionId), 'replay')
       return
     } else if (SessionUpdate.isStateUpdate(update)) {
-      if (!this.isReplayInProgress(sessionId, run)) {
+      if (!replaying) {
         this.handleStateUpdate(sessionId, run, update)
       }
       return
+    }
+
+    if (
+      run.activePrompt &&
+      !replaying &&
+      !this.subagentParents.has(sessionId) &&
+      isForegroundActivityUpdate(run, run.activePrompt, update)
+    ) {
+      this.noteForegroundActivity(sessionId, run, run.activePrompt, update)
     }
 
     const collector = this.collectors.get(sessionId)
@@ -1372,7 +1654,7 @@ export class AcpV2Connection implements AgentConnection {
           SessionUpdate.isAgentMessageChunk(update) ||
           SessionUpdate.isAgentThoughtChunk(update)
         ) {
-          this.acpMetrics.onOutput(sessionId)
+          this.acpMetrics.onOutput(sessionId, SessionUpdate.isAgentThoughtChunk(update))
           this.agyStreamRetry?.onActivity(sessionId)
         } else if (SessionUpdate.isToolCallUpdate(update)) {
           const done =
@@ -1386,6 +1668,13 @@ export class AcpV2Connection implements AgentConnection {
           SessionUpdate.isCompactionSummaryChunk(update)
         ) {
           this.agyStreamRetry?.onActivity(sessionId)
+        } else if (
+          this.codebuddy &&
+          SessionUpdate.isUsageUpdate(update) &&
+          (run.activePrompt || run.agentTurnActive)
+        ) {
+          const call = codebuddyCallSpeed(update, this.acpMetrics.showedThought(sessionId))
+          if (call) this.acpMetrics.onTimedCall(sessionId, call)
         }
       }
       return
@@ -1430,7 +1719,6 @@ export class AcpV2Connection implements AgentConnection {
   }
 
   private handleStateUpdate(sessionId: string, run: SessionRunState, update: StateUpdate): void {
-    const prevState = run.state
     const nextState =
       update.state === 'running' ||
       update.state === 'idle' ||
@@ -1440,9 +1728,17 @@ export class AcpV2Connection implements AgentConnection {
         : 'unknown'
     run.state = nextState
 
-    // Emit background work snapshot whenever reported on `state_update`.
+    // Sync tracked background tool calls and emit background work snapshot whenever reported.
     const background = (update as { background?: readonly unknown[] | null }).background
     if (Array.isArray(background)) {
+      run.backgroundToolCalls.clear()
+      for (const raw of background) {
+        if (typeof raw !== 'object' || raw === null) continue
+        const item = raw as { type?: unknown; toolCallId?: unknown }
+        if (item.type === 'tool_call' && typeof item.toolCallId === 'string') {
+          run.backgroundToolCalls.add(item.toolCallId)
+        }
+      }
       this.emitBackground(sessionId, run, background)
     }
 
@@ -1455,11 +1751,21 @@ export class AcpV2Connection implements AgentConnection {
     }
 
     if (nextState === 'running' || nextState === 'requires_action') {
+      run.lastIdleSignature = null
       if (run.activePrompt) {
+        run.activePrompt.sawActive = true
         run.activePrompt.deferredIdle = null
+        clearTimeout(run.activePrompt.settleTimer)
       } else if (!run.agentTurnActive && !this.collectors.has(sessionId)) {
         run.agentTurnActive = true
         run.agentTurnStartedAt = Date.now()
+        if (this.agy) {
+          const state = this.agySystemStrippers.get(sessionId)
+          if (state) {
+            state.stripper.beginTurn()
+            state.messageId = null
+          }
+        }
         this.targets.get(sessionId)?.apply({
           patches: [],
           effects: [{ kind: 'agentTurn', phase: 'started' }],
@@ -1470,47 +1776,40 @@ export class AcpV2Connection implements AgentConnection {
 
     if (!StateUpdate.isIdle(update)) return
 
-    // Repeated idle snapshots are idempotent and do not signal another completion.
-    const becameIdle = prevState !== 'idle' || run.activePrompt !== null || run.agentTurnActive
-    if (!becameIdle) return
+    const signature = idleCompletionSignature(update)
+    if (signature !== null) run.lastIdleSignature = signature
 
     const active = run.activePrompt
     if (active) {
-      if (active.accepted) {
-        run.activePrompt = null
-        this.settleActive(active, this.idleOutcome(sessionId, update))
-      } else {
-        // Buffer any idle update arriving before `session/prompt` responds, even when no
-        // intermediate `running` state update preceded it.
-        active.deferredIdle = { update, receivedAt: performance.now() }
-      }
+      this.noteIdle(sessionId, run, active, update, signature)
       return
     }
 
-    if (run.agentTurnActive) {
-      const outcome = this.idleOutcome(sessionId, update)
-      const startedAt = run.agentTurnStartedAt ?? Date.now()
-      run.agentTurnActive = false
-      run.agentTurnStartedAt = null
-      const target = this.targets.get(sessionId)
-      if (target) {
-        if (this.agy && outcome.kind === 'error' && outcome.error.kind === 'auth_required') {
-          void this.verifyAgyAuthError(outcome.error, startedAt).then((resolved) => {
-            this.targets.get(sessionId)?.apply({
-              patches: [],
-              effects: [{ kind: 'agentTurn', phase: 'failed', error: resolved }],
-            })
-          })
-        } else {
-          target.apply({
+    // Repeated idle snapshots are idempotent and do not signal another completion.
+    if (!run.agentTurnActive) return
+
+    const outcome = this.idleOutcome(sessionId, update)
+    const startedAt = run.agentTurnStartedAt ?? Date.now()
+    run.agentTurnActive = false
+    run.agentTurnStartedAt = null
+    const target = this.targets.get(sessionId)
+    if (target) {
+      if (this.agy && outcome.kind === 'error' && outcome.error.kind === 'auth_required') {
+        void this.verifyAgyAuthError(outcome.error, startedAt).then((resolved) => {
+          this.targets.get(sessionId)?.apply({
             patches: [],
-            effects: [
-              outcome.kind === 'ok'
-                ? { kind: 'agentTurn', phase: 'ended', result: outcome.result }
-                : { kind: 'agentTurn', phase: 'failed', error: outcome.error },
-            ],
+            effects: [{ kind: 'agentTurn', phase: 'failed', error: resolved }],
           })
-        }
+        })
+      } else {
+        target.apply({
+          patches: [],
+          effects: [
+            outcome.kind === 'ok'
+              ? { kind: 'agentTurn', phase: 'ended', result: outcome.result }
+              : { kind: 'agentTurn', phase: 'failed', error: outcome.error },
+          ],
+        })
       }
     }
   }
@@ -1572,6 +1871,70 @@ export class AcpV2Connection implements AgentConnection {
         models,
       },
     }
+  }
+
+  /**
+   * Takes an `idle` snapshot as the active prompt's completion, or as a possible one.
+   *
+   * ACP v2 gives idle snapshots no turn identity and lets a repeated one carry the last stop
+   * reason, so a repeat of the pre-prompt state reads the same as a peer that omits `running` and
+   * fails the same way twice. Such an idle is kept rather than dropped: `running` discards it, and
+   * otherwise it ends the turn once the session stays quiet, so the turn never waits forever.
+   */
+  private noteIdle(
+    sessionId: string,
+    run: SessionRunState,
+    active: ActivePrompt,
+    update: IdleStateUpdate & { state: 'idle' },
+    signature: string | null,
+  ): void {
+    const afterProgress =
+      active.sawActive || active.sawActivity || (this.agy && run.agyTurnNotice !== null)
+    // Without progress, an idle that names no stop reason does not claim to end anything.
+    if (signature === null && !afterProgress) return
+
+    const cancelledByUser = active.cancelRequested && IdleStateUpdate.isCancelled(update)
+    const fresh = afterProgress || cancelledByUser || signature !== active.prePromptIdleSignature
+    // The first certain completion wins; repeated snapshots must not replace its outcome.
+    if (active.deferredIdle && (active.deferredIdle.quietMs === 0 || !fresh)) return
+    active.deferredIdle = {
+      update,
+      receivedAt: performance.now(),
+      afterProgress,
+      quietMs: fresh ? 0 : REPEATED_IDLE_QUIET_MS,
+    }
+    this.settleDeferredIdle(sessionId, run, active)
+  }
+
+  /** Records foreground output, which casts doubt on a buffered idle that came before any. */
+  private noteForegroundActivity(
+    sessionId: string,
+    run: SessionRunState,
+    active: ActivePrompt,
+    update: SessionUpdate,
+  ): void {
+    active.sawActivity = true
+    const deferred = active.deferredIdle
+    if (!deferred || deferred.afterProgress) return
+    // A tool call's end is a trailing update, not a sign that the turn is only starting.
+    if (deferred.quietMs === 0 && isTerminalToolCallUpdate(update)) return
+    deferred.quietMs = ACTIVITY_AFTER_IDLE_QUIET_MS
+    this.settleDeferredIdle(sessionId, run, active)
+  }
+
+  /** Ends the turn with its buffered idle once `session/prompt` was accepted, at once or when quiet. */
+  private settleDeferredIdle(sessionId: string, run: SessionRunState, active: ActivePrompt): void {
+    clearTimeout(active.settleTimer)
+    const deferred = active.deferredIdle
+    if (!active.accepted || !deferred || run.activePrompt !== active) return
+    const settle = (): void => {
+      if (run.activePrompt !== active) return
+      run.activePrompt = null
+      active.deferredIdle = null
+      this.settleActive(active, this.idleOutcome(sessionId, deferred.update, deferred.receivedAt))
+    }
+    if (deferred.quietMs === 0) settle()
+    else active.settleTimer = setTimeout(settle, deferred.quietMs)
   }
 
   private settleActive(active: ActivePrompt, outcome: IdleOutcome): void {
@@ -1668,6 +2031,7 @@ export class AcpV2Connection implements AgentConnection {
     this.agySystemStrippers.delete(sessionId)
     this.sessionProcesses.delete(sessionId)
     this.agySkillCwds.delete(sessionId)
+    this.agyMcpServers.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
     this.codebuddyUnsyncedModels.delete(sessionId)
     this.codebuddySyncedModels.delete(sessionId)
@@ -1711,6 +2075,7 @@ export class AcpV2Connection implements AgentConnection {
     this.modeOptionIds.clear()
     this.sessionProcesses.clear()
     this.agySkillCwds.clear()
+    this.agyMcpServers.clear()
     this.agySkillNames.clear()
     this.agySkillScans.clear()
     this.agyRawCommands.clear()
@@ -1751,6 +2116,27 @@ export class AcpV2Connection implements AgentConnection {
       },
       run,
     )
+  }
+
+  private async withCrowMcpDiagnostic<T>(run: () => Promise<T>): Promise<T> {
+    if (!this.crow) return run()
+    const stderrMark = this.hasAttemptedCrowSession ? (this.hooks.stderr?.mark() ?? 0) : 0
+    this.hasAttemptedCrowSession = true
+    try {
+      return await run()
+    } catch (error) {
+      if (!(error instanceof AgentRequestError)) throw error
+      throw await resolveCrowMcpSessionError(error, {
+        agentId: this.hooks.agentId,
+        agentName: this.hooks.name,
+        platform: this.hooks.platform,
+        stderr: this.hooks.stderr,
+        stderrMark,
+        ...(this.hooks.crowMcpStderrSettleMs !== undefined
+          ? { settleMs: this.hooks.crowMcpStderrSettleMs }
+          : {}),
+      })
+    }
   }
 
   private async toAsyncError(error: unknown, sinceMs: number): Promise<AgentRequestError> {
@@ -1885,7 +2271,11 @@ export class AcpV2Connection implements AgentConnection {
       }
     }
     if (code === AUTH_REQUIRED) {
-      return new AgentRequestError('auth_required', formatRpcErrorMessage(errorLike), code, data)
+      const formatted = formatRpcErrorMessage(errorLike)
+      if (isTransientOrProxyNetworkError(errorLike) || isTransientOrProxyNetworkError(formatted)) {
+        return new AgentRequestError('agent_error', formatted, code, data)
+      }
+      return new AgentRequestError('auth_required', formatted, code, data)
     }
     if (this.hooks.agentId && harnessOf(this.hooks.agentId) === 'glm') {
       const missingKey = glmMissingKeyText(errorLike)
@@ -1979,6 +2369,7 @@ export class AcpV2Connection implements AgentConnection {
       raw: init.capabilities ?? null,
     }
     this.version = result.version
+    if (this.agy) await this.readAgyConfigServers()
     this.canCloseSession = result.capabilities.closeSession
     this.initCapabilities = {
       closeSession: result.capabilities.closeSession,
@@ -2350,6 +2741,30 @@ export class AcpV2Connection implements AgentConnection {
     return { additionalDirectories: [...options.additionalDirectories] }
   }
 
+  /** The names of every MCP server configured for an agy session. */
+  private agyMcpServersFor(sessionId: string): readonly string[] {
+    return [
+      ...new Set([
+        ...(this.agyMcpServers.get(sessionId) ?? []),
+        ...(this.agyMcpServers.get(this.rootOf(sessionId)) ?? []),
+        ...this.agyConfigServers,
+      ]),
+    ]
+  }
+
+  /** Adds the servers agy's own configuration declares, which it runs beside Kettu's. */
+  private async readAgyConfigServers(): Promise<boolean> {
+    return (this.kettuMcpDisabled = await readAgyMcpState(this.hooks, this.agyConfigServers))
+  }
+
+  refreshKettuMcpDisabled(): Promise<boolean> {
+    return this.agy ? this.readAgyConfigServers() : Promise.resolve(false)
+  }
+
+  private rememberAgyMcpServers(sessionId: string, options: SessionOptions): void {
+    if (this.agy) this.agyMcpServers.set(sessionId, mcpServerNames(options))
+  }
+
   private agySkillCwdOf(sessionId: string): string | undefined {
     let id: string | undefined = sessionId
     const seen = new Set<string>()
@@ -2362,50 +2777,89 @@ export class AcpV2Connection implements AgentConnection {
     return undefined
   }
 
+  private agySkillsForCwd(cwd: string): ReadonlySet<string> | undefined {
+    return this.agySkillNames.get(cwd)?.names
+  }
+
   private agySkillsFor(sessionId: string): ReadonlySet<string> | undefined {
     if (!this.agy) return undefined
     const cwd = this.agySkillCwdOf(sessionId)
-    return cwd ? this.agySkillNames.get(cwd) : undefined
+    return cwd ? this.agySkillsForCwd(cwd) : undefined
+  }
+
+  private refreshAgySkillsIfStale(cwd: string): void {
+    if (!this.agy || this.isClosed) return
+    const cached = this.agySkillNames.get(cwd)
+    if (cached && Date.now() - cached.scannedAt < AGY_V2_SKILL_SCAN_TTL_MS) return
+    void this.ensureAgySkills(cwd)
   }
 
   private retagAgyCommands(cwd: string, names: ReadonlySet<string>): void {
-    if (names.size === 0 || this.isClosed) return
+    if (this.isClosed) return
     for (const [id, entry] of this.agyRawCommands) {
-      if (entry.commands.length === 0 || entry.skills === names) continue
+      if (entry.commands.length === 0) continue
+      if (entry.skills === undefined && names.size === 0) continue
+      if (sameSkillNameSet(entry.skills, names)) continue
       if (this.agySkillCwdOf(id) !== cwd) continue
       entry.skills = names
-      this.applySetupCommands(id, mapV2Commands(entry.commands, names))
+      this.applySetupCommands(
+        id,
+        mapV2Commands(entry.commands, names, this.hooks.stackableCommands),
+      )
     }
   }
 
-  /** Discovers disk skills for agy working directories and re-tags buffered commands. */
-  private trackAgySkills(sessionId: string, cwd: string): void {
-    if (!this.agy) return
-    this.agySkillCwds.set(sessionId, cwd)
+  private ensureAgySkills(cwd: string): Promise<ReadonlySet<string> | undefined> {
+    if (!this.agy || this.isClosed) return Promise.resolve(undefined)
     const cached = this.agySkillNames.get(cwd)
-    if (cached) {
+    if (cached && Date.now() - cached.scannedAt < AGY_V2_SKILL_SCAN_TTL_MS) {
       this.agySkillNames.delete(cwd)
       this.agySkillNames.set(cwd, cached)
-      return
+      return Promise.resolve(cached.names)
     }
-    if (this.agySkillScans.has(cwd)) return
+    const existing = this.agySkillScans.get(cwd)
+    if (existing) return existing
     const home = this.agyHomeDir() ?? os.homedir()
     const scan = scanAgySkillsOnDisk(cwd, home, this.hooks.agyGeminiDir)
       .then((entries) => {
-        if (this.isClosed) return
-        const names = new Set(entries.map((entry) => entry.name))
+        if (this.isClosed) return undefined
+        const names = agySkillCommandNames(entries)
         this.agySkillNames.delete(cwd)
-        this.agySkillNames.set(cwd, names)
+        this.agySkillNames.set(cwd, { names, scannedAt: Date.now() })
         while (this.agySkillNames.size > 64) {
           this.agySkillNames.delete(this.agySkillNames.keys().next().value!)
         }
         this.retagAgyCommands(cwd, names)
+        return names
       })
-      .catch(() => {})
+      .catch(() => this.agySkillNames.get(cwd)?.names)
       .finally(() => {
         if (this.agySkillScans.get(cwd) === scan) this.agySkillScans.delete(cwd)
       })
     this.agySkillScans.set(cwd, scan)
+    return scan
+  }
+
+  /** Discovers disk skills for agy working directories and awaits completion before setup tagging. */
+  private async trackAgySkills(
+    sessionId: string,
+    cwd: string,
+    skillScan: Promise<ReadonlySet<string> | undefined> | null = null,
+  ): Promise<void> {
+    if (!this.agy || this.isClosed) return
+    this.agySkillCwds.set(sessionId, cwd)
+    const pending = skillScan ?? this.ensureAgySkills(cwd)
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const names = await Promise.race([
+      pending,
+      new Promise<ReadonlySet<string> | undefined>((resolve) => {
+        timer = setTimeout(() => resolve(this.agySkillsForCwd(cwd)), AGY_V2_SKILL_AWAIT_MS)
+        timer.unref?.()
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer)
+    })
+    if (names) this.retagAgyCommands(cwd, names)
   }
 
   private recordAndApplySetupCommands(
@@ -2420,7 +2874,10 @@ export class AcpV2Connection implements AgentConnection {
         this.agyRawCommands.delete(sessionId)
       }
     }
-    this.applySetupCommands(sessionId, mapV2Commands(availableCommands, skills))
+    this.applySetupCommands(
+      sessionId,
+      mapV2Commands(availableCommands, skills, this.hooks.stackableCommands),
+    )
   }
 
   private applySetupCommands(sessionId: string, commands: SlashCommand[]): void {
@@ -2481,32 +2938,36 @@ export class AcpV2Connection implements AgentConnection {
         ? { ...baseMeta, [SESSION_FLAG_META]: true }
         : baseMeta
     const servers = v2McpServers(options.mcpServers, this.mcpSupport)
+    const skillScan = this.agy ? this.ensureAgySkills(cwd) : null
     const response = await this.withCursorWorkspaceTrust(cwd, options, () =>
-      this.call(() =>
-        this.connection.agent.request(methods.agent.session.new, {
-          cwd,
-          ...this.extraDirectories(options),
-          ...(servers.length > 0 ? { mcpServers: servers } : {}),
-          ...(this.supportsSystemPrompt && options.systemPromptAppend
-            ? {
-                systemPrompt: {
-                  mode: 'append' as const,
-                  content: [{ type: 'text' as const, text: options.systemPromptAppend }],
-                },
-              }
-            : {}),
-          ...(meta ? { _meta: meta } : {}),
-        }),
+      this.withCrowMcpDiagnostic(() =>
+        this.call(() =>
+          this.connection.agent.request(methods.agent.session.new, {
+            cwd,
+            ...this.extraDirectories(options),
+            ...(servers.length > 0 ? { mcpServers: servers } : {}),
+            ...(this.supportsSystemPrompt && options.systemPromptAppend
+              ? {
+                  systemPrompt: {
+                    mode: 'append' as const,
+                    content: [{ type: 'text' as const, text: options.systemPromptAppend }],
+                  },
+                }
+              : {}),
+            ...(meta ? { _meta: meta } : {}),
+          }),
+        ),
       ),
     )
     this.recordSessionProcess(response.sessionId, response._meta)
+    this.rememberAgyMcpServers(response.sessionId, options)
     if (options.hidden) {
       this.hiddenCwds.set(response.sessionId, cwd)
       if (!this.hiddenSessions) this.unprompted.add(response.sessionId)
       if (this.agy) this.agyHidden.add(response.sessionId)
     }
     // In v2, setup responses carry the authoritative `availableCommands` (omitted means none).
-    this.trackAgySkills(response.sessionId, cwd)
+    await this.trackAgySkills(response.sessionId, cwd, skillScan)
     this.recordAndApplySetupCommands(response.sessionId, response.availableCommands)
     const ensuredConfig = await this.ensureAgyModelForSession(
       response.sessionId,
@@ -2547,21 +3008,37 @@ export class AcpV2Connection implements AgentConnection {
     const servers = v2McpServers(options.mcpServers, this.mcpSupport)
     this.clearChildrenOf(sessionId)
     const run = this.runOf(sessionId)
+    run.lastIdleSignature = null
+    run.backgroundToolCalls.clear()
     run.replay = { expected: true, sawComplete: false }
+    const hadSkillCwd = this.agySkillCwds.has(sessionId)
+    if (this.agy) {
+      this.agySkillCwds.set(sessionId, cwd)
+      this.rememberAgyMcpServers(sessionId, options)
+    }
+    const skillScan = this.agy ? this.ensureAgySkills(cwd) : null
     let response
     try {
       response = await this.withCursorWorkspaceTrust(cwd, options, () =>
-        this.call(() =>
-          this.connection.agent.request(methods.agent.session.resume, {
-            sessionId,
-            cwd,
-            ...this.extraDirectories(options),
-            ...(servers.length > 0 ? { mcpServers: servers } : {}),
-            replayFrom: { type: 'start' },
-            ...(meta ? { _meta: meta } : {}),
-          }),
+        this.withCrowMcpDiagnostic(() =>
+          this.call(() =>
+            this.connection.agent.request(methods.agent.session.resume, {
+              sessionId,
+              cwd,
+              ...this.extraDirectories(options),
+              ...(servers.length > 0 ? { mcpServers: servers } : {}),
+              replayFrom: { type: 'start' },
+              ...(meta ? { _meta: meta } : {}),
+            }),
+          ),
         ),
       )
+    } catch (error) {
+      if (!hadSkillCwd) {
+        this.agySkillCwds.delete(sessionId)
+        this.agyMcpServers.delete(sessionId)
+      }
+      throw error
     } finally {
       this.finishAgySystem(sessionId, this.targets.get(sessionId), 'replay')
       const replay = run.replay
@@ -2571,7 +3048,7 @@ export class AcpV2Connection implements AgentConnection {
       }
     }
     this.recordSessionProcess(sessionId, response._meta)
-    this.trackAgySkills(sessionId, cwd)
+    await this.trackAgySkills(sessionId, cwd, skillScan)
     this.recordAndApplySetupCommands(sessionId, response.availableCommands)
     const ensuredConfig = await this.ensureAgyModelForSession(
       sessionId,
@@ -2598,19 +3075,39 @@ export class AcpV2Connection implements AgentConnection {
     const hasMeta = Object.keys(meta).length > 0
     const servers = v2McpServers(options.mcpServers, this.mcpSupport)
     this.clearChildrenOf(sessionId)
-    const response = await this.withCursorWorkspaceTrust(cwd, options, () =>
-      this.call(() =>
-        this.connection.agent.request(methods.agent.session.resume, {
-          sessionId,
-          cwd,
-          ...this.extraDirectories(options),
-          ...(servers.length > 0 ? { mcpServers: servers } : {}),
-          ...(hasMeta ? { _meta: meta } : {}),
-        }),
-      ),
-    )
+    const run = this.runOf(sessionId)
+    run.lastIdleSignature = null
+    run.backgroundToolCalls.clear()
+    const hadSkillCwd = this.agySkillCwds.has(sessionId)
+    if (this.agy) {
+      this.agySkillCwds.set(sessionId, cwd)
+      this.rememberAgyMcpServers(sessionId, options)
+    }
+    const skillScan = this.agy ? this.ensureAgySkills(cwd) : null
+    let response
+    try {
+      response = await this.withCursorWorkspaceTrust(cwd, options, () =>
+        this.withCrowMcpDiagnostic(() =>
+          this.call(() =>
+            this.connection.agent.request(methods.agent.session.resume, {
+              sessionId,
+              cwd,
+              ...this.extraDirectories(options),
+              ...(servers.length > 0 ? { mcpServers: servers } : {}),
+              ...(hasMeta ? { _meta: meta } : {}),
+            }),
+          ),
+        ),
+      )
+    } catch (error) {
+      if (!hadSkillCwd) {
+        this.agySkillCwds.delete(sessionId)
+        this.agyMcpServers.delete(sessionId)
+      }
+      throw error
+    }
     this.recordSessionProcess(sessionId, response._meta)
-    this.trackAgySkills(sessionId, cwd)
+    await this.trackAgySkills(sessionId, cwd, skillScan)
     this.recordAndApplySetupCommands(sessionId, response.availableCommands)
     const previousModel = this.agy
       ? agyModelOptionOf(this.knownAgyConfig(sessionId))?.value
@@ -2663,26 +3160,29 @@ export class AcpV2Connection implements AgentConnection {
     const open = (flagged: boolean) => {
       const sent = flagged ? { ...(forkMeta ?? {}), [SESSION_FLAG_META]: true } : forkMeta
       return this.withCursorWorkspaceTrust(cwd, options, () =>
-        this.call(() =>
-          this.connection.agent.request(methods.agent.session.fork, {
-            sessionId,
-            cwd,
-            ...this.extraDirectories(options),
-            ...(servers.length > 0 ? { mcpServers: servers } : {}),
-            ...(this.supportsSystemPrompt && options.systemPromptAppend && !options.hidden
-              ? {
-                  systemPrompt: {
-                    mode: 'append' as const,
-                    content: [{ type: 'text' as const, text: options.systemPromptAppend }],
-                  },
-                }
-              : {}),
-            ...(sent ? { _meta: sent } : {}),
-          }),
+        this.withCrowMcpDiagnostic(() =>
+          this.call(() =>
+            this.connection.agent.request(methods.agent.session.fork, {
+              sessionId,
+              cwd,
+              ...this.extraDirectories(options),
+              ...(servers.length > 0 ? { mcpServers: servers } : {}),
+              ...(this.supportsSystemPrompt && options.systemPromptAppend && !options.hidden
+                ? {
+                    systemPrompt: {
+                      mode: 'append' as const,
+                      content: [{ type: 'text' as const, text: options.systemPromptAppend }],
+                    },
+                  }
+                : {}),
+              ...(sent ? { _meta: sent } : {}),
+            }),
+          ),
         ),
       )
     }
     const full = this.agy && this.fullAccess && options.fullAccess === true && !options.hidden
+    const skillScan = this.agy ? this.ensureAgySkills(cwd) : null
     let response: Awaited<ReturnType<typeof open>>
     try {
       response = await open(full)
@@ -2722,6 +3222,7 @@ export class AcpV2Connection implements AgentConnection {
       }
     }
     this.recordSessionProcess(response.sessionId, response._meta)
+    this.rememberAgyMcpServers(response.sessionId, options)
     if (options.hidden) this.hiddenCwds.set(response.sessionId, cwd)
     if (this.agy) {
       if (options.hidden) {
@@ -2731,7 +3232,7 @@ export class AcpV2Connection implements AgentConnection {
         this.agyAppDataDirs.set(response.sessionId, agyStoreDir)
       }
     }
-    this.trackAgySkills(response.sessionId, cwd)
+    await this.trackAgySkills(response.sessionId, cwd, skillScan)
     this.recordAndApplySetupCommands(response.sessionId, response.availableCommands)
     const sourceModel = this.agy
       ? agyModelOptionOf(this.knownAgyConfig(sessionId))?.value
@@ -2845,6 +3346,7 @@ export class AcpV2Connection implements AgentConnection {
     if (run?.activePrompt) {
       const active = run.activePrompt
       run.activePrompt = null
+      clearTimeout(active.settleTimer)
       active.resolve({ stopReason: 'cancelled', tokens: null, models: [] })
     }
     this.runs.delete(sessionId)
@@ -2855,6 +3357,7 @@ export class AcpV2Connection implements AgentConnection {
     this.agySystemStrippers.delete(sessionId)
     this.sessionProcesses.delete(sessionId)
     this.agySkillCwds.delete(sessionId)
+    this.agyMcpServers.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
     this.unprompted.delete(sessionId)
     this.agyHidden.delete(sessionId)
@@ -3027,7 +3530,7 @@ export class AcpV2Connection implements AgentConnection {
     } else if (this.agy) {
       const state = this.agySystemStrippers.get(sessionId)
       if (state) {
-        state.stripper.reset()
+        state.stripper.beginTurn()
         state.messageId = null
       }
     }
@@ -3042,9 +3545,17 @@ export class AcpV2Connection implements AgentConnection {
     // Avoid unhandled rejections if connection close settles `turnDone` while `session/prompt` fails.
     turnDone.catch(() => {})
 
+    const alreadyActive = run.state === 'running' || run.state === 'requires_action'
+    run.turn += 1
     const active: ActivePrompt = {
+      turn: run.turn,
       accepted: false,
+      sawActive: alreadyActive,
+      sawActivity: false,
+      cancelRequested: false,
+      prePromptIdleSignature: run.lastIdleSignature,
       deferredIdle: null,
+      settleTimer: undefined,
       resolve: resolveTurn,
       reject: rejectTurn,
     }
@@ -3062,17 +3573,7 @@ export class AcpV2Connection implements AgentConnection {
       run.echoedUserMessages.add(response.messageId)
       sent?.(response.messageId)
       active.accepted = true
-      if (active.deferredIdle) {
-        const deferred = active.deferredIdle
-        active.deferredIdle = null
-        if (run.activePrompt === active) {
-          run.activePrompt = null
-          this.settleActive(
-            active,
-            this.idleOutcome(sessionId, deferred.update, deferred.receivedAt),
-          )
-        }
-      }
+      this.settleDeferredIdle(sessionId, run, active)
     } catch (error) {
       this.finishAgySystem(sessionId, this.targets.get(sessionId), 'abort')
       if (run.activePrompt === active) run.activePrompt = null
@@ -3258,6 +3759,9 @@ export class AcpV2Connection implements AgentConnection {
       if (!run.agentTurnActive && run.state !== 'running' && run.state !== 'requires_action') {
         return
       }
+    }
+    if (run?.activePrompt) {
+      run.activePrompt.cancelRequested = true
     }
     const trace: AcpV2CancelTrace = {
       startedAt: performance.now(),
@@ -3575,6 +4079,19 @@ export class AcpV2Connection implements AgentConnection {
       setTimeout(() => void this.deleteSession(sessionId).catch(failed), delay).unref()
     }
   }
+}
+
+/** Cache lifetime for disk-scanned agy skill names before re-scanning for newly installed plugins. */
+const AGY_V2_SKILL_SCAN_TTL_MS = 30_000
+/** Upper bound for awaiting a local agy disk skill scan before falling back to async re-tagging. */
+const AGY_V2_SKILL_AWAIT_MS = 2_000
+
+function sameSkillNameSet(a: ReadonlySet<string> | undefined, b: ReadonlySet<string>): boolean {
+  if (!a || a.size !== b.size) return false
+  for (const item of b) {
+    if (!a.has(item)) return false
+  }
+  return true
 }
 
 export type V2AgentId = AgentId

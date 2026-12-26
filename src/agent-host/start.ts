@@ -20,6 +20,7 @@ import { configureAgyWorker } from './acp/agy-worker-client'
 import type { ProtocolBridgeAnswer } from './bridge'
 import { createGitService } from './git'
 import { AgentHost } from './host'
+import type { HostOptions } from './host/options'
 import { nodeThreadWorker } from './threads/store'
 import { nodeUsageWorker } from './usage/store'
 
@@ -66,6 +67,16 @@ function protocolBridgeAnswerOf(message: { path: unknown; error: unknown }): Pro
   }
 }
 
+/** Stand-ins for the services external Bots are at (`tools/fake-external`), for development. */
+function fakeExternalOf(env: NodeJS.ProcessEnv): HostOptions['fakeExternal'] {
+  const { KETTU_FAKE_MUSED: mused, KETTU_FAKE_CODEX: codex, KETTU_FAKE_EXTERNAL: server } = env
+  return {
+    ...(mused ? { mused } : {}),
+    ...(codex ? { codex } : {}),
+    ...(server ? { server } : {}),
+  }
+}
+
 export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>): StartedAgentHost {
   const send = (message: HostToMain): void => control.send(message)
   let host: Promise<AgentHost> | null = null
@@ -86,7 +97,9 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       sessionRouterPath: message.sessionRouterPath,
       clineHostPath: message.clineHostPath,
       mcpBridgePath: message.mcpBridgePath ?? null,
+      processControlPath: message.processControlPath ?? null,
       mcpCommandPath: message.mcpCommandPath ?? null,
+      appImagePath: message.appImagePath ?? null,
       settings: message.settings,
       baseEnv: process.env,
       // A development run keeps its installs apart from the installed app's.
@@ -101,10 +114,12 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
         ? { liveActivityEnabled: message.liveActivityEnabled }
         : {}),
       send,
+      exit: () => setImmediate(() => process.exit(0)),
       onCreated: (created) => {
         createdHost = created
       },
       git: (deps) => createGitService(deps),
+      ...(message.isPackaged ? {} : { fakeExternal: fakeExternalOf(process.env) }),
       mirrorTraffic: !message.isPackaged && process.env.KETTU_ACP_LOG === '1',
       threadWorker: (data) =>
         nodeThreadWorker(new Worker(message.threadWorkerPath, { workerData: data })),
@@ -114,7 +129,8 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
     host.catch((error: unknown) => {
       // Without its state the host cannot run; main restarts it with backoff.
       console.error('Agent host failed to start:', error)
-      process.exit(1)
+      // What it sent about the failure leaves first.
+      setTimeout(() => process.exit(1), 100)
     })
   }
 
@@ -165,6 +181,7 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
             message.botChannelSecrets,
             message.providerKeys,
             message.providerKeysPlainText,
+            message.providerKeyAddresses,
           ),
         )
         break
@@ -286,6 +303,14 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           withCreatedHost((h) => h.openBrowserResult(message.callId, message.ok))
         }
         break
+      case 'plugin-system-result':
+        if (Number.isSafeInteger(message.callId)) {
+          withCreatedHost((h) => h.pluginSystem.answered(message.callId, message.answer))
+        }
+        break
+      case 'plugin-system-event':
+        withCreatedHost((h) => h.pluginSystem.happened(message.event))
+        break
       case 'decision-render-result':
         if (
           Number.isSafeInteger(message.callId) &&
@@ -336,6 +361,9 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           withCreatedHost((h) => h.protocolBridgeProgress(message.callId, message.percent))
         }
         break
+      case 'protocol-bridge-stop':
+        withCreatedHost((h) => void h.protocolBridge.halt())
+        break
       case 'protocol-bridge-result':
         if (Number.isSafeInteger(message.callId)) {
           const answer = protocolBridgeAnswerOf(message)
@@ -355,11 +383,22 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
         break
       case 'host:external-mcp-status-request':
         withHost(
-          (h) => void h.externalMcpStatusForHost(message.requestId, message.rotateToken === true),
+          (h) =>
+            void h.externalMcpStatusForHost(
+              message.requestId,
+              message.rotateToken === true,
+              message.retry === true,
+            ),
         )
         break
       case 'host:update-resume-request':
         withHost((h) => h.updateResumeSnapshot(message.requestId))
+        break
+      case 'host:sync-changes-request':
+        withHost((h) => {
+          h.syncedChanges.flush()
+          send({ type: 'host:sync-changes', requestId: message.requestId })
+        })
         break
       case 'host:sync-snapshot-request':
         if (Number.isSafeInteger(message.requestId)) {
@@ -372,21 +411,6 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
           if (!dispatched) {
             send({
               type: 'host:storage-rebuild-search',
-              requestId: message.requestId,
-              ok: false,
-              error: 'Agent host is not ready',
-            })
-          }
-        }
-        break
-      case 'host:storage-prune-bot-work-request':
-        if (Number.isSafeInteger(message.requestId)) {
-          const dispatched = withHost(
-            (h) => void h.pruneArchivedBotWork(message.requestId, message.options),
-          )
-          if (!dispatched) {
-            send({
-              type: 'host:storage-prune-bot-work',
               requestId: message.requestId,
               ok: false,
               error: 'Agent host is not ready',
@@ -459,8 +483,12 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
             message.format,
             Number.isSafeInteger(message.sheet) ? message.sheet : undefined,
             message.results,
+            message.diagrams,
           ),
         )
+        break
+      case 'host:artifact-embedded-diagrams-request':
+        withHost((h) => h.artifactEmbeddedDiagrams(message.requestId, message.id, message.version))
         break
       case 'browser-result':
         if (Number.isSafeInteger(message.callId)) {
@@ -470,6 +498,24 @@ export function startAgentHost(control: ControlChannel<MainToHost, HostToMain>):
       case 'device-result':
         if (Number.isSafeInteger(message.callId) && typeof message.answer === 'object') {
           withCreatedHost((h) => h.deviceResult(message.callId, message.answer))
+        }
+        break
+      case 'host:reconcile-device-leases':
+        if (
+          Number.isSafeInteger(message.requestId) &&
+          Array.isArray(message.sessionIds) &&
+          message.sessionIds.every((id) => typeof id === 'string')
+        ) {
+          const dispatched = withHost((h) =>
+            h.reconcileDeviceLeases(message.requestId, message.sessionIds),
+          )
+          if (!dispatched) {
+            send({
+              type: 'host:device-leases-reconciled',
+              requestId: message.requestId,
+              endedSessionIds: [],
+            })
+          }
         }
         break
       case 'terminal-result':

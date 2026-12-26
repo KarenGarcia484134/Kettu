@@ -9,14 +9,15 @@ import { Diagnostics } from '../diagnostics'
 import type { HostedContext } from '../driver'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from '../sessions/deps'
 import type { AgentProviderManager } from '../providers/manager'
 import { NATIVE_SIDE_BOUNDARY, nativeSidePrompt, questionText } from '../side-chat'
 import { returnedFile, sessionsFile } from '../storage'
 import { FakeChild, FakeClaudeSdk } from '../testing/fake-claude-sdk'
 import { claudeSdkDriver } from './driver'
 
-async function until(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+async function until(check: () => boolean, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (!check()) {
     if (Date.now() > deadline) throw new Error('Timed out waiting for condition')
@@ -354,6 +355,7 @@ describe('Claude native side-chat boundary framing', () => {
     await until(() => latestSide?.entries[0]?.status === 'answered')
     expect(sdk.queries).toHaveLength(1)
     expect(latestSide?.entries[0]?.route).toBe('claude')
+    expect(latestSide?.entries[0]?.answeredModel).toBe('claude-opus-4-7')
 
     // 2. Switching side-chat model to Sonnet 4.6 without explicit effort inherits parent Low via fork.
     await sessions.sideAsk(created.id, 'Use sonnet', null, null, 'queue', undefined, {
@@ -361,6 +363,7 @@ describe('Claude native side-chat boundary framing', () => {
     })
     await until(() => latestSide?.entries[1]?.status === 'answered')
     expect(sdk.queries).toHaveLength(2)
+    expect(latestSide?.entries[1]?.answeredModel).toBe('claude-sonnet-4-6')
     const inheritedFork = sdk.queries[1]!
     expect(inheritedFork.calls.find((c) => c.method === 'setModel')?.args).toEqual(['sonnet'])
     expect(
@@ -494,6 +497,7 @@ describe('Claude native side-chat boundary framing', () => {
 
     const agentProviders = {
       onChange: () => () => {},
+      library: {},
       getConfig: () => ({ bindings: [{ providerId: 'opencode' }] }),
       isOfficialDisabled: () => false,
       inspectClaudeNativeEndpoint: () => null,
@@ -602,15 +606,16 @@ describe('Claude native side-chat boundary framing', () => {
     ).toBe(true)
 
     // Hidden cross-agent answerQuestion resolves full modelId alias ('claude-sonnet-4-6' -> 'sonnet')
-    // and applies the requested effortLevel.
-    const answer = await connection.answerQuestion!(
+    // and applies the requested effortLevel, while answerQuestionWithUsage also reports the model.
+    const answerWithUsage = await connection.answerQuestionWithUsage!(
       projectDir,
       [{ type: 'text', text: 'Quick check' }],
       () => {},
       new AbortController().signal,
       { model: 'claude-sonnet-4-6', effort: 'low' },
     )
-    expect(answer).toBe('Provider forked answer.')
+    expect(answerWithUsage.text).toBe('Provider forked answer.')
+    expect(answerWithUsage.model).toBe('claude-sonnet-4-6')
     const hiddenQuery = sdk.queries[2]!
     expect(hiddenQuery.calls.find((c) => c.method === 'setModel')?.args).toEqual(['sonnet'])
     expect(

@@ -10,6 +10,7 @@ import {
   workflowAgents,
   workflowOptionsFromConfig,
 } from './host-agents'
+import { parseWorkflowsFile } from './library'
 import { resolveStepPick } from './picks'
 import { remoteSessionOptions } from './remote'
 
@@ -478,6 +479,79 @@ describe('workflowAgents Model API integration and officialDisabled (#5870)', ()
     expect(fromConfig).toEqual({ model: encoded, reasoning_effort: 'high' })
   })
 
+  it('exposes Antigravity custom provider effort levels and thought_level option id in workflowAgents and optionsOfPick (#8546)', () => {
+    const relay = makeProvider({
+      id: 'p-relay',
+      name: 'Gemini Relay',
+      endpoints: { gemini: 'https://relay.example.com/v1beta' },
+      models: [
+        {
+          id: 'gemini-4-neon',
+          name: 'Gemini 4 Neon',
+          contextWindow: 1_000_000,
+          reasoning: true,
+          reasoningLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+        {
+          id: 'gpt-5.2',
+          name: 'GPT-5.2',
+          contextWindow: 400_000,
+          reasoning: true,
+          reasoningLevels: ['low', 'medium', 'high'],
+          price: null,
+          enabled: true,
+          source: 'custom',
+        },
+      ],
+    })
+    const encodedNeon = encodeProviderModelChoice(relay.id, 'gemini-4-neon')
+    const encodedGpt = encodeProviderModelChoice(relay.id, 'gpt-5.2')
+    const [agent] = workflowAgents({
+      statuses: [
+        makeStatus({
+          id: 'antigravity',
+          harnessId: 'antigravity',
+          harnessName: 'Google Antigravity',
+          name: 'Google Antigravity',
+        }),
+      ],
+      options: () => null,
+      catalog: [],
+      marketplace: { mcp: [], skills: [] },
+      agentProviders: () => ({
+        bindings: [{ providerId: relay.id }],
+        officialDisabled: true,
+      }),
+      providers: [relay],
+    })
+
+    expect(agent?.models).toEqual([
+      {
+        value: encodedNeon,
+        name: 'Gemini Relay · Gemini 4 Neon',
+        modelId: 'gemini-4-neon',
+        note: null,
+        efforts: ['low', 'medium', 'high', 'xhigh'],
+      },
+      {
+        value: encodedGpt,
+        name: 'Gemini Relay · GPT-5.2',
+        modelId: 'gpt-5.2',
+        note: null,
+        efforts: [],
+      },
+    ])
+    expect(
+      optionsOfPick(null, { agentId: 'antigravity', model: encodedNeon, effort: 'xhigh' }),
+    ).toEqual({
+      model: encodedNeon,
+      thought_level: 'xhigh',
+    })
+  })
+
   it('honors remembered speed in optionsOfPick when fast is omitted and carries same-agent fast in workflowOptionsFromConfig (#6953)', () => {
     const codexRememberedOff: AgentOptions = {
       ...codexOptions(true),
@@ -575,5 +649,54 @@ describe('workflowAgents Model API integration and officialDisabled (#5870)', ()
       model: '6-luna',
       'fast-mode': false,
     })
+  })
+})
+
+describe('a step pinned to Ultrafast (#9938)', () => {
+  const pin: StepPick = {
+    agentId: 'codex',
+    model: '6-luna',
+    effort: 'max',
+    fast: true,
+    serviceTier: 'ultrafast',
+  }
+  const inherited: StepPick = { agentId: 'codex', model: '6-luna', effort: 'high', fast: true }
+  const withUltrafast = (): AgentOptions => {
+    const options = codexMultiTierOptions()
+    options.config
+      .find((o) => o.id === 'service-tier')!
+      .choices!.push({ value: 'ultrafast', name: 'Ultrafast' })
+    return options
+  }
+
+  it('survives the request and wins over the Fast of the session that starts it', () => {
+    const { pick } = createValidators('darwin')['workflows.pin']({
+      workflowId: 'flow',
+      stepId: 'build',
+      pick: { ...pin },
+    }) as { pick: StepPick }
+    expect(pick).toEqual(pin)
+    expect(isStepPick({ ...pin, serviceTier: 3 })).toBe(false)
+
+    const resolved = resolveStepPick(pick, inherited, undefined)
+    expect(resolved).toEqual(pin)
+    expect(optionsOfPick(withUltrafast(), resolved)['service-tier']).toBe('ultrafast')
+    expect(optionsOfPick(null, resolved)).toMatchObject({ 'service-tier': 'ultrafast' })
+    expect(optionsOfPick(null, resolved)).not.toHaveProperty('fast-mode')
+    const remote = remoteSessionOptions(resolved, null, null)
+    expect(remote).toMatchObject({ 'service-tier': 'ultrafast' })
+    expect(remote).not.toHaveProperty('fast-mode')
+  })
+
+  it('is read back as it was saved, beside pins from before it', () => {
+    const older: StepPick = { agentId: 'codex', model: '6-luna', effort: null, fast: true }
+    const pins = { flow: { build: pin, review: older } }
+    const saved = JSON.parse(JSON.stringify({ version: 2, entries: {}, pins }))
+    expect(parseWorkflowsFile(saved)).toMatchObject({ pins })
+    expect(optionsOfPick(withUltrafast(), older)['service-tier']).toBe('priority')
+  })
+
+  it('runs at Standard rather than Fast on a model without it', () => {
+    expect(optionsOfPick(codexMultiTierOptions(), pin)['service-tier']).toBe('default')
   })
 })

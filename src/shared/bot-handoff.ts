@@ -7,8 +7,10 @@
 
 import { resolveProjectRelativeAttachmentPath } from './composer-restore'
 import type { HandoffWorkspaceResource } from './mention-menu'
+import { mayHaveArrived } from './pending-send'
 import type { Platform } from './platform'
 import type { Attachment, UserContent } from './thread'
+import { cutText } from './whole-text'
 
 /** Maximum character length accepted by the `bots.handoff` `text` summary field. */
 export const BOT_HANDOFF_TEXT_LIMIT = 4_096
@@ -201,7 +203,7 @@ export function buildBotHandoffRequest({
   return {
     botId,
     sessionId,
-    text: trimmed ? trimmed.slice(0, BOT_HANDOFF_TEXT_LIMIT) : '',
+    text: trimmed ? cutText(trimmed, BOT_HANDOFF_TEXT_LIMIT) : '',
     content,
     ...(contextSummary ? { contextSummary } : {}),
   }
@@ -243,7 +245,8 @@ function carriedImageThumb(attachment: Attachment): string | null {
 /**
  * Stages any cross-host carried attachments onto the target Bot's host, dispatches `bots.handoff`,
  * releases unconsumed original draft records on success, and rolls back newly staged records on
- * failure so the caller can safely restore the composer draft.
+ * failure so the caller can safely restore the composer draft. A hand-off that got no answer may
+ * have arrived, so what was staged for it stays.
  */
 export async function executeBotHandoff<TResult>({
   plan,
@@ -257,6 +260,7 @@ export async function executeBotHandoff<TResult>({
 }: ExecuteBotHandoffDeps<TResult>): Promise<TResult> {
   const stagedOnBotHome: Attachment[] = []
   const carriedAttachments: Attachment[] = []
+  let sending = false
   try {
     for (const item of plan.carried) {
       if (!item.needsStage) {
@@ -275,13 +279,14 @@ export async function executeBotHandoff<TResult>({
       stagedOnBotHome.push(staged)
       carriedAttachments.push(staged)
     }
+    sending = true
     const result = await sendHandoff(buildRequest(carriedAttachments))
     if (plan.releaseOnSuccess.length > 0) {
       releaseOriginals(plan.releaseOnSuccess)
     }
     return result
   } catch (error) {
-    for (const staged of stagedOnBotHome) {
+    for (const staged of sending && mayHaveArrived(error) ? [] : stagedOnBotHome) {
       void removeAttachment(botHostId, staged.id).catch(() => {})
     }
     throw error

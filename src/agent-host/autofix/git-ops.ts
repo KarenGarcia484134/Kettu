@@ -10,8 +10,10 @@ import {
   type Exec,
   type ExecResult,
 } from '../git/exec'
+import { identityArgs } from '../git/identity'
 import { canonicalizePath, isAbsolutePath, isInside, samePath } from '../paths'
 import type { WorktreeRecord } from '../storage'
+import type { RemoveWorktreeOptions, RemoveWorktreeResult } from '../worktrees/api'
 import { resolveGitPath } from '../worktrees/git'
 
 export const PROTECTED_BRANCHES = new Set(['main', 'master'])
@@ -26,8 +28,8 @@ export interface AutoFixWorktrees {
   remove(
     projectPath: string,
     record: WorktreeRecord,
-    options: { branch: 'keep' | 'delete'; expected: WorktreeInspection },
-  ): Promise<{ branchDeleted?: boolean } | unknown>
+    options: RemoveWorktreeOptions,
+  ): Promise<RemoveWorktreeResult>
 }
 
 export interface PreparedAutoFixWorkspace {
@@ -370,20 +372,15 @@ export async function prepareAutoFixWorkspace(params: {
         baseSha,
       }
     } catch (error) {
-      await cleanupAutoFixWorkspace(
-        worktrees,
-        {
-          workPath: record.path,
-          projectPath,
-          isolated: true,
-          worktreeRecord: record,
-          headBranch: head,
-          baseBranch: base,
-          baseSha: null,
-        },
-        exec,
-        platform,
-      )
+      await cleanupAutoFixWorkspace(worktrees, {
+        workPath: record.path,
+        projectPath,
+        isolated: true,
+        worktreeRecord: record,
+        headBranch: head,
+        baseBranch: base,
+        baseSha: null,
+      })
       throw error
     }
   }
@@ -473,7 +470,13 @@ export async function commitAndPushAutoFix(params: {
   if (await readDirty(exec, workPath)) {
     const addRes = await git(exec, workPath, ['add', '-A'])
     if (!ok(addRes)) throw new Error(commandFailureText('git add', addRes))
-    const commitRes = await git(exec, workPath, ['commit', '-m', `fix: autofix PR #${prNumber}`])
+    const identity = await identityArgs(exec, workPath, { timeoutMs: GIT_TIMEOUT_MS })
+    const commitRes = await git(exec, workPath, [
+      ...identity,
+      'commit',
+      '-m',
+      `fix: autofix PR #${prNumber}`,
+    ])
     if (!ok(commitRes)) throw new Error(commandFailureText('git commit', commitRes))
   }
 
@@ -489,103 +492,22 @@ export async function commitAndPushAutoFix(params: {
   return { pushed: true, sha: headSha }
 }
 
-function keptWorktreeDirs(removed: unknown): string[] {
-  if (!removed || typeof removed !== 'object' || !('kept' in removed)) return []
-  const kept = (removed as { kept?: unknown }).kept
-  if (!Array.isArray(kept)) return []
-  return kept
-    .map((entry) =>
-      entry && typeof entry === 'object' && 'path' in entry && typeof entry.path === 'string'
-        ? entry.path
-        : null,
-    )
-    .filter((entry): entry is string => entry !== null)
-}
-
-function cleanupWorktreeDirs(workspace: PreparedAutoFixWorkspace, platform: Platform): string[] {
-  const record = workspace.worktreeRecord
-  if (!record) return []
-  if (record.repositories && record.repositories.length > 0) {
-    return record.repositories
-      .filter((entry) => !samePath(entry.path, entry.repo, platform))
-      .map((entry) => entry.path)
-  }
-  const target = workspace.workPath || record.path
-  return samePath(target, workspace.projectPath, platform) ? [] : [target]
-}
-
-/** Removes temporary isolated worktrees and force-deletes their ephemeral local branches. */
+/**
+ * Removes a temporary isolated worktree with its local branch. One that still holds changes or
+ * commits kept nowhere else stays, and its path is returned.
+ */
 export async function cleanupAutoFixWorkspace(
   worktrees: AutoFixWorktrees | null,
   workspace: PreparedAutoFixWorkspace | null,
-  exec?: Exec,
-  platform: Platform = process.platform,
-): Promise<void> {
-  if (!workspace?.isolated || !workspace.worktreeRecord || !worktrees) return
-  const record = workspace.worktreeRecord
-  let branchDeleted = false
-  let needsRetry: boolean
-  let keptDirs: string[] = []
+): Promise<string | null> {
+  if (!workspace?.isolated || !workspace.worktreeRecord || !worktrees) return null
+  const { projectPath, worktreeRecord: record } = workspace
   try {
-    const expected = await worktrees.inspect(workspace.projectPath, record)
-    const removed = await worktrees.remove(workspace.projectPath, record, {
-      branch: 'delete',
-      expected,
-    })
-    if (removed && typeof removed === 'object' && 'branchDeleted' in removed) {
-      branchDeleted = (removed as { branchDeleted?: unknown }).branchDeleted === true
-    }
-    keptDirs = keptWorktreeDirs(removed)
-    needsRetry = keptDirs.length > 0
+    const expected = await worktrees.inspect(projectPath, record)
+    const { kept } = await worktrees.remove(projectPath, record, { branch: 'discard', expected })
+    return kept?.length ? record.path : null
   } catch {
-    needsRetry = true
-  }
-
-  // Retry once after discarding temporary worktree dirt (for example failed multi-repo runs).
-  if (needsRetry && exec) {
-    const allManagedDirs = cleanupWorktreeDirs(workspace, platform)
-    const dirsToReset =
-      keptDirs.length > 0
-        ? allManagedDirs.filter((dir) => keptDirs.some((kept) => samePath(dir, kept, platform)))
-        : allManagedDirs
-    const resetTargets = dirsToReset.length > 0 ? dirsToReset : allManagedDirs
-    if (resetTargets.length > 0) {
-      try {
-        for (const dir of resetTargets) {
-          await git(exec, dir, ['reset', '--hard'])
-          await git(exec, dir, ['clean', '-fd'])
-        }
-        const refreshed = await worktrees.inspect(workspace.projectPath, record)
-        const removed = await worktrees.remove(workspace.projectPath, record, {
-          branch: 'delete',
-          expected: refreshed,
-        })
-        if (removed && typeof removed === 'object' && 'branchDeleted' in removed) {
-          branchDeleted = (removed as { branchDeleted?: unknown }).branchDeleted === true
-        }
-      } catch {
-        // Cleanup stays best-effort so it never masks the AutoFix result.
-      }
-    }
-  }
-
-  const branch = record.branch?.trim()
-  const branchLower = branch?.toLowerCase()
-  if (
-    !branchDeleted &&
-    exec &&
-    branch &&
-    branchLower &&
-    !PROTECTED_BRANCHES.has(branchLower) &&
-    branchLower !== workspace.headBranch.trim().toLowerCase() &&
-    branchLower !== workspace.baseBranch.trim().toLowerCase()
-  ) {
-    const repoDirs =
-      record.repositories && record.repositories.length > 0
-        ? record.repositories.map((entry) => entry.repo)
-        : [workspace.projectPath]
-    for (const repoDir of repoDirs) {
-      await git(exec, repoDir, ['branch', '-D', '--', branch]).catch(() => {})
-    }
+    // Cleanup stays best-effort so it never masks the AutoFix result.
+    return record.path
   }
 }

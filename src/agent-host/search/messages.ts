@@ -1,9 +1,11 @@
 // What the search index keeps of a thread: user messages, agent replies, inline cards (plans,
 // questions, elicitations, workflows, GenUI), and in-session tool/thought contents.
 
+import { append } from '@shared/append'
 import { diffLinesMyers as diffHunkLinesMyers, hunksOfDiff } from '@shared/diff-hunks'
 import { KETTU_SERVER, mcpCallOf, workflowToolOfCall } from '@shared/mcp-call'
 import {
+  isValidEntryId,
   stripLegacyBotContextFromContent,
   type ContentRef,
   type DiffHunk,
@@ -210,8 +212,8 @@ function collectStructuredDiffText(hunks: readonly DiffHunk[], collector: TextCo
       before.slice(start, before.length - end),
       after.slice(start, after.length - end),
     )
-    removed.push(...fallback.removed)
-    added.push(...fallback.added)
+    append(removed, fallback.removed)
+    append(added, fallback.added)
   }
 
   pushBalancedDiffLines(removed, added, collector)
@@ -648,6 +650,7 @@ export function indexedMessage(
   entry: ThreadEntry,
   options: { includeStreaming?: boolean } = {},
 ): IndexedMessage | null {
+  if (!isValidEntryId(entry.id)) return null
   if (!isSearchableKind(entry.kind)) return null
   if (!options.includeStreaming && isDeferredEntry(entry)) return null
   const text = messageText(entry)

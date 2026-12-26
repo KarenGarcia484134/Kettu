@@ -13,6 +13,8 @@ import { basicSetup, EditorView } from 'codemirror'
 import { CodeIcon, Copy01Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { WorkflowProblem } from '@shared/workflow'
+import { locateWorkflowProblem } from '@shared/workflow-ast'
+import { mergeWorkflowProblems } from '@shared/workflow-editor'
 import { Button } from '@renderer/components/ui/button'
 import { editorTheme } from '@renderer/features/files/code-theme'
 import { useCodeThemes } from '@renderer/features/session/markdown/code-themes'
@@ -84,7 +86,7 @@ const yamlChrome = EditorView.theme({
   '&.cm-focused': { outline: 'none' },
   '.cm-scroller': {
     fontFamily: 'var(--font-mono)',
-    fontVariantLigatures: 'none',
+    fontVariantLigatures: 'var(--code-ligatures)',
     lineHeight: 'var(--code-line-height)',
     overscrollBehavior: 'contain',
   },
@@ -97,50 +99,9 @@ const yamlChrome = EditorView.theme({
   },
 })
 
-/** 根据报错路径（如 `steps[1].outcomes[0]` 或行号提示）在 YAML 文本中粗略定位目标行。 */
-function locateIssueLine(yamlText: string, at: string, message: string): number | null {
-  const lineMatch = /\bline\s+(\d+)\b/i.exec(message)
-  if (lineMatch) {
-    const parsed = Number.parseInt(lineMatch[1]!, 10)
-    if (Number.isFinite(parsed) && parsed >= 1) return parsed
-  }
-  const lines = yamlText.split('\n')
-  const stepMatch = /^steps\[(\d+)\](?:\.([a-z_]+))?/i.exec(at)
-  if (stepMatch) {
-    const targetIdx = Number.parseInt(stepMatch[1]!, 10)
-    const field = stepMatch[2]
-    let seen = -1
-    let stepStartLine: number | null = null
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!
-      if (/^\s*-\s+id\s*:/.test(line)) {
-        seen++
-        if (seen === targetIdx) {
-          stepStartLine = i + 1
-          if (!field) return stepStartLine
-        } else if (seen > targetIdx) {
-          break
-        }
-      } else if (stepStartLine !== null && field) {
-        const fieldRe = new RegExp(`^\\s+${field}\\s*:`)
-        if (fieldRe.test(line)) return i + 1
-      }
-    }
-    return stepStartLine
-  }
-  if (at && at !== 'yaml') {
-    const topKey = at.split('.')[0]
-    const re = new RegExp(`^\\s*${topKey}\\s*:`)
-    const idx = lines.findIndex((l) => re.test(l))
-    if (idx >= 0) return idx + 1
-  }
-  return null
-}
-
 export interface YamlPaneFocusRequest {
   token: number
   at: string
-  message: string
 }
 
 export interface YamlPaneProps {
@@ -247,16 +208,15 @@ export function YamlPane({
     })
   }, [yamlText])
 
-  const jumpToIssue = (at: string, message: string) => {
+  const jumpToIssue = (at: string) => {
     const view = viewRef.current
     if (!view) return
-    const lineNo = locateIssueLine(view.state.doc.toString(), at, message)
-    if (!lineNo) {
+    const offset = locateWorkflowProblem(view.state.doc.toString(), at)
+    if (offset === null) {
       view.focus()
       return
     }
-    const clamped = Math.max(1, Math.min(lineNo, view.state.doc.lines))
-    const line = view.state.doc.line(clamped)
+    const line = view.state.doc.lineAt(Math.min(offset, view.state.doc.length))
     view.dispatch({
       selection: { anchor: line.from, head: line.to },
       effects: EditorView.scrollIntoView(line.from, { y: 'center' }),
@@ -268,7 +228,7 @@ export function YamlPane({
   useEffect(() => {
     if (!focusRequest) return
     const raf = requestAnimationFrame(() => {
-      jumpToIssue(focusRequest.at, focusRequest.message)
+      jumpToIssue(focusRequest.at)
     })
     return () => cancelAnimationFrame(raf)
   }, [focusRequest])
@@ -276,7 +236,7 @@ export function YamlPane({
   const issues =
     syntaxError !== null
       ? [{ at: 'yaml', message: syntaxError }]
-      : [...localProblems, ...serverProblems]
+      : mergeWorkflowProblems(localProblems, serverProblems)
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-surface">
@@ -285,12 +245,12 @@ export function YamlPane({
           <Glyph icon={CodeIcon} size={13} />
           <span>{t('editor.yamlSyncHint')}</span>
           {localesCount > 0 && (
-            <span className="rounded-full bg-surface px-2 py-0.5 text-[10.5px] text-secondary shadow-(--thread-card-shadow)">
+            <span className="rounded-full bg-surface px-2 py-0.5 text-[calc(10.5px*var(--ui-scale))] text-secondary shadow-(--thread-card-shadow)">
               {t('editor.preservedLocales', { count: localesCount })}
             </span>
           )}
           {hasComments && (
-            <span className="rounded-full bg-surface px-2 py-0.5 text-[10.5px] text-secondary shadow-(--thread-card-shadow)">
+            <span className="rounded-full bg-surface px-2 py-0.5 text-[calc(10.5px*var(--ui-scale))] text-secondary shadow-(--thread-card-shadow)">
               {t('editor.preservedComments')}
             </span>
           )}
@@ -310,7 +270,7 @@ export function YamlPane({
               <li key={idx}>
                 <button
                   type="button"
-                  onClick={() => jumpToIssue(issue.at, issue.message)}
+                  onClick={() => jumpToIssue(issue.at)}
                   className="flex w-full items-baseline gap-1.5 rounded px-1 py-0.5 text-left transition-colors hover:bg-[color-mix(in_srgb,var(--danger)_10%,transparent)]"
                 >
                   {issue.at && <code className="shrink-0 font-mono opacity-80">{issue.at}</code>}

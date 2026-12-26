@@ -9,6 +9,7 @@ import { cn } from '@renderer/lib/utils'
 import { openViewer } from '@renderer/stores/viewer'
 import { FileCard, FileCardButton } from './file-card'
 import { FRAME, FrameRing } from './frame'
+import { MessagePicture } from './message-picture'
 import { useNearView } from './near-view'
 import { useStoredImage } from './stored-image'
 import { refKey, type ViewerSource } from './viewer-items'
@@ -32,6 +33,7 @@ export function CarriedImage({
   badge,
   ariaLabel,
   quiet = false,
+  onSize,
 }: {
   sessionId: string
   entryId: string
@@ -42,6 +44,8 @@ export function CarriedImage({
   badge?: ReactNode
   ariaLabel?: string
   quiet?: boolean
+  /** Told the picture's own size once it is read. */
+  onSize?: (width: number, height: number) => void
 }) {
   const { t } = useTranslation(['session', 'common'])
   const projectPath = useContext(ProjectPathContext)
@@ -82,38 +86,59 @@ export function CarriedImage({
     )
   }
   return (
-    <button
-      ref={frame}
-      type="button"
-      aria-label={ariaLabel ?? t('media.openImage', { name: '' }).trim()}
-      data-viewer-key={key}
-      onClick={(event) =>
-        openViewer({
-          sessionId,
-          projectPath,
-          draft: sessionId,
-          item: { key, source, name: null, alt: '' },
-          from: event.currentTarget,
-        })
-      }
-      className={cn(
-        FRAME,
-        'group/media block cursor-zoom-in focus-ring',
-        buttonClassName ?? 'w-fit max-w-full',
-      )}
+    <MessagePicture
+      picture={{ source, sessionId, projectPath, name: null }}
+      buttons={!quiet}
+      className={buttonClassName ?? 'w-fit max-w-full'}
     >
-      {src ? (
-        <img alt="" src={src} decoding="async" className={cn('block', className)} />
-      ) : (
-        <span className={cn('block size-24', className)}>
-          {/* Shown only when the picture takes a while, so a quick one never flashes. */}
-          <span className="block size-full animate-in fade-in fill-mode-both delay-200 duration-(--duration-fast)">
-            <Skeleton render={<span />} className="block size-full rounded-none" />
+      <button
+        ref={frame}
+        type="button"
+        aria-label={ariaLabel ?? t('media.openImage', { name: '' }).trim()}
+        data-viewer-key={key}
+        onClick={(event) =>
+          openViewer({
+            sessionId,
+            projectPath,
+            draft: sessionId,
+            item: { key, source, name: null, alt: '' },
+            from: event.currentTarget,
+          })
+        }
+        className={cn(
+          FRAME,
+          'group/media block cursor-zoom-in focus-ring',
+          buttonClassName ? 'size-full' : 'w-fit max-w-full',
+        )}
+      >
+        {src ? (
+          <img
+            alt=""
+            src={src}
+            draggable={false}
+            decoding="async"
+            onLoad={
+              onSize &&
+              (({ currentTarget }) =>
+                onSize(currentTarget.naturalWidth, currentTarget.naturalHeight))
+            }
+            className={cn('block', className)}
+          />
+        ) : (
+          <span className={cn('block size-24', className)}>
+            {/* Shown only when the picture takes a while, so a quick one never flashes. A row's
+                thumbnail does not pulse, since many wait out of view (row-thumbs.tsx). */}
+            <span className="block size-full animate-in fade-in fill-mode-both delay-200 duration-(--duration-fast)">
+              <Skeleton
+                render={<span />}
+                className={cn('block size-full rounded-none', quiet && 'animate-none')}
+              />
+            </span>
           </span>
-        </span>
-      )}
-      {badge}
-      <FrameRing />
-    </button>
+        )}
+        {badge}
+        <FrameRing />
+      </button>
+    </MessagePicture>
   )
 }

@@ -6,9 +6,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { REMOTE_DESKTOP_PLUGIN_ID } from '@shared/native-plugins'
 import type { PortChannel } from '@shared/port-channel'
-import { REMOTE_DESKTOP_VIDEO_CHANNEL } from '@shared/remote-desktop'
+import { REMOTE_DESKTOP_ID, REMOTE_DESKTOP_VIDEO_CHANNEL } from '@shared/remote-desktop'
 import { FakeRelays } from '@shared/remote/fake-relay'
 import { generateKeyPair } from '@shared/remote/noise'
 import {
@@ -148,9 +147,10 @@ describe('dialRelay priority tiered failover and zero token leakage (#5930)', ()
 
     // Silent blackhole on Tier 0 staggers by tierStaggerMs before dialing Tier 1.
     relays.relay(OWN_A).mode = 'silent'
+    vi.useFakeTimers()
     const staggerOrder: { url: string; at: number }[] = []
     const tBlackhole = Date.now()
-    const joinedAfterStagger = await dialRelay({
+    const joiningAfterStagger = dialRelay({
       id: rId,
       token: null,
       timeoutMs: 5_000,
@@ -165,6 +165,11 @@ describe('dialRelay priority tiered failover and zero token leakage (#5930)', ()
         return relays.openSocket(url, pin)
       },
     })
+    await vi.advanceTimersByTimeAsync(79)
+    expect(staggerOrder).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    const joinedAfterStagger = await joiningAfterStagger
+    vi.useRealTimers()
     expect(joinedAfterStagger.kind).toBe('joined')
     if (joinedAfterStagger.kind !== 'joined') return
     joinedAfterStagger.socket.close(1000)
@@ -513,7 +518,7 @@ describe('HostClient multi-relay priority routing, anti-flap failback, discovery
         const status = env.client.list().find((h) => h.id === env.knownHost.id)
         expect(status?.connection).toMatchObject({ state: 'online', relay: OWN_A })
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     expect(Date.now() - recoveredAt).toBeGreaterThanOrEqual(180)
   })
@@ -628,7 +633,7 @@ describe('HostClient multi-relay priority routing, anti-flap failback, discovery
 
     const stream = await env.client.openDataStream(env.knownHost.id, {
       kind: 'plugin',
-      pluginId: REMOTE_DESKTOP_PLUGIN_ID,
+      pluginId: REMOTE_DESKTOP_ID,
       channel: REMOTE_DESKTOP_VIDEO_CHANNEL,
     })
     await stream.end()

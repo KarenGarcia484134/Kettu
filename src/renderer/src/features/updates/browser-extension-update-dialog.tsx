@@ -24,9 +24,18 @@ import {
   type BrowserExtensionDownloadTarget,
   type BrowserExtensionReleaseNoteTag,
 } from '@shared/browser-extension-updates'
-import { Button } from '@renderer/components/ui/button'
-import { Dialog, DialogContent, DialogTitle } from '@renderer/components/ui/dialog'
+import { shownReduceMotion } from '@shared/settings'
+import { Button, buttonVariants } from '@renderer/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@renderer/components/ui/dialog'
 import { RingSpinner } from '@renderer/components/ui/spinner'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { isMac, isWindows } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
@@ -38,7 +47,6 @@ import {
   useBrowserExtensionUpdatesStore,
 } from '@renderer/stores/browser-extension-updates'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
-import { BrowserExtensionMark } from './update-parts'
 
 const INLINE_CODE_RE = /(`[^`]+`)/g
 
@@ -51,7 +59,7 @@ function renderInlineCodeText(text: string): ReactNode {
       return (
         <code
           key={index}
-          className="rounded-xs bg-(--bg-subtle) px-1 py-px font-mono text-[11.5px] text-(--text-primary)"
+          className="rounded-xs bg-(--bg-subtle) px-1 py-px font-mono text-[calc(11.5px*var(--ui-scale))] text-(--text-primary)"
         >
           {part.slice(1, -1)}
         </code>
@@ -91,7 +99,7 @@ export function BrowserExtensionUpdateDialog() {
 
   const cloudEnabled = useSettingsStore((s) => s.settings.cloud.enabled)
   const updateSource = useSettingsStore((s) => s.settings.updates.source)
-  const reduceMotionSetting = useSettingsStore((s) => s.settings.appearance.reduceMotion)
+  const reduceMotionSetting = useSettingsStore((s) => shownReduceMotion(s.settings.appearance))
 
   const [copiedUrl, setCopiedUrl] = useState(false)
 
@@ -192,8 +200,7 @@ export function BrowserExtensionUpdateDialog() {
   const reduceMotion = reduceMotionSetting === 'always' || prefersReducedMotion()
 
   const handleCopyManageUrl = (): void => {
-    void navigator.clipboard?.writeText(manageUrl)
-    setCopiedUrl(true)
+    void copyOrTell(manageUrl, () => setCopiedUrl(true))
   }
 
   const handleDownload = (): void => {
@@ -210,38 +217,34 @@ export function BrowserExtensionUpdateDialog() {
         if (!next) handleClose()
       }}
     >
-      <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-125">
-        {/* Header */}
-        <div className="flex items-start gap-3 px-4.5 pt-4 pb-3.5 pr-11 shadow-[inset_0_-1px_0_var(--border-subtle)]">
-          <BrowserExtensionMark size={34} />
-          <div className="min-w-0 flex-1">
-            <DialogTitle className="text-[15px] leading-snug font-semibold text-(--shell-ink)">
-              {completed
-                ? t('browserExtension.dialog.completedTitle')
-                : t('browserExtension.dialog.title')}
-            </DialogTitle>
-            {(versionsTransition || browserSummary) && (
-              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-small text-(--shell-muted)">
-                {versionsTransition && (
-                  <span className="font-mono tabular">
-                    {completed && displayVersion ? `v${displayVersion}` : versionsTransition}
-                  </span>
-                )}
-                {versionsTransition && browserSummary && <span aria-hidden>·</span>}
-                {browserSummary && <span className="truncate">{browserSummary}</span>}
-              </div>
-            )}
-          </div>
-        </div>
+      <DialogContent showCloseButton={false}>
+        <DialogHeader>
+          <DialogTitle>
+            {completed
+              ? t('browserExtension.dialog.completedTitle')
+              : t('browserExtension.dialog.title')}
+          </DialogTitle>
+          {(versionsTransition || browserSummary) && (
+            <DialogDescription className="flex flex-wrap items-center gap-1.5">
+              {versionsTransition && (
+                <span className="font-mono tabular">
+                  {completed && displayVersion ? `v${displayVersion}` : versionsTransition}
+                </span>
+              )}
+              {versionsTransition && browserSummary && <span aria-hidden>·</span>}
+              {browserSummary && <span className="truncate">{browserSummary}</span>}
+            </DialogDescription>
+          )}
+        </DialogHeader>
 
         {/* Body */}
-        <div className="flex flex-col gap-3.5 px-4.5 py-4">
+        <div className="flex flex-col gap-3.5">
           {completed ? (
             <div className="flex flex-col items-center gap-2.5 px-3 py-5 text-center">
               <span className="grid size-10 place-items-center rounded-full bg-(--success-tint) text-(--success)">
                 <Glyph icon={Tick02Icon} size={20} />
               </span>
-              <p className="text-[14px] font-semibold text-(--shell-ink)">
+              <p className="text-[calc(14px*var(--ui-scale))] font-semibold text-(--shell-ink)">
                 {t('browserExtension.dialog.completedHeadline', { version: displayVersion })}
               </p>
               <p className="max-w-95 text-small leading-relaxed text-(--shell-muted)">
@@ -402,7 +405,7 @@ export function BrowserExtensionUpdateDialog() {
                         {item.tag && (
                           <span
                             className={cn(
-                              'mt-0.5 shrink-0 rounded-xs px-1.5 py-0.5 text-[10.5px] leading-none font-medium',
+                              'mt-0.5 shrink-0 rounded-xs px-1.5 py-0.5 text-[calc(10.5px*var(--ui-scale))] leading-none font-medium',
                               NOTE_TAG_TONE[item.tag],
                             )}
                           >
@@ -470,17 +473,14 @@ export function BrowserExtensionUpdateDialog() {
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-between gap-2 bg-(--bg-sidebar) px-4.5 py-3 shadow-[inset_0_1px_0_var(--border-subtle)]">
+        <DialogFooter>
           {completed ? (
-            <>
-              <span />
-              <Button size="sm" onClick={handleClose}>
-                {t('browserExtension.dialog.done')}
-              </Button>
-            </>
+            <Button size="md" onClick={handleClose}>
+              {t('browserExtension.dialog.done')}
+            </Button>
           ) : isDownloaded ? (
             <>
-              <span className="inline-flex min-w-0 items-center gap-2 text-small text-(--text-secondary)">
+              <span className="inline-flex min-w-0 items-center gap-2 text-small text-(--text-secondary) sm:mr-auto">
                 <span
                   aria-hidden
                   className={cn(
@@ -492,7 +492,7 @@ export function BrowserExtensionUpdateDialog() {
                   {t('browserExtension.dialog.waitingReconnect', { version: displayVersion })}
                 </span>
               </span>
-              <Button size="sm" variant="secondary" onClick={handleClose}>
+              <Button size="md" variant="outline" onClick={handleClose}>
                 {t('browserExtension.dialog.later')}
               </Button>
             </>
@@ -502,42 +502,38 @@ export function BrowserExtensionUpdateDialog() {
                 href={releaseUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-small text-(--text-secondary) transition-colors hover:bg-(--bg-hover) hover:text-(--shell-ink) focus-visible:focus-ring"
+                className={cn(buttonVariants({ variant: 'outline', size: 'md' }), 'sm:mr-auto')}
               >
-                <span>{t('browserExtension.dialog.githubRelease')}</span>
-                <Glyph icon={ArrowUpRight01Icon} size={13} />
+                {t('browserExtension.dialog.githubRelease')}
               </a>
-              <div className="flex items-center gap-2">
-                <Button size="sm" variant="ghost" disabled={isDownloading} onClick={handleClose}>
-                  {t('browserExtension.dialog.later')}
-                </Button>
-                <Button
-                  size="sm"
-                  disabled={isDownloading || !release || !activeAsset}
-                  onClick={handleDownload}
-                  className="gap-1.5"
-                >
-                  {isDownloading ? (
-                    <>
-                      <RingSpinner aria-hidden />
-                      <span>{t('browserExtension.dialog.downloading')}</span>
-                    </>
-                  ) : downloadError && !missingTargetAsset ? (
-                    <>
-                      <Glyph icon={RefreshIcon} size={14} />
-                      <span>{t('browserExtension.dialog.retry')}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Glyph icon={Download04Icon} size={14} />
-                      <span>{t('browserExtension.dialog.downloadPackage')}</span>
-                    </>
-                  )}
-                </Button>
-              </div>
+              <Button size="md" variant="outline" disabled={isDownloading} onClick={handleClose}>
+                {t('browserExtension.dialog.later')}
+              </Button>
+              <Button
+                size="md"
+                disabled={isDownloading || !release || !activeAsset}
+                onClick={handleDownload}
+              >
+                {isDownloading ? (
+                  <>
+                    <RingSpinner aria-hidden />
+                    <span>{t('browserExtension.dialog.downloading')}</span>
+                  </>
+                ) : downloadError && !missingTargetAsset ? (
+                  <>
+                    <Glyph icon={RefreshIcon} size={14} />
+                    <span>{t('browserExtension.dialog.retry')}</span>
+                  </>
+                ) : (
+                  <>
+                    <Glyph icon={Download04Icon} size={14} />
+                    <span>{t('browserExtension.dialog.downloadPackage')}</span>
+                  </>
+                )}
+              </Button>
             </>
           )}
-        </div>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   )

@@ -4,7 +4,13 @@
 // the primary agent / Bot can invoke `start_session` with exact coordinates, and lossless
 // round-trip splitting for sent-message inline chip rendering and cancel-restore.
 
-import { harnessOf, isAgentId, isFullAccessMode, type AgentId } from './agents'
+import {
+  harnessOf,
+  isAgentId,
+  isFullAccessMode,
+  isUnrestrictedSandboxMode,
+  type AgentId,
+} from './agents'
 import {
   effectiveModeOf,
   isRankedHarness,
@@ -24,6 +30,8 @@ const SINGLE_HEADER =
   'Assigned target agent & model (invoke `start_session` with these exact parameters for the referenced task):'
 const PLURAL_HEADER =
   'Assigned target agents & models (invoke `start_session` with these exact parameters for each referenced subtask):'
+/** The lines a block of assigned agents and models starts with. */
+export const MODEL_MENTION_HEADERS: readonly string[] = [SINGLE_HEADER, PLURAL_HEADER]
 
 /**
  * An inline agent & model assignment reference stored in a composer draft (`[[model:<id>]]`)
@@ -121,10 +129,13 @@ export function resolveTargetAgentModes(input: {
 
   const targetHarness = harnessOf(targetAgentId)
   let ceilingRank: ModeRank | null = null
-  if (parentAgentId && parentConfig && parentConfig.length > 0) {
-    const parentMode = effectiveModeOf(parentAgentId, parentConfig)
+  const parentMode =
+    parentAgentId && parentConfig && parentConfig.length > 0
+      ? effectiveModeOf(parentAgentId, parentConfig)
+      : null
+  if (parentAgentId && parentMode) {
     const parentHarness = harnessOf(parentAgentId)
-    if (parentMode && isRankedHarness(parentHarness)) {
+    if (isRankedHarness(parentHarness)) {
       ceilingRank = parentMode.planning
         ? 1
         : (permissionModeRank(parentHarness, parentMode.value) ?? 1)
@@ -133,6 +144,9 @@ export function resolveTargetAgentModes(input: {
 
   const allowedModes = allFromOptions.filter((choice) => {
     if (ceilingRank === null || !isRankedHarness(targetHarness)) return true
+    if (isUnrestrictedSandboxMode(choice.id)) {
+      return ceilingRank >= 4 || parentMode?.value === choice.id
+    }
     const rank = permissionModeRank(targetHarness, choice.id)
     if (rank === null) return !isFullAccessMode(choice.id)
     return rank <= ceilingRank
@@ -462,7 +476,7 @@ const FIELD_RE = /`([A-Za-z]+)`:\s*`([^`]*)`/g
 
 function parseModelMentionLine(
   line: string,
-  index: number,
+  id: string,
 ): { marker: string; ref: ModelMentionRef } | null {
   const match = MODEL_LINE_RE.exec(line)
   if (!match) return null
@@ -498,7 +512,7 @@ function parseModelMentionLine(
     marker,
     ref: {
       kind: 'model',
-      id: `m${index + 1}`,
+      id,
       agentId,
       agentName,
       harnessId,
@@ -521,9 +535,13 @@ function escapeRegExp(value: string): string {
  * Splits a prompt produced by `serializeModelMentionsPrompt` back into the user's message text
  * (with inline markers restored to `[[model:<id>]]` tokens so `SentText` renders them as inline
  * read-only chips) and the parsed `ModelMentionRef[]`. Returns null when the prompt does not end
- * with a valid assigned-model block.
+ * with a valid assigned-model block. The ids are `idPrefix` and a number from 1, so text that joins
+ * other chips needs a prefix of its own.
  */
-export function splitModelMentionsPrompt(text: string): ParsedModelMentionsPrompt | null {
+export function splitModelMentionsPrompt(
+  text: string,
+  idPrefix = 'm',
+): ParsedModelMentionsPrompt | null {
   const normalized = text.replace(/\r\n/g, '\n')
   const trimmedEnd = normalized.trimEnd()
   const lines = trimmedEnd.split('\n')
@@ -544,7 +562,7 @@ export function splitModelMentionsPrompt(text: string): ParsedModelMentionsPromp
 
   const parsed: { marker: string; ref: ModelMentionRef }[] = []
   for (let i = 0; i < itemLines.length; i++) {
-    const entry = parseModelMentionLine(itemLines[i]!, i)
+    const entry = parseModelMentionLine(itemLines[i]!, `${idPrefix}${i + 1}`)
     if (!entry) return null
     parsed.push(entry)
   }

@@ -30,9 +30,8 @@ import {
   waitingSessionSummaries,
 } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
-import { useThreadsStore } from '@renderer/stores/threads'
 import { openOverview } from '@renderer/stores/view'
-import { liveActivityOf, type OverviewBadgeCounts } from './inbox-model'
+import { modelWaitText, type OverviewBadgeCounts } from './inbox-model'
 import { overviewRows, type OverviewRow } from './model'
 
 export type ReviewFilterKind = 'all' | 'permission' | 'plan' | 'delivery' | 'failure'
@@ -54,11 +53,14 @@ export interface PanoramaLiveJob {
   hostId: string | null
   title: string
   stepBadge: string | null
+  /** What it is on, shown until its session's thread says something newer. */
   shimmer: string
+  /** `shimmer` says that its model is waited for, which goes before what the thread says. */
+  modelWait?: boolean
   startedAt: number
   state: 'needs-you' | 'running' | 'paused'
   canStop: boolean
-  canPause: boolean
+  canCancel: boolean
   canResume: boolean
 }
 
@@ -213,7 +215,6 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
   const routinesById = useRoutinesStore((s) => s.byId)
   const botsById = useBotsStore((s) => s.byId)
   const requestsById = useBotsStore((s) => s.requestsById)
-  const replicas = useThreadsStore((s) => s.replicas)
 
   return useMemo(() => {
     const baseItems: RunningNowTaskItem[] = buildRunningNowTasks({
@@ -233,6 +234,7 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
         pausedStep: t('home.runningNow.paused'),
         waitingBgStep: t('now.waitingBackground'),
         untitledRoutine: tr('routine.untitled'),
+        subSessionsRunning: (count) => t('now.subSessionsRunning', { count }),
       },
     })
 
@@ -249,10 +251,7 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
       const summary = req.sessionId ? sessionsById[req.sessionId] : undefined
       if (summary && !isBotWorkProjectVisible(summary, bot) && req.status !== 'running') continue
       if (req.sessionId) seenSessions.add(req.sessionId)
-      const liveText =
-        req.sessionId && replicas[req.sessionId]?.state
-          ? liveActivityOf(replicas[req.sessionId]!.state, req.projectPath)
-          : null
+      const modelWait = modelWaitText(t, summary)
       out.push({
         id: `botreq:${req.id}`,
         kind: 'bot',
@@ -268,11 +267,12 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
         hostId,
         title: req.title,
         stepBadge: bot?.name ?? t('workbench.panorama.live.kind.bot'),
-        shimmer: liveText || t('now.working'),
+        shimmer: modelWait ?? t('now.working'),
+        modelWait: modelWait !== null,
         startedAt: req.startedAt ?? req.updatedAt,
         state: 'running',
         canStop: Boolean(req.sessionId),
-        canPause: false,
+        canCancel: false,
         canResume: false,
       })
     }
@@ -308,7 +308,7 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
           startedAt: task?.createdAt ?? item.updatedAt,
           state: item.state === 'done' ? 'running' : item.state,
           canStop: false,
-          canPause: item.canPause,
+          canCancel: item.canCancel,
           canResume: false,
         })
         continue
@@ -338,7 +338,7 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
           startedAt: run?.startedAt ?? item.updatedAt,
           state: 'running',
           canStop: Boolean(item.runId),
-          canPause: false,
+          canCancel: false,
           canResume: false,
         })
         continue
@@ -346,10 +346,7 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
 
       const summary = sessionsById[item.targetId]
       const isBotSession = summary?.origin === 'bot_main' || summary?.origin === 'bot_work'
-      const liveText =
-        summary && replicas[summary.id]?.state
-          ? liveActivityOf(replicas[summary.id]!.state, summary.projectPath)
-          : null
+      const modelWait = modelWaitText(t, summary)
       out.push({
         id: item.id,
         kind: isBotSession ? 'bot' : 'session',
@@ -371,28 +368,18 @@ export function usePanoramaLiveJobs(hostFilter: string | null): PanoramaLiveJob[
         stepBadge: isBotSession
           ? t('workbench.panorama.live.kind.bot')
           : t('workbench.panorama.live.kind.session'),
-        shimmer: liveText || item.step,
+        shimmer: modelWait ?? item.step,
+        modelWait: modelWait !== null,
         startedAt: summary?.turnStartedAt ?? summary?.updatedAt ?? item.updatedAt,
         state: item.state === 'done' ? 'running' : item.state,
         canStop: item.canPause,
-        canPause: false,
+        canCancel: false,
         canResume: item.canResume,
       })
     }
 
     return out
-  }, [
-    tasksById,
-    sessionsById,
-    routinesById,
-    botsById,
-    requestsById,
-    replicas,
-    hostFilter,
-    t,
-    tr,
-    ts,
-  ])
+  }, [tasksById, sessionsById, routinesById, botsById, requestsById, hostFilter, t, tr, ts])
 }
 
 /** Locally captured record of a blocking request or Bot delivery resolved during this session. */
@@ -432,6 +419,7 @@ interface OverviewUiStore {
   drawerOpen: boolean
   drawerTab: ContextDrawerTab
   drawerArtifactId: string | null
+  /** Until when each request was put off. */
   deferredBlocking: Record<string, number>
   recentDoneBlocking: DoneBlockingItem[]
   dismissedAlerts: string[]
@@ -444,7 +432,8 @@ interface OverviewUiStore {
   setDrawerTab(tab: ContextDrawerTab): void
   openDrawer(tab: ContextDrawerTab, artifactId?: string | null): void
   toggleDrawer(): void
-  deferBlocking(key: string): void
+  /** Puts a request at the end of the queue until a time. */
+  deferBlocking(key: string, until: number): void
   recordDoneBlocking(item: DoneBlockingItem): void
   dismissAlert(key: string): void
   resetSessionView(): void
@@ -486,9 +475,9 @@ export const useOverviewUiStore = create<OverviewUiStore>()((set) => ({
       ...(artifactId !== null ? { drawerArtifactId: artifactId } : {}),
     }),
   toggleDrawer: () => set((s) => ({ drawerOpen: !s.drawerOpen })),
-  deferBlocking: (key) =>
+  deferBlocking: (key, until) =>
     set((s) => ({
-      deferredBlocking: { ...s.deferredBlocking, [key]: Date.now() },
+      deferredBlocking: { ...s.deferredBlocking, [key]: until },
     })),
   recordDoneBlocking: (item) =>
     set((s) => ({

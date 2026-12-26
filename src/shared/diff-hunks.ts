@@ -81,6 +81,90 @@ interface OpRange {
 
 const NO_NEWLINE_MARKER = '\\ No newline at end of file'
 
+/** Converts CRLF line breaks to LF while preserving bare CR characters inside lines. */
+export function crlfToLf(text: string): string {
+  return text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text
+}
+
+/**
+ * Encodes the pre-change newline map of `raw` before CRLF-to-LF normalization:
+ * - `undefined` when `raw` contains no CRLF breaks;
+ * - `'crlf'` when every `\n` in `raw` is preceded by `\r`;
+ * - run-length encoding (e.g. `'1c1l2c'`) for mixed CRLF (`c`) and LF (`l`) breaks.
+ */
+export function encodeOldEol(raw: string): string | undefined {
+  if (!raw.includes('\r\n')) return undefined
+  let hasLfOnly = false
+  const runs: string[] = []
+  let cur: 'c' | 'l' | null = null
+  let count = 0
+  for (let i = 0; i < raw.length; i++) {
+    if (raw.charCodeAt(i) !== 10) continue
+    const kind: 'c' | 'l' = i > 0 && raw.charCodeAt(i - 1) === 13 ? 'c' : 'l'
+    if (kind === 'l') hasLfOnly = true
+    if (kind === cur) {
+      count++
+    } else {
+      if (cur !== null) runs.push(`${count}${cur}`)
+      cur = kind
+      count = 1
+    }
+  }
+  if (!hasLfOnly) return 'crlf'
+  if (cur !== null) runs.push(`${count}${cur}`)
+  return runs.join('')
+}
+
+/**
+ * Restores stored `oldEol` line endings onto LF-normalized text.
+ * Returns `null` when a mixed RLE map does not match the newline count of `lfText`.
+ */
+export function applyOldEol(lfText: string, oldEol: string | undefined): string | null {
+  if (!oldEol) return lfText
+  if (oldEol === 'crlf') return lfText.replace(/\n/g, '\r\n')
+
+  const runs: { count: number; kind: 'c' | 'l' }[] = []
+  let expectedNewlines = 0
+  let num = 0
+  for (let i = 0; i < oldEol.length; i++) {
+    const ch = oldEol.charCodeAt(i)
+    if (ch >= 48 && ch <= 57) {
+      num = num * 10 + (ch - 48)
+    } else if ((ch === 99 || ch === 108) && num > 0) {
+      runs.push({ count: num, kind: ch === 99 ? 'c' : 'l' })
+      expectedNewlines += num
+      num = 0
+    } else {
+      return null
+    }
+  }
+  if (num !== 0 || runs.length === 0) return null
+
+  let actualNewlines = 0
+  for (let i = 0; i < lfText.length; i++) {
+    if (lfText.charCodeAt(i) === 10) actualNewlines++
+  }
+  if (actualNewlines !== expectedNewlines) return null
+
+  let out = ''
+  let last = 0
+  let runIdx = 0
+  let remaining = runs[0]!.count
+  for (let i = 0; i < lfText.length; i++) {
+    if (lfText.charCodeAt(i) !== 10) continue
+    out += lfText.slice(last, i)
+    out += runs[runIdx]!.kind === 'c' ? '\r\n' : '\n'
+    last = i + 1
+    remaining--
+    if (remaining === 0 && runIdx + 1 < runs.length) {
+      runIdx++
+      remaining = runs[runIdx]!.count
+    }
+  }
+  out += lfText.slice(last)
+  return out
+}
+
 // 路径含空白、双引号、反斜杠或 ASCII 控制字符时采用标准 Git C-quoting，防止被误判为 rename 或截断路径。
 // eslint-disable-next-line no-control-regex
 const NEEDS_GIT_QUOTE_RE = /[\s"\\\x00-\x1f\x7f]/
@@ -175,6 +259,16 @@ export function diffLinesMyers(
   if (n === 0 && m === 0) {
     const out: DiffLineOp[] = []
     for (let i = 0; i < prefix; i++) out.push({ type: 'equal', line: oldLines[i]! })
+    return out
+  }
+  if (n === 0 || m === 0) {
+    const out: DiffLineOp[] = []
+    for (let i = 0; i < prefix; i++) out.push({ type: 'equal', line: oldLines[i]! })
+    for (let i = 0; i < n; i++) out.push({ type: 'delete', line: midOld[i]! })
+    for (let i = 0; i < m; i++) out.push({ type: 'insert', line: midNew[i]! })
+    for (let i = oldLines.length - suffix; i < oldLines.length; i++) {
+      out.push({ type: 'equal', line: oldLines[i]! })
+    }
     return out
   }
 
@@ -544,6 +638,7 @@ export function compactDiffItem(diff: DiffContent, options?: CompactDiffOptions)
       ...(only.atEnd ? { atEnd: true } : {}),
       oldLineCount,
       newLineCount,
+      ...(diff.oldEol !== undefined ? { oldEol: diff.oldEol } : {}),
     }
   }
 
@@ -555,6 +650,7 @@ export function compactDiffItem(diff: DiffContent, options?: CompactDiffOptions)
     hunks,
     oldLineCount,
     newLineCount,
+    ...(diff.oldEol !== undefined ? { oldEol: diff.oldEol } : {}),
   }
 }
 
@@ -651,8 +747,8 @@ function splitHunkLinesWithEol(text: string, atEnd: boolean): string[] {
   return lines
 }
 
-/** 将文件路径格式化为 `@pierre/diffs` `parsePatchFiles` 严格兼容的 git diff 路径（含必要时的 C-quoting）。 */
-function formatGitDiffPath(side: 'a' | 'b', rawPath: string): string {
+/** Formats a file path as a git diff path (with C-quoting when needed) compatible with `@pierre/diffs` `parsePatchFiles`. */
+export function formatGitDiffPath(side: 'a' | 'b', rawPath: string): string {
   const safePath = rawPath.length > 0 ? rawPath : 'file'
   const prefixed = `${side}/${safePath}`
   if (!NEEDS_GIT_QUOTE_RE.test(safePath)) {

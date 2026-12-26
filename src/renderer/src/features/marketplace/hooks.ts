@@ -1,5 +1,5 @@
+import { useInstalledText } from './use-item-text'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import {
   mcpFingerprint,
@@ -9,17 +9,15 @@ import {
 } from '@shared/marketplace'
 import type { McpServerInsight, McpToolChanges } from '@shared/mcp-insight'
 import type { AgentId } from '@shared/thread'
-import { agentName, menuAgents, usableAgents } from '@renderer/stores/agents'
+import { agentName, menuAgents } from '@renderer/stores/agents'
 import { isPageHidden, subscribePageVisibility } from '@renderer/lib/page-visibility'
 import { useHostScope, type HostScope } from '@renderer/stores/host-scope'
 import { busyKey } from '@renderer/stores/marketplace'
 import { useThemesStore } from '@renderer/stores/themes'
-import { count } from '@renderer/lib/format'
 import {
   deriveMarketplaceUpdateSummary,
   type MarketplaceUpdateSummary,
 } from '@shared/marketplace-updates'
-import { listingIdOf } from '@shared/market-community'
 import { isWeb } from '@renderer/lib/platform'
 import { currentLocale } from '@renderer/lib/i18n'
 import { useNativePlugins } from './native-plugin-hooks'
@@ -33,8 +31,8 @@ import {
   fromCatalog,
   fromKept,
   matchesQuery,
+  matchesText,
   oauthFlow,
-  updateFor,
   type Listing,
 } from './model'
 
@@ -48,12 +46,6 @@ export function useAgentName(): (agentId: AgentId) => string {
 export function useChoosableAgents() {
   const { useAgentsStore } = useHostScope()
   return useAgentsStore(useShallow((s) => menuAgents(s.order, s.byId)))
-}
-
-/** Whether Kettu keeps the server with this id. */
-export function useKept(id: string): boolean {
-  const { useSettingsStore } = useHostScope()
-  return useSettingsStore((s) => s.settings.marketplace.mcp.some((server) => server.id === id))
 }
 
 /**
@@ -104,7 +96,6 @@ function useAttentionSummaryForScope(scope: HostScope): AttentionSummary {
   const skillUpdates = scope.useMarketplaceStore((s) => s.skillUpdates)
   const plugins = scope.useMarketplaceStore((s) => s.plugins)
   const communityInstalled = scope.useMarketplaceStore((s) => s.communityInstalled)
-  const workflowUpdateRisks = scope.useMarketplaceStore((s) => s.workflowUpdateRisks)
   const { entries: workflows } = useHostWorkflows(scope.hostId)
   const { plugins: nativePlugins } = useNativePlugins()
   const themesState = useThemesStore((s) => s.state)
@@ -136,7 +127,6 @@ function useAttentionSummaryForScope(scope: HostScope): AttentionSummary {
       nativePlugins,
       includeLocalNative,
       workflows,
-      workflowUpdateRisks,
       standings: communityInstalled?.standings ?? null,
       installedThemes,
       themeFailed: Boolean(scope.hostId === null && themesState.failed),
@@ -178,7 +168,6 @@ function useAttentionSummaryForScope(scope: HostScope): AttentionSummary {
     nativePlugins,
     includeLocalNative,
     workflows,
-    workflowUpdateRisks,
     communityInstalled,
     themesState.installed,
     themesState.failed,
@@ -205,7 +194,6 @@ export function useLocalMarketplaceSummary(): MarketplaceUpdateSummary {
   const skillUpdates = useMarketplaceStore((s) => s.skillUpdates)
   const plugins = useMarketplaceStore((s) => s.plugins)
   const communityInstalled = useMarketplaceStore((s) => s.communityInstalled)
-  const workflowUpdateRisks = useMarketplaceStore((s) => s.workflowUpdateRisks)
   const { entries: workflows } = useHostWorkflows(null)
   const { plugins: nativePlugins } = useNativePlugins()
   const themesState = useThemesStore((s) => s.state)
@@ -237,7 +225,6 @@ export function useLocalMarketplaceSummary(): MarketplaceUpdateSummary {
       nativePlugins,
       includeLocalNative,
       workflows,
-      workflowUpdateRisks,
       standings: communityInstalled?.standings ?? null,
       installedThemes,
       themeFailed: Boolean(themesState.failed),
@@ -256,7 +243,6 @@ export function useLocalMarketplaceSummary(): MarketplaceUpdateSummary {
     nativePlugins,
     includeLocalNative,
     workflows,
-    workflowUpdateRisks,
     communityInstalled,
     themesState.installed,
     themesState.failed,
@@ -279,11 +265,10 @@ export function useBusy(key: string): boolean {
   return useMarketplaceStore((s) => s.busy.includes(key))
 }
 
-/** "12.3K installs" as the marketplace counts them. */
-export function useInstallsLabel(): (installs: number | null) => string | null {
-  const { t } = useTranslation('marketplace')
-  return (installs) =>
-    installs === null ? null : t('plugin.installs', { count: installs, value: count(installs) })
+/** How far the files of a skill being installed are read; null until the host says. */
+export function useSkillProgress(id: string): { done: number; total: number } | null {
+  const { useMarketplaceStore } = useHostScope()
+  return useMarketplaceStore((s) => s.skillProgress[busyKey('skill', id)] ?? null)
 }
 
 /** Where a kept OAuth server stands with its sign-in; null until the host said. */
@@ -298,43 +283,10 @@ export function useConnectFlow(serverId: string) {
   return useMarketplaceStore((s) => s.connecting[serverId] ?? null)
 }
 
-/** A connection in words, for a row's line. */
-export function useConnectionText(): (connection: MarketConnection | null) => string | null {
-  const { t } = useTranslation('marketplace')
-  return (connection) => {
-    if (!connection) return null
-    if (connection.state === 'connected') {
-      return connection.account
-        ? t('connection.connectedAs', { account: connection.account })
-        : t('connection.connected')
-    }
-    if (connection.state === 'needs-reconnect') return t('connection.needsReconnect')
-    if (connection.state === 'error') return t('connection.error', { message: connection.message })
-    return t('connection.disconnected')
-  }
-}
-
-/**
- * For an item installed from the Kettu Marketplace, by its kept id: the newer version its listing
- * has, or that it was taken down; null for any other item, or one that is current.
- */
-export function useCommunityLine(id: string, installed: string | null): string | null {
-  const { t } = useTranslation('marketplace')
-  const { useMarketplaceStore } = useHostScope()
-  const listing = listingIdOf(id)
-  const standing = useMarketplaceStore((s) =>
-    listing ? s.communityInstalled?.standings[listing] : undefined,
-  )
-  if (!standing) return null
-  if (standing.state === 'taken-down') return t('community.takenDownLine')
-  const update = updateFor(standing, installed)
-  return update ? t('community.updateLine', { version: update }) : null
-}
-
 /** The agents that may get Kettu's tools, those turned off, and the switch that changes one. */
 export function useKettuSwitches() {
   const { useAgentsStore, useSettingsStore } = useHostScope()
-  const agents = useAgentsStore(useShallow((s) => usableAgents(s.order, s.byId)))
+  const agents = useAgentsStore(useShallow((s) => menuAgents(s.order, s.byId)))
   const off = useSettingsStore((s) => s.settings.mcp.kettu.off)
   const [error, setError] = useState<string | null>(null)
   const set = (agentId: AgentId, enabled: boolean) => {
@@ -354,13 +306,23 @@ export function useKeptServers(query: string): { server: MarketServer; listing: 
   const kept = useSettingsStore((s) => s.settings.marketplace.mcp)
   // The catalog gives a kept server its mark, badge and line once it has answered.
   useMarketplaceStore((s) => s.catalog)
-  const needle = query.trim().toLocaleLowerCase()
-  return kept
+  const texts = useInstalledText()
+  const named = useMemo(
+    () =>
+      kept.map((server) => {
+        const title = texts.server(server).name
+        return title === server.title ? server : { ...server, title }
+      }),
+    [kept, texts],
+  )
+  return named
     .map((server) => ({ server, listing: listingOf(scope, server) }))
-    .filter(({ listing, server }) => matchesQuery(listing, query) || server.name.includes(needle))
+    .filter(
+      ({ listing, server }) => matchesQuery(listing, query) || matchesText([server.name], query),
+    )
 }
 
-function listingOf(scope: HostScope, server: MarketServer): Listing {
+export function listingOf(scope: HostScope, server: MarketServer): Listing {
   const entry = server.source === 'registry' ? catalogEntry(scope, server.id) : null
   return entry ? { ...fromCatalog(entry), title: server.title } : fromKept(server)
 }
@@ -375,11 +337,6 @@ export function useMcpState(server: MarketServer) {
     return check?.state === 'error' ? check : ({ state: 'needs-sign-in' } as const)
   }
   return check
-}
-
-export function useTransportName(spec: McpSpec): string {
-  const { t } = useTranslation('marketplace')
-  return spec.type === 'stdio' ? t('mcp.command') : t(`listing.transport.${spec.transport}`)
 }
 
 const INSIGHT_MS = 5_000

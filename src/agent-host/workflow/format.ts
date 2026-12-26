@@ -4,14 +4,18 @@
 import { createHash } from 'node:crypto'
 import { isAlias, parseDocument, visit } from 'yaml'
 import {
+  TOOL_NAME,
   DEFAULT_SEND_BACK_LIMIT,
   MAX_OUTCOMES,
   MAX_SEND_BACK_LIMIT,
+  MAX_STEP_ALLOWED_PATHS,
   MAX_STEP_INPUT_CHOICES,
   MAX_WORKFLOW_DURATION_MINUTES,
+  MAX_WORKFLOW_PARALLEL,
   MAX_WORKFLOW_ROUNDS,
   MAX_WORKFLOW_STEPS,
   MAX_TOOLS,
+  STEP_ALLOWED_PATH_CHARS,
   STEP_HINT_CHARS,
   STEP_HOST_CHARS,
   STEP_INPUT_CHOICE_CHARS,
@@ -28,13 +32,18 @@ import {
   WORKFLOW_NAME_CHARS,
   WORKFLOW_SHORT_NAME_CHARS,
   isLocalHostAlias,
+  isStepPermissionCap,
   marketToolRef,
+  hasUnsupportedPathPattern,
+  normalizeStepAllowedPath,
   stepIndex,
   type HandIn,
   type StepBy,
   type StepInputConfig,
   type StepMode,
   type StepOutput,
+  type StepPermissionCap,
+  type StepPick,
   type TaskEnd,
   type Workflow,
   type WorkflowFormat,
@@ -43,7 +52,10 @@ import {
   type WorkflowProblem,
   type WorkflowStep,
 } from '@shared/workflow'
+import { languageTag } from '@shared/listing-locale'
+import { LISTING_METADATA_LIMITS } from '@shared/listing-manifest'
 import { translate, translateEnglish, type HostKey, type HostMessage } from '../i18n'
+import type { LogFn } from '../storage'
 
 // The words to translate for a problem, kept apart so its `message` stays English and plain data.
 const words = new WeakMap<WorkflowProblem, HostMessage>()
@@ -68,9 +80,9 @@ export function problemText(problem: WorkflowProblem): string {
 const ID = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/
 const ID_CHARS = 40
 const OUTCOME_CHARS = 60
-const TOOL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
 const LOCALE = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/
 const MAX_LOCALES = 20
+const CATEGORY = /^[a-z0-9][a-z0-9-]{0,31}$/
 const HAND_INS: readonly HandIn[] = ['document', 'outcome', 'note']
 const BYS: readonly StepBy[] = ['agent', 'you']
 const ENDS: readonly TaskEnd[] = ['done', 'dropped']
@@ -236,6 +248,43 @@ function readRole(value: unknown, path: string, p: Problems): string | null {
     return null
   }
   return value
+}
+
+/** Optional step-level permission cap (`read-only` | `ask` | `accept-edits` | `auto`); never `full-access`. */
+function readStepPermission(value: unknown, path: string, p: Problems): StepPermissionCap | null {
+  if (value === undefined || value === null) return null
+  if (!isStepPermissionCap(value)) {
+    p.add(path, 'workflowFile.permissionKind')
+    return null
+  }
+  return value
+}
+
+/** Optional relative file/folder allowlist (`options.allowed_paths`), rejecting traversal or absolute roots. */
+function readAllowedPaths(value: unknown, path: string, p: Problems): string[] {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) {
+    p.add(path, 'workflowFile.allowedPathsList')
+    return []
+  }
+  if (value.length > MAX_STEP_ALLOWED_PATHS) {
+    p.add(path, 'workflowFile.tooManyAllowedPaths', { max: MAX_STEP_ALLOWED_PATHS })
+  }
+  const out: string[] = []
+  value.slice(0, MAX_STEP_ALLOWED_PATHS).forEach((item, index) => {
+    const at = join(path, index)
+    const clean = normalizeStepAllowedPath(item)
+    if (clean === null) {
+      p.add(at, 'workflowFile.allowedPathText', { max: STEP_ALLOWED_PATH_CHARS })
+      return
+    }
+    if (hasUnsupportedPathPattern(clean)) {
+      p.add(at, 'workflowFile.allowedPathPattern')
+      return
+    }
+    if (!out.includes(clean)) out.push(clean)
+  })
+  return out
 }
 
 function singleLineText(
@@ -444,6 +493,8 @@ function readStepV2(value: unknown, index: number, p: Problems): WorkflowStep | 
   let role: string | null = null
   let host: string | null = null
   let project: string | null = null
+  let permission: StepPermissionCap | null = null
+  let allowedPaths: string[] = []
 
   const rawOptions = own(value, 'options')
   if (rawOptions !== undefined && rawOptions !== null) {
@@ -456,7 +507,16 @@ function readStepV2(value: unknown, index: number, p: Problems): WorkflowStep | 
       knownKeys(
         rawOptions,
         optPath,
-        ['review_of', 'tools', 'host', 'project', 'role', 'model_hint'],
+        [
+          'review_of',
+          'tools',
+          'host',
+          'project',
+          'role',
+          'model_hint',
+          'permission',
+          'allowed_paths',
+        ],
         p,
       )
       reviewOf = names(own(rawOptions, 'review_of'), join(optPath, 'review_of'), p)
@@ -465,6 +525,12 @@ function readStepV2(value: unknown, index: number, p: Problems): WorkflowStep | 
       hint = text(rawOptions, 'model_hint', optPath, STEP_HINT_CHARS, p, true)
       host = singleLineText(rawOptions, 'host', optPath, STEP_HOST_CHARS, p, true)
       project = singleLineText(rawOptions, 'project', optPath, STEP_PROJECT_CHARS, p, true)
+      permission = readStepPermission(own(rawOptions, 'permission'), join(optPath, 'permission'), p)
+      allowedPaths = readAllowedPaths(
+        own(rawOptions, 'allowed_paths'),
+        join(optPath, 'allowed_paths'),
+        p,
+      )
       if (project !== null && (host === null || isLocalHostAlias(host))) {
         p.add(join(optPath, 'project'), 'workflowFile.projectNeedsHost')
       }
@@ -501,6 +567,8 @@ function readStepV2(value: unknown, index: number, p: Problems): WorkflowStep | 
     ...(role === null ? {} : { role }),
     ...(host === null ? {} : { host }),
     ...(project === null ? {} : { project }),
+    ...(permission === null ? {} : { permission }),
+    ...(allowedPaths.length === 0 ? {} : { allowedPaths }),
   }
 }
 
@@ -662,6 +730,32 @@ function readOutcomeNames(
   return byStep
 }
 
+/** The Marketplace category a workflow is listed under, such as `dev`; shown only. */
+function readCategory(value: unknown, p: Problems): string | null {
+  if (value === undefined || value === null) return null
+  if (typeof value !== 'string' || !CATEGORY.test(value.trim())) {
+    p.add('category', 'workflowFile.category')
+    return null
+  }
+  return value.trim()
+}
+
+/** The words a workflow is found by in the Marketplace; shown only. */
+function readTags(value: unknown, p: Problems): string[] {
+  if (value === undefined || value === null) return []
+  const max = LISTING_METADATA_LIMITS.tags
+  const chars = LISTING_METADATA_LIMITS.tagChars
+  if (
+    !Array.isArray(value) ||
+    value.length > max ||
+    value.some((tag) => typeof tag !== 'string' || tag.trim() === '' || tag.trim().length > chars)
+  ) {
+    p.add('tags', 'workflowFile.tags', { max, chars })
+    return []
+  }
+  return [...new Set((value as string[]).map((tag) => tag.trim()))]
+}
+
 function readLocales(value: unknown, p: Problems): Record<string, WorkflowLocale> {
   const locales: Record<string, WorkflowLocale> = {}
   if (value === undefined || value === null) return locales
@@ -674,7 +768,7 @@ function readLocales(value: unknown, p: Problems): Record<string, WorkflowLocale
     p.add('locales', 'workflowFile.tooManyLocales', { max: MAX_LOCALES })
   for (const [code, raw] of entries.slice(0, MAX_LOCALES)) {
     const path = join('locales', code)
-    if (!LOCALE.test(code)) {
+    if (!LOCALE.test(code) && languageTag(code) === null) {
       p.add(path, 'workflowFile.languageCode')
       continue
     }
@@ -816,7 +910,9 @@ function checkGraph(workflow: Workflow, p: Problems): void {
   })
 }
 
-function readWorkflow(value: unknown, p: Problems): Workflow | null {
+const KNOWN_LIMIT_KEYS: readonly string[] = ['send_back', 'max_rounds', 'max_minutes', 'parallel']
+
+function readWorkflow(value: unknown, p: Problems, log?: LogFn): Workflow | null {
   if (!isData(value)) {
     p.add('', 'workflowFile.fileMapping')
     return null
@@ -829,6 +925,7 @@ function readWorkflow(value: unknown, p: Problems): Workflow | null {
   }
 
   let sendBackLimit = DEFAULT_SEND_BACK_LIMIT
+  let parallel: number | null = null
   let maxRounds: number | null = null
   let maxDurationMinutes: number | null = null
   let shortName: string | null = null
@@ -837,7 +934,18 @@ function readWorkflow(value: unknown, p: Problems): Workflow | null {
     knownKeys(
       value,
       '',
-      ['format', 'name', 'short_name', 'description', 'when', 'limits', 'steps', 'locales'],
+      [
+        'format',
+        'name',
+        'short_name',
+        'description',
+        'when',
+        'category',
+        'tags',
+        'limits',
+        'steps',
+        'locales',
+      ],
       p,
     )
     shortName = singleLineText(value, 'short_name', '', WORKFLOW_SHORT_NAME_CHARS, p, true)
@@ -846,9 +954,15 @@ function readWorkflow(value: unknown, p: Problems): Workflow | null {
       if (!isData(rawLimits)) {
         p.add('limits', 'workflowFile.limitsMapping')
       } else {
-        knownKeys(rawLimits, 'limits', ['send_back', 'max_rounds', 'max_minutes'], p)
+        // Ignore unknown keys inside `limits` with a single log line so future limits stay
+        // forward-compatible; everything outside `limits` stays strict.
+        const unknownLimits = Object.keys(rawLimits).filter((k) => !KNOWN_LIMIT_KEYS.includes(k))
+        if (unknownLimits.length > 0) {
+          log?.('warn', `Workflow limits ignored unknown key(s): ${unknownLimits.join(', ')}`)
+        }
         sendBackLimit =
           limit(own(rawLimits, 'send_back'), 'limits.send_back', p) ?? DEFAULT_SEND_BACK_LIMIT
+        parallel = limit(own(rawLimits, 'parallel'), 'limits.parallel', p, MAX_WORKFLOW_PARALLEL)
         maxRounds = limit(own(rawLimits, 'max_rounds'), 'limits.max_rounds', p, MAX_WORKFLOW_ROUNDS)
         maxDurationMinutes = limit(
           own(rawLimits, 'max_minutes'),
@@ -867,6 +981,8 @@ function readWorkflow(value: unknown, p: Problems): Workflow | null {
         'name',
         'description',
         'when',
+        'category',
+        'tags',
         'locales',
         'send_back_limit',
         'max_rounds',
@@ -889,6 +1005,8 @@ function readWorkflow(value: unknown, p: Problems): Workflow | null {
   const name = text(value, 'name', '', WORKFLOW_NAME_CHARS, p)
   const description = text(value, 'description', '', WORKFLOW_DESCRIPTION_CHARS, p, true) ?? ''
   const when = whenText(value, '', p)
+  const category = readCategory(own(value, 'category'), p)
+  const tags = readTags(own(value, 'tags'), p)
   const locales = readLocales(own(value, 'locales'), p)
   const stepsValue = own(value, 'steps')
   if (!Array.isArray(stepsValue) || stepsValue.length === 0) {
@@ -907,8 +1025,11 @@ function readWorkflow(value: unknown, p: Problems): Workflow | null {
     ...(shortName === null ? {} : { shortName }),
     description,
     ...(when === null ? {} : { when }),
+    ...(category === null ? {} : { category }),
+    ...(tags.length === 0 ? {} : { tags }),
     locales,
     sendBackLimit,
+    ...(parallel === null ? {} : { parallel }),
     ...(maxRounds === null ? {} : { maxRounds }),
     ...(maxDurationMinutes === null ? {} : { maxDurationMinutes }),
     steps: steps as WorkflowStep[],
@@ -953,7 +1074,7 @@ export type WorkflowRead =
   { workflow: Workflow; problems: [] } | { workflow: null; problems: WorkflowProblem[] }
 
 /** Parses and checks a workflow file; a file with any problem gives no workflow. */
-export function parseWorkflow(source: string): WorkflowRead {
+export function parseWorkflow(source: string, log?: LogFn): WorkflowRead {
   if (Buffer.byteLength(source, 'utf8') > WORKFLOW_FILE_BYTES) {
     return {
       workflow: null,
@@ -987,7 +1108,7 @@ export function parseWorkflow(source: string): WorkflowRead {
   })
   if (alias) return { workflow: null, problems: [fileProblem('', 'workflowFile.noAliases')] }
   const p = new Problems()
-  const workflow = readWorkflow(doc.toJS({ maxAliasCount: 0 }), p)
+  const workflow = readWorkflow(doc.toJS({ maxAliasCount: 0 }), p, log)
   if (workflow === null || p.list.length > 0) {
     return {
       workflow: null,
@@ -1004,11 +1125,12 @@ export function parseWorkflow(source: string): WorkflowRead {
 export function toolProblems(
   workflow: Workflow,
   known: { mcp: ReadonlySet<string>; skills: ReadonlySet<string> },
+  pins?: Record<string, StepPick>,
 ): WorkflowProblem[] {
   const problems: WorkflowProblem[] = []
   workflow.steps.forEach((step, index) => {
-    // 远端步骤运行在另一台主机上，不在本机强校验其所需工具是否安装于本机。
-    if (step.host && !isLocalHostAlias(step.host)) return
+    const targetHost = pins?.[step.id]?.host ?? step.host
+    if (targetHost && !isLocalHostAlias(targetHost)) return
     for (const kind of ['mcp', 'skills'] as const) {
       step.tools[kind].forEach((name, i) => {
         if (!known[kind].has(name) && !marketToolRef(kind === 'mcp' ? 'mcp' : 'skill', name)) {

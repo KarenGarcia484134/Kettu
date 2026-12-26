@@ -53,6 +53,7 @@ import { Badge } from '@renderer/components/ui/badge'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
+import { hostNoticeRoom } from '@renderer/features/shell/host-notice'
 import { runningFor } from '@renderer/lib/format'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
@@ -61,15 +62,17 @@ import { useAgentOptionsStore } from '@renderer/stores/agent-options'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useChartMorph, type ChartRect } from './chart-morph'
 import {
+  flowLaneEdges,
   headOf,
   intoJoin,
-  laneMiddle,
   layoutFlow,
   pathOf,
   type FlowEdge,
+  type FlowEdgeRef,
   type FlowLayout,
   type FlowMetrics,
 } from './flow-layout'
+import { useEdgeLabelSizes } from './use-edge-label-sizes'
 import {
   latestRound,
   modelTextOf,
@@ -112,6 +115,8 @@ const MIN_FIT = 0.72
 /** Room kept around the chart when it is placed, and above it when the pane has more. */
 const MARGIN = 28
 const TOP = 32
+const EDGE_LABEL_CLASS =
+  'max-w-60 truncate rounded-[5px] px-1.5 text-[calc(11px*var(--ui-scale))] leading-4 whitespace-nowrap'
 
 interface StepFacts {
   id: string
@@ -191,8 +196,28 @@ function besideText(
 }
 
 /** The arrows the task took that an edge stands for, by its outcomes. */
-function arrowsOf(view: TaskView, edge: FlowEdge) {
+function arrowsOf(view: TaskView, edge: Pick<FlowEdgeRef, 'from' | 'outcomes'>) {
   return view.arrows.filter((a) => a.from === edge.from && edge.outcomes.includes(a.outcome))
+}
+
+function laneLabelText(
+  view: TaskView,
+  edge: Pick<FlowEdgeRef, 'from' | 'to' | 'outcomes' | 'back'>,
+  t: TFunction<['tasks', 'session']>,
+): string | null {
+  if (!edge.back && edge.to !== 'end:dropped') return null
+  const arrow = arrowsOf(view, edge)[0]
+  const name = edge.outcomes.map((o) => outcomeTitle(view.workflow, edge.from, o)).join(t('or'))
+  return edge.back
+    ? `${name}${t('separator')}${
+        arrow && arrow.taken > 0
+          ? t('flow.taken', {
+              taken: arrow.taken,
+              limit: arrow.limit ?? view.workflow.sendBackLimit,
+            })
+          : t('flow.upTo', { limit: arrow?.limit ?? view.workflow.sendBackLimit })
+      }`
+    : name
 }
 
 const taken = (view: TaskView, edge: FlowEdge) =>
@@ -296,7 +321,22 @@ function Canvas({
       }),
     ),
   )
-  const layout = useMemo(() => layoutFlow(drawn, METRICS), [drawn])
+  const laneEdges = useMemo(() => flowLaneEdges(drawn), [drawn])
+  const labelEntries = useMemo(
+    () =>
+      laneEdges.flatMap((edge) => {
+        const text = laneLabelText(view, edge, t)
+        return text ? [{ id: edge.id, text }] : []
+      }),
+    [laneEdges, view, t],
+  )
+  const { labelSizeOf, probe: labelProbe } = useEdgeLabelSizes(labelEntries, EDGE_LABEL_CLASS, {
+    fontSize: 11,
+    padX: 12,
+    height: 16,
+    maxWidth: 240,
+  })
+  const layout = useMemo(() => layoutFlow(drawn, METRICS, { labelSizeOf }), [drawn, labelSizeOf])
   const nodes = useMemo<Node[]>(
     () => [
       ...layout.nodes.map((n) => ({
@@ -354,12 +394,14 @@ function Canvas({
     const el = box.current
     if (!el) return
     let raf = 0
-    const read = () =>
+    const read = () => {
+      const height = el.clientHeight + hostNoticeRoom()
       setSize((was) =>
-        was?.width === el.clientWidth && was.height === el.clientHeight
+        was?.width === el.clientWidth && was.height === height
           ? was
-          : { width: el.clientWidth, height: el.clientHeight },
+          : { width: el.clientWidth, height },
       )
+    }
     read()
     // ResizeObserver 使用 rAF 合并防抖，避免窗口/检查器拖拽时触发高频全图重算。
     const observer = new ResizeObserver(() => {
@@ -408,6 +450,7 @@ function Canvas({
       aria-label={view.title}
       className="relative min-h-80 flex-1 origin-top-left overflow-hidden rounded-2xl bg-(--thread-card) shadow-(--thread-card-shadow)"
     >
+      {labelProbe}
       {size && (
         <ReactFlow
           nodes={nodes}
@@ -487,21 +530,8 @@ const FlowArrow = memo(function FlowArrow({ data }: EdgeProps) {
   const { points, dot } = edge.join ? intoJoin(edge.points) : { points: edge.points, dot: null }
   // Only the lanes are named; a forward arrow's gap is too short for words.
   const lane = edge.back || (edge.to === 'end:dropped' && edge.points.length > 4)
-  const arrow = arrowsOf(view, edge)[0]
-  const name = edge.outcomes.map((o) => outcomeTitle(view.workflow, edge.from, o)).join(t('or'))
-  const text = !lane
-    ? null
-    : edge.back
-      ? `${name}${t('separator')}${
-          arrow && arrow.taken > 0
-            ? t('flow.taken', {
-                taken: arrow.taken,
-                limit: arrow.limit ?? view.workflow.sendBackLimit,
-              })
-            : t('flow.upTo', { limit: arrow?.limit ?? view.workflow.sendBackLimit })
-        }`
-      : name
-  const [x, y] = laneMiddle(edge.points)
+  const text = lane ? laneLabelText(view, edge, t) : null
+  const [x, y] = edge.label
   return (
     <>
       <BaseEdge
@@ -532,7 +562,8 @@ const FlowArrow = memo(function FlowArrow({ data }: EdgeProps) {
         <EdgeLabelRenderer>
           <span
             className={cn(
-              'pointer-events-none absolute max-w-60 truncate rounded-[5px] px-1.5 text-[11px] leading-4 whitespace-nowrap',
+              'pointer-events-none absolute',
+              EDGE_LABEL_CLASS,
               on && edge.back
                 ? 'bg-warning-tint text-warning'
                 : 'bg-(--thread-card) text-(--thread-muted)',
@@ -569,7 +600,7 @@ const EndNode = memo(function EndNode({ data }: NodeProps) {
           <span className="size-2 rounded-[2px] bg-current" />
         )}
       </span>
-      <span className="absolute top-[calc(100%+5px)] text-[11px] whitespace-nowrap text-(--thread-muted)">
+      <span className="absolute top-[calc(100%+5px)] text-[calc(11px*var(--ui-scale))] whitespace-nowrap text-(--thread-muted)">
         {t(`flow.end.${end}`)}
       </span>
     </div>
@@ -706,7 +737,7 @@ function StepCard({
         <WhoMark facts={facts} hostId={hostId} />
         <span
           className={cn(
-            'min-w-0 flex-1 truncate text-[13px] leading-5 font-medium',
+            'min-w-0 flex-1 truncate text-[calc(13px*var(--ui-scale))] leading-5 font-medium',
             notReached ? 'text-(--thread-muted)' : 'text-(--thread-ink)',
           )}
         >
@@ -715,7 +746,7 @@ function StepCard({
         {facts.mode !== 'auto' && (
           <span
             className={cn(
-              'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+              'shrink-0 rounded-full px-1.5 py-0.5 text-[calc(10px*var(--ui-scale))] font-medium',
               facts.mode === 'input' || facts.mode === 'review'
                 ? 'bg-[color-mix(in_srgb,var(--attention)_11%,transparent)] text-(--attention)'
                 : 'bg-(--control-on-tint) text-(--control-on)',
@@ -731,7 +762,7 @@ function StepCard({
           </span>
         )}
         {facts.remoteHost && (
-          <span className="inline-flex max-w-24 shrink-0 items-center gap-1 rounded-md bg-(--control-on-tint) px-1.5 py-0.5 text-[10px] font-medium text-(--control-on)">
+          <span className="inline-flex max-w-24 shrink-0 items-center gap-1 rounded-md bg-(--control-on-tint) px-1.5 py-0.5 text-[calc(10px*var(--ui-scale))] font-medium text-(--control-on)">
             <Glyph icon={ComputerIcon} size={10} className="shrink-0" />
             <span className="truncate">{facts.remoteHost}</span>
           </span>
@@ -739,7 +770,7 @@ function StepCard({
       </span>
       <span
         className={cn(
-          'truncate pl-8 text-[12px] leading-4',
+          'truncate pl-8 text-[calc(12px*var(--ui-scale))] leading-4',
           facts.by === 'you' ? 'text-warning' : 'text-(--thread-muted)',
         )}
       >
@@ -798,7 +829,7 @@ function StepCard({
         <PopoverTrigger render={<button type="button" title={title} className={className} />}>
           {body}
         </PopoverTrigger>
-        <PopoverContent align="start" className="w-auto max-w-[min(32rem,90vw)]">
+        <PopoverContent align="start" className="w-auto max-w-[min(32rem*var(--ui-scale),90vw)]">
           <span className="px-0.5 text-small font-medium text-(--thread-ink)">{facts.name}</span>
           <PinEditor view={view} stepId={facts.id} onDone={() => setPinning(false)} />
         </PopoverContent>

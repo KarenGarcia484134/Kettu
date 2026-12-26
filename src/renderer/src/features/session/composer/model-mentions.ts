@@ -19,13 +19,17 @@ import {
   MODEL_MENTION_LIMIT,
   modelMentionToken,
   resolveTargetAgentModes as resolveSharedTargetAgentModes,
+  splitModelMentionsPrompt,
   type MatchedModelMentionCandidate,
   type ModelMentionCandidate,
   type ModelMentionRef,
+  type ParsedModelMentionsPrompt,
   type TargetAgentModes,
 } from '@shared/model-mentions'
-import type { ModelProvider } from '@shared/providers'
+import { offeredProviderModels, type ModelProvider } from '@shared/providers'
+import { randomId } from '@shared/random-id'
 import type { ConfigOption } from '@shared/thread'
+import { listedOrigins, providerModelOrigin } from '@renderer/features/agents/model-origins'
 import { host } from '@renderer/lib/host'
 import { botPickerLevelsOn, resolveSavedModel } from '@renderer/lib/bot-ui-state'
 import { optionsOn, useAgentOptionsStore } from '@renderer/stores/agent-options'
@@ -35,8 +39,9 @@ import { useThreadsStore } from '@renderer/stores/threads'
 import { isDelegatableAgentStatus } from './delegation'
 import { readDraftModelMentions, writeDraftModelMentions } from './drafts'
 import { dialStops, type SelectOption } from './levels'
-import { modelLists } from './model-list'
+import { modelLists, nameParts } from './model-list'
 import { isSelect } from './options'
+import { addStoredRefs } from './stored-refs'
 
 interface ModelMentionsStore {
   byDraft: Record<string, readonly ModelMentionRef[]>
@@ -86,10 +91,7 @@ export function restoreDraftModelMentions(draft: string, items: readonly ModelMe
 
 function nextModelTokenId(used: ReadonlySet<string>): string {
   for (let attempt = 0; attempt < 8; attempt++) {
-    const random =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID().replace(/-/g, '').slice(0, 8)
-        : Math.random().toString(36).slice(2, 10)
+    const random = randomId().replace(/-/g, '').slice(0, 8)
     const id = `m${random}`
     if (!used.has(id)) return id
   }
@@ -98,15 +100,9 @@ function nextModelTokenId(used: ReadonlySet<string>): string {
   return `m${n}`
 }
 
-function pruneOverflow(items: readonly ModelMentionRef[], text: string): ModelMentionRef[] {
-  if (items.length <= MAX_STORED_MODEL_MENTIONS) return [...items]
-  const referenced = new Set<string>()
-  TOKEN_RE.lastIndex = 0
-  for (const match of text.matchAll(TOKEN_RE)) referenced.add(match[1]!)
-  const kept = items.filter((item) => referenced.has(item.id))
-  const unreferenced = items.filter((item) => !referenced.has(item.id))
-  const budget = Math.max(0, MAX_STORED_MODEL_MENTIONS - kept.length)
-  return [...unreferenced.slice(-budget), ...kept]
+/** Splits a sent message for editing, with ids no chip already in the draft has. */
+export function splitEditableModelMentions(text: string): ParsedModelMentionsPrompt | null {
+  return splitModelMentionsPrompt(text, `${nextModelTokenId(new Set())}_`)
 }
 
 export type AddModelMentionInput = Omit<ModelMentionRef, 'kind' | 'id'>
@@ -130,7 +126,10 @@ export function addDraftModelMention(
   for (const match of currentText.matchAll(TOKEN_RE)) used.add(match[1]!)
   const id = nextModelTokenId(used)
   const created: ModelMentionRef = { kind: 'model', id, ...input }
-  setDraftModelMentions(draft, pruneOverflow([...current, created], currentText))
+  setDraftModelMentions(
+    draft,
+    addStoredRefs(current, [created], currentText, TOKEN_RE, MAX_STORED_MODEL_MENTIONS),
+  )
   return modelMentionToken(id)
 }
 
@@ -205,6 +204,16 @@ export function resolveModelMentionMetadata(input: {
   const modelChoices = agentOptions?.config?.find(isModelOption)?.choices ?? []
   const lists = modelLists(modelChoices, rawModelId ?? undefined)
 
+  const bound = supportsModelProviders(harnessId)
+    ? usableBoundProvidersFor(harnessId, providerConfig, providers)
+    : []
+  const origins = listedOrigins({
+    lists: providerConfig?.officialDisabled === true ? null : lists,
+    account: agent.account,
+    ownName: '',
+    bound,
+  })
+
   let modelId = rawModelId?.trim() || ''
   let modelName = ''
   let providerId: string | null = null
@@ -214,7 +223,8 @@ export function resolveModelMentionMetadata(input: {
   if (decoded) {
     providerId = decoded.providerId
     const provider = providers.find((p) => p.id === decoded.providerId)
-    providerName = provider?.name ?? decoded.providerId
+    providerName =
+      origins.get(modelId)?.lead || providerModelOrigin(providers, decoded) || decoded.providerId
     const entry = provider?.models.find((m) => m.id === decoded.modelId)
     modelName =
       entry?.name || lists.all.find((m) => m.value === decoded.modelId)?.name || decoded.modelId
@@ -228,13 +238,12 @@ export function resolveModelMentionMetadata(input: {
         modelId = fallbackFirst.value
       } else {
         // Check bound custom providers if official list is empty
-        const bound = usableBoundProvidersFor(harnessId, providerConfig, providers)
         const firstProv = bound[0]
-        const firstProvModel = firstProv?.provider.models[0]
+        const firstProvModel = firstProv && offeredProviderModels(firstProv.provider)[0]
         if (firstProv && firstProvModel) {
           providerId = firstProv.provider.id
-          providerName = firstProv.provider.name
           modelId = encodeProviderModelChoice(firstProv.provider.id, firstProvModel.id)
+          providerName = origins.get(modelId)?.lead ?? firstProv.provider.name
           modelName = firstProvModel.name || firstProvModel.id
         } else {
           modelId = 'default'
@@ -244,7 +253,8 @@ export function resolveModelMentionMetadata(input: {
     }
     if (!modelName) {
       const matched = lists.all.find((m) => m.value === modelId)
-      modelName = matched?.name || modelId
+      modelName = matched ? nameParts(matched).name : modelId
+      providerName = origins.get(modelId)?.lead || null
     }
   }
 
@@ -386,6 +396,11 @@ export function useModelMentionCandidates({
         : []
       const lists = modelLists(modelChoices, undefined)
 
+      const bound = supportsModelProviders(harnessId)
+        ? usableBoundProvidersFor(harnessId, providerConfig, hostProviders)
+        : []
+      const origins = listedOrigins({ lists, account: status.account, ownName: '', bound })
+
       let addedForAgent = 0
       for (const model of lists.all) {
         const effortOpt = botPickerLevelsOn(opts, model.value)
@@ -397,7 +412,8 @@ export function useModelMentionCandidates({
           harnessId,
           harnessName: status.harnessName,
           modelId: model.value,
-          modelName: model.name,
+          modelName: nameParts(model).name,
+          providerName: origins.get(model.value)?.lead || null,
           defaultEffort: defaultStop && !defaultStop.isDefault ? defaultStop.value : null,
           defaultEffortLabel: defaultStop && !defaultStop.isDefault ? defaultStop.name : null,
           aliases: model.choice.description ? [model.choice.description] : undefined,
@@ -406,23 +422,21 @@ export function useModelMentionCandidates({
         addedForAgent++
       }
 
-      if (supportsModelProviders(harnessId)) {
-        const bound = usableBoundProvidersFor(harnessId, providerConfig, hostProviders)
-        for (const item of bound) {
-          for (const provModel of item.provider.models) {
-            candidates.push({
-              agentId: status.id,
-              agentName: status.name,
-              harnessId,
-              harnessName: status.harnessName,
-              modelId: encodeProviderModelChoice(item.provider.id, provModel.id),
-              modelName: provModel.name || provModel.id,
-              providerId: item.provider.id,
-              providerName: item.provider.name,
-              ready,
-            })
-            addedForAgent++
-          }
+      for (const { provider } of bound) {
+        for (const provModel of offeredProviderModels(provider)) {
+          const modelId = encodeProviderModelChoice(provider.id, provModel.id)
+          candidates.push({
+            agentId: status.id,
+            agentName: status.name,
+            harnessId,
+            harnessName: status.harnessName,
+            modelId,
+            modelName: provModel.name || provModel.id,
+            providerId: provider.id,
+            providerName: origins.get(modelId)?.lead ?? provider.name,
+            ready,
+          })
+          addedForAgent++
         }
       }
 

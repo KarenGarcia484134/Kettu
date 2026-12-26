@@ -28,6 +28,12 @@ import type { ReadableStream as WebReadableStream } from 'node:stream/web'
 import { crc32, createGunzip, createInflateRaw } from 'node:zlib'
 import type { DecompressFile } from 'decompress'
 import JSZip from 'jszip'
+import {
+  archiveCollisionKey,
+  archiveSegmentIssue,
+  MAX_SEGMENT_LENGTH,
+  type ArchiveSegmentIssue,
+} from '@shared/file-name'
 import type { Platform } from '@shared/platform'
 import type { AgentId } from '@shared/thread'
 import {
@@ -39,8 +45,9 @@ import {
 } from './adapter-install'
 import type { Env } from './find-command'
 import { staleInstalls } from './harness-versions'
+import { DownloadError, downloadError, downloadFailure } from './download-failure'
 import { t } from './i18n'
-import { proxyFetch } from './proxy-fetch'
+import { fetchThrough, type Fetch } from './network'
 
 const MIB = 1024 * 1024
 /** How many bytes a download grows between two progress lines. */
@@ -65,6 +72,8 @@ export interface ArchiveExtractLimits {
   maxEntries?: number
   maxTotalBytes?: number
   maxEntryBytes?: number
+  /** Target platform for filename and collision checks; defaults to `process.platform`. */
+  platform?: Platform
 }
 
 export interface ArchiveInstallOptions {
@@ -85,6 +94,8 @@ export interface ArchiveInstallOptions {
   platform: Platform
   /** The agents' environment, whose proxy variables the download takes, as npm and git do. */
   env: Env
+  /** The host's fetch; by default through the proxy `env` names. */
+  fetch?: Fetch
   timeoutMs: number
   signal?: AbortSignal
   onOutput?(text: string): void
@@ -185,13 +196,15 @@ interface ResolvedLimits {
   maxEntries: number
   maxTotalBytes: number
   maxEntryBytes: number
+  platform: Platform
 }
 
 function resolveLimits(limits?: ArchiveExtractLimits): ResolvedLimits {
   const maxEntries = limits?.maxEntries ?? DEFAULT_MAX_ARCHIVE_ENTRIES
   const maxTotalBytes = limits?.maxTotalBytes ?? DEFAULT_MAX_ARCHIVE_BYTES
   const maxEntryBytes = Math.min(limits?.maxEntryBytes ?? DEFAULT_MAX_ENTRY_BYTES, maxTotalBytes)
-  return { maxEntries, maxTotalBytes, maxEntryBytes }
+  const platform = limits?.platform ?? process.platform
+  return { maxEntries, maxTotalBytes, maxEntryBytes, platform }
 }
 
 function normalizeForContainment(filePath: string): string {
@@ -209,11 +222,32 @@ function isStrictlyInside(root: string, candidate: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
 }
 
+function archiveSegmentErrorMessage(issue: ArchiveSegmentIssue, rawPath: string): string {
+  const label = rawPath.slice(0, 120)
+  switch (issue) {
+    case 'colon':
+      return `Archive entry path must not contain ":": "${label}"`
+    case 'tooLong':
+      return `Archive entry path segment exceeds ${MAX_SEGMENT_LENGTH} UTF-8 bytes: "${label}"`
+    case 'windowsTrailing':
+      return `Archive entry path segment cannot end with a period or space on Windows: "${label}"`
+    case 'windowsChars':
+      return `Archive entry path contains characters not allowed on Windows: "${label}"`
+    case 'windowsReserved':
+      return `Archive entry path uses a reserved device name on Windows: "${label}"`
+  }
+}
+
 /**
- * Validates one archive entry path against Zip/Tar Slip rules: rejects absolute paths,
- * `..` segments, backslashes, Windows drive prefixes, NUL/control characters, and empty segments.
+ * Validates one archive entry path against Zip/Tar Slip and cross-platform filename rules:
+ * rejects absolute paths, `..` segments, backslashes, Windows drive prefixes, colons, NUL/control
+ * characters, empty segments, segments over 255 UTF-8 bytes, and Windows-disallowed names.
  */
-function validateArchiveEntryPath(rawPath: string, isDirectory: boolean): ValidatedArchivePath {
+function validateArchiveEntryPath(
+  rawPath: string,
+  isDirectory: boolean,
+  platform: Platform,
+): ValidatedArchivePath {
   if (
     typeof rawPath !== 'string' ||
     rawPath.length === 0 ||
@@ -254,15 +288,23 @@ function validateArchiveEntryPath(rawPath: string, isDirectory: boolean): Valida
     if (part === '' || part === '.' || part === '..' || /^[A-Za-z]:/.test(part)) {
       throw new Error(`Archive entry path escapes extraction root: "${rawPath.slice(0, 120)}"`)
     }
+    const issue = archiveSegmentIssue(part, platform)
+    if (issue !== null) {
+      throw new Error(archiveSegmentErrorMessage(issue, rawPath))
+    }
   }
   return { kind: 'entry', relPath: parts.join('/'), parts }
 }
 
 /**
  * Validates that a relative symlink target stays strictly inside the archive root lexically
- * without climbing above root at any intermediate step.
+ * without climbing above root at any intermediate step, and obeys segment filename rules.
  */
-function validateRelativeSymlinkTarget(linkParts: readonly string[], rawTarget: string): string {
+function validateRelativeSymlinkTarget(
+  linkParts: readonly string[],
+  rawTarget: string,
+  platform: Platform,
+): string {
   if (
     typeof rawTarget !== 'string' ||
     rawTarget.length === 0 ||
@@ -294,6 +336,10 @@ function validateRelativeSymlinkTarget(linkParts: readonly string[], rawTarget: 
     if (/^[A-Za-z]:/.test(seg)) {
       throw new Error(`Archive symlink "${linkParts.join('/')}" target contains a drive prefix.`)
     }
+    const issue = archiveSegmentIssue(seg, platform)
+    if (issue !== null) {
+      throw new Error(archiveSegmentErrorMessage(issue, rawTarget))
+    }
     stack.push(seg)
   }
   if (stack.length === 0) {
@@ -303,19 +349,22 @@ function validateRelativeSymlinkTarget(linkParts: readonly string[], rawTarget: 
 }
 
 /**
- * Tracks extracted entry paths and ancestor directories to block case-insensitive collisions,
- * duplicate files/symlinks, and file/symlink conflicts with ancestor directory paths.
+ * Tracks extracted entry paths and ancestor directories to block normalization, trailing dot/space,
+ * platform case-folding collisions, duplicate files/symlinks, and file/symlink conflicts with
+ * ancestor directory paths.
  */
 class EntryRegistry {
   private readonly entries = new Map<string, { relPath: string; type: ArchiveEntryKind }>()
   private readonly ancestors = new Set<string>()
+
+  constructor(private readonly platform: Platform) {}
 
   register(
     relPath: string,
     parts: readonly string[],
     type: ArchiveEntryKind,
   ): 'ok' | 'duplicate_dir' {
-    const key = relPath.toLowerCase()
+    const key = archiveCollisionKey(relPath, this.platform)
     const existing = this.entries.get(key)
     if (existing) {
       if (existing.type === 'directory' && type === 'directory' && existing.relPath === relPath) {
@@ -329,7 +378,7 @@ class EntryRegistry {
 
     // Check every ancestor prefix is not already occupied by a file or symlink.
     for (let i = 1; i < parts.length; i++) {
-      const prefix = parts.slice(0, i).join('/').toLowerCase()
+      const prefix = archiveCollisionKey(parts.slice(0, i).join('/'), this.platform)
       const ancestorEntry = this.entries.get(prefix)
       if (ancestorEntry && ancestorEntry.type !== 'directory') {
         throw new Error(
@@ -354,11 +403,11 @@ interface PendingSymlink {
  * Verifies a set of relative symlinks cannot escape the archive root even via chained symlinks
  * (pure logical check used both before extraction and in single-entry tar scans).
  */
-function verifyLogicalSymlinkChains(symlinks: readonly PendingSymlink[]): void {
+function verifyLogicalSymlinkChains(symlinks: readonly PendingSymlink[], platform: Platform): void {
   if (symlinks.length === 0) return
-  const byLower = new Map<string, string>()
+  const byKey = new Map<string, string>()
   for (const link of symlinks) {
-    byLower.set(link.relPath.toLowerCase(), link.target)
+    byKey.set(archiveCollisionKey(link.relPath, platform), link.target)
   }
 
   for (const link of symlinks) {
@@ -377,8 +426,8 @@ function verifyLogicalSymlinkChains(symlinks: readonly PendingSymlink[]): void {
         continue
       }
       current.push(seg)
-      const curKey = current.join('/').toLowerCase()
-      const nestedTarget = byLower.get(curKey)
+      const curKey = archiveCollisionKey(current.join('/'), platform)
+      const nestedTarget = byKey.get(curKey)
       if (nestedTarget !== undefined) {
         hops++
         if (hops > MAX_SYMLINK_HOPS) {
@@ -530,9 +579,10 @@ async function verifyExtractedSymlinksOnDisk(
 async function materializePendingSymlinks(
   realOutput: string,
   symlinks: readonly PendingSymlink[],
+  platform: Platform,
 ): Promise<void> {
   if (symlinks.length === 0) return
-  verifyLogicalSymlinkChains(symlinks)
+  verifyLogicalSymlinkChains(symlinks, platform)
   for (const link of symlinks) {
     await ensureSafeParentDir(realOutput, link.parts)
     const dest = path.resolve(realOutput, ...link.parts)
@@ -815,7 +865,7 @@ async function streamTarEntries(
       )
     }
 
-    const validated = validateArchiveEntryPath(rawPath, type === 'directory')
+    const validated = validateArchiveEntryPath(rawPath, type === 'directory', limits.platform)
     if (size > limits.maxEntryBytes) {
       throw new Error(`Archive entry "${rawPath}" exceeds maximum file size limit.`)
     }
@@ -850,7 +900,7 @@ async function extractTarFileSafely(
 ): Promise<void> {
   await mkdir(output, { recursive: true })
   const realOutput = await realpath(output)
-  const registry = new EntryRegistry()
+  const registry = new EntryRegistry(limits.platform)
   const pendingSymlinks: PendingSymlink[] = []
 
   const fileStream = createReadStream(file)
@@ -880,7 +930,11 @@ async function extractTarFileSafely(
 
       if (entry.type === 'symlink') {
         if (entry.size > 0) await reader.skipExact(entry.size)
-        const safeTarget = validateRelativeSymlinkTarget(validated.parts, entry.linkname ?? '')
+        const safeTarget = validateRelativeSymlinkTarget(
+          validated.parts,
+          entry.linkname ?? '',
+          limits.platform,
+        )
         pendingSymlinks.push({
           relPath: validated.relPath,
           parts: validated.parts,
@@ -906,7 +960,7 @@ async function extractTarFileSafely(
       }
     })
 
-    await materializePendingSymlinks(realOutput, pendingSymlinks)
+    await materializePendingSymlinks(realOutput, pendingSymlinks, limits.platform)
   } finally {
     tarSource.destroy()
     fileStream.destroy()
@@ -959,7 +1013,7 @@ function parseZipCentralDirectory(buf: Buffer, limits: ResolvedLimits): ZipCdEnt
     throw new Error(`Archive exceeds maximum entry count (${limits.maxEntries}).`)
   }
 
-  const registry = new EntryRegistry()
+  const registry = new EntryRegistry(limits.platform)
   const entries: ZipCdEntry[] = []
   let declaredTotal = 0
   let count = 0
@@ -1013,7 +1067,7 @@ function parseZipCentralDirectory(buf: Buffer, limits: ResolvedLimits): ZipCdEnt
       throw new Error(`Refusing to extract unsupported ZIP entry type for "${rawName}".`)
     }
 
-    const validated = validateArchiveEntryPath(rawName, type === 'directory')
+    const validated = validateArchiveEntryPath(rawName, type === 'directory', limits.platform)
     if (validated.kind === 'entry') {
       const reg = registry.register(validated.relPath, validated.parts, type)
       if (reg === 'ok') {
@@ -1188,7 +1242,7 @@ async function extractZip64WithJsZip(
     throw new Error(`Archive exceeds maximum entry count (${limits.maxEntries}).`)
   }
 
-  const registry = new EntryRegistry()
+  const registry = new EntryRegistry(limits.platform)
   let declaredTotal = 0
   const planned: {
     entry: JSZip.JSZipObject
@@ -1202,7 +1256,7 @@ async function extractZip64WithJsZip(
     const rawMode = typeof entry.unixPermissions === 'number' ? entry.unixPermissions : 0
     const typeBits = rawMode & ZIP_TYPE_MASK
     const initialDir = entry.dir || rawName.endsWith('/')
-    const validated = validateArchiveEntryPath(rawName, initialDir)
+    const validated = validateArchiveEntryPath(rawName, initialDir, limits.platform)
     if (validated.kind === 'root') continue
 
     let type: ArchiveEntryKind
@@ -1252,6 +1306,7 @@ async function extractZip64WithJsZip(
     const safeTarget = validateRelativeSymlinkTarget(
       item.validated.parts,
       Buffer.concat(chunks).toString('utf8'),
+      limits.platform,
     )
     pendingSymlinks.push({
       relPath: item.validated.relPath,
@@ -1259,7 +1314,7 @@ async function extractZip64WithJsZip(
       target: safeTarget,
     })
   }
-  verifyLogicalSymlinkChains(pendingSymlinks)
+  verifyLogicalSymlinkChains(pendingSymlinks, limits.platform)
 
   await mkdir(output, { recursive: true })
   const realOutput = await realpath(output)
@@ -1292,7 +1347,7 @@ async function extractZip64WithJsZip(
     }
   }
 
-  await materializePendingSymlinks(realOutput, pendingSymlinks)
+  await materializePendingSymlinks(realOutput, pendingSymlinks, limits.platform)
 }
 
 async function extractZipFileSafely(
@@ -1318,6 +1373,7 @@ async function extractZipFileSafely(
     const safeTarget = validateRelativeSymlinkTarget(
       entry.validated.parts,
       Buffer.concat(chunks).toString('utf8'),
+      limits.platform,
     )
     pendingSymlinks.push({
       relPath: entry.validated.relPath,
@@ -1325,7 +1381,7 @@ async function extractZipFileSafely(
       target: safeTarget,
     })
   }
-  verifyLogicalSymlinkChains(pendingSymlinks)
+  verifyLogicalSymlinkChains(pendingSymlinks, limits.platform)
 
   await mkdir(output, { recursive: true })
   const realOutput = await realpath(output)
@@ -1359,7 +1415,7 @@ async function extractZipFileSafely(
     }
   }
 
-  await materializePendingSymlinks(realOutput, pendingSymlinks)
+  await materializePendingSymlinks(realOutput, pendingSymlinks, limits.platform)
 }
 
 async function extractTarBz2Safely(
@@ -1374,7 +1430,7 @@ async function extractTarBz2Safely(
     throw new Error(`Archive exceeds maximum entry count (${limits.maxEntries}).`)
   }
 
-  const registry = new EntryRegistry()
+  const registry = new EntryRegistry(limits.platform)
   const normalized = rawEntries.map((entry) => normalizeArchiveEntry(entry))
   let totalBytes = 0
   const validatedEntries: {
@@ -1390,7 +1446,11 @@ async function extractTarBz2Safely(
     if (entry.type !== 'file' && entry.type !== 'directory' && entry.type !== 'symlink') {
       throw new Error(`Refusing to extract unsupported archive entry "${entry.path}".`)
     }
-    const validated = validateArchiveEntryPath(entry.path, entry.type === 'directory')
+    const validated = validateArchiveEntryPath(
+      entry.path,
+      entry.type === 'directory',
+      limits.platform,
+    )
     if (validated.kind === 'root') continue
     const reg = registry.register(validated.relPath, validated.parts, entry.type)
     if (reg === 'duplicate_dir') continue
@@ -1407,22 +1467,29 @@ async function extractTarBz2Safely(
     validatedEntries.push({ entry, type: entry.type, validated })
   }
 
+  const pendingSymlinks: PendingSymlink[] = []
+  for (const { entry, type, validated } of validatedEntries) {
+    if (type !== 'symlink') continue
+    const safeTarget = validateRelativeSymlinkTarget(
+      validated.parts,
+      entry.linkname ?? '',
+      limits.platform,
+    )
+    pendingSymlinks.push({
+      relPath: validated.relPath,
+      parts: validated.parts,
+      target: safeTarget,
+    })
+  }
+  verifyLogicalSymlinkChains(pendingSymlinks, limits.platform)
+
   await mkdir(output, { recursive: true })
   const realOutput = await realpath(output)
-  const pendingSymlinks: PendingSymlink[] = []
 
   for (const { entry, type, validated } of validatedEntries) {
+    if (type === 'symlink') continue
     if (type === 'directory') {
       await ensureSafeDirectory(realOutput, validated.parts)
-      continue
-    }
-    if (type === 'symlink') {
-      const safeTarget = validateRelativeSymlinkTarget(validated.parts, entry.linkname ?? '')
-      pendingSymlinks.push({
-        relPath: validated.relPath,
-        parts: validated.parts,
-        target: safeTarget,
-      })
       continue
     }
     await ensureSafeParentDir(realOutput, validated.parts)
@@ -1442,7 +1509,7 @@ async function extractTarBz2Safely(
     }
   }
 
-  await materializePendingSymlinks(realOutput, pendingSymlinks)
+  await materializePendingSymlinks(realOutput, pendingSymlinks, limits.platform)
 }
 
 async function detectArchiveFormat(file: string): Promise<'gzip' | 'zip' | 'bzip2' | 'tar'> {
@@ -1493,19 +1560,43 @@ export async function extractArchive(
 ): Promise<void> {
   const resolvedLimits = resolveLimits(limits)
   const format = await detectArchiveFormat(file)
-  if (format === 'zip') {
-    await extractZipFileSafely(file, output, resolvedLimits)
-    return
+  const outputExisted = await lstat(output).then(
+    () => true,
+    (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return false
+      throw err
+    },
+  )
+  const existingEntries = outputExisted ? new Set(await readdir(output)) : null
+  try {
+    if (format === 'zip') {
+      await extractZipFileSafely(file, output, resolvedLimits)
+      return
+    }
+    if (format === 'gzip') {
+      await extractTarFileSafely(file, output, true, resolvedLimits)
+      return
+    }
+    if (format === 'tar') {
+      await extractTarFileSafely(file, output, false, resolvedLimits)
+      return
+    }
+    await extractTarBz2Safely(file, output, resolvedLimits)
+  } catch (error) {
+    if (!outputExisted) {
+      await rm(output, { recursive: true, force: true }).catch(() => {})
+    } else if (existingEntries !== null) {
+      const current = await readdir(output).catch(() => [] as string[])
+      await Promise.all(
+        current
+          .filter((name) => !existingEntries.has(name))
+          .map((name) =>
+            rm(path.join(output, name), { recursive: true, force: true }).catch(() => {}),
+          ),
+      )
+    }
+    throw error
   }
-  if (format === 'gzip') {
-    await extractTarFileSafely(file, output, true, resolvedLimits)
-    return
-  }
-  if (format === 'tar') {
-    await extractTarFileSafely(file, output, false, resolvedLimits)
-    return
-  }
-  await extractTarBz2Safely(file, output, resolvedLimits)
 }
 
 /**
@@ -1536,7 +1627,7 @@ export async function extractSingleTarGzEntry(
     throw new Error('Expected a gzip-compressed tar archive.')
   }
 
-  const registry = new EntryRegistry()
+  const registry = new EntryRegistry(resolvedLimits.platform)
   const pendingSymlinks: PendingSymlink[] = []
   let matched = false
   let matchedTopLevel = false
@@ -1560,7 +1651,11 @@ export async function extractSingleTarGzEntry(
 
       if (entry.type === 'symlink') {
         if (entry.size > 0) await reader.skipExact(entry.size)
-        const safeTarget = validateRelativeSymlinkTarget(validated.parts, entry.linkname ?? '')
+        const safeTarget = validateRelativeSymlinkTarget(
+          validated.parts,
+          entry.linkname ?? '',
+          resolvedLimits.platform,
+        )
         pendingSymlinks.push({
           relPath: validated.relPath,
           parts: validated.parts,
@@ -1594,7 +1689,7 @@ export async function extractSingleTarGzEntry(
       matchedTopLevel = isTopLevel
     })
 
-    verifyLogicalSymlinkChains(pendingSymlinks)
+    verifyLogicalSymlinkChains(pendingSymlinks, resolvedLimits.platform)
     return matched
   } catch (error) {
     await rm(stagedFile, { force: true }).catch(() => {})
@@ -1621,12 +1716,15 @@ async function download(
   )
   let response: Response
   try {
-    response = await proxyFetch(() => options.env, options.platform)(options.url, {
-      signal,
-      redirect: 'follow',
-    })
+    response = await (options.fetch ?? fetchThrough(() => options.env, options.platform))(
+      options.url,
+      {
+        signal,
+        redirect: 'follow',
+      },
+    )
   } catch (error) {
-    throw downloadFailure(options, timeout, error)
+    throw failedDownload(options, timeout, error)
   }
   if (!response.ok || !response.body) {
     void response.body?.cancel()
@@ -1651,7 +1749,7 @@ async function download(
   try {
     await pipeline(source, createWriteStream(file, { mode: 0o600 }))
   } catch (error) {
-    throw downloadFailure(options, timeout, error)
+    throw failedDownload(options, timeout, error, response)
   }
   const sha256 = hash.digest('hex')
   const expected = options.sha256?.toLowerCase()
@@ -1662,14 +1760,15 @@ async function download(
 }
 
 /** Why a download stopped: the user cancelled it, it ran past the limit, or the network failed. */
-function downloadFailure(
+function failedDownload(
   options: ArchiveInstallOptions,
   timeout: AbortSignal,
   error: unknown,
+  answer?: Response,
 ): Error {
   if (options.signal?.aborted) return new Error(t('agent.installStopped'))
   if (timeout.aborted) {
-    return new Error(
+    return new DownloadError(
       t('agent.binaryInstall.downloadTimedOut', {
         name: downloadName(options.url),
         seconds: formatSeconds(options.timeoutMs),
@@ -1677,8 +1776,11 @@ function downloadFailure(
     )
   }
   const name = downloadName(options.url)
-  return new Error(
-    t('agent.binaryInstall.downloadError', { name, reason: (error as Error).message }),
+  const failure = downloadFailure(error, options.url, answer)
+  return downloadError(
+    t('agent.binaryInstall.downloadError', { name, reason: failure.message }),
+    failure,
+    error,
   )
 }
 
@@ -1778,7 +1880,7 @@ export async function installArchive(options: ArchiveInstallOptions): Promise<In
       if (options.platform !== 'win32') await chmod(program, 0o755)
     } else {
       options.onOutput?.(`${t('agent.binaryInstall.extracting')}\n`)
-      await extractArchive(file, partial)
+      await extractArchive(file, partial, { platform: options.platform })
       await rm(file, { force: true })
       if (!(await isFile(program))) {
         throw new Error(t('agent.binaryInstall.programMissing', { command: options.cmd }))

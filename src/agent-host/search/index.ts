@@ -7,11 +7,12 @@ import path from 'node:path'
 import { DatabaseSync, type SQLOutputValue, type StatementSync } from 'node:sqlite'
 import { countMatchSpans, foldBulk } from '@shared/search-fold'
 import { transaction } from '../sqlite'
+import { foldWal, foldWalToClose } from '../wal'
 import type { IndexedMessage } from './messages'
 import { snippetOf } from './snippet'
 
 /** 索引库表与存储格式版本；升级格式时使用独立文件名，便于安全重建并释放旧版膨胀库空间。 */
-export const INDEX_FORMAT = 4
+export const INDEX_FORMAT = 5
 export const INDEX_FILE = `search-${INDEX_FORMAT}.db`
 
 // A word of fewer characters has no trigram, so it is matched by `instr` instead.
@@ -135,11 +136,51 @@ function runsTrigram(db: DatabaseSync): boolean {
 /** An FTS5 phrase that matches `word` as it stands. */
 const phrase = (word: string): string => `"${word.replace(/"/g, '""')}"`
 
+const FINAL_SIGMA = '\u03c2'
+const FINAL_SIGMA_RE = /\u03c2/g
+const MEDIAL_SIGMA = '\u03c3'
+const MAX_FTS_SIGMA_EXPANSION = 4
+
+function normalizeSigma(text: string): string {
+  return text.includes(FINAL_SIGMA) ? text.replace(FINAL_SIGMA_RE, MEDIAL_SIGMA) : text
+}
+
+/**
+ * Expands a folded query word across `σ`/`ς` positions for FTS5 MATCH so pre-existing indexes
+ * written before final-sigma folding still match without rebuilding. Returns null when a word has
+ * too many sigmas to expand cleanly, letting the caller fall back to `instr`.
+ */
+function sigmaFtsVariants(word: string): string[] | null {
+  const positions: number[] = []
+  for (let i = 0; i < word.length; i++) {
+    if (word[i] === MEDIAL_SIGMA) positions.push(i)
+  }
+  if (positions.length === 0) return [word]
+  if (positions.length > MAX_FTS_SIGMA_EXPANSION) return null
+  const out: string[] = []
+  const total = 1 << positions.length
+  for (let mask = 0; mask < total; mask++) {
+    const units = word.split('')
+    for (let bit = 0; bit < positions.length; bit++) {
+      if (mask & (1 << bit)) units[positions[bit]!] = FINAL_SIGMA
+    }
+    out.push(units.join(''))
+  }
+  return out
+}
+
+function foldedInstrCondition(word: string): string {
+  return word.includes(MEDIAL_SIGMA)
+    ? `instr(replace(folded, '${FINAL_SIGMA}', '${MEDIAL_SIGMA}'), ?) > 0`
+    : 'instr(folded, ?) > 0'
+}
+
 export class SearchIndex {
   private readonly statements = new Map<string, StatementSync>()
 
   private constructor(
     private readonly db: DatabaseSync,
+    private readonly file: string,
     /** Whether the trigram index exists; without it every word is matched by `instr`. */
     readonly hasFts: boolean,
     private readonly readOnly: boolean,
@@ -172,7 +213,7 @@ export class SearchIndex {
       db = new DatabaseSync(file, { readOnly: true })
       db.exec(`PRAGMA busy_timeout = 5000; ${SEARCH_DB_CACHE_PRAGMAS}`)
       const { fts } = SearchIndex.readMeta(db)
-      return new SearchIndex(db, fts && runsTrigram(db), true)
+      return new SearchIndex(db, file, fts && runsTrigram(db), true)
     } catch (error) {
       db?.close()
       if (resultCode(error) !== SQLITE_CANTOPEN) {
@@ -230,7 +271,7 @@ export class SearchIndex {
         if (fts && !runsTrigram(db)) {
           throw new WrongIndexError('its trigram index needs an FTS5 this SQLite does not have')
         }
-        return new SearchIndex(db, fts, false)
+        return new SearchIndex(db, file, fts, false)
       }
       // auto_vacuum 仅在首次建表与写入页头之前设置才生效。
       db.exec('PRAGMA auto_vacuum = INCREMENTAL')
@@ -254,7 +295,7 @@ export class SearchIndex {
       put.run('format', String(INDEX_FORMAT))
       put.run('fts', fts ? '1' : '0')
       db.exec('COMMIT')
-      return new SearchIndex(db, fts, false)
+      return new SearchIndex(db, file, fts, false)
     } catch (error) {
       db.close()
       throw error
@@ -400,6 +441,16 @@ export class SearchIndex {
     this.db.exec('PRAGMA wal_checkpoint(PASSIVE)')
   }
 
+  /** Folds the WAL into the file once it is over `minBytes`; false when a reader is in the way. */
+  foldWal(minBytes?: number): boolean {
+    return this.readOnly || foldWal(this.db, this.file, minBytes)
+  }
+
+  /** Folds the WAL ahead of the last close, waiting only briefly for a reader. */
+  foldWalToClose(): void {
+    if (!this.readOnly) foldWalToClose(this.db)
+  }
+
   /** 读取当前 SQLite 连接的空间与缓存参数（auto_vacuum/cache_size/temp_store 及页统计）。 */
   pragmas(): {
     autoVacuum: number
@@ -463,16 +514,29 @@ export class SearchIndex {
    */
   find(words: readonly string[]): Candidate[] {
     if (words.length === 0) return []
-    const long = this.hasFts ? words.filter((word) => Array.from(word).length >= TRIGRAM) : []
-    const short = words.filter((word) => !long.includes(word))
+    const normalized = words.map(normalizeSigma)
+    const ftsClauses: string[] = []
+    const scanWords: string[] = []
+    for (const word of normalized) {
+      if (this.hasFts && Array.from(word).length >= TRIGRAM) {
+        const variants = sigmaFtsVariants(word)
+        if (variants !== null) {
+          ftsClauses.push(
+            variants.length === 1 ? phrase(variants[0]!) : `(${variants.map(phrase).join(' OR ')})`,
+          )
+          continue
+        }
+      }
+      scanWords.push(word)
+    }
     const conditions: string[] = ['global = 1']
     const params: string[] = []
-    if (long.length > 0) {
+    if (ftsClauses.length > 0) {
       conditions.push('id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)')
-      params.push(long.map(phrase).join(' AND '))
+      params.push(ftsClauses.join(' AND '))
     }
-    for (const word of short) {
-      conditions.push('instr(folded, ?) > 0')
+    for (const word of scanWords) {
+      conditions.push(foldedInstrCondition(word))
       params.push(word)
     }
     const rows = this.sql(
@@ -496,19 +560,23 @@ export class SearchIndex {
    * The messages of one session that hold every one of `words`, which are folded, oldest first.
    * A session holds a few hundred thousand characters at most, so its rows are scanned with
    * `instr` instead of finding the words in the whole index first. With more than `limit`
-   * messages the newest are kept and `capped` is true.
+   * messages the newest are kept and `capped` is true. `among` holds the only positions to look at.
    */
   findIn(
     sessionId: string,
     words: readonly string[],
     limit: number,
+    among?: ReadonlySet<number>,
   ): { matches: SessionMatch[]; capped: boolean } {
     if (words.length === 0) return { matches: [], capped: false }
-    const conditions = words.map(() => 'instr(folded, ?) > 0').join(' AND ')
+    const normalized = words.map(normalizeSigma)
+    const conditions = normalized.map(foldedInstrCondition)
+    if (among) conditions.push('pos IN (SELECT value FROM json_each(?))')
+    const params = among ? [...normalized, JSON.stringify([...among])] : normalized
     const rows = this.sql(
       `SELECT pos, entry_id, role, folded FROM message
-       WHERE session_id = ? AND ${conditions} ORDER BY pos DESC LIMIT ?`,
-    ).all(sessionId, ...words, limit + 1)
+       WHERE session_id = ? AND ${conditions.join(' AND ')} ORDER BY pos DESC LIMIT ?`,
+    ).all(sessionId, ...params, limit + 1)
     const capped = rows.length > limit
     const matches = rows
       .slice(0, limit)
@@ -516,7 +584,7 @@ export class SearchIndex {
         pos: Number(row.pos),
         entryId: String(row.entry_id),
         role: row.role === 'user' ? 'user' : 'agent',
-        occurrences: Math.max(1, countMatchSpans(String(row.folded), words)),
+        occurrences: Math.max(1, countMatchSpans(normalizeSigma(String(row.folded)), normalized)),
       }))
       .reverse()
     return { matches, capped }

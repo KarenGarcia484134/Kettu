@@ -364,3 +364,93 @@ export function nextModelPickerFillState(
   }
   return makeState(sig, promoted, 'done', adaptHeight, null)
 }
+
+export interface ModelPickerFillEligibility {
+  /** Whether the picker is currently showing the Roles list instead of an agent's models. */
+  isRolesView?: boolean
+  /** Whether the active model list comes from the user's explicit favorite/pinned models. */
+  hasFavorites: boolean
+}
+
+/**
+ * Whether a model picker may promote leading rows from "More models" into its primary list to fill
+ * spare popover height. Disabled in the Roles view and whenever the user has configured explicit
+ * favorite models: only the recently used ones of `recentFillIds` then fill the room they leave.
+ */
+export function shouldFillModelPickerList({
+  isRolesView = false,
+  hasFavorites,
+}: ModelPickerFillEligibility): boolean {
+  return !isRolesView && !hasFavorites
+}
+
+export interface ResolveModelPickerFillListInput {
+  isRolesView: boolean
+  useGroupedMenu: boolean
+  groupedHasFavorites?: boolean
+  flatHasFavorites: boolean
+}
+
+/**
+ * Resolves `fillList` for a unified model picker that switches between flat and grouped menus.
+ */
+export function resolveModelPickerFillList({
+  isRolesView,
+  useGroupedMenu,
+  groupedHasFavorites,
+  flatHasFavorites,
+}: ResolveModelPickerFillListInput): boolean {
+  const hasFavorites = useGroupedMenu ? Boolean(groupedHasFavorites) : flatHasFavorites
+  return shouldFillModelPickerList({ isRolesView, hasFavorites })
+}
+
+/**
+ * The models under More models that may fill the room favorites leave: the recently used ones, the
+ * latest first.
+ */
+export function recentFillIds(
+  recent: readonly string[],
+  more: readonly { id: string; disabled?: boolean }[],
+): string[] {
+  const open = new Set(more.filter((m) => !m.disabled).map((m) => m.id))
+  return [...new Set(recent)].filter((id) => open.has(id))
+}
+
+export interface ModelPickerFillPartition<T extends { id: string }> {
+  promoted: number
+  /** The models that may still be promoted, the next first. */
+  candidates: T[]
+  visibleModels: T[]
+  remainingMore: T[]
+}
+
+/**
+ * Splits primary and overflow models after applying fill-list promotion.
+ * When `fillList` is false, zero models from `more` are promoted regardless of `promotedCount`.
+ * With `fillOnly`, only the models it names are promoted, in its order.
+ */
+export function applyModelPickerFill<T extends { id: string }>(params: {
+  models: readonly T[]
+  more: readonly T[]
+  fillList: boolean
+  promotedCount: number
+  order?: readonly string[]
+  fillOnly?: readonly string[]
+}): ModelPickerFillPartition<T> {
+  const { models, more, fillList, promotedCount, order, fillOnly } = params
+  const pool = fillOnly ? fillOnly.flatMap((id) => more.find((m) => m.id === id) ?? []) : more
+  const promoted = fillList ? Math.min(Math.max(0, Math.floor(promotedCount)), pool.length) : 0
+  const filled = pool.slice(0, promoted)
+  const place = order ? new Map(order.map((id, i) => [id, i])) : null
+  const inOrder = (list: readonly T[]): T[] =>
+    place
+      ? [...list].sort((a, b) => (place.get(a.id) ?? place.size) - (place.get(b.id) ?? place.size))
+      : [...list]
+  const remainingMore = inOrder(promoted > 0 ? more.filter((m) => !filled.includes(m)) : more)
+  return {
+    promoted,
+    candidates: fillOnly ? pool.slice(promoted) : remainingMore,
+    visibleModels: inOrder([...models, ...filled]),
+    remainingMore,
+  }
+}

@@ -5,13 +5,16 @@
 
 import { createHash } from 'node:crypto'
 import path from 'node:path'
+import { parse as parseToml } from '@decimalturn/toml-patch'
 import type { PlanLimit, ProviderBalance } from '@shared/agent-host'
 import { t } from '../i18n'
 import { balance, number, object, percentLimit, time, type VendorUsage } from './common'
 import {
-  askVendor,
+  askWithLiveToken,
   parseSignIn,
   readSignInFile,
+  SignInMissingError,
+  tokenExpired,
   UsageReadError,
   variable,
   type SignInPlace,
@@ -115,14 +118,6 @@ export function parseKimiCodeUsage(value: unknown, now: number): VendorUsage | n
       percentLimit(id, fiveHour ? '5-hour' : 'Usage', used, now, time(detail?.resetTime)),
     )
   }
-  const weekly = object(root.usage)
-  const weeklyUsed = counted(weekly)
-  if (weeklyUsed !== null) {
-    limits.set(
-      'seven_day',
-      percentLimit('seven_day', 'Weekly', weeklyUsed, now, time(weekly?.resetTime)),
-    )
-  }
   // A window told both ways is taken from the shares, as Kimi Code does.
   const usages = object(root.usages)
   const shared = new Set<string>()
@@ -132,6 +127,16 @@ export function parseKimiCodeUsage(value: unknown, now: number): VendorUsage | n
     if (!read) continue
     shared.add(id)
     limits.set(id, percentLimit(id, label, read.used, now, read.resetsAt))
+  }
+  // Kimi has no weekly limit any more and sends `usage` only for old clients, so it counts just
+  // when the shares tell no window.
+  const weekly = shared.size === 0 ? object(root.usage) : null
+  const weeklyUsed = counted(weekly)
+  if (weeklyUsed !== null) {
+    limits.set(
+      'seven_day',
+      percentLimit('seven_day', 'Weekly', weeklyUsed, now, time(weekly?.resetTime)),
+    )
   }
   const wallet = boosterWallet(root.boosterWallet ?? root.booster_wallet)
   return { limits: [...limits.values()], balances: wallet ? [wallet] : [] }
@@ -149,8 +154,29 @@ async function preferredRegion(place: SignInPlace, home: string): Promise<Region
 }
 
 /**
+ * Whether Kimi Code may run without its own sign-in: with a model of its environment, or a provider
+ * of its `config.toml` other than the ones its sign-in manages, which hold no key.
+ */
+async function hasOwnProvider(place: SignInPlace, home: string): Promise<boolean> {
+  if (variable(place, 'KIMI_MODEL_NAME')) return true
+  const text = await readSignInFile(path.join(home, 'config.toml'))
+  if (text === null) return false
+  let config: unknown
+  try {
+    config = parseToml(text)
+  } catch {
+    return true
+  }
+  return Object.values(object(object(config)?.providers) ?? {}).some((value) => {
+    const provider = object(value)
+    return !object(provider?.oauth) || !!provider?.api_key || !!provider?.api_key_env
+  })
+}
+
+/**
  * Reads the plan usage with the OAuth token Kimi Code keeps in `credentials/` of its home
- * (`KIMI_CODE_HOME`, else `~/.kimi-code`). The token is never refreshed: an expired one fails.
+ * (`KIMI_CODE_HOME`, else `~/.kimi-code`). The token is never refreshed: an expired one
+ * waits for Kimi Code's next run.
  */
 export async function readKimiCodeUsage(place: SignInPlace): Promise<VendorUsage> {
   const home = variable(place, 'KIMI_CODE_HOME') ?? path.join(place.home, '.kimi-code')
@@ -164,9 +190,9 @@ export async function readKimiCodeUsage(place: SignInPlace): Promise<VendorUsage
     if (!access) continue
     const expiresAt = number(token?.expires_at)
     if (expiresAt !== null && expiresAt > 0 && expiresAt * 1000 <= place.now) {
-      throw new UsageReadError(t('usageRead.signInExpired', { vendor: VENDOR }))
+      throw tokenExpired(VENDOR, token?.refresh_token)
     }
-    const reply = await askVendor(
+    const reply = await askWithLiveToken(
       {
         vendor: VENDOR,
         origins: KIMI_CODE_ORIGINS,
@@ -181,5 +207,8 @@ export async function readKimiCodeUsage(place: SignInPlace): Promise<VendorUsage
     }
     return usage
   }
-  throw new UsageReadError(t('usageRead.notSignedIn', { vendor: VENDOR }))
+  if (await hasOwnProvider(place, home)) {
+    throw new UsageReadError(t('usageRead.notSignedIn', { vendor: VENDOR }))
+  }
+  throw new SignInMissingError(VENDOR)
 }

@@ -11,6 +11,7 @@ import {
   isProviderProtocol,
   parseBalanceJsonPath,
   sanitizePresetIconSvg,
+  type ModelEdits,
   type ModelPrice,
   type ModelProvider,
   type ProviderBalanceSpec,
@@ -18,15 +19,28 @@ import {
   type ProviderEndpoints,
   type ProviderModel,
   type ProviderPreset,
+  type ProviderPresetBanner,
+  type ProviderPresetBannerFact,
   type ProviderPresetCategory,
   type ProviderPresetManifest,
   type ProviderPresetModel,
   type ProviderPresetRoute,
 } from '@shared/providers'
+import {
+  MODEL_EDIT_FIELDS,
+  fieldValues,
+  modelEdits,
+  sameField,
+  withField,
+  withModelEdits,
+} from '@shared/model-edits'
+import { ticksNewModel } from '@shared/provider-new-models'
+import { hostFetch } from '../network'
 import { verifySignature } from '../../main/update-sources'
 import KEYS from '../../main/update-keys.json'
 import type { Fetch } from '../proxy-fetch'
 import { readLimited } from '../registry'
+import { withPublicContext } from './model-facts'
 import bundledPresets from './presets.json'
 
 export const PROVIDERS_MANIFEST_URL = 'https://download.kettu.sh/providers.json'
@@ -53,6 +67,7 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/
 const CURRENCY_RE = /^[A-Z]{3,8}$/
 const MAX_PRESETS = 200
 const MAX_MODELS = 200
+const MAX_BANNER_FACTS = 2
 const MAX_ROUTES = 16
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -269,6 +284,42 @@ function readPresetRoutes(
   return routes.length > 0 ? routes : undefined
 }
 
+function readShortText(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string' || value.length > max) return undefined
+  return value.trim() || undefined
+}
+
+/** A strip that cannot be read is left out, and the partner keeps its card. */
+function readPresetBanner(value: unknown): ProviderPresetBanner | undefined {
+  if (!isRecord(value)) return undefined
+  const text = readShortText(value.text, 96)
+  if (!text) return undefined
+  const banner: ProviderPresetBanner = { text }
+  const zhText = readShortText(value.zhText, 96)
+  if (zhText) banner.zhText = zhText
+  const note = readShortText(value.note, 128)
+  if (note) banner.note = note
+  const zhNote = readShortText(value.zhNote, 128)
+  if (zhNote) banner.zhNote = zhNote
+  const offer = readShortText(value.offer, 24)
+  if (offer) banner.offer = offer
+  const zhOffer = readShortText(value.zhOffer, 24)
+  if (zhOffer) banner.zhOffer = zhOffer
+  if (Array.isArray(value.facts)) {
+    const facts: ProviderPresetBannerFact[] = []
+    for (const item of value.facts.slice(0, MAX_BANNER_FACTS)) {
+      if (!isRecord(item)) continue
+      const figure = readShortText(item.value, 12)
+      const label = readShortText(item.label, 24)
+      if (!figure || !label) continue
+      const zhLabel = readShortText(item.zhLabel, 24)
+      facts.push({ value: figure, label, ...(zhLabel ? { zhLabel } : {}) })
+    }
+    if (facts.length > 0) banner.facts = facts
+  }
+  return banner
+}
+
 function readPreset(value: unknown): ProviderPreset | null {
   if (!isRecord(value)) return null
   if (typeof value.id !== 'string' || !PROVIDER_ID_RE.test(value.id)) return null
@@ -358,6 +409,8 @@ function readPreset(value: unknown): ProviderPreset | null {
   ) {
     preset.zhDescription = value.zhDescription.trim()
   }
+  const banner = readPresetBanner(value.banner)
+  if (banner) preset.banner = banner
   if (
     typeof value.endpointHint === 'string' &&
     value.endpointHint.trim().length > 0 &&
@@ -524,7 +577,7 @@ export async function fetchProviderManifest(
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
   let response: Response
   try {
-    response = await (options.fetch ?? fetch)(url, {
+    response = await (options.fetch ?? hostFetch)(url, {
       signal,
       redirect: 'error',
       ...(options.userAgent ? { headers: { 'User-Agent': options.userAgent } } : {}),
@@ -551,6 +604,30 @@ export function loadBundledProviderManifest(): ProviderPresetManifest {
     return { sequence: 1, updatedAt: '', pricesAsOf: '', presets: [] }
   }
   return parsed
+}
+
+const UPDATED_AT_RE =
+  /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/
+
+/** When a list was made, or null for a text that is not an ISO 8601 date or time with its zone. */
+function manifestTime(manifest: ProviderPresetManifest): number | null {
+  const at = UPDATED_AT_RE.test(manifest.updatedAt) ? Date.parse(manifest.updatedAt) : NaN
+  return Number.isNaN(at) ? null : at
+}
+
+/**
+ * Whether the cached list is used over the bundled one: when its `updatedAt` is the same or later.
+ * Their sequences cannot tell, since served and bundled lists are counted differently. A cached
+ * list without a readable date cannot be shown to be as new and gives way; one with such a date is
+ * used over a bundled list without.
+ */
+export function cachedManifestWins(
+  cached: ProviderPresetManifest,
+  bundled: ProviderPresetManifest,
+): boolean {
+  const cachedAt = manifestTime(cached)
+  const bundledAt = manifestTime(bundled)
+  return cachedAt !== null && (bundledAt === null || cachedAt >= bundledAt)
 }
 
 export function presetModelsToProviderModels(
@@ -624,6 +701,20 @@ export function inferPresetRoute(
   return null
 }
 
+/** An edited model with what the preset says now about the fields the user did not edit. */
+function withPreset(current: ProviderModel, preset: ProviderPresetModel): ProviderModel {
+  const edits: ModelEdits = { ...modelEdits(current) }
+  let next = { ...current }
+  for (const field of MODEL_EDIT_FIELDS) {
+    if (edits[field] === 'maybe' && sameField(current, preset, field)) edits[field] = false
+    if (!edits[field]) next = withField(next, field, structuredClone(preset))
+    else next.reported = { ...next.reported, ...structuredClone(fieldValues(preset, field)) }
+  }
+  if (preset.maxOutputTokens !== undefined) next.maxOutputTokens = preset.maxOutputTokens
+  if (preset.protocols !== undefined) next.protocols = [...preset.protocols]
+  return withPublicContext(withModelEdits(next, edits))
+}
+
 /**
  * Merges updated preset definitions into a provider that opted into `followPresetUpdates`.
  * Preserves user-selected preset routes, custom endpoint overrides, user-modified models, and toggles.
@@ -631,7 +722,7 @@ export function inferPresetRoute(
 export function mergePresetIntoProvider(
   provider: ModelProvider,
   preset: ProviderPreset,
-  options?: { endpointsModified?: boolean },
+  options?: { endpointsModified?: boolean; now?: number },
 ): {
   changed: boolean
   endpoints: ProviderEndpoints
@@ -651,8 +742,11 @@ export function mergePresetIntoProvider(
     (provider.isLocal || options?.endpointsModified === true) &&
     !hasLegacyYuyuEndpoints(provider.endpoints)
 
+  // Addresses of the user's own stay as they are: the preset's would point the rest elsewhere.
   const endpoints: ProviderEndpoints = preserveExistingEndpoints
-    ? { ...targetBaseEndpoints, ...provider.endpoints }
+    ? options?.endpointsModified === true
+      ? { ...provider.endpoints }
+      : { ...targetBaseEndpoints, ...provider.endpoints }
     : { ...targetBaseEndpoints }
 
   const existingById = new Map(provider.models.map((model) => [model.id, model]))
@@ -663,22 +757,31 @@ export function mergePresetIntoProvider(
     handled.add(presetModel.id)
     const current = existingById.get(presetModel.id)
     if (!current) {
-      merged.push({
-        ...presetModel,
-        enabled: false,
-        source: 'preset',
-      })
+      merged.push(
+        withPublicContext({
+          ...presetModel,
+          enabled: ticksNewModel(provider, presetModel.id),
+          source: 'preset',
+          isNew: true,
+          newSince: options?.now ?? Date.now(),
+        }),
+      )
     } else if (current.userModified) {
-      merged.push(current)
+      merged.push(withPreset(current, presetModel))
     } else {
-      merged.push({
-        ...presetModel,
-        enabled: current.enabled,
-        source: current.source,
-        ...(current.missingUpstream !== undefined
-          ? { missingUpstream: current.missingUpstream }
-          : {}),
-      })
+      const { isNew, newSince, missingUpstream, missingSince } = current
+      merged.push(
+        withPublicContext({
+          ...presetModel,
+          enabled: current.enabled,
+          source: current.source,
+          ...(current.priceCleared ? { price: null, priceCleared: true } : {}),
+          ...(isNew !== undefined ? { isNew } : {}),
+          ...(newSince !== undefined ? { newSince } : {}),
+          ...(missingUpstream !== undefined ? { missingUpstream } : {}),
+          ...(missingSince !== undefined ? { missingSince } : {}),
+        }),
+      )
     }
   }
   for (const model of provider.models) {

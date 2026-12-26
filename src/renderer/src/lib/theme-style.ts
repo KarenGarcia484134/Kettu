@@ -1,5 +1,10 @@
 import { resolveThemeWindow, type Theme, type ThemeMode } from '@shared/themes'
-import { GRADIENT_TARGET_SELECTORS, themeCss, themeFontAttributes } from '@shared/theme-style'
+import {
+  GRADIENT_TARGET_SELECTORS,
+  themeCss,
+  themeFontAttributes,
+  themeReplacesPalette,
+} from '@shared/theme-style'
 import { invalidateThemeNoMotion } from '@renderer/lib/theme-no-motion'
 
 export { GRADIENT_TARGET_SELECTORS, themeCss, themeFontAttributes }
@@ -52,6 +57,7 @@ const THEME_GUARD_CSS = `
 let tokenElement: HTMLStyleElement | null = null
 let fontElement: HTMLStyleElement | null = null
 let customElement: HTMLStyleElement | null = null
+let componentElement: HTMLStyleElement | null = null
 let guardElement: HTMLStyleElement | null = null
 const styleListeners = new Set<() => void>()
 
@@ -127,13 +133,17 @@ export function syncWindowTranslucencyAttr(theme: Theme | null): void {
 /**
  * Writes the theme into its marked style element in <head> and <html>; the built-in theme clears both.
  * `data-installed-theme` tells tokens.css and affect.css to draw what the built-in theme keeps in
- * its own values from the theme's tokens instead.
+ * its own values from the theme's tokens instead, so the built-in theme's tweaks set it only when
+ * they change the palette, and so does an installed theme without colors or CSS.
  */
-export function applyThemeStyle(theme: Theme | null): void {
+export function applyThemeStyle(themeId: string | null, theme: Theme | null, hasCss = false): void {
   ensureStyleOrder()
-  if (tokenElement) tokenElement.textContent = themeCss(theme)
+  const nextCss = themeCss(theme)
+  if (tokenElement && tokenElement.textContent !== nextCss) {
+    tokenElement.textContent = nextCss
+  }
   const root = document.documentElement
-  root.toggleAttribute('data-installed-theme', theme !== null)
+  root.toggleAttribute('data-installed-theme', themeReplacesPalette(themeId, theme, hasCss))
   for (const [name, face] of themeFontAttributes(theme)) {
     if (face) root.setAttribute(name, face)
     else root.removeAttribute(name)
@@ -145,13 +155,35 @@ export function applyThemeStyle(theme: Theme | null): void {
 /** Writes scoped font-role CSS variables for loaded package fonts. */
 export function applyThemeFontStyle(css: string): void {
   ensureStyleOrder()
-  if (fontElement) fontElement.textContent = css
+  if (fontElement) {
+    if (fontElement.textContent === css) return
+    fontElement.textContent = css
+  }
   notifyStyleChange()
 }
 
-/** Writes validated, URL-rewritten package `theme.css` below Kettu's guard and protected layers. */
-export function applyCustomThemeStyle(css: string): void {
+/**
+ * Writes validated, URL-rewritten package `theme.css` below Kettu's guard and protected layers, and
+ * says whether that is another one than before.
+ */
+export function applyCustomThemeStyle(css: string): boolean {
   ensureStyleOrder()
-  if (customElement) customElement.textContent = css
+  if (!customElement || customElement.textContent === css) return false
+  customElement.textContent = css
+  notifyStyleChange()
+  return true
+}
+
+/** Writes the style sheets of the parts the theme draws itself, each kept to its own part. */
+export function applyComponentStyle(css: string): void {
+  ensureStyleOrder()
+  if (!componentElement) {
+    if (!css) return
+    componentElement = document.createElement('style')
+    componentElement.setAttribute('data-kettu-theme-style', 'components')
+    customElement?.after(componentElement)
+  }
+  if (componentElement.textContent === css) return
+  componentElement.textContent = css
   notifyStyleChange()
 }

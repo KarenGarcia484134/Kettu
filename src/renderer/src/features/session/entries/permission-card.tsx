@@ -10,6 +10,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
+import { isMcpToolDisplay } from '@shared/mcp-call'
 import {
   KETTU_ALLOW_BOT_MCP_OPTION_ID,
   KETTU_ALLOW_SESSION_OPTION_ID,
@@ -46,8 +47,10 @@ import { isCommandEcho } from './shell'
 import { StepCard } from './tool-call'
 import { KIND_GLYPH, stepFacts, useToolCallLabels } from './tool-call-model'
 import { ContentBlock, ToolMedia } from './tool-parts'
+import { UntrustedFolderNote } from './untrusted-folder-note'
 import { useAnswering } from './use-answering'
 import { cachedStats, useDiffStats } from './use-diff-stats'
+import { useUntrustedFolder } from './use-untrusted-folder'
 
 const ACTION_KEY = {
   read: 'read',
@@ -283,6 +286,7 @@ export function PermissionEntry({
   )
   const targetSessionId = respondSessionId ?? sessionId
   const { answering, error, away, send } = useAnswering(sessionId, targetSessionId)
+  const untrusted = useUntrustedFolder(targetSessionId, agentId)
   const toolLabels = useToolCallLabels()
   const root = useRef<HTMLDivElement>(null)
   useDiffStats(entry.content)
@@ -294,7 +298,9 @@ export function PermissionEntry({
   const answers = useMemo(() => answersOf(permission?.options ?? []), [permission])
   const label = toolLabel(entry, projectPath)
   const command = label.kind === 'command' ? label.target : null
-  const action = t(`permission.card.action.${ACTION_KEY[entry.toolKind]}`)
+  const displayKind =
+    entry.toolKind === 'execute' && isMcpToolDisplay(entry) ? 'other' : entry.toolKind
+  const action = t(`permission.card.action.${ACTION_KEY[displayKind]}`)
   const target = command
     ? command.split('\n')[0]!
     : label.kind === 'tool'
@@ -472,6 +478,16 @@ export function PermissionEntry({
     if (media.length > 0) {
       more.push(<ToolMedia key="media" sessionId={sessionId} entryId={entry.id} media={media} />)
     }
+    if (untrusted && !permission.options.some((option) => option.kind === 'allow_always')) {
+      more.push(
+        <UntrustedFolderNote
+          key="untrusted"
+          sessionId={targetSessionId}
+          asked={untrusted.asked}
+          agentName={agentName}
+        />,
+      )
+    }
     if (level) {
       more.push(
         <p key="scope" className="ks-permission__note">
@@ -508,7 +524,7 @@ export function PermissionEntry({
             }}
             action={action}
             target={target ?? undefined}
-            toolIcon={<Icon icon={KIND_GLYPH[entry.toolKind]} size={12} />}
+            toolIcon={<Icon icon={KIND_GLYPH[displayKind]} size={12} />}
             risk={risk}
             reason={reasonNode}
             previewTitle={t('permission.card.touches')}

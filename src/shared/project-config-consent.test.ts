@@ -123,6 +123,19 @@ describe('sameProjectConfigSkipped & projectConfigSkippedMessageKind', () => {
     expect(projectConfigSkippedMessageKind({ settings: true, mcpCount: 0 })).toBe('settings')
     expect(projectConfigSkippedMessageKind({ settings: false, mcpCount: 2 })).toBe('mcp')
     expect(projectConfigSkippedMessageKind({ settings: true, mcpCount: 1 })).toBe('both')
+    const instructions = { settings: true, instructions: true }
+    expect(projectConfigSkippedMessageKind({ ...instructions, mcpCount: 0 })).toBe('instructions')
+    expect(projectConfigSkippedMessageKind({ ...instructions, mcpCount: 1 })).toBe(
+      'instructionsMcp',
+    )
+  })
+
+  it('tells a declined trust in the folder apart from skipped settings', () => {
+    const settings = { folder: '/repo', settings: true, mcpCount: 0 }
+    const trust = { ...settings, folderTrust: true }
+    expect(sameProjectConfigSkipped(settings, trust)).toBe(false)
+    expect(sameProjectConfigSkipped(trust, { ...trust })).toBe(true)
+    expect(projectConfigSkippedMessageKind({ ...trust, mcpCount: 2 })).toBe('folderTrust')
   })
 
   it('recognizes Gemini CLI untrusted folder approval errors', () => {

@@ -55,12 +55,23 @@
   },
   "agents": {
     "title": "Your agents are ready",
+    "foundTitle": "Found your agents",
+    "unstartedTitle": "{{agent}} couldn't start",
+    "unstartedTitleAll": "Your agents couldn't start",
+    "unstartedLead": "Kettu found it on this computer, but it didn't start. Try again, or skip for now and check Settings › Agents later.",
+    "unstartedLeadAll": "Kettu found these on this computer, but none of them started. Try again, or skip for now and check Settings › Agents later.",
+    "unstartedHint": "It gave no reason.",
     "lead": "Kettu found these on this computer and uses the sign-ins you already have in the terminal.",
     "ready": "Ready",
     "note": "Add or remove agents any time in Settings › Agents.",
     "start": "Start using Kettu",
     "noneTitle": "Add your first agent",
     "noneLead": "Install one here, or install it in your terminal and come back to re-detect.",
+    "failedTitle": "Couldn't read your agents",
+    "failedLead": "Try again, or skip for now and check Settings › Agents later.",
+    "failed": "Couldn't load the agent list",
+    "failedHint": "The local agent service didn't respond.",
+    "retry": "Try again",
     "skip": "Skip for now",
     "loading": "Looking for agents on this computer…"
   },
@@ -79,5 +90,14 @@
     "thisComputer": "This computer",
     "thisComputerHint": "This computer · your agents run here",
     "caption": "Kettu passes your sessions along without being able to read them."
+  },
+  "migrationStrip": {
+    "conjunction": " and ",
+    "title": "{{tools}} detected on this computer",
+    "description": "Bring projects, sessions and Bots read-only now or later in Settings › Storage › Import.",
+    "notNow": "Not now",
+    "migrate": "Migrate…",
+    "unavailable": "Migrating from other tools is not available yet. For now, you can open a project folder or import sessions.",
+    "importOptions": "Import options…"
   }
 }

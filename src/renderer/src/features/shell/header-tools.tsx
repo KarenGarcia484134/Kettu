@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } fro
 import type { IconSvgElement } from '@hugeicons/react'
 import {
   ArrowDown01Icon,
+  BubbleChatQuestionIcon,
   Cancel01Icon,
   MoreHorizontalIcon,
   SidebarRightIcon,
@@ -18,11 +19,15 @@ import {
 import { GlideHighlight } from '@renderer/components/glide-highlight'
 import { useGlideRows } from '@renderer/components/glide-rows'
 import type { SessionWorkspaceModel } from '@renderer/features/session/session-header-hooks'
+import { drawnKey } from '@renderer/features/theme-components/hooks'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { summaryParts } from '@renderer/features/board/board-model'
 import { useBoardActivity, useBoardNews } from '@renderer/features/board/use-board-activity'
 import { useSwarmContext } from '@renderer/features/swarm/use-swarm'
 import { useSwarmApprovals } from '@renderer/features/swarm/use-swarm-approvals'
+import { toggleSide } from '@renderer/features/side-window/side-actions'
+import { useSideTool } from '@renderer/features/side-window/use-sides'
+import { TurnDots } from '@renderer/features/session/turn-dots'
 import { usePane } from '@renderer/features/split/pane-context'
 import {
   DeleteSessionDialog,
@@ -39,7 +44,6 @@ import { useBrowserStore } from '@renderer/stores/browser'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import { useProjectsStore } from '@renderer/stores/projects'
 import { sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
-import { useSideChatNews } from '@renderer/stores/side-chat'
 import {
   botOfPanel,
   closeSplitPane,
@@ -61,12 +65,13 @@ import { usePhoneWindow } from './narrow'
 import { reopenSidePanel } from './open-surfaces'
 import { requestSurfaceListFocus, SURFACE_ICON } from './surface-rows'
 import { PaneIcon } from './panel-button'
-import { NoDrag } from './top-bar'
+import { BarGroup } from './top-bar'
 import {
   computeTopBarToolSlots,
   subscribeTopBarOuterMetrics,
   type TopBarOuterMetrics,
 } from './top-bar-layout'
+import { useWindowAction } from './window-actions'
 
 function useShownVisiblePane(panel: string, projectPath: string | null): SidePane | undefined {
   const sessionId = panelSession(panel)
@@ -132,11 +137,16 @@ export function HeaderTools({
     files: sessionId !== null || projectPath !== null,
     shownPane,
   })
-  const buttons = tools.slice(0, slots)
+  // The side chat is opened from nowhere else in view, so it is the last one to go.
+  const last = tools.at(-1)
+  const buttons =
+    slots > 0 && slots < tools.length && last?.id === 'side'
+      ? [...tools.slice(0, slots - 1), last]
+      : tools.slice(0, slots)
   const hidden = tools.filter((tool) => !buttons.includes(tool))
   useGlideRows(ref, '.kp-tool')
   return (
-    <NoDrag ref={ref} className="kp-bar-tools ks-glide-zone">
+    <BarGroup ref={ref} className="kp-bar-tools ks-glide-zone">
       <GlideHighlight className="rounded-lg bg-hover" />
       {summary && onRename && onNewSubSession && (
         <SessionMoreMenu
@@ -148,26 +158,38 @@ export function HeaderTools({
         />
       )}
       {buttons.map((tool) => (
-        <BarButton key={tool.id} label={tool.label} pressed={tool.open} onClick={tool.onSelect}>
-          <PaneIcon icon={tool.icon} size={16} />
-          {tool.dot && <span aria-hidden className={dotClass(tool.dot)} />}
+        <BarButton
+          key={tool.id}
+          id={tool.id}
+          label={tool.label}
+          icon={tool.icon}
+          mark={tool.dot}
+          shortcut={tool.shortcut}
+          running={tool.running}
+          pressed={tool.open}
+          onClick={tool.onSelect}
+        >
+          {tool.dot && <span aria-hidden data-tool={tool.id} className={dotClass(tool.dot)} />}
         </BarButton>
       ))}
       <ClosePaneButton />
       <SidePanelButton panel={panel} projectPath={projectPath} hiddenTools={hidden} />
-    </NoDrag>
+    </BarGroup>
   )
 }
 
 /** 顶栏快捷按钮定义，对应侧边面板中的常用标签。 */
 interface Tool {
-  id: 'swarm' | 'board' | 'files'
+  id: 'swarm' | 'board' | 'files' | 'side'
   /** 悬停提示文案，必要时附带运行与待处理摘要。 */
   label: string
   icon: IconSvgElement
   /** 对应标签当前正在侧边面板展示。 */
   open: boolean
   dot?: 'news' | 'needs'
+  shortcut?: string
+  /** Draws running dots in place of its icon. */
+  running?: boolean
   onSelect: () => void
 }
 
@@ -198,7 +220,7 @@ function useToolSlots(ref: RefObject<HTMLElement | null>, fixedSlots: number): n
   return slots
 }
 
-/** 顶栏快捷按钮列表：依次为看板和文件。 */
+/** 顶栏快捷按钮列表：依次为看板、文件和侧聊。 */
 function useBarTools({
   panel,
   sessionId,
@@ -229,7 +251,7 @@ function useBarTools({
     swarm.snapshot,
   )
   // 选中标签并打开面板；非焦点分屏点击时先聚焦该分屏。
-  const select = (id: Tool['id']) => () => {
+  const select = (id: Exclude<Tool['id'], 'side'>) => () => {
     if (context && !context.focused) focusPane(context.paneId)
     if (id === 'board' && boardFloating) {
       toggleBoard(panel)
@@ -242,6 +264,8 @@ function useBarTools({
     toggleSidePane(panel, id, true)
   }
   const swarmShortcut = useFormattedShortcut('toggleSwarm')
+  const side = useSideTool(sessionId)
+  const sideShortcut = useFormattedShortcut('sideChat')
   const tools: Tool[] = []
   if (swarm.hasSwarm && sessionId) {
     const { workingCount: activeCount, needsYouCount: waitingApproval } = countSwarmActivity(
@@ -286,6 +310,18 @@ function useBarTools({
       onSelect: select('files'),
     })
   }
+  if (side && sessionId) {
+    tools.push({
+      id: 'side',
+      icon: BubbleChatQuestionIcon,
+      ...side,
+      shortcut: sideShortcut,
+      onSelect: () => {
+        if (context && !context.focused) focusPane(context.paneId)
+        toggleSide(sessionId)
+      },
+    })
+  }
   return tools
 }
 
@@ -300,46 +336,71 @@ export function ClosePaneButton() {
   if (!pane?.split) return null
   return (
     <BarButton
+      id="close"
       label={t('headerTools.closePane')}
+      icon={Cancel01Icon}
       onClick={() => closeSplitPane(pane.paneId, pane.focused)}
-    >
-      <PaneIcon icon={Cancel01Icon} size={16} />
-    </BarButton>
+    />
   )
 }
 
 /** 顶栏 28px 图标按钮，悬停展示提示。 */
 function BarButton({
+  id,
   label,
+  icon,
+  mark,
+  shortcut,
   notices,
+  running = false,
   pressed,
   onClick,
   children,
 }: {
+  id: string
   label: string
+  icon: IconSvgElement
+  mark?: 'news' | 'needs'
+  shortcut?: string
   notices?: readonly string[]
+  running?: boolean
   pressed?: boolean
   onClick: () => void
-  children: ReactNode
+  children?: ReactNode
 }) {
+  const draw = useWindowAction()
   const hasNotices = !!notices && notices.length > 0
+  const { button } = draw(
+    <button
+      type="button"
+      aria-label={label}
+      aria-pressed={pressed}
+      onClick={onClick}
+      className="kp-tool"
+    />,
+    { id, place: 'page', label, pressed, mark },
+    (size = 16) => <PaneIcon icon={icon} size={size} />,
+  )
   return (
-    <Tooltip>
-      <TooltipTrigger
-        render={
-          <button
-            type="button"
-            aria-label={label}
-            aria-pressed={pressed}
-            onClick={onClick}
-            className="kp-tool"
-          />
-        }
-      >
+    <Tooltip key={drawnKey(button)}>
+      <TooltipTrigger render={button}>
+        {running ? (
+          <TurnDots phase="working" className="size-3.5 text-(--control-on)" />
+        ) : (
+          <PaneIcon icon={icon} size={16} />
+        )}
         {children}
       </TooltipTrigger>
       <TooltipContent className={cn(hasNotices && 'flex-col items-start gap-0.5')}>
-        <span>{label}</span>
+        <span>
+          {label}
+          {shortcut && (
+            <>
+              {' '}
+              <span className="opacity-60">{shortcut}</span>
+            </>
+          )}
+        </span>
         {notices?.map((notice) => (
           <span key={notice} className="opacity-60">
             {notice}
@@ -352,7 +413,7 @@ function BarButton({
 
 /**
  * 面板收起时位于顶栏最右的侧边面板开关：打开上次标签或空面板列表，
- * 并聚合面板内不可见的提醒（侧聊新回答、Agent 新开页/设备、窄窗格折起的看板提醒）。
+ * 并聚合面板内不可见的提醒（Agent 新开页/设备、窄窗格折起的快捷按钮提醒）。
  */
 export function SidePanelButton({
   panel,
@@ -370,7 +431,7 @@ export function SidePanelButton({
   const shown = useShownVisiblePane(panel, projectPath) !== undefined
   const pageNews = useBrowserStore((s) => (browserSessionId ? !!s.unseen[browserSessionId] : false))
   const deviceNews = useDevicesStore((s) => (sessionId ? !!s.unseen[sessionId] : false))
-  const chatNews = useSideChatNews(sessionId)
+  const sidePanelShortcut = useFormattedShortcut('toggleSidePanel')
   if (shown) return null
   const hiddenDot = hiddenTools.some((tool) => tool.dot === 'needs')
     ? 'needs'
@@ -378,31 +439,25 @@ export function SidePanelButton({
       ? 'news'
       : undefined
   const mark: 'news' | 'needs' | undefined =
-    hiddenDot === 'needs'
-      ? 'needs'
-      : hiddenDot || chatNews || pageNews || deviceNews
-        ? 'news'
-        : undefined
+    hiddenDot === 'needs' ? 'needs' : hiddenDot || pageNews || deviceNews ? 'news' : undefined
   const notices: string[] = []
   for (const tool of hiddenTools) {
     if (tool.dot) notices.push(tool.label)
   }
-  if (chatNews) {
-    notices.push(
-      `${t('shell:surfaces.list.sideChat')} \u00b7 ${t('shell:headerTools.sideChatNews')}`,
-    )
-  }
   if (pageNews || deviceNews) notices.push(t('shell:surfaces.news'))
   return (
     <BarButton
+      id="panel"
       label={t('common:pane.open')}
+      icon={SidebarRightIcon}
+      mark={mark}
+      shortcut={sidePanelShortcut}
       notices={notices}
       onClick={() => {
         if (context && !context.focused) focusPane(context.paneId)
         if (reopenSidePanel(panel, projectPath)) requestSurfaceListFocus(panel)
       }}
     >
-      <PaneIcon icon={SidebarRightIcon} size={16} />
       {mark && <span aria-hidden className={dotClass(mark)} />}
     </BarButton>
   )
@@ -432,23 +487,30 @@ export function SessionMoreMenu({
 }) {
   const { t } = useTranslation('sidebar')
   const [deleting, setDeleting] = useState(false)
+  const [open, setOpen] = useState(false)
+  const draw = useWindowAction()
+  const own = (
+    <button
+      type="button"
+      aria-label={t('row.more')}
+      className={trigger === 'title' ? 'ks-title-more' : 'kp-tool'}
+    />
+  )
+  const button =
+    trigger === 'title'
+      ? own
+      : draw(own, { id: 'session', place: 'page', label: t('row.more') }, (size = 16) => (
+          <PaneIcon icon={MoreHorizontalIcon} size={size} />
+        )).button
   return (
     <>
-      <DropdownMenu onOpenChangeComplete={menu?.onOpenChangeComplete}>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <DropdownMenuTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label={t('row.more')}
-                    className={trigger === 'title' ? 'ks-title-more' : 'kp-tool'}
-                  />
-                }
-              />
-            }
-          >
+      <DropdownMenu
+        open={open}
+        onOpenChange={setOpen}
+        onOpenChangeComplete={menu?.onOpenChangeComplete}
+      >
+        <Tooltip key={drawnKey(button)}>
+          <TooltipTrigger render={<DropdownMenuTrigger render={button} />}>
             {trigger === 'title' ? (
               <PaneIcon icon={ArrowDown01Icon} size={12} />
             ) : (
@@ -470,6 +532,7 @@ export function SessionMoreMenu({
             onRename={onRename}
             onNewSubSession={onNewSubSession}
             onDelete={() => setDeleting(true)}
+            onClose={() => setOpen(false)}
             scripts={scripts}
           />
         </DropdownMenuContent>

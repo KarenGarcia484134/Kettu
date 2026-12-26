@@ -2,6 +2,7 @@
 // `marketplace`, each change an edit the host applies to its own list; and the servers' keys, which
 // go to main apart from the settings. Each works on the host of the scope it is given.
 
+import { create } from 'zustand'
 import {
   applyBuiltinPreset,
   toggleBuiltinGroup,
@@ -13,7 +14,10 @@ import {
 import {
   MCP_RUN_DEFAULTS,
   displayTitle,
+  ADD_CANCELLED,
+  skillTitle,
   githubSkillUpdateUrl,
+  servedAs,
   serverName,
   type CatalogServer,
   type ExternalSkillConflictStrategy,
@@ -25,16 +29,21 @@ import {
   type McpSpec,
   type SkillSource,
 } from '@shared/marketplace'
+import type { McpProjects } from '@shared/mcp-insight'
+import { withProjects } from '@shared/project-scope'
+import { toggleSkillForProject } from '@shared/project-skill-view'
 import type { AgentId } from '@shared/thread'
 import { listingIdOf } from '@shared/market-community'
+import type { MarketInspectItem } from '@shared/market-inspect'
 import type { BatchUpdateOutcome } from '@shared/marketplace-updates'
 import { applyMarketServerChange, type MarketServerChangeResult } from '@shared/mcp-server-edit'
+import type { PluginReportCategory, PluginReportInput } from '@shared/plugin-recalls'
+import type { InstalledKettuPlugin } from '@shared/plugins'
 import { applyListEdit, type ListEdit } from '@shared/settings'
+import { botToolOf, type BotToolItem } from '@shared/bot-tools'
 import { toast } from '@renderer/components/ui/toast'
 import { errorMessage } from '@renderer/lib/host'
-import { currentLocale, i18n } from '@renderer/lib/i18n'
-import { agentName } from '@renderer/stores/agents'
-import { resolveHostLabel } from '@renderer/stores/hosts'
+import { i18n } from '@renderer/lib/i18n'
 import {
   busyKey,
   setBusy,
@@ -43,9 +52,10 @@ import {
   type ConnectFlow,
 } from '@renderer/stores/marketplace'
 import type { HostScope } from '@renderer/stores/host-scope'
-import { openMarketplace } from '@renderer/stores/view'
+import { openMarketplace, useViewStore } from '@renderer/stores/view'
 import { oauthFlow } from './model'
-import { KETTU_ITEM } from './published-keys'
+import { giveToBot, readyForBot, takeFromBots } from './for-bot'
+import { agentItemReady, readyToast, readyWho, tryAction } from './ready'
 
 // Bound to the namespace only: each call reads the language shown at the time.
 const t = i18n.getFixedT(null, 'marketplace')
@@ -82,7 +92,7 @@ const NO_EDITS = /Unknown setting "marketplace\.(mcpEdit|skillsEdit)"/
  * made together, here or from another device, never drop each other. A host too old to take an
  * edit gets the list written whole.
  */
-async function editServers(scope: HostScope, edit: ListEdit<MarketServer>): Promise<void> {
+export async function editServers(scope: HostScope, edit: ListEdit<MarketServer>): Promise<void> {
   const { update } = scope.useSettingsStore.getState()
   try {
     await update({ marketplace: { mcpEdit: edit } })
@@ -116,44 +126,6 @@ function warnRetry(text: string, retry: () => void): void {
   toast(text, { label: i18n.t('common:actions.retry'), onClick: retry }, { tone: 'warning' })
 }
 
-/** "every agent", or the chosen agents' names as a list of the language shown. */
-function forWhom(scope: HostScope, agents: AgentChoice): string | null {
-  if (agents === 'all') return null
-  return new Intl.ListFormat(currentLocale(), { type: 'conjunction' }).format(
-    agents.map((id) => agentName(id, scope.hostId)),
-  )
-}
-
-function readyToast(
-  scope: HostScope,
-  name: string,
-  agents: AgentChoice,
-  action?: { label: string; onClick: () => void },
-  secondaryAction?: { label: string; onClick: () => void },
-): void {
-  const who = forWhom(scope, agents)
-  const opts = {
-    tone: 'success' as const,
-    ...(secondaryAction ? { secondaryAction } : {}),
-  }
-  if (scope.hostId !== null) {
-    const host = resolveHostLabel(scope.hostId)
-    toast(
-      who
-        ? t('multiHost.toast.installedOnForAgents', { name, host, agents: who })
-        : t('multiHost.toast.installedOnAll', { name, host }),
-      action,
-      opts,
-    )
-    return
-  }
-  toast(
-    who ? t('toast.readyFor', { name, agents: who }) : t('redesign.toast.installedAll', { name }),
-    action,
-    opts,
-  )
-}
-
 /** Stores the values a user filled in; true when there were none or they were stored. */
 async function storeValues(
   scope: HostScope,
@@ -184,7 +156,6 @@ export async function installServer(
   agents: AgentChoice,
   values: Record<string, string>,
   options?: {
-    changeAgents?: () => void
     silentToast?: boolean
     silentError?: boolean
     /** Says why the install failed, whether or not a toast does. */
@@ -197,6 +168,7 @@ export async function installServer(
   setBusy(market, busy, true)
   try {
     const kept = keptServers(scope).filter((s) => s.id !== server.id)
+    const had = keptServers(scope).find((s) => s.id === server.id)
     const entry: MarketServer = {
       id: server.id,
       name: nameOf(server, kept),
@@ -204,11 +176,14 @@ export async function installServer(
       source: sourceOf(server),
       version: server.version,
       spec: server.spec,
-      agents,
+      agents: scope.forBot ? [] : agents,
       on: true,
     }
+    const own = botToolOf('mcp', had ?? entry)
     try {
-      await editServers(scope, { put: [entry] })
+      // One the computer has stays as it is for everyone else.
+      if (!scope.forBot || !had) await editServers(scope, { put: [entry] })
+      await giveToBot(scope, [own])
     } catch (e) {
       options?.onError?.(errorMessage(e))
       if (!options?.silentError) {
@@ -219,18 +194,21 @@ export async function installServer(
       }
       return false
     }
-    if ((await storeValues(scope, server.id, server.title, values)) && !options?.silentToast) {
-      readyToast(
+    const stored = await storeValues(scope, server.id, server.title, values)
+    if (scope.forBot) {
+      if (stored) {
+        readyForBot(scope, own, async () => {
+          if (!had) await uninstallServer(scope, server.id, { quiet: true })
+        })
+      }
+    } else if (stored && !options?.silentToast) {
+      agentItemReady(
         scope,
         server.title,
         agents,
-        options?.changeAgents
-          ? { label: t('redesign.toast.changeAgents'), onClick: options.changeAgents }
-          : undefined,
-        {
-          label: t('redesign.toast.undo'),
-          onClick: () => void uninstallServer(scope, server.id).catch(() => {}),
-        },
+        () => void uninstallServer(scope, server.id, { quiet: true }).catch(() => {}),
+        // Nothing of a remote one was installed here.
+        server.spec.type === 'http',
       )
     }
     void scope.request('market.checkMcp', { serverId: server.id }).catch(() => {})
@@ -291,17 +269,57 @@ export async function setServerAgents(
   return (await changeServer(scope, id, (server) => ({ ...server, agents }))).ok
 }
 
-/** Removes a server Kettu keeps; main clears its keys with it. Throws when it could not. */
-export async function uninstallServer(scope: HostScope, id: string): Promise<void> {
+/**
+ * Removes a server Kettu keeps. Main holds its keys and sign-in for a while, so Undo brings it back
+ * as it was. Throws when it could not.
+ */
+export async function uninstallServer(
+  scope: HostScope,
+  id: string,
+  options?: { quiet?: boolean },
+): Promise<void> {
   const server = keptServers(scope).find((s) => s.id === id)
   if (!server) return
   await editServers(scope, { remove: [id] })
-  toast(t('toast.uninstalled', { name: server.title }), undefined, { tone: 'success' })
+  const giveBack = await takeFromBots(scope, 'mcp', server)
+  if (options?.quiet) return
+  toast(
+    // Nothing of a remote one was ever installed.
+    t(server.spec.type === 'http' ? 'market.get.removed' : 'market.get.gone', {
+      name: server.title,
+    }),
+    {
+      label: t('get.ready.undo'),
+      onClick: () =>
+        void editServers(scope, { put: [server] })
+          .then(giveBack)
+          .then(() =>
+            toast(t('market.get.back', { name: server.title }), undefined, {
+              tone: 'success',
+            }),
+          )
+          .catch((e: unknown) =>
+            warn(t('get.uninstall.restoreFailed', { name: server.title, error: errorMessage(e) })),
+          ),
+    },
+    { tone: 'success', description: t('get.uninstall.doneNoteHeld') },
+  )
 }
 
 /** The agents a server goes to, for a check against one agent. */
 export function goesTo(agents: AgentChoice, agentId: AgentId): boolean {
   return agents === 'all' || agents.includes(agentId)
+}
+
+/** Whether an install failed because the user stopped it, which needs no word of its own. */
+function cancelled(error: unknown): boolean {
+  const { data } = error as { data?: { reason?: unknown } }
+  return data?.reason === ADD_CANCELLED
+}
+
+/** Stops the download of a catalog skill being installed or updated. */
+export function cancelSkillInstall(scope: HostScope, id: string): void {
+  scope.request('market.cancelAddSkill', { id }).catch((e: unknown) => warn(errorMessage(e)))
 }
 
 /**
@@ -314,7 +332,6 @@ export async function installSkill(
   agents: AgentChoice,
   busyId: string,
   options?: {
-    changeAgents?: (installedId: string) => void
     silentToast?: boolean
     silentError?: boolean
     /** Says why the install failed, whether or not a toast does. */
@@ -327,29 +344,29 @@ export async function installSkill(
   setBusy(market, busy, true)
   try {
     const skill = await scope.request('market.addSkill', { source })
-    const entry: MarketSkill = { ...skill, agents, on: true }
+    const had = scope.forBot ? keptSkills(scope).find((s) => s.id === skill.id) : undefined
+    const entry: MarketSkill = had
+      ? servedAs(skill, had)
+      : { ...skill, agents: scope.forBot ? [] : agents, on: true }
     await editSkills(scope, { put: [entry] })
-    if (!options?.silentToast) {
-      readyToast(
+    if (scope.forBot) {
+      const own = botToolOf('skill', entry)
+      await giveToBot(scope, [own])
+      readyForBot(scope, own, async () => {
+        if (!had) await removeSkill(scope, entry.id, { quiet: true })
+      })
+    } else if (!options?.silentToast) {
+      agentItemReady(
         scope,
-        displayTitle(entry.name),
+        skillTitle(entry),
         agents,
-        options?.changeAgents
-          ? {
-              label: t('redesign.toast.changeAgents'),
-              onClick: () => options.changeAgents!(entry.id),
-            }
-          : undefined,
-        {
-          label: t('redesign.toast.undo'),
-          onClick: () => void removeSkill(scope, entry.id).catch(() => {}),
-        },
+        () => void removeSkill(scope, entry.id, { quiet: true }).catch(() => {}),
       )
     }
     return true
   } catch (e) {
     options?.onError?.(errorMessage(e))
-    if (!options?.silentError) {
+    if (!options?.silentError && !cancelled(e)) {
       warnRetry(
         t('toast.skillFailed', { error: errorMessage(e) }),
         () => void installSkill(scope, source, agents, busyId, options),
@@ -373,7 +390,7 @@ async function changeSkill(
     await editSkills(scope, { put: [change(skill)] })
     return true
   } catch (e) {
-    warn(t('toast.changeFailed', { name: skill.name, error: errorMessage(e) }))
+    warn(t('toast.changeFailed', { name: skill.displayName ?? skill.name, error: errorMessage(e) }))
     return false
   }
 }
@@ -467,12 +484,127 @@ export function setSkillAgents(
   return changeSkill(scope, id, (skill) => ({ ...skill, agents }))
 }
 
-/** Removes a skill Kettu keeps. Throws when it could not. */
-export async function removeSkill(scope: HostScope, id: string): Promise<void> {
+/** The projects a skill goes to, null for all of them. */
+export function setSkillProjects(
+  scope: HostScope,
+  id: string,
+  projects: McpProjects | null,
+): Promise<boolean> {
+  return changeSkill(scope, id, (skill) => withProjects(skill, projects))
+}
+
+/** Turns a skill on or off for one project, by its path on the skill's computer. */
+export function setSkillInProject(
+  scope: HostScope,
+  id: string,
+  projectPath: string,
+  enabled: boolean,
+): Promise<boolean> {
+  return changeSkill(scope, id, (skill) => toggleSkillForProject(skill, projectPath, enabled))
+}
+
+/** The same for several skills in one save, as "Turn all off" does. */
+export async function setSkillsInProject(
+  scope: HostScope,
+  ids: readonly string[],
+  projectPath: string,
+  enabled: boolean,
+): Promise<boolean> {
+  const chosen = new Set(ids)
+  const changed = keptSkills(scope)
+    .filter((skill) => chosen.has(skill.id))
+    .map((skill) => toggleSkillForProject(skill, projectPath, enabled))
+  if (changed.length === 0) return true
+  try {
+    await editSkills(scope, { put: changed })
+    return true
+  } catch (e) {
+    warn(
+      t('toast.changeFailed', {
+        name: t('installedView.tabs.skills'),
+        error: errorMessage(e),
+      }),
+    )
+    return false
+  }
+}
+
+/** Removes the unpacked copies of .zip archives whose skills are not being installed. */
+export function releaseLocalItems(scope: HostScope, items: readonly MarketInspectItem[]): void {
+  // One request removes the whole copy; one that fails leaves it to the host's own time limit.
+  const copied = items.find((item) => item.unpackedFrom !== undefined && item.localPath)
+  if (!copied?.localPath) return
+  void scope.request('market.releaseLocal', { path: copied.localPath }).catch(() => {})
+}
+
+/** Where a kept skill can be installed from again, or null for one only a plugin brings. */
+function sourceOfKeptSkill(skill: MarketSkill): SkillSource | null {
+  switch (skill.source) {
+    case 'catalog':
+      return { kind: 'catalog', id: skill.id }
+    case 'github':
+      return { kind: 'github', url: githubSkillUpdateUrl(skill) }
+    case 'local':
+      return { kind: 'local', path: skill.origin }
+    case 'kettu': {
+      const listing = listingIdOf(skill.id)
+      return listing ? { kind: 'kettu', id: listing } : null
+    }
+    case 'plugin':
+      return null
+  }
+}
+
+/**
+ * Removes a skill Kettu keeps. The host keeps its files for a while, so Undo takes it back as it
+ * was; past that, Undo installs it again from where it came from.
+ */
+export async function removeSkill(
+  scope: HostScope,
+  id: string,
+  options?: { quiet?: boolean },
+): Promise<void> {
   const skill = keptSkills(scope).find((s) => s.id === id)
   if (!skill) return
   await editSkills(scope, { remove: [id] })
-  toast(t('toast.uninstalled', { name: displayTitle(skill.name) }), undefined, { tone: 'success' })
+  const giveBack = await takeFromBots(scope, 'skill', skill)
+  scope.useMarketplaceStore.getState().clearSkillUpdate(id)
+  if (options?.quiet) return
+  const name = skillTitle(skill)
+  toast(
+    t('market.get.gone', { name }),
+    { label: t('get.ready.undo'), onClick: () => void restoreSkill(scope, skill, giveBack) },
+    { tone: 'success', description: t('get.uninstall.doneNoteHeld') },
+  )
+}
+
+async function restoreSkill(
+  scope: HostScope,
+  skill: MarketSkill,
+  giveBack: () => Promise<void>,
+): Promise<void> {
+  const name = skillTitle(skill)
+  try {
+    await bringBackSkill(scope, skill)
+    await giveBack()
+    toast(t('market.get.back', { name }), undefined, { tone: 'success' })
+  } catch (e) {
+    warn(t('get.uninstall.restoreFailed', { name, error: errorMessage(e) }))
+  }
+}
+
+/** Puts an uninstalled skill back, from the copy the host held or from where it came. */
+export async function bringBackSkill(scope: HostScope, skill: MarketSkill): Promise<void> {
+  try {
+    await scope.request('market.restoreSkill', { id: skill.id })
+  } catch (e) {
+    // The kept copy is gone, as after a restart: one from a source that is still there comes
+    // back from it instead.
+    const source = sourceOfKeptSkill(skill)
+    if (!source || source.kind === 'local') throw e
+    const added = await scope.request('market.addSkill', { source })
+    await editSkills(scope, { put: [servedAs(added, skill)] })
+  }
 }
 
 /** 切换内置 kettu-* 技能的启用状态（#3002），直接影响向 Agent 注入的内置技能集合。 */
@@ -552,24 +684,22 @@ export async function applyBuiltinMcpPreset(
   await saveBuiltinMcpFilter(scope, next, t(`builtin.presets.${preset}`))
 }
 
-/** 跨视图跳转至 Kettu 内置 MCP 详情页并定位到指定能力组的一次性目标。 */
-let pendingBuiltinFocusGroup: KettuBuiltinGroup | null = null
+/** The group a link into Installed › Built into Kettu names, until that tab has shown it. */
+export const useBuiltinFocus = create<{ request: { group: KettuBuiltinGroup } | null }>()(() => ({
+  request: null,
+}))
 
-/** 从 Skills 页、设置页等入口跳转到 Kettu 内置 MCP 详情页，并自动展开高亮指定能力组。 */
+/** Opens Installed › Built into Kettu with one group expanded and highlighted. */
 export function openBuiltinMcpGroup(group: KettuBuiltinGroup, hostId?: string | null): void {
-  pendingBuiltinFocusGroup = group
+  // A page pinned to a host keeps it, as opening another item's page does.
+  const { main } = useViewStore.getState()
+  const host = hostId === undefined && main.kind === 'marketplace' ? main.hostId : hostId
+  useBuiltinFocus.setState({ request: { group } })
   openMarketplace({
-    item: KETTU_ITEM,
     tab: 'installed',
-    ...(hostId !== undefined ? { hostId } : {}),
+    subtab: 'builtin',
+    ...(host !== undefined ? { hostId: host } : {}),
   })
-}
-
-/** 消费并清空待定位的内置能力组目标（供 BuiltinServerPage 初始状态读取）。 */
-export function takePendingBuiltinFocusGroup(): KettuBuiltinGroup | null {
-  const target = pendingBuiltinFocusGroup
-  pendingBuiltinFocusGroup = null
-  return target
 }
 
 /** 重新读取本地或托管技能的 SKILL.md 元数据与文件内容并更新。 */
@@ -580,17 +710,19 @@ export async function reloadKeptSkill(scope: HostScope, skill: MarketSkill): Pro
   setBusy(market, busy, true)
   try {
     await scope.request('market.reloadSkill', { id: skill.id })
-    toast(t('skills.reloaded', { name: skill.name }), undefined, { tone: 'success' })
+    toast(t('skills.reloaded', { name: skill.displayName ?? skill.name }), undefined, {
+      tone: 'success',
+    })
     return true
   } catch (e) {
-    warn(t('toast.changeFailed', { name: skill.name, error: errorMessage(e) }))
+    warn(t('toast.changeFailed', { name: skill.displayName ?? skill.name, error: errorMessage(e) }))
     return false
   } finally {
     setBusy(market, busy, false)
   }
 }
 
-/** 将外部 Agent 目录中的技能导入到 Kettu 托管库（支持 check/replace/rename 冲突策略）。 */
+/** Imports a local/external skill folder into Kettu's managed library with conflict handling. */
 export async function importExternalSkillAction(
   scope: HostScope,
   params: {
@@ -599,21 +731,48 @@ export async function importExternalSkillAction(
     conflict?: ExternalSkillConflictStrategy
     newName?: string
   },
-  options?: { silent?: boolean },
+  options?: {
+    silent?: boolean
+    silentError?: boolean
+    /** Reports the error message even when `silentError` suppresses the warning toast. */
+    onError?: (message: string) => void
+    /** How the Bot it is for came by it. */
+    via?: BotToolItem['via']
+  },
 ): Promise<ExternalSkillImportResult | null> {
   const busy = busyKey('skill', `import:${params.path}`)
   const market = scope.useMarketplaceStore
   if (market.getState().busy.includes(busy)) return null
   setBusy(market, busy, true)
   try {
-    const res = await scope.request('market.importExternalSkill', params)
-    if (res.status === 'imported' && !options?.silent) {
-      readyToast(scope, res.skill.name, res.skill.agents)
+    const before = keptSkills(scope)
+    const res = await scope.request(
+      'market.importExternalSkill',
+      scope.forBot ? { ...params, agents: [] } : params,
+    )
+    if (res.status === 'imported' && scope.forBot) {
+      const had = before.find((s) => s.id === res.skill.id)
+      // One it replaces stays with everyone who had it.
+      if (had) {
+        await editSkills(scope, { put: [servedAs(res.skill, had)] })
+      }
+      const own = botToolOf('skill', res.skill, options?.via)
+      await giveToBot(scope, [own])
+      readyForBot(scope, own, async () => {
+        if (!had) await removeSkill(scope, res.skill.id, { quiet: true })
+      })
+      void market.getState().loadSkills(false, true)
+    } else if (res.status === 'imported' && !options?.silent) {
+      agentItemReady(scope, skillTitle(res.skill), res.skill.agents)
       void market.getState().loadSkills(false, true)
     }
     return res
   } catch (e) {
-    warn(t('toast.skillFailed', { error: errorMessage(e) }))
+    const message = errorMessage(e)
+    options?.onError?.(message)
+    if (!options?.silentError) {
+      warn(t('toast.skillFailed', { error: message }))
+    }
     return null
   } finally {
     setBusy(market, busy, false)
@@ -621,12 +780,7 @@ export async function importExternalSkillAction(
 }
 
 function clearSkillUpdate(market: HostScope['useMarketplaceStore'], skillId: string): void {
-  market.setState((s) => {
-    if (!(skillId in s.skillUpdates)) return s
-    const next = { ...s.skillUpdates }
-    delete next[skillId]
-    return { skillUpdates: next }
-  })
+  market.getState().clearSkillUpdate(skillId)
 }
 
 /** 将 catalog 或 github 来源的技能更新至上游最新版本，保留既有开关与 Agent 分配。 */
@@ -658,12 +812,15 @@ export async function updateManagedSkill(
       clearSkillUpdate(market, kept.id)
       return 'skipped'
     }
-    await editSkills(scope, { put: [{ ...fresh, agents: current.agents, on: current.on }] })
+    await editSkills(scope, { put: [servedAs(fresh, current)] })
     clearSkillUpdate(market, kept.id)
     void market.getState().loadSkillUsage()
     if (!options?.silentSuccess) {
       toast(
-        t('toast.updated', { name: fresh.name, version: fresh.version?.slice(0, 7) ?? '' }),
+        t('toast.updated', {
+          name: fresh.displayName ?? fresh.name,
+          version: fresh.version?.slice(0, 7) ?? '',
+        }),
         undefined,
         {
           tone: 'success',
@@ -672,8 +829,9 @@ export async function updateManagedSkill(
     }
     return 'updated'
   } catch (e) {
+    if (cancelled(e)) return 'skipped'
     warnRetry(
-      t('toast.updateFailed', { name: kept.name, error: errorMessage(e) }),
+      t('toast.updateFailed', { name: kept.displayName ?? kept.name, error: errorMessage(e) }),
       () => void updateManagedSkill(scope, kept),
     )
     return 'failed'
@@ -755,7 +913,8 @@ export async function connectServer(
   scope: HostScope,
   server: CatalogServer | MarketServer,
   agents: AgentChoice,
-  options: { silentToast?: boolean } = {},
+  /** `silentToast` may be asked at the end, for a dialog that shows the end itself while it is open. */
+  options: { silentToast?: boolean | (() => boolean) } = {},
 ): Promise<boolean> {
   const serverId = server.id
   const current = flowOf(scope, serverId)
@@ -764,6 +923,7 @@ export async function connectServer(
   setConnectFlow(scope.useMarketplaceStore, serverId, {
     serverId,
     fresh: false,
+    agents,
     phase: 'starting',
     start: null,
     error: null,
@@ -786,7 +946,7 @@ export async function connectServer(
             source: sourceOf(server),
             version: server.version,
             spec: server.spec,
-            agents,
+            agents: scope.forBot ? [] : agents,
             on: true,
           },
         ],
@@ -795,6 +955,7 @@ export async function connectServer(
       setConnectFlow(scope.useMarketplaceStore, serverId, {
         serverId,
         fresh: false,
+        agents,
         phase: 'failed',
         start: null,
         error: errorMessage(e),
@@ -841,17 +1002,28 @@ export async function connectServer(
     await failConnect(scope, serverId, server.title, why)
     return false
   }
+  const added = !kept.some((s) => s.id === serverId)
+  const saved = keptServers(scope).find((s) => s.id === serverId)
+  if (scope.forBot && saved) {
+    const own = botToolOf('mcp', saved)
+    try {
+      await giveToBot(scope, [own])
+    } catch (e) {
+      await failConnect(scope, serverId, server.title, errorMessage(e))
+      return false
+    }
+    readyForBot(scope, own, async () => {
+      if (added) await uninstallServer(scope, serverId, { quiet: true })
+    })
+  }
   setConnectFlow(scope.useMarketplaceStore, serverId, null)
-  if (!options.silentToast) {
-    toast(
-      scope.hostId !== null
-        ? t('multiHost.toast.connectedOn', {
-            name: server.title,
-            host: resolveHostLabel(scope.hostId),
-          })
-        : t('toast.connected', { name: server.title }),
-      undefined,
-      { tone: 'success' },
+  const silent =
+    typeof options.silentToast === 'function' ? options.silentToast() : options.silentToast
+  if (!scope.forBot && !silent) {
+    readyToast(
+      t('market.get.connected', { name: server.title }),
+      readyWho(scope.hostId, agents),
+      tryAction(scope.hostId),
     )
   }
   void scope.request('market.checkMcp', { serverId }).catch(() => {})
@@ -921,7 +1093,10 @@ export async function disconnectServer(scope: HostScope, server: MarketServer): 
   try {
     await scope.request('market.disconnect', { serverId: server.id })
     scope.useMarketplaceStore.getState().putConnection(server.id, { state: 'disconnected' })
-    toast(t('toast.disconnected', { name: server.title }), undefined, { tone: 'success' })
+    toast(t('get.signOut.done', { name: server.title }), undefined, {
+      tone: 'success',
+      description: t('get.signOut.notConnected'),
+    })
   } catch (e) {
     warn(t('toast.disconnectFailed', { name: server.title, error: errorMessage(e) }))
   }
@@ -955,7 +1130,7 @@ export async function updateCommunitySkill(
       communityChanged(scope)
       return 'skipped'
     }
-    await editSkills(scope, { put: [{ ...skill, agents: current.agents, on: current.on }] })
+    await editSkills(scope, { put: [servedAs(skill, current)] })
     clearSkillUpdate(market, kept.id)
     communityChanged(scope)
     void market.getState().loadSkillUsage()
@@ -1010,7 +1185,22 @@ export async function reportCommunity(
   scope: HostScope,
   id: string,
   message: string,
+  category: PluginReportCategory,
 ): Promise<void> {
-  await scope.request('market.reportCommunity', { id, message })
+  await scope.request('market.reportCommunity', { id, message, category })
+  toast(t('toast.reported'), undefined, { tone: 'success' })
+}
+
+/** Reports an installed plugin, wherever it came from. Throws when it could not. */
+export async function reportPlugin(
+  scope: HostScope,
+  plugin: InstalledKettuPlugin,
+  input: PluginReportInput,
+): Promise<void> {
+  // A host older than reports of plugins takes that of the plugin's listing.
+  if (plugin.recall === undefined && plugin.source.kind === 'kettu') {
+    return reportCommunity(scope, plugin.source.id, input.reason, input.category)
+  }
+  await scope.request('plugins.report', { pluginId: plugin.id, ...input })
   toast(t('toast.reported'), undefined, { tone: 'success' })
 }

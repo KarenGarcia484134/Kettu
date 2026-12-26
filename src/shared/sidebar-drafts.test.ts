@@ -7,6 +7,7 @@ import {
 } from './sidebar-collapsed'
 import {
   BOT_DRAFT_PREFIX,
+  botChatDraftId,
   countDraftedRows,
   createDebouncedDraftStore,
   createDraftedSessionTracker,
@@ -290,7 +291,9 @@ describe('draft ID classification and content checks', () => {
     expect(isTrackableDraftId(`${NEW_SESSION_DRAFT_PREFIX}scratch:local`)).toBe(true)
     expect(isTrackableDraftId(`${NEW_SESSION_DRAFT_PREFIX}sub:parent-1`)).toBe(true)
     expect(isTrackableDraftId('')).toBe(false)
-    expect(isTrackableDraftId(`${BOT_DRAFT_PREFIX}bot-1`)).toBe(false)
+    expect(isTrackableDraftId(`${BOT_DRAFT_PREFIX}bot-1`)).toBe(true)
+    expect(isTrackableDraftId(`${BOT_DRAFT_PREFIX}bot-1:chat-2`)).toBe(true)
+    expect(isTrackableDraftId(BOT_DRAFT_PREFIX)).toBe(false)
     expect(isTrackableDraftId(`${NEW_SESSION_DRAFT_PREFIX}project:`)).toBe(false)
   })
 
@@ -328,6 +331,7 @@ describe('createDraftedSessionTracker', () => {
     const snap1 = tracker.getSnapshot()
     expect(hydrate).toHaveBeenCalledTimes(1)
     expect([...snap1].sort()).toEqual([
+      `${BOT_DRAFT_PREFIX}b1`,
       NEW_SESSION_DRAFT,
       `${NEW_SESSION_DRAFT_PREFIX}project:/a`,
       's-initial',
@@ -348,6 +352,7 @@ describe('createDraftedSessionTracker', () => {
     const snap2 = tracker.getSnapshot()
     expect(snap2).not.toBe(snap1)
     expect([...snap2].sort()).toEqual([
+      `${BOT_DRAFT_PREFIX}b1`,
       NEW_SESSION_DRAFT,
       `${NEW_SESSION_DRAFT_PREFIX}project:/a`,
       's-2',
@@ -358,6 +363,7 @@ describe('createDraftedSessionTracker', () => {
     // Removing notifies synchronously.
     expect(tracker.setDrafted('s-2', false)).toBe(true)
     expect([...tracker.getSnapshot()].sort()).toEqual([
+      `${BOT_DRAFT_PREFIX}b1`,
       NEW_SESSION_DRAFT,
       `${NEW_SESSION_DRAFT_PREFIX}project:/a`,
       's-initial',
@@ -441,17 +447,20 @@ describe('createDebouncedDraftStore (reactive drafts.ts tracking)', () => {
     expect(listener).toHaveBeenCalledTimes(4)
   })
 
-  it('tracks non-text and scoped new-session draft payloads, excludes bot drafts, and keeps draftedSessions real-only', () => {
+  it('tracks non-text and scoped new-session draft payloads and those of empty Bot chats, and keeps draftedSessions real-only', () => {
     vi.useFakeTimers()
     const storage = createMemoryStorage()
     const store = createTestStore(storage)
     const listener = vi.fn()
     store.subscribeDraftedIds(listener)
 
-    // Bot drafts never enter draftedIds or fire notifications.
+    // A Bot chat without a session yet shows its draft on its row, but is no drafted session.
     store.write(`${BOT_DRAFT_PREFIX}bot-1`, { ...EMPTY_DRAFT, text: 'bot prompt' })
+    expect([...store.draftedIds()]).toEqual([`${BOT_DRAFT_PREFIX}bot-1`])
+    expect(store.draftedSessions()).toEqual([])
+    store.write(`${BOT_DRAFT_PREFIX}bot-1`, EMPTY_DRAFT)
     expect(store.draftedIds().size).toBe(0)
-    expect(listener).not.toHaveBeenCalled()
+    listener.mockClear()
 
     // New-session drafts enter draftedIds synchronously (text and attachment-only),
     // while draftedSessions() remains restricted to real sessions.
@@ -515,11 +524,12 @@ describe('createDebouncedDraftStore (reactive drafts.ts tracking)', () => {
       'draft:new:project:/a': JSON.stringify({ ...EMPTY_DRAFT, attachments: [{ id: 'att-1' }] }),
       'draft:new:scratch:local': 'scratch draft',
       'draft:new:sub:p-1': 'sub draft',
-      'draft:bot:b1': 'ignored bot draft',
+      'draft:bot:b1': 'empty bot chat draft',
       'unrelated:key': 'ignored',
     })
     const store = createTestStore(storage)
     expect([...store.draftedIds()].sort()).toEqual([
+      `${BOT_DRAFT_PREFIX}b1`,
       NEW_SESSION_DRAFT,
       `${NEW_SESSION_DRAFT_PREFIX}project:/a`,
       `${NEW_SESSION_DRAFT_PREFIX}scratch:local`,
@@ -743,6 +753,26 @@ describe('createDebouncedDraftStore (reactive drafts.ts tracking)', () => {
     expect(warnings).toHaveLength(2)
     expect(store.draftedIds().has('s-err')).toBe(true)
     expect(store.read('s-err').text).toBe('hi')
+  })
+
+  it('keeps unpruned inline refs in memory across flush so undoing a deletion persists them again', () => {
+    vi.useFakeTimers()
+    const storage = createMemoryStorage()
+    const store = createTestStore(storage)
+
+    store.write('s-undo', { ...EMPTY_DRAFT, text: 'Explain [[quote:q1]] ', quotes: ['q1'] })
+    vi.advanceTimersByTime(350)
+    expect(JSON.parse(storage.data.get('draft:s-undo')!).quotes).toEqual(['q1'])
+
+    // Deleting the token prunes it from storage on flush, while memory keeps it for undo.
+    store.write('s-undo', { ...store.read('s-undo'), text: 'Explain' })
+    vi.advanceTimersByTime(350)
+    expect(JSON.parse(storage.data.get('draft:s-undo')!).quotes).toEqual([])
+
+    // Undoing restores the token; the next flush persists the quote again.
+    store.write('s-undo', { ...store.read('s-undo'), text: 'Explain [[quote:q1]] ' })
+    vi.advanceTimersByTime(350)
+    expect(JSON.parse(storage.data.get('draft:s-undo')!).quotes).toEqual(['q1'])
   })
 })
 
@@ -1002,7 +1032,6 @@ describe('composition with collapsed project headers and visibleOrder (#4018)', 
       collectVisibleSidebarOrder<Project, FullNode, FullRow>(
         { main: { kind: 'launch' }, collapsedProjects: {}, expandedParents: {} },
         {
-          needsYouRows: () => [],
           pinnedFolders: () => [],
           pinnedRows: () => [],
           hostEntries: () => [{ kind: 'project', key: project.path, project }],
@@ -1022,7 +1051,6 @@ describe('composition with collapsed project headers and visibleOrder (#4018)', 
           expandedParents: {},
         },
         {
-          needsYouRows: () => [],
           pinnedFolders: () => [],
           pinnedRows: () => [],
           hostEntries: () => [{ kind: 'project', key: project.path, project }],
@@ -1201,5 +1229,24 @@ describe('parseBotDraftBotId, resolvePromptBoxBotId, and resolveBotEmptyComposer
       hostId: null,
     })
     expect(remoteRecoveredHost.hostId).toBe(REMOTE_HOST)
+  })
+
+  it("keys a Bot chat's draft as its composer does, with and without a session", () => {
+    expect(botChatDraftId('bot-1', { id: 'c1', kind: 'main', sessionId: null })).toBe('bot:bot-1')
+    expect(botChatDraftId('bot-1', { id: 'c2', kind: 'user', sessionId: null })).toBe(
+      'bot:bot-1:c2',
+    )
+    expect(botChatDraftId('bot-1', { id: 'c2', kind: 'user', sessionId: 's-2' })).toBe('s-2')
+  })
+
+  it('tracks new:bot:<botId> New session Bot drafts without conflating bot:* workbench drafts', () => {
+    expect(isTrackableNewSessionDraftId('new:bot:bot-1')).toBe(true)
+    expect(
+      isTrackableNewSessionDraftId('new:bot:kettu-host:0123456789abcdef0123456789abcdef:bot-r'),
+    ).toBe(true)
+    expect(isTrackableNewSessionDraftId('new:bot:')).toBe(false)
+    expect(isTrackableDraftId('new:bot:bot-1')).toBe(true)
+    expect(isTrackableSessionDraftId('new:bot:bot-1')).toBe(false)
+    expect(isTrackableDraftId('bot:bot-1')).toBe(true)
   })
 })

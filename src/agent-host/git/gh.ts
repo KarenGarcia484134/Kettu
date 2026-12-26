@@ -4,7 +4,10 @@ import type { AutoFixContext, AutoFixFailedCheckLog } from '@shared/autofix'
 import {
   classifyReferenceErrorMessage,
   GENUINE_GH_AUTH_FAILURE,
+  GH_TOKEN_VARIABLES,
+  GITHUB_ISSUE_URL,
   TRANSIENT_GH_NETWORK_ERROR,
+  type GhTokenVariable,
   type GitTools,
   type Issue,
   type PullRequest,
@@ -16,7 +19,6 @@ import {
 } from '@shared/git'
 import { t, tEnglish } from '../i18n'
 import { logText } from '../localized-error'
-import type { BranchPullRequest } from './api'
 import {
   describeFailure,
   failureText,
@@ -32,12 +34,13 @@ import {
   classifyCheckFailure,
   extractRunIdFromUrl,
   issueArgs,
-  LIST_ARGS,
+  issueLocationArgs,
+  listArgs,
   logFailedArgs,
   mapAvatarUrl,
-  mapBranchPullRequests,
   mapIssue,
   mapPullRequest,
+  mapPullRequestHeads,
   mapPullRequestReviewContext,
   mapPullRequestStack,
   mapRepositoryReferences,
@@ -47,9 +50,18 @@ import {
   stackArgs,
   userArgs,
   viewArgs,
+  viewHeadArgs,
+  type PullRequestHead,
 } from './github'
-import { isNoPullRequestMessage, parseGhAccount, parseGhVersion, parseGitVersion } from './parse'
+import {
+  isNoPullRequestMessage,
+  parseGhAccount,
+  parseGhVersion,
+  parseGitVersion,
+  type GithubRepo,
+} from './parse'
 import { probeGlab } from './glab'
+import { ghRepository, type PullRequestLookup } from './pull-request-target'
 
 /** A failure has `message` for the user's language and `log` in English. */
 export type GhOutcome<T> =
@@ -169,12 +181,28 @@ function mapped<T>(result: ExecResult, map: (json: unknown) => T): GhOutcome<T> 
   }
 }
 
-/** The pull request of the branch checked out in `cwd`, or null when the branch has none. */
-export async function viewCurrentPullRequest(
+function viewLookup(
   exec: Exec,
   cwd: string,
+  lookup: PullRequestLookup | null,
+): Promise<ExecResult> {
+  if (!lookup) return exec('gh', viewArgs(), { cwd, timeoutMs: GH_TIMEOUT_MS })
+  const repo = ghRepository(lookup.repository)
+  const { head } = lookup
+  if (head.kind === 'branch' && /^\d+$/.test(head.name)) {
+    // gh reads an argument of digits as a pull request's number, so it takes the branch itself.
+    return exec('gh', viewArgs(), { cwd, timeoutMs: GH_TIMEOUT_MS, env: { GH_REPO: repo } })
+  }
+  const selector = head.kind === 'branch' ? head.name : String(head.number)
+  return exec('gh', viewHeadArgs(repo, selector), { cwd, timeoutMs: GH_TIMEOUT_MS })
+}
+
+async function viewPullRequestOf(
+  exec: Exec,
+  cwd: string,
+  lookup: PullRequestLookup | null,
 ): Promise<GhOutcome<PullRequest | null>> {
-  const result = await exec('gh', viewArgs(), { cwd, timeoutMs: GH_TIMEOUT_MS })
+  const result = await viewLookup(exec, cwd, lookup)
   if (result.failure === null && result.code === 1 && isNoPullRequestMessage(result.stderr)) {
     return { ok: true, value: null }
   }
@@ -182,14 +210,33 @@ export async function viewCurrentPullRequest(
   return mapped(result, mapPullRequest)
 }
 
-/** Pull requests of the repository by head branch, newest 50 in any state. */
-export async function listBranchPullRequests(
+/**
+ * The pull request of the branch checked out in `cwd`, or null when none of the `lookups` finds
+ * one. Without lookups gh finds the repository and the branch itself.
+ */
+export async function viewCurrentPullRequest(
   exec: Exec,
   cwd: string,
-): Promise<GhOutcome<Map<string, BranchPullRequest>>> {
-  const result = await exec('gh', LIST_ARGS, { cwd, timeoutMs: GH_TIMEOUT_MS })
+  lookups: readonly PullRequestLookup[],
+): Promise<GhOutcome<PullRequest | null>> {
+  if (lookups.length === 0) return viewPullRequestOf(exec, cwd, null)
+  for (const lookup of lookups) {
+    const outcome = await viewPullRequestOf(exec, cwd, lookup)
+    if (!outcome.ok || outcome.value) return outcome
+  }
+  return { ok: true, value: null }
+}
+
+/** Pull requests of the repository, newest 50 in any state. */
+export async function listPullRequestHeads(
+  exec: Exec,
+  cwd: string,
+  repository: GithubRepo,
+): Promise<GhOutcome<PullRequestHead[]>> {
+  const args = listArgs(ghRepository(repository))
+  const result = await exec('gh', args, { cwd, timeoutMs: GH_TIMEOUT_MS })
   if (result.failure !== null || result.code !== 0) return failure(result)
-  return mapped(result, mapBranchPullRequests)
+  return mapped(result, mapPullRequestHeads)
 }
 
 /** Delay before retrying once after a transient `gh` timeout or connection drop. */
@@ -247,16 +294,39 @@ export async function viewPullRequestByUrl(
   return parsed
 }
 
+type IssueOutcome = GhReferenceOutcome<Issue | { pullRequestUrl: string }>
+
 /**
  * The issue at `url`, which the caller has matched against GITHUB_ISSUE_URL, or the `/pull/` URL
- * when GitHub says it is a pull request.
+ * when GitHub says it is a pull request. An issue transferred to another repository comes back as
+ * it is there, with its new URL, repository and number.
  */
 export async function viewIssueByUrl(
   exec: Exec,
   url: string,
   cwd: string,
   options?: ReferenceQueryOptions,
-): Promise<GhReferenceOutcome<Issue | { pullRequestUrl: string }>> {
+): Promise<IssueOutcome> {
+  const outcome = await queryIssue(exec, url, cwd, options)
+  if (outcome.ok || outcome.kind !== 'not-found') return outcome
+  // GraphQL does not follow a transfer, but REST redirects the old address to the new one.
+  const location = await execReferenceWithRetry(exec, issueLocationArgs(url), cwd, options)
+  if (location.failure !== null || location.code !== 0) {
+    // Unreachable is not the same as missing, and is tried again sooner.
+    const failed = referenceFailure(location)
+    return !failed.ok && failed.kind === 'network' ? failed : outcome
+  }
+  const movedTo = location.stdout.trim()
+  if (movedTo === url || !GITHUB_ISSUE_URL.test(movedTo)) return outcome
+  return queryIssue(exec, movedTo, cwd, options)
+}
+
+async function queryIssue(
+  exec: Exec,
+  url: string,
+  cwd: string,
+  options?: ReferenceQueryOptions,
+): Promise<IssueOutcome> {
   const result = await execReferenceWithRetry(exec, issueArgs(url), cwd, options)
   if (result.failure !== null || result.code !== 0) return referenceFailure(result)
   const json = parseJson(result.stdout)
@@ -433,7 +503,7 @@ const MISSING_LOCAL_TOKEN = /no oauth token found|not logged in(?:to)?|gh auth l
 
 export type GhAuthStatusClassification =
   | { kind: 'ready'; account: string | null }
-  | { kind: 'signed-out' }
+  | { kind: 'signed-out'; invalidTokenVariable: GhTokenVariable | null }
   | { kind: 'transient'; account: string | null; hasCredentials: boolean }
 
 export interface ToolsProbeResult {
@@ -449,6 +519,28 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** One account of a host, or the token of a variable, as `gh auth status` reports it. */
+interface GhAuthEntry {
+  ready: boolean
+  /** Where gh took the token from: a variable's name, `keyring` or its own file. */
+  source: string | null
+}
+
+function tokenVariableOf(source: string | null): GhTokenVariable | null {
+  return GH_TOKEN_VARIABLES.find((name) => name === source) ?? null
+}
+
+/** The variable whose rejected token gh uses in place of a stored account that works. */
+function invalidTokenVariable(
+  active: GhAuthEntry,
+  entries: readonly GhAuthEntry[],
+): GhTokenVariable | null {
+  const variable = active.ready ? null : tokenVariableOf(active.source)
+  if (variable === null) return null
+  const stored = entries.some((entry) => entry.ready && tokenVariableOf(entry.source) === null)
+  return stored ? variable : null
+}
+
 function classifyGhAuthJson(stdout: string): GhAuthStatusClassification | null {
   const trimmed = stdout.trim()
   if (!trimmed.startsWith('{')) return null
@@ -462,16 +554,17 @@ function classifyGhAuthJson(stdout: string): GhAuthStatusClassification | null {
   const hostEntry = Object.entries(parsed.hosts).find(
     ([host]) => host.toLowerCase() === 'github.com',
   )?.[1]
-  if (!Array.isArray(hostEntry)) return { kind: 'signed-out' }
+  if (!Array.isArray(hostEntry)) return { kind: 'signed-out', invalidTokenVariable: null }
   const entries = hostEntry.filter(isPlainObject)
-  if (entries.length === 0) return { kind: 'signed-out' }
+  if (entries.length === 0) return { kind: 'signed-out', invalidTokenVariable: null }
 
   const active = entries.find((entry) => entry.active === true) ?? entries[0]!
   const login = typeof active.login === 'string' && active.login.trim() ? active.login.trim() : null
-  const tokenSource =
-    typeof active.tokenSource === 'string' && active.tokenSource.trim()
-      ? active.tokenSource.trim()
-      : null
+  const authEntry = (entry: Record<string, unknown>): GhAuthEntry => ({
+    ready: entry.state === 'success',
+    source: typeof entry.tokenSource === 'string' ? entry.tokenSource.trim() || null : null,
+  })
+  const tokenSource = authEntry(active).source
   const hasCredentials = login !== null || tokenSource !== null
 
   if (active.state === 'success') {
@@ -483,24 +576,35 @@ function classifyGhAuthJson(stdout: string): GhAuthStatusClassification | null {
       return { kind: 'transient', account: login, hasCredentials }
     }
     if (GENUINE_GH_AUTH_FAILURE.test(errorText)) {
-      return { kind: 'signed-out' }
+      return {
+        kind: 'signed-out',
+        invalidTokenVariable: invalidTokenVariable(authEntry(active), entries.map(authEntry)),
+      }
     }
     return { kind: 'transient', account: login, hasCredentials }
   }
   return { kind: 'transient', account: login, hasCredentials }
 }
 
-function parsePlainTextGhAccounts(output: string): { ready: boolean; account: string | null } {
-  const accounts: { name: string; ready: boolean; active: boolean }[] = []
+function parsePlainTextGhAccounts(output: string): {
+  ready: boolean
+  account: string | null
+  invalidTokenVariable: GhTokenVariable | null
+} {
+  const accounts: (GhAuthEntry & { name: string | null; active: boolean })[] = []
   for (const line of output.split(/\r?\n/)) {
-    const failed = /Failed to log in to \S+ (?:account|as) (\S+)/.exec(line)
-    if (failed) {
-      accounts.push({ name: failed[1]!, ready: false, active: false })
-      continue
-    }
-    const loggedIn = /Logged in to \S+ (?:account|as) (\S+)/.exec(line)
-    if (loggedIn) {
-      accounts.push({ name: loggedIn[1]!, ready: true, active: false })
+    // A variable's token that fails has no account: `Failed to log in to <host> using token (<name>)`.
+    const entry =
+      /(Failed to log in|Logged in) to \S+ (?:(?:account|as) (\S+)|using token)(?: \(([^)]*)\))?/.exec(
+        line,
+      )
+    if (entry) {
+      accounts.push({
+        name: entry[2] ?? null,
+        ready: entry[1] === 'Logged in',
+        source: entry[3] ?? null,
+        active: false,
+      })
       continue
     }
     if (/Active account: true/.test(line) && accounts.length > 0) {
@@ -508,10 +612,16 @@ function parsePlainTextGhAccounts(output: string): { ready: boolean; account: st
     }
   }
   const active = accounts.find((entry) => entry.active)
-  if (active) return { ready: active.ready, account: active.name }
+  if (active) {
+    return {
+      ready: active.ready,
+      account: active.name,
+      invalidTokenVariable: invalidTokenVariable(active, accounts),
+    }
+  }
   const firstReady = accounts.find((entry) => entry.ready)
-  if (firstReady) return { ready: true, account: firstReady.name }
-  return { ready: false, account: accounts[0]?.name ?? null }
+  if (firstReady) return { ready: true, account: firstReady.name, invalidTokenVariable: null }
+  return { ready: false, account: accounts[0]?.name ?? null, invalidTokenVariable: null }
 }
 
 /** Classifies a `gh auth status` result into ready, genuine signed-out, or transient failure. */
@@ -536,7 +646,7 @@ export function classifyGhAuthStatus(result: ExecResult): GhAuthStatusClassifica
     return { kind: 'transient', account: parsed.account, hasCredentials: parsed.account !== null }
   }
   if (GENUINE_GH_AUTH_FAILURE.test(detail)) {
-    return { kind: 'signed-out' }
+    return { kind: 'signed-out', invalidTokenVariable: parsed.invalidTokenVariable }
   }
   return { kind: 'transient', account: parsed.account, hasCredentials: parsed.account !== null }
 }
@@ -593,8 +703,18 @@ export async function probeToolsDetailed(
     }
   }
   if (classified.kind === 'signed-out') {
+    const { invalidTokenVariable: variable } = classified
     return {
-      tools: { git, gh: { state: 'signed-out', version, account: null }, glab },
+      tools: {
+        git,
+        gh: {
+          state: 'signed-out',
+          version,
+          account: null,
+          ...(variable ? { invalidTokenVariable: variable } : {}),
+        },
+        glab,
+      },
       transient: false,
     }
   }

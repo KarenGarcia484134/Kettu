@@ -1,7 +1,24 @@
 // Pure Marketplace Discover logic: publisher display names, skill scenario mapping,
 // relevance-ranked search scoring, and case-insensitive match highlighting.
 
-import type { SkillCategory } from './marketplace'
+import type { CatalogServer, MarketCatalog, MarketSearch, SkillCategory } from './marketplace'
+import type { MarketDirectorySort, PublishableKind } from './market-publish'
+
+export type DiscoverSearchKind =
+  'all' | 'plugins' | 'skills' | 'mcp' | 'workflow' | 'cards' | 'themes'
+
+export const DISCOVER_SEARCH_KINDS: readonly Exclude<DiscoverSearchKind, 'all'>[] = [
+  'plugins',
+  'skills',
+  'mcp',
+  'workflow',
+  'cards',
+  'themes',
+]
+
+export type SortableMarketCategory = Exclude<DiscoverSearchKind, 'all'>
+
+export const SORTABLE_MARKET_CATEGORIES: readonly SortableMarketCategory[] = DISCOVER_SEARCH_KINDS
 
 export type SkillScenario = 'docs' | 'frontend' | 'backend' | 'mobile' | 'dev' | 'security'
 
@@ -14,19 +31,155 @@ export const SKILL_SCENARIO_ORDER: readonly SkillScenario[] = [
   'security',
 ]
 
-export type CatalogSort = 'popular' | 'az'
+export type CatalogSort = 'popular' | 'tips' | 'recent' | 'az'
+
+export const CATALOG_SORT_ORDER: readonly CatalogSort[] = ['popular', 'tips', 'recent', 'az']
 
 export type SkillSort = CatalogSort
 
-export type McpCategory = 'development' | 'design' | 'data' | 'productivity' | 'bots'
+/** Validates a stored category sort value, falling back to `'popular'`. */
+export function parseCatalogSort(value: unknown): CatalogSort {
+  return CATALOG_SORT_ORDER.find((sort) => sort === value) ?? 'popular'
+}
+
+/** Normalizes a persisted per-category sort map, keeping each category independent. */
+export function parseCategorySortPrefs(raw: unknown): Record<SortableMarketCategory, CatalogSort> {
+  const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  return {
+    plugins: parseCatalogSort(source.plugins),
+    skills: parseCatalogSort(source.skills),
+    mcp: parseCatalogSort(source.mcp),
+    workflow: parseCatalogSort(source.workflow),
+    cards: parseCatalogSort(source.cards),
+    themes: parseCatalogSort(source.themes),
+  }
+}
+
+/** Maps a UI sort selection to the Marketplace directory server sort query param. */
+export function communitySortFor(sort: CatalogSort): MarketDirectorySort | undefined {
+  return sort === 'recent' || sort === 'tips' ? sort : undefined
+}
+
+/** Parses an ISO date string or positive epoch milliseconds timestamp, or returns null when absent/invalid. */
+export function parseUpdatedTimestamp(value: string | number | null | undefined): number | null {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value > 0 ? value : null
+  }
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const parsed = Date.parse(trimmed)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+/**
+ * Comparator for "Recently updated": timed items descend by latest release timestamp (preserving
+ * server/source order on ties), followed by untimed items sorted alphabetically by title.
+ */
+export function compareByRecent<
+  T extends { title: string; updatedAt: number | null; order?: number },
+>(a: T, b: T): number {
+  const aTimed = a.updatedAt !== null
+  const bTimed = b.updatedAt !== null
+  if (aTimed && bTimed) {
+    const diff = b.updatedAt! - a.updatedAt!
+    if (diff !== 0) return diff
+    const orderDiff = (a.order ?? 0) - (b.order ?? 0)
+    if (orderDiff !== 0) return orderDiff
+    return a.title.localeCompare(b.title)
+  }
+  if (aTimed) return -1
+  if (bTimed) return 1
+  return a.title.localeCompare(b.title)
+}
+
+/**
+ * Counts how many leading entries in a `compareByRecent`-sorted list are finalized before more
+ * server pages arrive. Entries older than the oldest loaded server timestamp (or untimed local
+ * catalog entries) wait until server pagination completes so they never leak onto earlier pages.
+ */
+export function countRecentReadyEntries(
+  entries: readonly { updatedAt: number | null }[],
+  oldestServerTimestamp: number | null,
+  hasMorePages: boolean,
+): number {
+  if (!hasMorePages) return entries.length
+  if (oldestServerTimestamp === null) return 0
+  let count = 0
+  for (const entry of entries) {
+    if (entry.updatedAt !== null && entry.updatedAt >= oldestServerTimestamp) {
+      count += 1
+    } else {
+      break
+    }
+  }
+  return count
+}
+
+export type McpCategory =
+  'development' | 'cloud' | 'data' | 'search' | 'productivity' | 'design' | 'bots'
 
 export const MCP_CATEGORY_ORDER: readonly McpCategory[] = [
   'development',
-  'design',
+  'cloud',
   'data',
+  'search',
   'productivity',
+  'design',
   'bots',
 ]
+
+/** What a workflow is for. */
+export type WorkflowUse = 'build' | 'fix' | 'review' | 'care' | 'plan'
+
+/** Where a plugin shows itself. */
+export type PluginUse = 'channels' | 'notices' | 'panels' | 'desktop'
+
+interface ListedWords {
+  name: string
+  description?: string | null
+  category?: string | null
+  tags?: readonly string[] | null
+}
+
+const named = (input: ListedWords): string =>
+  `${input.name} ${(input.tags ?? []).join(' ')}`.toLowerCase()
+
+const WORKFLOW_WORDS: readonly (readonly [WorkflowUse, RegExp])[] = [
+  ['fix', /\b(bugs?|fix(es)?|hotfix|incidents?|debug|regression)\b/],
+  ['review', /\b(reviews?|audits?|verify)\b/],
+  ['care', /\b(refactor\w*|migrat\w*|upgrades?|cleanup|performance|coverage|debt|dependency)\b/],
+  ['build', /\b(build|features?|ship|launch|implement\w*|prototype|frontend|backend)\b/],
+  ['plan', /\b(research|plan\w*|writ\w*|docs?|documentation|reports?|compare|briefs?|design)\b/],
+]
+
+/** Sorts a workflow by what its name and tags say, or its description when they say nothing. */
+export function inferWorkflowUse(input: ListedWords): WorkflowUse {
+  for (const text of [named(input), (input.description ?? '').toLowerCase()]) {
+    for (const [use, words] of WORKFLOW_WORDS) if (words.test(text)) return use
+  }
+  return 'build'
+}
+
+/** Sorts a plugin by where it shows itself, from its name, category and tags. */
+export function inferPluginUse(input: ListedWords): PluginUse {
+  const text = `${named(input)} ${(input.description ?? '').toLowerCase()}`
+  const category = (input.category ?? '').toLowerCase()
+  if (
+    category === 'bots' ||
+    /\b(bot|bots|channel|telegram|discord|slack|feishu|lark|wecom|dingtalk)\b/.test(named(input))
+  ) {
+    return 'channels'
+  }
+  if (
+    category === 'notifications' ||
+    /\b(notif\w*|alerts?|push|webhook|pushover|ntfy)\b/.test(text)
+  ) {
+    return 'notices'
+  }
+  if (/\b(menu bar|island|tray|desktop|widget|screen)\b/.test(text)) return 'desktop'
+  return 'panels'
+}
 
 export type ThemeModeFilter = 'all' | 'both' | 'light' | 'dark'
 
@@ -83,6 +236,36 @@ const CATALOG_PUBLISHERS: Readonly<Record<string, string>> = {
   anthropics: 'Anthropic',
   openai: 'OpenAI',
   expo: 'Expo',
+  sveltejs: 'Svelte',
+  microsoftdocs: 'Microsoft',
+  postmanlabs: 'Postman',
+  'circleci.com': 'CircleCI',
+  buildkite: 'Buildkite',
+  sonarsource: 'SonarSource',
+  snyk: 'Snyk',
+  'huggingface.co': 'Hugging Face',
+  'clerk.com': 'Clerk',
+  resend: 'Resend',
+  'paypal.com': 'PayPal',
+  hashicorp: 'HashiCorp',
+  grafana: 'Grafana Labs',
+  tencentcloudbase: 'Tencent CloudBase',
+  'mongodb-js': 'MongoDB',
+  'planetscale.com': 'PlanetScale',
+  motherduckdb: 'MotherDuck',
+  'amplitude.com': 'Amplitude',
+  firebase: 'Firebase',
+  'exa-labs': 'Exa',
+  firecrawl: 'Firecrawl',
+  apify: 'Apify',
+  brave: 'Brave',
+  'tavily-ai': 'Tavily',
+  'perplexity.ai': 'Perplexity',
+  mondaycom: 'monday.com',
+  yuque: 'Yuque',
+  'sanity-io': 'Sanity',
+  wix: 'Wix',
+  mapbox: 'Mapbox',
   'kettu-labs': 'Kettu',
   kettu: 'Kettu',
 }
@@ -118,9 +301,8 @@ export function formatCatalogPublisher(
 }
 
 /**
- * Classifies an MCP server into one of the five kind-page use categories
- * (`development`, `design`, `data`, `productivity`, `bots`) using its catalog section,
- * explicit category, name, description, and optional tags.
+ * Classifies an MCP server into one of the kind page's use categories: a listed server by the
+ * catalog section it is in, any other by its category, name, description, and optional tags.
  */
 export function inferMcpCategory(input: {
   id?: string | null
@@ -130,7 +312,8 @@ export function inferMcpCategory(input: {
   category?: string | null
   tags?: readonly string[] | null
 }): McpCategory {
-  const sec = (input.sectionId ?? '').toLowerCase()
+  const section = MCP_CATEGORY_ORDER.find((id) => id === input.sectionId)
+  if (section) return section
   const cat = (input.category ?? '').toLowerCase()
   const text =
     `${input.id ?? ''} ${input.title ?? ''} ${input.description ?? ''} ${(input.tags ?? []).join(' ')}`.toLowerCase()
@@ -147,8 +330,9 @@ export function inferMcpCategory(input: {
   ) {
     return 'bots'
   }
+  if (cat === 'cloud' || cat === 'monitoring') return 'cloud'
+  if (cat === 'search') return 'search'
   if (
-    sec === 'design' ||
     cat === 'design' ||
     cat === 'frontend' ||
     cat === 'ui' ||
@@ -157,7 +341,6 @@ export function inferMcpCategory(input: {
     return 'design'
   }
   if (
-    sec === 'data' ||
     cat === 'data' ||
     cat === 'documents' ||
     cat === 'docs' ||
@@ -169,7 +352,6 @@ export function inferMcpCategory(input: {
     return 'data'
   }
   if (
-    sec === 'productivity' ||
     cat === 'productivity' ||
     /\b(notion|linear|atlassian|jira|confluence|airtable|todoist|zapier|calendar|mail|notes)\b/.test(
       text,
@@ -468,4 +650,388 @@ export function splitHighlightSegments(text: string, query: string): HighlightSe
     segments.push({ text: text.slice(lastIndex), match: false })
   }
   return segments.length > 0 ? segments : [{ text, match: false }]
+}
+
+export interface CommunityPagesLike {
+  items: readonly unknown[]
+  yours?: readonly unknown[]
+  next: string | null
+  total?: number | null
+  loading: boolean
+  moreError: string | null
+  at?: number
+  /** True when auto-buffering hit the page safety cap or a stalled cursor so pagination settles cleanly. */
+  capped?: boolean
+}
+
+export interface CommunityPaginationMeta {
+  count: number
+  isOpen: boolean
+  loaded: number
+  hasMorePages: boolean
+  nextCursor: string | null
+  loadingMore: boolean
+  moreError: string | null
+}
+
+/** Extracts pagination status (loaded count, next-page cursor, loading and error) from a community page buffer. */
+export function communityPaginationMeta(
+  pages: CommunityPagesLike | undefined,
+): CommunityPaginationMeta {
+  if (!pages) {
+    return {
+      count: 0,
+      isOpen: false,
+      loaded: 0,
+      hasMorePages: false,
+      nextCursor: null,
+      loadingMore: false,
+      moreError: null,
+    }
+  }
+  const loaded = pages.items.length
+  const hasMorePages = pages.next !== null && !pages.capped
+  const reported =
+    typeof pages.total === 'number' && Number.isInteger(pages.total) && pages.total >= 0
+      ? pages.total
+      : null
+  const hadFirstPage = loaded > 0 || (pages.yours?.length ?? 0) > 0 || (pages.at ?? 0) > 0
+  return {
+    count: reported !== null ? Math.max(loaded, reported) : loaded,
+    isOpen: reported === null && hasMorePages,
+    loaded,
+    hasMorePages,
+    nextCursor: hasMorePages ? pages.next : null,
+    loadingMore: pages.loading && hadFirstPage,
+    moreError: pages.moreError,
+  }
+}
+
+export interface MarketPaginationCalcInput<T> {
+  rawPage: number
+  entries: readonly T[]
+  totalCount: number
+  totalIsOpen: boolean
+  hasMorePages: boolean
+  needsFullBuffer?: boolean
+  /**
+   * Prefix length of `entries` whose relative order is finalized before further server pages load
+   * (used by `'recent'` when untimed or older local entries follow server-sorted timed items).
+   */
+  readyCount?: number
+  loadingMore: boolean
+  moreError: string | null
+  pageSize: number
+  localCount: number
+  loadedCommunityCount: number
+}
+
+export interface MarketPaginationCalcResult<T> {
+  page: number
+  totalPages: number
+  totalCount: number
+  maxNavigablePage: number
+  shown: readonly T[]
+  needsMore: boolean
+  neededCommunity: number
+  pageLoading: boolean
+  pendingSlots: number
+  rangeStart: number
+  rangeEnd: number
+  isLastPage: boolean
+}
+
+/** Pure pagination slice and cursor-buffer target calculation for Discover kind pages. */
+export function computeMarketPagination<T>({
+  rawPage,
+  entries,
+  totalCount,
+  totalIsOpen,
+  hasMorePages,
+  needsFullBuffer = false,
+  readyCount,
+  loadingMore,
+  moreError,
+  pageSize,
+  localCount,
+  loadedCommunityCount,
+}: MarketPaginationCalcInput<T>): MarketPaginationCalcResult<T> {
+  const knownTotal = Math.max(totalCount, entries.length)
+  const totalPages = Math.max(1, Math.ceil(knownTotal / pageSize))
+  const maxNavigablePage = totalIsOpen && hasMorePages ? totalPages + 1 : totalPages
+  const page = Math.min(Math.max(1, rawPage), maxNavigablePage)
+
+  const start = (page - 1) * pageSize
+  const end = start + pageSize
+  const finalizedCount =
+    hasMorePages && readyCount !== undefined
+      ? Math.min(entries.length, Math.max(0, readyCount))
+      : entries.length
+  const drainingFull = Boolean(needsFullBuffer && hasMorePages)
+  const needsMore = drainingFull || (finalizedCount < end && hasMorePages)
+  const pageLoading = loadingMore || (needsMore && !moreError)
+  // While draining all pages for client-filtered or A-Z views, hold partial slices behind skeletons
+  // so viewed pages never reshuffle as remaining cursor pages arrive (unless an error requires Retry).
+  const shown =
+    drainingFull && !moreError
+      ? []
+      : hasMorePages && !moreError && readyCount !== undefined
+        ? entries.slice(start, Math.min(end, finalizedCount))
+        : entries.slice(start, end)
+  const neededCommunity = needsFullBuffer
+    ? Number.POSITIVE_INFINITY
+    : readyCount !== undefined
+      ? Math.max(loadedCommunityCount + 1, loadedCommunityCount + Math.max(0, end - finalizedCount))
+      : Math.max(loadedCommunityCount + 1, end - localCount)
+
+  const expectedOnPage =
+    totalIsOpen || drainingFull ? pageSize : Math.min(pageSize, Math.max(0, knownTotal - start))
+  const pendingSlots = pageLoading ? Math.max(0, expectedOnPage - shown.length) : 0
+  const rangeStart = shown.length > 0 ? start + 1 : 0
+  const rangeEnd = shown.length > 0 ? start + shown.length : 0
+  const isLastPage = !hasMorePages && page >= totalPages
+
+  return {
+    page,
+    totalPages,
+    totalCount: knownTotal,
+    maxNavigablePage,
+    shown,
+    needsMore,
+    neededCommunity,
+    pageLoading,
+    pendingSlots,
+    rangeStart,
+    rangeEnd,
+    isLastPage,
+  }
+}
+
+/** Maps a Marketplace navigation tab to its default search scope (`'all'` for Discover/Installed/Published). */
+export function tabToSearchKind(tab: string): DiscoverSearchKind {
+  return (DISCOVER_SEARCH_KINDS as readonly string[]).includes(tab)
+    ? (tab as DiscoverSearchKind)
+    : 'all'
+}
+
+/** Computes the next category search scope when the search input text changes. */
+export function nextSearchKindOnQueryChange(
+  prevQuery: string,
+  nextQuery: string,
+  currentSearchKind: DiscoverSearchKind | null,
+  currentTab: string,
+): DiscoverSearchKind | null {
+  if (nextQuery.trim() === '') return null
+  if (prevQuery.trim() === '' || currentSearchKind === null) {
+    return tabToSearchKind(currentTab)
+  }
+  return currentSearchKind
+}
+
+/**
+ * True when a category-scoped search found nothing in the active category after finishing,
+ * while at least one other category (catalog or installed) has matches to surface directly.
+ */
+export function shouldShowOtherCategoryFallback(opts: {
+  effectiveKind: DiscoverSearchKind
+  pending: boolean
+  scopedCount: number
+  scopedInstalledCount: number
+  allCount: number
+  allInstalledCount: number
+  scopedHasMorePages: boolean
+}): boolean {
+  return (
+    opts.effectiveKind !== 'all' &&
+    !opts.pending &&
+    !opts.scopedHasMorePages &&
+    opts.scopedCount === 0 &&
+    opts.scopedInstalledCount === 0 &&
+    (opts.allCount > 0 || opts.allInstalledCount > 0)
+  )
+}
+
+export type SmartAddKind =
+  'auto' | 'plugins' | 'skills' | 'mcp' | 'workflow' | 'cards' | 'themes' | 'avatars'
+
+export const SMART_ADD_KINDS: readonly SmartAddKind[] = [
+  'auto',
+  'plugins',
+  'skills',
+  'mcp',
+  'workflow',
+  'cards',
+  'themes',
+  'avatars',
+]
+
+export type SmartAddTab = 'github' | 'local' | 'mcp'
+
+/** Picks the default source tab inside SmartAddDialog for a pre-selected category. */
+export function defaultSmartAddTab(kind: SmartAddKind): SmartAddTab {
+  if (kind === 'mcp') return 'mcp'
+  if (kind === 'themes' || kind === 'avatars' || kind === 'cards') return 'local'
+  return 'github'
+}
+
+/** Maps an Installed page subtab to the matching SmartAdd pre-selected category. */
+export function smartAddKindForInstalledSubtab(subtab: string): SmartAddKind {
+  switch (subtab) {
+    case 'plugins':
+      return 'plugins'
+    case 'mcp':
+      return 'mcp'
+    case 'skills':
+      return 'skills'
+    case 'workflows':
+      return 'workflow'
+    case 'cards':
+      return 'cards'
+    case 'themes':
+      return 'themes'
+    case 'avatars':
+      return 'avatars'
+    default:
+      return 'auto'
+  }
+}
+
+export function smartAddKindToPublishableKind(kind: SmartAddKind): PublishableKind | null {
+  switch (kind) {
+    case 'plugins':
+      return 'agent-plugin'
+    case 'skills':
+      return 'skill'
+    case 'mcp':
+      return 'mcp-server'
+    case 'workflow':
+      return 'workflow'
+    case 'themes':
+      return 'theme'
+    case 'avatars':
+      return 'avatar-pack'
+    case 'cards':
+      return 'card'
+    default:
+      return null
+  }
+}
+
+/**
+ * Selects default inspected items after a GitHub or local scan: when a target category is
+ * pre-selected and matches valid items, pre-select those matching items; otherwise keep the
+ * standard default (all valid items for local folders, or first valid item for GitHub repos).
+ */
+export function preferredInspectKeys(
+  items: readonly { key: string; kind: PublishableKind; valid: boolean }[],
+  kind: SmartAddKind,
+  selectAllByDefault: boolean,
+): string[] {
+  const valid = items.filter((item) => item.valid)
+  if (valid.length === 0) return []
+  const target = smartAddKindToPublishableKind(kind)
+  if (target) {
+    const matching = valid.filter((item) => item.kind === target)
+    if (matching.length > 0) return matching.map((item) => item.key)
+  }
+  return selectAllByDefault ? valid.map((item) => item.key) : [valid[0]!.key]
+}
+
+export interface SearchKindChip {
+  kind: DiscoverSearchKind
+  count: number
+  /** True when further community pages exist and this chip's count is a lower bound (`N+`). */
+  open: boolean
+  selected: boolean
+}
+
+/**
+ * Builds the Marketplace search category filter chips. While further community search pages exist,
+ * every category chip stays visible and clickable even at 0 loaded matches so categories that only
+ * appear on later pages remain discoverable, and an empty selected category stays active.
+ */
+export function buildSearchKindChips(opts: {
+  counts: Record<DiscoverSearchKind, number>
+  installedCounts: Record<DiscoverSearchKind, number>
+  selectedKind: DiscoverSearchKind
+  hasMorePages: boolean
+}): {
+  effectiveKind: DiscoverSearchKind
+  chips: SearchKindChip[]
+} {
+  const countOf = (kind: DiscoverSearchKind): number =>
+    opts.counts[kind] > 0 ? opts.counts[kind] : opts.installedCounts[kind]
+
+  const effectiveKind = opts.selectedKind
+  const chips: SearchKindChip[] = [
+    {
+      kind: 'all',
+      count: countOf('all'),
+      open: opts.hasMorePages,
+      selected: effectiveKind === 'all',
+    },
+  ]
+  for (const kind of DISCOVER_SEARCH_KINDS) {
+    const count = countOf(kind)
+    if (count === 0 && effectiveKind !== kind && !opts.hasMorePages) continue
+    chips.push({
+      kind,
+      count,
+      open: opts.hasMorePages && count > 0,
+      selected: effectiveKind === kind,
+    })
+  }
+  return { effectiveKind, chips }
+}
+
+export const REMEMBERED_CATALOG_SERVERS = 32
+
+/** Records an opened or acted-on MCP server snapshot in a bounded LRU map keyed by server id. */
+export function rememberCatalogServer(
+  remembered: Readonly<Record<string, CatalogServer>>,
+  server: CatalogServer,
+  limit = REMEMBERED_CATALOG_SERVERS,
+): Record<string, CatalogServer> {
+  const keys = Object.keys(remembered)
+  if (remembered[server.id] === server && keys[keys.length - 1] === server.id) {
+    return remembered as Record<string, CatalogServer>
+  }
+  const next: Record<string, CatalogServer> = { ...remembered }
+  delete next[server.id]
+  next[server.id] = server
+  const nextKeys = Object.keys(next)
+  if (nextKeys.length > limit) {
+    for (const stale of nextKeys.slice(0, nextKeys.length - limit)) {
+      delete next[stale]
+    }
+  }
+  return next
+}
+
+/**
+ * Resolves an MCP server's catalog metadata by id from regular catalog sections, current search
+ * results, previous search results kept visible during an in-flight/failed search, or a snapshot
+ * captured when opening the server's card.
+ */
+export function resolveCatalogServerEntry(
+  state: {
+    catalog: MarketCatalog | null
+    search: {
+      result: MarketSearch | null
+      previousResult?: MarketSearch | null
+    } | null
+    rememberedServers?: Readonly<Record<string, CatalogServer>>
+  },
+  id: string,
+): CatalogServer | null {
+  for (const section of state.catalog?.sections ?? []) {
+    const found = section.items.find((item) => item.id === id)
+    if (found) return found
+  }
+  return (
+    state.search?.result?.items.find((item) => item.id === id) ??
+    state.search?.previousResult?.items.find((item) => item.id === id) ??
+    state.rememberedServers?.[id] ??
+    null
+  )
 }

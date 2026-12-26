@@ -12,6 +12,7 @@ import {
   CLI_AGENTS_STARTER,
   DEFAULT_CLI_AGENTS_SETTINGS,
   type CliAgentEntry,
+  type CliAgentsCommand,
   type CliAgentsErrorCode,
   type CliAgentsRpcRequest,
   type CliAgentsRpcResponse,
@@ -29,11 +30,8 @@ import {
   type CliStatusResult,
   type CliWaitResult,
 } from '@shared/cli-agents'
-import type {
-  HostBridgeTarget,
-  RemoteHistoryTurn,
-  RemoteSessionInspect,
-} from '@shared/host-dispatch'
+import type { HostBridgeRef, RemoteHistoryTurn, RemoteSessionInspect } from '@shared/host-dispatch'
+import { hostReachable, unreachableText } from '@shared/host-reach'
 import type { Platform } from '@shared/platform'
 import { formatPortErrorMessage } from '@shared/port-rpc'
 import { folded, type Caller } from './artifacts/tools'
@@ -48,16 +46,10 @@ import {
   normalizeModeAlias,
   STARTED_MAX,
 } from './started-mode'
-import {
-  HISTORY_LIMIT,
-  LIST_DEFAULT,
-  LIST_LIMIT,
-  SessionTools,
-  toolStatus,
-  type ToolChoices,
-  type ToolMode,
-  type ToolSession,
-} from './session-tools'
+import { SessionTools } from './session-tools'
+import { HISTORY_LIMIT, LIST_DEFAULT, LIST_LIMIT } from './session-tools/limits'
+import { toolStatus } from './session-tools/status'
+import type { ToolChoices, ToolMode, ToolSession } from './session-tools/types'
 
 const HISTORY_DEFAULT = 5
 const HISTORY_TURN_BYTES = 24 * 1024
@@ -229,9 +221,40 @@ function parseModeValue(value: unknown): { id: string; name: string } | null {
   return null
 }
 
+/**
+ * The command that runs `kettu agents` here: the daemon's own `kettu`, else the desktop app's
+ * bridge. An AppImage mounts its files at a new path every start, so there the image itself runs,
+ * as Node.js, whether or not the app is open.
+ */
+export function cliAgentsCommand(options: {
+  daemonCommand: string | null
+  bridge: string | null
+  appImage: string | null
+  dataArg: string | null
+}): CliAgentsCommand | null {
+  const args = ['agents', ...(options.dataArg ? ['--data', options.dataArg] : [])]
+  if (options.daemonCommand) return { command: options.daemonCommand, args }
+  if (options.appImage) {
+    const load =
+      'require(require("path").join(process.execPath,"../resources/app.asar/out/main/agents-cli.js"))'
+    return {
+      command: 'env',
+      // Without a --no-sandbox among the arguments the image's launcher may put one first, which
+      // Node.js refuses; after the `--` it only tells the launcher not to.
+      args: ['ELECTRON_RUN_AS_NODE=1', options.appImage, '-e', load, '--', '--no-sandbox', ...args],
+    }
+  }
+  return options.bridge ? { command: options.bridge, args } : null
+}
+
+const DISABLED_MESSAGE =
+  'Local CLI agent control is disabled. In the Kettu app, turn on "Command line" under Marketplace > Installed > Built into Kettu; on a daemon, run `kettu agents on`.'
+
 /** Handles local `/cli/agents` RPC requests with strict opt-in gating and CLI ownership checks. */
 export class CliAgentsService {
   private config: CliAgentsSettings = { ...DEFAULT_CLI_AGENTS_SETTINGS }
+  /** Aborted when the switch goes off, so a running `wait` ends with it. */
+  private turnedOff = new AbortController()
   private readonly platform: Platform
   private readonly now: () => number
 
@@ -246,6 +269,10 @@ export class CliAgentsService {
 
   configure(settings: CliAgentsSettings): void {
     this.config = { enabled: settings.enabled === true }
+    if (!this.config.enabled) {
+      this.turnedOff.abort()
+      this.turnedOff = new AbortController()
+    }
   }
 
   /**
@@ -268,8 +295,7 @@ export class CliAgentsService {
           body: {
             ok: false,
             code: 'disabled',
-            message:
-              'Local CLI agent control is disabled. Enable cli.agents.enabled in Kettu settings (or run `kettu agents on` on the daemon) first.',
+            message: DISABLED_MESSAGE,
           },
         }
       }
@@ -438,7 +464,7 @@ export class CliAgentsService {
     }
   }
 
-  private async resolveRemoteHost(hostRef: string | undefined): Promise<HostBridgeTarget | null> {
+  private async resolveRemoteHost(hostRef: string | undefined): Promise<HostBridgeRef | null> {
     if (!hostRef) return null
     const norm = hostRef.trim().toLowerCase()
     if (norm === '' || norm === 'local' || norm === 'self' || norm === 'this') return null
@@ -449,17 +475,20 @@ export class CliAgentsService {
         `Remote host "${hostRef}" is not available on this host.`,
       )
     }
-    let resolved: HostBridgeTarget
+    let resolved: HostBridgeRef
     try {
       resolved = await dispatcher.resolveHost(hostRef)
     } catch (error) {
       throw mapHostOrUnknownError(error)
     }
     if (resolved.self || !resolved.hostId) return null
-    if (!resolved.online) {
+    if (!hostReachable(resolved)) {
       throw new CliAgentsError(
         'unavailable',
-        `Host "${resolved.name}" (${resolved.hostId}) is currently offline.`,
+        unreachableText(
+          resolved,
+          `Host "${resolved.name}" (${resolved.hostId}) is currently offline.`,
+        ),
       )
     }
     return resolved
@@ -495,7 +524,7 @@ export class CliAgentsService {
     throw new CliAgentsError('not_found', `Session "${id}" was not found.`)
   }
 
-  private requireRemoteOwnedSession(remoteHost: HostBridgeTarget, id: string): void {
+  private requireRemoteOwnedSession(remoteHost: HostBridgeRef, id: string): void {
     const dispatcher = this.deps.sessions.dispatcher
     if (
       !remoteHost.hostId ||
@@ -750,7 +779,7 @@ export class CliAgentsService {
   }
 
   private formatRemoteShow(
-    remoteHost: HostBridgeTarget,
+    remoteHost: HostBridgeRef,
     inspected: RemoteSessionInspect,
     totalTurns: number,
   ): CliShowResult {
@@ -844,7 +873,8 @@ export class CliAgentsService {
       const dispatcher = this.deps.sessions.dispatcher!
       let resolvedProject: string | undefined
       if (req.project && req.project !== '*' && req.project.toLowerCase() !== 'all') {
-        const matched = dispatcher.resolveProject(remoteHost, req.project, null)
+        const target = await dispatcher.resolveTarget(remoteHost.hostId)
+        const matched = dispatcher.resolveProject(target, req.project, null)
         resolvedProject = matched.path ?? undefined
       }
       const summaries = await dispatcher.listRemoteSessions(remoteHost.hostId, resolvedProject)
@@ -886,12 +916,9 @@ export class CliAgentsService {
     if (req.project && req.project !== '*' && req.project.toLowerCase() !== 'all') {
       let targetPath = req.project
       if (this.deps.sessions.dispatcher) {
-        const targets = await this.deps.sessions.dispatcher.listTargets()
-        const local = targets[0]
-        if (local) {
-          const resolved = this.deps.sessions.dispatcher.resolveProject(local, req.project, null)
-          if (resolved.path) targetPath = resolved.path
-        }
+        const local = await this.deps.sessions.dispatcher.localTarget()
+        const resolved = this.deps.sessions.dispatcher.resolveProject(local, req.project, null)
+        if (resolved.path) targetPath = resolved.path
       }
       const pool = this.deps.sessions.listAll
         ? this.deps.sessions
@@ -969,7 +996,7 @@ export class CliAgentsService {
   }
 
   private async evaluateWaitState(
-    remoteHost: HostBridgeTarget | null,
+    remoteHost: HostBridgeRef | null,
     sessionId: string,
     targetTurn: number | undefined,
   ): Promise<{ done: true; result: CliWaitResult } | { done: false; snapshot: CliWaitResult }> {
@@ -1270,6 +1297,7 @@ export class CliAgentsService {
     req: Extract<CliAgentsRpcRequest, { action: 'wait' }>,
     signal?: AbortSignal,
   ): Promise<CliWaitResult> {
+    const off = this.turnedOff.signal
     const remoteHost = await this.resolveRemoteHost(req.host)
     let targetId = req.id
     if (remoteHost && remoteHost.hostId) {
@@ -1288,6 +1316,7 @@ export class CliAgentsService {
     if (signal?.aborted) {
       throw new CliAgentsError('unavailable', 'Wait cancelled by client.')
     }
+    if (off.aborted) throw new CliAgentsError('disabled', DISABLED_MESSAGE)
 
     return new Promise<CliWaitResult>((resolve, reject) => {
       let settled = false
@@ -1307,6 +1336,7 @@ export class CliAgentsService {
           fn()
         }
         signal?.removeEventListener('abort', onAbort)
+        off.removeEventListener('abort', onOff)
       }
 
       const finish = (result: CliWaitResult): void => {
@@ -1325,6 +1355,10 @@ export class CliAgentsService {
 
       const onAbort = (): void => {
         fail(new CliAgentsError('unavailable', 'Wait cancelled by client.'))
+      }
+
+      const onOff = (): void => {
+        fail(new CliAgentsError('disabled', DISABLED_MESSAGE))
       }
 
       const runCheck = async (): Promise<void> => {
@@ -1384,6 +1418,7 @@ export class CliAgentsService {
       }
 
       signal?.addEventListener('abort', onAbort, { once: true })
+      off.addEventListener('abort', onOff, { once: true })
 
       timer = setTimeout(() => {
         if (settled) return

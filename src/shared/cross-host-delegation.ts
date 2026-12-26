@@ -1,3 +1,4 @@
+import { cutText } from './whole-text'
 // Shared pure state machine and payload builders for manual cross-host task delegation (#2581):
 // constructs target `sessions.create` requests that never carry over origin permissions,
 // tracks delegated remote sessions across status updates, deletions, and reconnects, extracts
@@ -26,7 +27,7 @@ const MAX_ERROR_CHARS = 320
 function clampLine(text: string, maxChars: number): string {
   const cleaned = text.replace(/\s+/g, ' ').trim()
   if (cleaned.length <= maxChars) return cleaned
-  return `${cleaned.slice(0, maxChars - 1).trimEnd()}…`
+  return `${cutText(cleaned, maxChars - 1).trimEnd()}…`
 }
 
 /** One-line task preview stored in the origin session's delegation notice. */
@@ -154,6 +155,8 @@ export interface ExecuteCrossHostDelegationInput {
   mode?: string
   /** 是否在目标项目中创建独立 worktree。 */
   worktree?: boolean
+  /** The same for a delegation submitted again, which goes on with the session it started. */
+  requestId?: string
 }
 
 export interface CrossHostDelegationOutcomeDetail {

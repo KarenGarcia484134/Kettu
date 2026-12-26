@@ -9,7 +9,7 @@
     "readyDesc": "通过端到端加密通道查看并操控 {{host}} 的桌面画面。",
     "activeDesc_other": "当前有 {{count}} 台设备正在连接。",
     "enableLocalHint": "需在该电脑本机开启",
-    "installLocalHint": "需先在该电脑安装远程桌面插件",
+    "updateLocalHint": "需先在该电脑更新 Kettu",
     "permissionLocalHint": "需先在该电脑授予屏幕录制与辅助功能权限",
     "offlineHint": "请先连接到该电脑",
     "checking": "正在检查可用性…"
@@ -28,6 +28,16 @@
     "controlling": "控制中",
     "captureShortcuts": "捕获快捷键",
     "captureShortcutsHint": "将 Cmd/Ctrl+W、Tab、Esc 等系统快捷键转发至远端电脑",
+    "more": "更多",
+    "fullscreen": "全屏",
+    "exitFullscreen": "退出全屏",
+    "ownWindow": {
+      "open": "在独立窗口中打开",
+      "back": "放回主窗口",
+      "show": "显示窗口",
+      "title": "画面在独立窗口中",
+      "summary": "{{host}} 在那个窗口里保持连接，关闭窗口就会断开。"
+    },
     "display": "显示器",
     "displayIndex": "显示器 {{index}}",
     "quality": {
@@ -89,6 +99,30 @@
     "uipiBanner": "Windows 远端当前聚焦于管理员权限窗口，受系统 UIPI 保护限制，键鼠输入暂时无法注入。",
     "jpegFallbackBanner": "当前处于非安全 HTTP 环境，浏览器无法启用 WebCodecs 硬件解码，已自动降级为 JPEG 帧流。",
     "permissionLostBanner": "宿主机上的屏幕录制或辅助功能权限已被撤销。",
+    "clipboard": {
+      "long": "复制的文字太长，带不过去，最多一百万字。",
+      "blocked": "在 {{host}} 上复制了文字。浏览器要你点一下，才能在这里粘贴。",
+      "copy": "复制"
+    },
+    "noActiveDisplay": {
+      "title": "没有可用的显示器",
+      "summary": "宿主机当前没有活跃的显示器，因此没有画面可显示。接上显示器后，画面会自动出现。"
+    },
+    "displayAsleep": {
+      "title": "对方电脑的显示器已休眠",
+      "wakeHint": "移动鼠标或按任意键可以唤醒。"
+    },
+    "locked": {
+      "title": "对方电脑已锁屏",
+      "summary": "请到电脑前解锁，画面会自动恢复。",
+      "banner": "对方电脑已锁屏，请到电脑前解锁。"
+    },
+    "screenSaver": {
+      "title": "对方电脑正在运行屏幕保护程序",
+      "viewOnly": "当前连接为只读，因此 Kettu 不会关闭它。关闭上方的“只读”即可让它退出，也可以等它结束，画面会自动出现。",
+      "protected": "退出它需要在那台电脑上登录，因此 Kettu 无法关闭它。有人在那边登录后，画面会自动出现。",
+      "active": "Kettu 未能关闭它。它结束后，画面会自动出现。"
+    },
     "closed": {
       "host_disconnected": "宿主机已断开远程桌面连接。",
       "kicked_by_owner": "宿主机所有者已终止本次连接。",
@@ -120,13 +154,14 @@
       "displays_other": "{{count}} 块显示器",
       "p2pHint": "赞助中继池不承载远程画面，连接时将自动尝试 P2P 直连",
       "emptyTitle": "还没有已配对的桌面电脑",
-      "emptyDesc": "添加另一台安装了远程桌面插件的 Mac 或 Windows 电脑后，即可在这里统一连接与管理。"
+      "emptyDesc": "添加另一台 Mac 或 Windows 电脑后，就能在这里查看并操控它。"
     },
     "local": {
       "title": "这台电脑",
-      "pluginRow": "远程桌面插件与被控状态",
-      "pluginDesc": "插件安装、系统权限、默认画质与断开自动锁屏在市场插件页管理。",
-      "notInstalled": "未安装",
+      "allow": "允许远程控制这台电脑",
+      "allowMac": "macOS 权限、画质和锁屏在设置里。",
+      "allowOther": "画质和锁屏在设置里。",
+      "unavailable": "不可用",
       "permissionsRequired": "需授予权限",
       "off": "已关闭",
       "ready": "已开启 · 就绪",
@@ -136,8 +171,7 @@
       "disconnectAll": "断开全部",
       "allowRemoteAgent": "允许已配对电脑的 Agent 自动化操作这台电脑",
       "allowRemoteAgentDesc": "开启后，已配对电脑上的本地 Agent 可跨机调用这台电脑的 Computer use；操控期间屏幕顶部提醒条始终常驻。该开关仅可在这台电脑本地修改。",
-      "manage": "管理插件 ›",
-      "install": "安装插件 ›"
+      "manage": "设置 ›"
     },
     "state": {
       "live": "连接中",
@@ -147,7 +181,8 @@
       "p2pNeeded": "需直连或 P2P",
       "offline": "离线",
       "agentActive": "{{agent}} 操作中",
-      "remoteAgentActive": "来自 {{host}} 的 {{agent}} 操控中"
+      "remoteAgentActive": "来自 {{host}} 的 {{agent}} 操控中",
+      "ownWindow": "在独立窗口中"
     },
     "actions": {
       "open": "继续查看",

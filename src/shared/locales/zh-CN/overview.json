@@ -13,7 +13,9 @@
     "working": "进行中",
     "waiting": "等待 {{work}}",
     "waitingBackground": "等待后台任务",
+    "subSessionsRunning_other": "{{count}} 个子会话运行中",
     "waitingModel": "等待模型响应",
+    "preparingNext": "正在准备下一步",
     "retryingModel": "等待模型响应 · 第 {{attempt}} 次重试",
     "interrupted": "已中断",
     "finished": "已完成"
@@ -35,6 +37,11 @@
       "archiveReports": "归档通知",
       "archiveReportsHint": "归档全部普通汇报通知",
       "archivedReportsToast": "已归档 {{count}} 条通知",
+      "archiveReportsPartialHostToast_other": "已归档 {{count}} 条通知 · {{host}} 归档失败",
+      "archiveReportsPartialHostsToast_other": "已归档 {{archived}} 条通知 · {{count}} 台电脑归档失败",
+      "archiveReportsFailedToast": "归档通知失败",
+      "archiveReportsFailedHostToast": "{{host}} 归档通知失败",
+      "archiveReportsFailedHostsToast_other": "{{count}} 台电脑归档通知失败",
       "refresh": "刷新态势",
       "refreshedToast": "已刷新运行态势",
       "refreshPartialToast": "部分刷新失败，部分数据未能加载",
@@ -180,12 +187,14 @@
         "empty": "当前没有正在运行的作业",
         "emptyFiltered": "当前分类下没有正在运行的作业",
         "newSession": "新建会话",
-        "pause": "暂停",
+        "cancel": "取消",
+        "cancelWorkflowAria": "取消工作流「{{name}}」",
         "stop": "停止",
         "takeover": "接管",
         "resume": "恢复",
         "open": "打开",
-        "stoppedToast": "已停止「{{name}}」"
+        "stoppedToast": "已停止「{{name}}」",
+        "cancelledToast": "已取消「{{name}}」"
       },
       "delivery": {
         "title": "近期交付",
@@ -205,6 +214,7 @@
           "document": "文档",
           "slides": "演示",
           "sheet": "表格",
+          "diagram": "图",
           "web": "网页",
           "canvas": "画布"
         }
@@ -272,10 +282,9 @@
     "sentArchived": "已归档",
     "sentDeclined": "已拒绝",
     "replySentToast": "已发送补充说明到会话",
-    "movedToEnd": "已移到列表末尾",
+    "movedToEnd": "已移到列表末尾，{{time}} 再排回来",
     "nudgeWriteAnswer": "请先写下回答",
     "nudgePickOption": "请先选一个选项",
-    "nudgeOnlyOne": "只剩这一条了",
     "listEmptyOpen": "现在没有待评审的条目",
     "listEmptyDone": "还没有已处理的条目",
     "caughtUp": "待评审已清空",
@@ -420,5 +429,28 @@
     "subSessions": "子会话",
     "openTask": "打开需求",
     "openSession": "打开会话"
+  },
+  "reminder": {
+    "tag": "稍后提醒",
+    "note": "你的备注",
+    "lastSaid": "它最后说",
+    "time": "提醒时间",
+    "timeSet": "{{time}}，{{set}} 设的",
+    "now": "会话现在",
+    "state": {
+      "idle": "空闲，提醒没有让它开始工作",
+      "running": "正在工作",
+      "waiting": "等你回答",
+      "failed": "出错了"
+    },
+    "again": "再推迟",
+    "done": "完成",
+    "open": "打开",
+    "cameDue": "{{ago}}到点",
+    "wasOpened": "已打开",
+    "wasDone": "已完成",
+    "pending_other": "{{count}} 个还没到点",
+    "change": "改时间",
+    "cancel": "取消"
   }
 }

@@ -1,7 +1,13 @@
 // Runs the branch popover's and the Files pane's git writes and tells how each went in a toast,
 // with the next step as its action.
 
-import type { GitOperation, GitStatus, PushTag } from '@shared/git'
+import {
+  pullRequestNumberPrefix,
+  type GitOperation,
+  type GitStatus,
+  type PullRequest,
+  type PushTag,
+} from '@shared/git'
 import { toast } from '@renderer/components/ui/toast'
 import { openSessionLink } from '@renderer/features/session/open-link'
 import { focusedPane } from '@renderer/features/split/layout'
@@ -9,17 +15,26 @@ import { host } from '@renderer/lib/host'
 import { i18n } from '@renderer/lib/i18n'
 import { sessionFolder } from '@renderer/lib/session-folder'
 import {
+  mergePullRequest,
   openGitDialog,
   runGitOperation,
   setCheckingPush,
   useGitStore,
   type GitOperationRequest,
+  type MergeRequest,
 } from '@renderer/stores/git'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { shownLayoutSessions, useViewStore } from '@renderer/stores/view'
 import { failureNote, successNote, type NextStep, type ResultNote } from './results'
 import { openGitPane } from './pane/open-pane'
-import { failureOf, pushesToDefault, pushTargetOf, type OperationKind } from './sync'
+import {
+  failureOf,
+  pushesToDefault,
+  pushRequest,
+  pushTargetOf,
+  refusedForNewCommits,
+  type OperationKind,
+} from './sync'
 
 const LABEL = {
   pull: 'git:sync.pull',
@@ -68,15 +83,6 @@ export async function runStep(
   return result
 }
 
-/** Push, or publish to where push goes when the branch has no upstream yet. */
-export function pushRequest(status: GitStatus): GitOperationRequest | null {
-  const target = pushTargetOf(status)
-  if (!target) return null
-  return target.setUpstream
-    ? { kind: 'publishBranch', remote: target.remote }
-    : { kind: 'push', remote: target.remote, branch: target.branch }
-}
-
 /**
  * Pushes the branch as Push would, asking first where it has to: where to publish, whether to
  * push straight to the default branch, or whether to atomically include detected unpushed local
@@ -84,24 +90,28 @@ export function pushRequest(status: GitStatus): GitOperationRequest | null {
  */
 export async function pushNow(
   projectPath: string,
-  options?: { onBeforeDialog?: () => void },
-): Promise<void> {
+  options?: {
+    onBeforeDialog?: () => void
+    /** The caller tells itself of a push the remote refused for having newer commits. */
+    quietRefusal?: boolean
+  },
+): Promise<boolean> {
   const state = useGitStore.getState()
   const status = state.status[projectPath]
-  if (!status || state.running[projectPath] || state.checkingPush[projectPath]) return
+  if (!status || state.running[projectPath] || state.checkingPush[projectPath]) return false
   if (status.push?.kind === 'noRemote') {
     options?.onBeforeDialog?.()
     openGitDialog(projectPath, { kind: 'publishRepo' })
-    return
+    return false
   }
   const target = pushTargetOf(status)
   if (target?.setUpstream) {
     options?.onBeforeDialog?.()
     openGitDialog(projectPath, { kind: 'publishBranch' })
-    return
+    return false
   }
   const request = pushRequest(status)
-  if (!request || request.kind !== 'push') return
+  if (!request || request.kind !== 'push') return false
 
   const toDefaultBranch = pushesToDefault(status, 'push')
   let tags: PushTag[]
@@ -117,10 +127,10 @@ export async function pushNow(
   }
 
   const after = useGitStore.getState()
-  if (after.running[projectPath]) return
+  if (after.running[projectPath]) return false
   const latest = after.status[projectPath]
   if (latest) {
-    if (latest.head.branch !== status.head.branch) return
+    if (latest.head.branch !== status.head.branch) return false
     const latestTarget = pushTargetOf(latest)
     if (
       !latestTarget ||
@@ -128,7 +138,7 @@ export async function pushNow(
       latestTarget.remote !== request.remote ||
       latestTarget.branch !== request.branch
     ) {
-      return
+      return false
     }
   }
 
@@ -141,9 +151,15 @@ export async function pushNow(
       toDefaultBranch,
       tags,
     })
-    return
+    return false
   }
-  await runStep(projectPath, request)
+  const quiet = options?.quietRefusal ?? false
+  if (await runStep(projectPath, request, { quietFailure: quiet })) return true
+  const failed = useGitStore.getState().failed[projectPath]
+  if (quiet && failed && (failed.busy || !refusedForNewCommits(failed.log))) {
+    show(projectPath, failureNote(request, failed.log, failed.busy))
+  }
+  return false
 }
 
 /**
@@ -223,15 +239,35 @@ function runNext(projectPath: string, next: NextStep, sessionId?: string | null)
   }
 }
 
-/** Toasts a pull request that was just created, with Open. */
+/** Toasts a pull request that was just created, or that the branch already had, with Open. */
 export function showCreatedPr(
   projectPath: string,
   number: number,
   sessionId?: string | null,
+  existing = false,
 ): void {
   toast(
-    i18n.t('git:result.prCreated', { number }),
+    i18n.t(existing ? 'git:result.prExists' : 'git:result.prCreated', { number }),
     { label: i18n.t(LABEL.openPr), onClick: () => runNext(projectPath, 'openPr', sessionId) },
-    { tone: 'success' },
+    { tone: existing ? 'info' : 'success' },
+  )
+}
+
+/** Merges the pull request the user confirmed and toasts how it went; the card keeps a failure. */
+export async function runMerge(
+  projectPath: string,
+  pr: PullRequest,
+  request: MergeRequest,
+): Promise<void> {
+  const problem = await mergePullRequest(projectPath, request)
+  const number = `${pullRequestNumberPrefix(pr)}${pr.number}`
+  toast(
+    problem
+      ? i18n.t('git:merge.failed', { number, reason: problem })
+      : i18n.t('git:merge.done', { number, base: request.base }),
+    problem
+      ? { label: i18n.t(LABEL.openPr), onClick: () => runNext(projectPath, 'openPr') }
+      : undefined,
+    { tone: problem ? 'warning' : 'success' },
   )
 }

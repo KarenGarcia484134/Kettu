@@ -1,9 +1,12 @@
 // A project's files for the Files pane: listed, read and searched through git when the project
 // is in a repository, and through a bounded walk of the folder when it is not.
 
+import { execFile, type ExecFileException } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { constants, type Stats } from 'node:fs'
+import { constants, type BigIntStats, type Stats } from 'node:fs'
 import {
+  access,
+  chmod,
   copyFile,
   cp,
   lstat,
@@ -14,6 +17,7 @@ import {
   realpath,
   rename,
   rm,
+  rmdir,
   stat,
   symlink,
   unlink,
@@ -26,7 +30,10 @@ import {
   FILE_READ_LIMIT,
   FILE_SEARCH_LIMIT,
   HTML_PREVIEW_LIMIT,
+  copyFileName,
   fileReadLimit,
+  formatFileMatchPreview,
+  isRelativePathWithin,
   type DeviceFileContent,
   type FileContent,
   type FileList,
@@ -42,7 +49,8 @@ import { HostError, invalidParams, notFound } from './errors'
 import { commandFailureText, GIT_TIMEOUT_MS, type Exec, type ExecResult } from './git/exec'
 import { t } from './i18n'
 import { mapLimit } from './map-limit'
-import { isAbsolutePath, pathKey } from './paths'
+import { canonicalizePath, isAbsolutePath, pathKey } from './paths'
+import { decodeText, type EncodingChoice } from './text-encoding/decode'
 
 export interface FilesLimits {
   list: number
@@ -53,6 +61,8 @@ export interface FilesLimits {
   matchChars: number
   /** Files the search reads when the project is not in a repository. */
   scanFiles: number
+  /** Total file bytes the non-git search reads before skipping remaining files. */
+  scanBytes: number
   /** Directory levels below the project the walk reads. */
   depth: number
   /** Empty folders the list names. */
@@ -68,6 +78,7 @@ const DEFAULT_LIMITS: FilesLimits = {
   search: FILE_SEARCH_LIMIT,
   matchChars: FILE_MATCH_CHARS,
   scanFiles: 5_000,
+  scanBytes: 64 * 1024 * 1024,
   depth: 20,
   folders: 5_000,
   folderScan: 20_000,
@@ -77,6 +88,7 @@ const GIT_MAX_BUFFER = 64 * 1024 * 1024
 // The same prefix git looks at to call a file binary.
 const BINARY_PROBE_BYTES = 8_000
 const SCAN_BATCH = 16
+const SCAN_BATCH_BYTES = 16 * 1024 * 1024
 const SKIPPED_DIRECTORIES: ReadonlySet<string> = new Set(['.git', 'node_modules'])
 const EMPTY_SEARCH: FileSearch = { matches: [], truncated: false }
 // Copies named after a taken name: `name copy.ext`, then `name copy 2.ext` and on.
@@ -102,6 +114,10 @@ export interface FilesServiceDeps {
   chmodHandle?(handle: FileHandle, mode: number): Promise<void>
   /** Wraps the open FileHandle used during in-place writes, for tests. */
   wrapInPlaceHandle?(handle: FileHandle): InPlaceHandle
+  /** Overrides macOS extended-attribute detection and migration during atomic replacement, for tests. */
+  macosExtendedAttributes?: MacosExtendedAttributesOps
+  /** Overrides `fs.rename` during entry moves/renames, for tests. */
+  renameEntry?(from: string, to: string): Promise<void>
 }
 
 function byCodeUnit(a: string, b: string): number {
@@ -154,12 +170,12 @@ function groupByTopSegment(paths: readonly string[]): string[][] {
 /**
  * Picks up to `limit` paths across groups with water-filling fairness: smaller groups keep all
  * paths while oversized groups share the remaining budget equally, keeping shallowest paths first
- * inside each group. Returns paths sorted by code unit.
+ * inside each group. Returns kept paths sorted by code unit alongside any dropped paths.
  */
 function selectFairPaths(
   groups: readonly (readonly string[])[],
   limit: number,
-): { paths: string[]; truncated: boolean } {
+): { paths: string[]; dropped: string[]; truncated: boolean } {
   const nonEmpty: string[][] = []
   let rawTotal = 0
   for (const group of groups) {
@@ -168,15 +184,21 @@ function selectFairPaths(
     nonEmpty.push(unique)
     rawTotal += unique.length
   }
-  if (rawTotal === 0) return { paths: [], truncated: false }
+  if (rawTotal === 0) return { paths: [], dropped: [], truncated: false }
   if (rawTotal <= limit) {
     const merged: string[] = []
     for (const group of nonEmpty) {
       for (const file of group) merged.push(file)
     }
-    return { paths: sortedUnique(merged), truncated: false }
+    return { paths: sortedUnique(merged), dropped: [], truncated: false }
   }
-  if (limit <= 0) return { paths: [], truncated: true }
+  if (limit <= 0) {
+    const merged: string[] = []
+    for (const group of nonEmpty) {
+      for (const file of group) merged.push(file)
+    }
+    return { paths: [], dropped: sortedUnique(merged), truncated: true }
+  }
 
   const seen = new Set<string>()
   const deduped: string[][] = []
@@ -198,7 +220,7 @@ function selectFairPaths(
     for (const group of deduped) {
       for (const file of group) merged.push(file)
     }
-    return { paths: sortedUnique(merged), truncated: false }
+    return { paths: sortedUnique(merged), dropped: [], truncated: false }
   }
 
   const ordered = deduped
@@ -229,18 +251,121 @@ function selectFairPaths(
   }
 
   const picked: string[] = []
+  const dropped: string[] = []
   for (let i = 0; i < ordered.length; i++) {
     const group = ordered[i]!.group
     const quota = quotas[i] ?? 0
-    if (quota <= 0) continue
+    if (quota <= 0) {
+      for (const file of group) dropped.push(file)
+      continue
+    }
     if (quota >= group.length) {
       for (const file of group) picked.push(file)
     } else {
       const shallowFirst = [...group].sort(byDepthThenCodeUnit)
       for (let j = 0; j < quota; j++) picked.push(shallowFirst[j]!)
+      for (let j = quota; j < shallowFirst.length; j++) dropped.push(shallowFirst[j]!)
     }
   }
-  return { paths: sortedUnique(picked), truncated: true }
+  return { paths: sortedUnique(picked), dropped, truncated: true }
+}
+
+function hasAncestorFolder(folder: string, set: ReadonlySet<string>): boolean {
+  for (let slash = folder.lastIndexOf('/'); slash > 0; slash = folder.lastIndexOf('/', slash - 1)) {
+    if (set.has(folder.slice(0, slash))) return true
+  }
+  return false
+}
+
+function firstMissingFolderPrefix(folder: string, knownFolders: ReadonlySet<string>): string {
+  for (let slash = folder.indexOf('/'); slash > 0; slash = folder.indexOf('/', slash + 1)) {
+    const prefix = folder.slice(0, slash)
+    if (!knownFolders.has(prefix)) return prefix
+  }
+  return folder
+}
+
+function outermostFolders(candidates: Iterable<string>): Set<string> {
+  const ordered = [...candidates].sort(byDepthThenCodeUnit)
+  const minimal = new Set<string>()
+  for (const folder of ordered) {
+    if (!hasAncestorFolder(folder, minimal)) minimal.add(folder)
+  }
+  return minimal
+}
+
+/**
+ * Resolves the outermost folders whose contents were dropped or left unread during a truncated
+ * listing, bounded to `limit` by collapsing deepest folders into their parent when needed so
+ * every truncated branch remains reachable via on-demand `files.listFolder` expansion.
+ */
+function collectPartialFolders(options: {
+  keptPaths: readonly string[]
+  keptFolders: readonly string[]
+  droppedPaths: readonly string[]
+  extraPartial?: readonly string[]
+  limit: number
+}): { partialFolders: string[]; rootTruncated: boolean } {
+  const { keptPaths, keptFolders, droppedPaths, extraPartial, limit } = options
+  const keptKnownFolders = new Set<string>()
+  const addAncestors = (folder: string): void => {
+    for (let cur = folder; cur !== '' && !keptKnownFolders.has(cur); cur = folderOf(cur)) {
+      keptKnownFolders.add(cur)
+    }
+  }
+  for (const file of keptPaths) addAncestors(folderOf(file))
+  for (const folder of keptFolders) addAncestors(folder)
+
+  const candidates = new Set<string>()
+  let rootTruncated = false
+  for (const file of droppedPaths) {
+    const parent = folderOf(file)
+    if (parent === '') {
+      rootTruncated = true
+      continue
+    }
+    candidates.add(firstMissingFolderPrefix(parent, keptKnownFolders))
+  }
+  for (const folder of extraPartial ?? []) {
+    if (folder === '') {
+      rootTruncated = true
+      continue
+    }
+    candidates.add(firstMissingFolderPrefix(folder, keptKnownFolders))
+  }
+  if (candidates.size === 0) return { partialFolders: [], rootTruncated }
+  if (limit <= 0) return { partialFolders: [], rootTruncated: true }
+
+  let minimal = outermostFolders(candidates)
+  while (minimal.size > limit) {
+    let maxDepth = 0
+    for (const folder of minimal) {
+      const depth = pathDepth(folder)
+      if (depth > maxDepth) maxDepth = depth
+    }
+    if (maxDepth === 0) {
+      rootTruncated = true
+      return { partialFolders: [...minimal].sort(byCodeUnit).slice(0, limit), rootTruncated }
+    }
+    const next = new Set<string>()
+    for (const folder of minimal) {
+      if (pathDepth(folder) === maxDepth) {
+        const parent = folderOf(folder)
+        if (parent !== '') next.add(parent)
+        else rootTruncated = true
+      } else {
+        next.add(folder)
+      }
+    }
+    minimal = outermostFolders(next)
+  }
+  return { partialFolders: [...minimal].sort(byCodeUnit), rootTruncated }
+}
+
+interface InternalFileList {
+  list: FileList
+  /** Whether entries directly at this folder's root were dropped or omitted. */
+  rootTruncated: boolean
 }
 
 /**
@@ -265,7 +390,22 @@ function decode(bytes: Buffer): { text: string; editable: boolean } {
   }
 }
 
-const versionOf = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')
+/** The version of a file read whole, to compare it with later. */
+export const versionOf = (bytes: Uint8Array): string =>
+  createHash('sha256').update(bytes).digest('hex')
+
+// Prefix distinguishes stat+sample tokens for >limit files from raw SHA-256 content hashes.
+const OVERSIZE_VERSION_PREFIX = 'stat:'
+const OVERSIZE_SAMPLE_BYTES = 8 * 1024
+
+/** The encoding the user chose for a file, by its absolute path. */
+export type EncodingChoiceOf = (file: string) => Promise<EncodingChoice>
+
+/** `FileContent` with a version token on `binary` and `too-large` results for conflict checks. */
+export type VersionedFileContent =
+  | Exclude<FileContent, { kind: 'binary' | 'too-large' }>
+  | (Extract<FileContent, { kind: 'binary' }> & { version: string })
+  | (Extract<FileContent, { kind: 'too-large' }> & { version: string })
 
 // Windows refuses to replace a file another program holds open; a write in place still works.
 const RENAME_REFUSED: ReadonlySet<string> = new Set(['EPERM', 'EACCES', 'EBUSY'])
@@ -301,6 +441,145 @@ export async function preserveFileMode(
   }
 }
 
+// Attached automatically by the macOS 13+ kernel to newly created files and immutable from
+// user space, so its sole presence does not require seeding the replacement temp file from `real`.
+const KERNEL_MANAGED_MACOS_XATTRS: ReadonlySet<string> = new Set(['com.apple.provenance'])
+
+const MACOS_XATTR_TIMEOUT_MS = 30_000
+const MACOS_XATTR_MAX_BUFFER = 4 * 1024 * 1024
+
+// Error signatures emitted by `/usr/bin/xattr` on volumes without extended-attribute support
+// (e.g. NFSv3 or FUSE mounts).
+const XATTR_UNSUPPORTED_PATTERN =
+  /\b(?:ENOTSUP|EOPNOTSUPP|ENOSYS)\b|\[Errno (?:45|78)\]|Operation not supported|Function not implemented/i
+
+export type RunSystemCommand = (
+  file: string,
+  args: readonly string[],
+  options: { timeoutMs: number; maxBuffer: number; env: NodeJS.ProcessEnv },
+) => Promise<{ stdout: string; stderr: string }>
+
+export interface MacosExtendedAttributesOps {
+  /**
+   * Returns whether `sourcePath` has extended attributes (Finder tags, resource forks, Finder
+   * info, custom xattrs, etc.) that must be migrated onto the atomic replacement temp file.
+   */
+  hasExtendedAttributes(sourcePath: string): Promise<boolean>
+  /**
+   * Copies extended attributes from `sourcePath` onto the already-created `tempPath` without
+   * replacing `tempPath`'s inode. Throws if attributes cannot be preserved safely.
+   */
+  copyExtendedAttributes(sourcePath: string, tempPath: string): Promise<void>
+}
+
+function runSystemCommand(
+  file: string,
+  args: readonly string[],
+  options: { timeoutMs: number; maxBuffer: number; env: NodeJS.ProcessEnv },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      file,
+      args,
+      {
+        encoding: 'utf8',
+        timeout: options.timeoutMs,
+        maxBuffer: options.maxBuffer,
+        env: options.env,
+        windowsHide: true,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const err = error as ExecFileException & { stdout?: string; stderr?: string }
+          err.stdout = stdout
+          err.stderr = stderr
+          reject(err)
+          return
+        }
+        resolve({ stdout, stderr })
+      },
+    )
+  })
+}
+
+/**
+ * Parses `/usr/bin/xattr -s` output into attribute names that require migration onto a newly
+ * created replacement file, excluding kernel-managed `com.apple.provenance`.
+ */
+export function parsePreservableMacosXattrs(stdout: string): string[] {
+  return stdout
+    .split('\n')
+    .map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+    .filter((line) => line !== '' && !KERNEL_MANAGED_MACOS_XATTRS.has(line))
+}
+
+function isXattrUnsupportedError(error: unknown): boolean {
+  const err = error as (NodeJS.ErrnoException & { stderr?: string }) | undefined
+  const code = typeof err?.code === 'string' ? err.code : ''
+  if (code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS') return true
+  const detail = `${err?.stderr ?? ''}\n${err?.message ?? ''}`
+  return XATTR_UNSUPPORTED_PATTERN.test(detail)
+}
+
+/**
+ * macOS extended-attribute preservation helpers backed by `/usr/bin/xattr` and `/bin/cp`.
+ * Using `/bin/cp -- src tmp` delegates to Apple's kernel-backed `fcopyfile(COPYFILE_XATTR)` so
+ * arbitrarily large binary resource forks, Finder tag plists, FinderInfo, compressed files, and
+ * kernel-protected attributes (such as `com.apple.macl`) are handled safely without `ARG_MAX`
+ * limits or shell interpolation.
+ */
+export function createMacosExtendedAttributesOps(
+  runCommand: RunSystemCommand = runSystemCommand,
+): MacosExtendedAttributesOps {
+  return {
+    async hasExtendedAttributes(sourcePath: string): Promise<boolean> {
+      try {
+        const { stdout, stderr } = await runCommand('/usr/bin/xattr', ['-s', '--', sourcePath], {
+          timeoutMs: MACOS_XATTR_TIMEOUT_MS,
+          maxBuffer: MACOS_XATTR_MAX_BUFFER,
+          env: { ...process.env, LC_ALL: 'C' },
+        })
+        if (stderr.trim() !== '') {
+          throw new Error(`Failed to inspect macOS extended attributes: ${stderr.trim()}`)
+        }
+        return parsePreservableMacosXattrs(stdout).length > 0
+      } catch (error) {
+        if (isXattrUnsupportedError(error)) return false
+        const detail =
+          (error as { stderr?: string } | undefined)?.stderr?.trim() ||
+          (error instanceof Error ? error.message : String(error))
+        throw new Error(
+          `Unable to inspect macOS extended attributes before replacing file: ${detail}`,
+          { cause: error },
+        )
+      }
+    },
+
+    async copyExtendedAttributes(sourcePath: string, tempPath: string): Promise<void> {
+      try {
+        const { stderr } = await runCommand('/bin/cp', ['--', sourcePath, tempPath], {
+          timeoutMs: MACOS_XATTR_TIMEOUT_MS,
+          maxBuffer: MACOS_XATTR_MAX_BUFFER,
+          env: { ...process.env, LC_ALL: 'C' },
+        })
+        if (stderr.trim() !== '') {
+          throw new Error(`macOS extended attributes copy reported a warning: ${stderr.trim()}`)
+        }
+      } catch (error) {
+        const detail =
+          (error as { stderr?: string } | undefined)?.stderr?.trim() ||
+          (error instanceof Error ? error.message : String(error))
+        throw new Error(
+          `Unable to preserve macOS extended attributes before replacing file: ${detail}`,
+          { cause: error },
+        )
+      }
+    },
+  }
+}
+
+const DEFAULT_MACOS_XATTR_OPS = createMacosExtendedAttributesOps()
+
 function isBinary(bytes: Buffer): boolean {
   return bytes.subarray(0, BINARY_PROBE_BYTES).includes(0)
 }
@@ -334,14 +613,52 @@ export async function readBytes(
   handle: Pick<InPlaceHandle, 'read'>,
   length: number,
 ): Promise<Buffer> {
+  return readBytesAt(handle, 0, length)
+}
+
+export async function readBytesAt(
+  handle: Pick<InPlaceHandle, 'read'>,
+  position: number,
+  length: number,
+): Promise<Buffer> {
   const buffer = Buffer.allocUnsafe(length)
   let filled = 0
   while (filled < length) {
-    const { bytesRead } = await handle.read(buffer, filled, length - filled, filled)
+    const { bytesRead } = await handle.read(buffer, filled, length - filled, position + filled)
     if (bytesRead === 0) break
     filled += bytesRead
   }
   return buffer.subarray(0, filled)
+}
+
+/**
+ * Computes a conflict-check token for a file larger than the read limit without loading it into
+ * memory: combines device, inode, byte size, nanosecond mtime, and bounded head/mid/tail samples.
+ */
+export async function oversizeVersionFromHandle(
+  handle: FileHandle,
+  info: BigIntStats,
+): Promise<string> {
+  const hash = createHash('sha256')
+  hash.update(
+    `${info.dev.toString()}:${info.ino.toString()}:${info.size.toString()}:${info.mtimeNs.toString()}\0`,
+  )
+  if (info.size <= BigInt(Number.MAX_SAFE_INTEGER)) {
+    const size = Number(info.size)
+    const sample = Math.min(OVERSIZE_SAMPLE_BYTES, size)
+    const head = sample > 0 ? await readBytesAt(handle, 0, sample) : Buffer.alloc(0)
+    const midStart = Math.max(0, Math.floor((size - sample) / 2))
+    const mid = midStart > 0 ? await readBytesAt(handle, midStart, sample) : Buffer.alloc(0)
+    const tailStart = Math.max(0, size - sample)
+    const tail =
+      tailStart > midStart ? await readBytesAt(handle, tailStart, sample) : Buffer.alloc(0)
+    for (const chunk of [head, mid, tail]) {
+      hash.update(`${chunk.byteLength}:`)
+      hash.update(chunk)
+      hash.update('\0')
+    }
+  }
+  return `${OVERSIZE_VERSION_PREFIX}${hash.digest('hex')}`
 }
 
 /** Writes all of `data` starting at `startOffset`, looping across short writes and failing on zero progress. */
@@ -482,17 +799,8 @@ async function writeNew(at: string, bytes: Uint8Array): Promise<void> {
   await handle.close()
 }
 
-/** A line as a match shows it: without its line end and cut to `chars` characters. */
-function cutLine(line: string, chars: number): string {
-  const text = line.endsWith('\r') ? line.slice(0, -1) : line
-  if (text.length <= chars) return text
-  // Do not leave half of a surrogate pair at the cut.
-  const end = /[\uD800-\uDBFF]/.test(text[chars - 1] ?? '') ? chars - 1 : chars
-  return text.slice(0, end)
-}
-
 /** Parses `git grep -z -n` output: `path NUL line NUL text LF`, in that order. */
-function parseGrep(output: string, limit: number, chars: number): FileSearch {
+function parseGrep(output: string, query: string, limit: number, chars: number): FileSearch {
   const matches: FileMatch[] = []
   let at = 0
   while (at < output.length) {
@@ -507,19 +815,54 @@ function parseGrep(output: string, limit: number, chars: number): FileSearch {
     matches.push({
       path: output.slice(at, pathEnd),
       line: Number(output.slice(pathEnd + 1, lineEnd)),
-      text: cutLine(output.slice(lineEnd + 1, textEnd), chars),
+      text: formatFileMatchPreview(output.slice(lineEnd + 1, textEnd), query, chars),
     })
     at = textEnd + 1
   }
   return { matches, truncated: false }
 }
 
-/** The name of the `n`th copy of `name`: `a copy.ts`, `a copy 2.ts`; a folder keeps no extension. */
-export function copyName(name: string, n: number, folder: boolean): string {
-  const dot = folder ? -1 : name.lastIndexOf('.')
-  // A leading dot starts a name such as `.env`, not an extension.
-  const [stem, extension] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, '']
-  return `${stem} copy${n > 1 ? ` ${n}` : ''}${extension}`
+/**
+ * The name of the `n`th copy of `name`: `a copy.ts`, `a copy 2.ts`; a folder keeps no extension.
+ * Clamps the stem to stay within the platform's 255-unit filename component limit, or returns
+ * `null` when even one stem character plus suffix and extension cannot fit.
+ */
+export function copyName(
+  name: string,
+  n: number,
+  folder: boolean,
+  platform?: Platform,
+): string | null {
+  return copyFileName(name, n, folder, platform)
+}
+
+/**
+ * Builds a short, fixed-length sibling temporary path in the same directory as `real` so atomic
+ * replacement of long filenames (e.g. 236-255 chars/bytes) never exceeds filesystem filename
+ * component limits.
+ */
+export function atomicWriteTempPathFor(
+  real: string,
+  platform: Platform = process.platform === 'win32' ? 'win32' : 'linux',
+): string {
+  const paths = platform === 'win32' ? path.win32 : path.posix
+  return paths.join(paths.dirname(real), `.kettu-${randomBytes(8).toString('hex')}.kettu-tmp`)
+}
+
+/**
+ * Whether renaming directory `source` to `target` places it inside itself based on platform path
+ * rules (`win32` folds case; `darwin`/`linux` check exact prefixes here and verify disk realpaths
+ * and inodes in `precheckParentFolders` so case-sensitive volumes still permit distinct-case names).
+ */
+export function isDirectoryRenameIntoItself(
+  source: string,
+  target: string,
+  platform: Platform,
+): boolean {
+  const parent = folderOf(target)
+  if (parent === '') return false
+  if (platform === 'win32') return isRelativePathWithin(parent, source, 'win32')
+  return parent === source || parent.startsWith(`${source}/`)
 }
 
 const nameOf = (relative: string): string => relative.slice(relative.lastIndexOf('/') + 1)
@@ -543,35 +886,117 @@ export type UploadSource = { bytes: ArrayBuffer } | { path: string }
 /** Makes a new entry at a path where nothing may be, and leaves nothing there when it fails. */
 type MakeAt = (at: string) => Promise<void>
 
+type PreparedScanFile =
+  | { kind: 'skip' }
+  | { kind: 'oversized' }
+  | {
+      kind: 'read'
+      relative: string
+      real: string
+      size: number
+      limit: number
+      probedNonBinary: boolean
+    }
+
+type LockMode = 'shared' | 'exclusive'
+
+interface LockWaiter {
+  mode: LockMode
+  grant: () => void
+}
+
+interface LockSlot {
+  shared: number
+  exclusive: boolean
+  waiters: LockWaiter[]
+}
+
 class KeyLock {
-  private readonly tails = new Map<string, Promise<void>>()
+  private readonly slots = new Map<string, LockSlot>()
 
   async run<T>(keys: readonly string[], fn: () => Promise<T>): Promise<T> {
-    const ordered = [...new Set(keys)].sort()
+    return this.runLock({ exclusive: keys }, fn)
+  }
+
+  async runLock<T>(
+    locks: { exclusive?: readonly string[]; shared?: readonly string[] },
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const modes = new Map<string, LockMode>()
+    for (const key of locks.shared ?? []) modes.set(key, 'shared')
+    for (const key of locks.exclusive ?? []) modes.set(key, 'exclusive')
+    const ordered = [...modes.entries()].sort(([a], [b]) => byCodeUnit(a, b))
     return this.acquire(ordered, 0, fn)
   }
 
+  private acquireKey(key: string, mode: LockMode): Promise<void> {
+    let slot = this.slots.get(key)
+    if (!slot) {
+      slot = { shared: 0, exclusive: false, waiters: [] }
+      this.slots.set(key, slot)
+    }
+    if (mode === 'shared') {
+      if (!slot.exclusive && slot.waiters.length === 0) {
+        slot.shared++
+        return Promise.resolve()
+      }
+    } else if (!slot.exclusive && slot.shared === 0 && slot.waiters.length === 0) {
+      slot.exclusive = true
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      slot.waiters.push({ mode, grant: resolve })
+    })
+  }
+
+  private releaseKey(key: string, mode: LockMode): void {
+    const slot = this.slots.get(key)
+    if (!slot) return
+    if (mode === 'shared') slot.shared--
+    else slot.exclusive = false
+
+    if (!slot.exclusive && slot.shared === 0) {
+      const next = slot.waiters[0]
+      if (next) {
+        if (next.mode === 'exclusive') {
+          slot.waiters.shift()
+          slot.exclusive = true
+          next.grant()
+        } else {
+          while (slot.waiters[0]?.mode === 'shared') {
+            const waiter = slot.waiters.shift()!
+            slot.shared++
+            waiter.grant()
+          }
+        }
+      }
+    }
+    if (!slot.exclusive && slot.shared === 0 && slot.waiters.length === 0) {
+      this.slots.delete(key)
+    }
+  }
+
   private async acquire<T>(
-    keys: readonly string[],
+    entries: readonly (readonly [string, LockMode])[],
     index: number,
     fn: () => Promise<T>,
   ): Promise<T> {
-    if (index >= keys.length) return fn()
-    const key = keys[index]!
-    const prev = this.tails.get(key) ?? Promise.resolve()
-    let release!: () => void
-    const next = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    this.tails.set(key, next)
-    await prev
+    if (index >= entries.length) return fn()
+    const [key, mode] = entries[index]!
+    await this.acquireKey(key, mode)
     try {
-      return await this.acquire(keys, index + 1, fn)
+      return await this.acquire(entries, index + 1, fn)
     } finally {
-      release()
-      if (this.tails.get(key) === next) this.tails.delete(key)
+      this.releaseKey(key, mode)
     }
   }
+}
+
+/** A list with its digest, or only the digest when it is the one the caller already holds. */
+export function answerFileList(list: FileList, known: string | undefined): FileList {
+  const digest = createHash('sha256').update(JSON.stringify(list)).digest('hex').slice(0, 32)
+  if (known !== digest) return { ...list, digest }
+  return { paths: [], folders: [], truncated: list.truncated, digest, unchanged: true }
 }
 
 export class FilesService {
@@ -589,9 +1014,55 @@ export class FilesService {
     return this.deps.platform === 'darwin' ? key.toLowerCase() : key
   }
 
+  /**
+   * Runs `fn` while nothing else of the host writes, moves or renames the entries at the real paths
+   * `reals`, which are inside `top`. For a caller that has checked them itself.
+   */
+  exclusive<T>(top: string, reals: readonly string[], fn: () => Promise<T>): Promise<T> {
+    return this.locks.runLock(
+      {
+        exclusive: reals.map((real) => this.lockKey(real)),
+        shared: reals.flatMap((real) => this.ancestorLockKeys(top, real)),
+      },
+      fn,
+    )
+  }
+
+  /**
+   * Replaces the regular file at the real path `real` as `write` does, for a caller that has
+   * checked it and holds it with `exclusive`. `check` runs once the new bytes are beside the file
+   * and stops them from taking its place by throwing.
+   */
+  replaceAllowed(
+    real: string,
+    bytes: Buffer,
+    mode: number,
+    check: () => Promise<void>,
+  ): Promise<FileWritten> {
+    return this.replace(real, bytes, mode, this.limits.read, check)
+  }
+
+  /** Canonical lock keys for every ancestor directory strictly between `top` and `real`. */
+  private ancestorLockKeys(top: string, real: string): string[] {
+    const topKey = this.lockKey(top)
+    const keys: string[] = []
+    let current = this.paths.dirname(real)
+    while (current !== real) {
+      const key = this.lockKey(current)
+      if (key === topKey || !this.within(top, current)) break
+      keys.push(key)
+      const parent = this.paths.dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+    return keys
+  }
+
   /** The files under `root`, relative and sorted. `root` is a canonical project path. */
   async list(root: string): Promise<FileList> {
-    return (await this.listGit(root, this.limits.list, 0)) ?? this.walk(root, this.limits.list)
+    return (
+      (await this.listGit(root, this.limits.list, 0)) ?? (await this.walk(root, this.limits.list))
+    ).list
   }
 
   /**
@@ -599,7 +1070,11 @@ export class FilesService {
    * reported with a trailing slash and tracked gitlink submodules) instead of dropping them.
    * Returns null when `root` is not in a git repository or git is unavailable.
    */
-  private async listGit(root: string, limit: number, depth: number): Promise<FileList | null> {
+  private async listGit(
+    root: string,
+    limit: number,
+    depth: number,
+  ): Promise<InternalFileList | null> {
     const [staged, others, deleted, untracked, excluded] = await Promise.all([
       this.git(root, ['ls-files', '-z', '--stage']),
       this.git(root, ['ls-files', '-z', '--others', '--exclude-standard']),
@@ -667,15 +1142,29 @@ export class FilesService {
     if (depth === 0 && ignored.split('\0').includes('./')) {
       const truncated = ownPaths.length > limit
       const kept = truncated ? ownPaths.slice(0, limit) : ownPaths
+      const dropped = truncated ? ownPaths.slice(limit) : []
       const top = await this.realRoot(root)
       const own = await this.children(top, top, '', limit)
+      const { partialFolders, rootTruncated } =
+        dropped.length > 0
+          ? collectPartialFolders({
+              keptPaths: kept,
+              keptFolders: empty,
+              droppedPaths: dropped,
+              limit: this.limits.folders,
+            })
+          : { partialFolders: [], rootTruncated: false }
       return {
-        paths: kept,
-        folders: empty,
-        ignored: own.files,
-        ignoredFolders: own.folders,
-        ...(own.externalSymlinks && { externalSymlinks: own.externalSymlinks }),
-        truncated: truncated || own.truncated,
+        list: {
+          paths: kept,
+          folders: empty,
+          ignored: own.files,
+          ignoredFolders: own.folders,
+          ...(partialFolders.length > 0 && { partialFolders }),
+          ...(own.externalSymlinks && { externalSymlinks: own.externalSymlinks }),
+          truncated: truncated || own.truncated,
+        },
+        rootTruncated: rootTruncated || own.truncated,
       }
     }
 
@@ -683,6 +1172,7 @@ export class FilesService {
     const nestedFolders: string[] = []
     const nestedIgnoredFiles: string[] = []
     const nestedIgnoredFolders: string[] = []
+    const nestedPartialFolders: string[] = []
     const nestedExternalSymlinks: string[] = []
     let nestedTruncated = false
 
@@ -707,19 +1197,26 @@ export class FilesService {
       })
       for (const item of results) {
         if (!item) continue
-        const { prefix, sub } = item
+        const { prefix, sub: subResult } = item
+        const { list: sub, rootTruncated: subRootTruncated } = subResult
         const withPrefix = (entry: string): string => `${prefix}/${entry}`
         if (sub.paths.length > 0) nestedGroups.push(sub.paths.map(withPrefix))
         for (const f of sub.folders) nestedFolders.push(withPrefix(f))
         for (const p of sub.ignored ?? []) nestedIgnoredFiles.push(withPrefix(p))
         for (const f of sub.ignoredFolders ?? []) nestedIgnoredFolders.push(withPrefix(f))
+        if (subRootTruncated) nestedPartialFolders.push(prefix)
+        else {
+          for (const f of sub.partialFolders ?? []) nestedPartialFolders.push(withPrefix(f))
+        }
         for (const link of sub.externalSymlinks ?? []) nestedExternalSymlinks.push(withPrefix(link))
         if (
           sub.paths.length === 0 &&
           sub.folders.length === 0 &&
           (sub.ignored?.length ?? 0) === 0 &&
           (sub.ignoredFolders?.length ?? 0) === 0 &&
-          (sub.externalSymlinks?.length ?? 0) === 0
+          (sub.partialFolders?.length ?? 0) === 0 &&
+          (sub.externalSymlinks?.length ?? 0) === 0 &&
+          !subRootTruncated
         ) {
           nestedFolders.push(prefix)
         }
@@ -727,18 +1224,29 @@ export class FilesService {
       }
     } else if (nested.length > 0 && ownPaths.length > limit) {
       nestedTruncated = true
+      for (const prefix of nested) nestedPartialFolders.push(prefix)
     }
 
     const selected =
       ownPaths.length > limit || nestedGroups.length > 0
         ? selectFairPaths([...ownGroups, ...nestedGroups], limit)
-        : { paths: ownPaths, truncated: false }
+        : { paths: ownPaths, dropped: [], truncated: false }
     const truncatedPaths = selected.truncated || nestedTruncated
     const kept = selected.paths
     const allFolders =
       nestedFolders.length > 0
         ? sortedUnique([...empty, ...nestedFolders]).slice(0, this.limits.folders)
         : empty
+    const { partialFolders, rootTruncated } =
+      selected.dropped.length > 0 || nestedPartialFolders.length > 0
+        ? collectPartialFolders({
+            keptPaths: kept,
+            keptFolders: allFolders,
+            droppedPaths: selected.dropped,
+            extraPartial: nestedPartialFolders,
+            limit: this.limits.folders,
+          })
+        : { partialFolders: [], rootTruncated: false }
     const allExternalSymlinks =
       nestedExternalSymlinks.length > 0
         ? sortedUnique(nestedExternalSymlinks).slice(0, this.limits.folders)
@@ -748,12 +1256,16 @@ export class FilesService {
     const ownIgnored = this.ignoredEntries(ignored, ignoredBudget)
     if (nestedIgnoredFiles.length === 0 && nestedIgnoredFolders.length === 0) {
       return {
-        paths: kept,
-        folders: allFolders,
-        ignored: ownIgnored.files,
-        ignoredFolders: ownIgnored.folders,
-        ...(allExternalSymlinks.length > 0 && { externalSymlinks: allExternalSymlinks }),
-        truncated: truncatedPaths || ownIgnored.truncated,
+        list: {
+          paths: kept,
+          folders: allFolders,
+          ignored: ownIgnored.files,
+          ignoredFolders: ownIgnored.folders,
+          ...(partialFolders.length > 0 && { partialFolders }),
+          ...(allExternalSymlinks.length > 0 && { externalSymlinks: allExternalSymlinks }),
+          truncated: truncatedPaths || ownIgnored.truncated,
+        },
+        rootTruncated,
       }
     }
     const mergedIgnored = this.mergeIgnored(
@@ -764,12 +1276,16 @@ export class FilesService {
       ignoredBudget,
     )
     return {
-      paths: kept,
-      folders: allFolders,
-      ignored: mergedIgnored.files,
-      ignoredFolders: mergedIgnored.folders,
-      ...(allExternalSymlinks.length > 0 && { externalSymlinks: allExternalSymlinks }),
-      truncated: truncatedPaths || ownIgnored.truncated || mergedIgnored.truncated,
+      list: {
+        paths: kept,
+        folders: allFolders,
+        ignored: mergedIgnored.files,
+        ignoredFolders: mergedIgnored.folders,
+        ...(partialFolders.length > 0 && { partialFolders }),
+        ...(allExternalSymlinks.length > 0 && { externalSymlinks: allExternalSymlinks }),
+        truncated: truncatedPaths || ownIgnored.truncated || mergedIgnored.truncated,
+      },
+      rootTruncated,
     }
   }
 
@@ -870,6 +1386,7 @@ export class FilesService {
         return
       }
       if (depth >= this.limits.depth || entries.some((entry) => entry.name === '.git')) return
+      entries.sort((a, b) => byCodeUnit(a.name, b.name))
       for (const entry of entries) {
         if (full()) return
         if (entry.isDirectory() && !SKIPPED_DIRECTORIES.has(entry.name)) {
@@ -877,10 +1394,14 @@ export class FilesService {
         }
       }
     }
-    for (const candidate of candidates) {
+    const orderedCandidates = sortedUnique(
+      candidates.flatMap((candidate) =>
+        candidate.endsWith('/') && candidate.length > 1 ? [candidate.slice(0, -1)] : [],
+      ),
+    )
+    for (const folder of orderedCandidates) {
       if (full()) break
-      const folder = candidate.endsWith('/') ? candidate.slice(0, -1) : ''
-      if (folder !== '') await scan(folder, folder.split('/').length)
+      await scan(folder, folder.split('/').length)
     }
     const ignored = new Set<string>()
     for (let from = 0; from < found.length; from += IGNORE_BATCH) {
@@ -977,21 +1498,25 @@ export class FilesService {
    * A file's text, or its grant when it is media or a document, or why there is none.
    * `relativePath` uses `/` between segments. A file named as media is one only if its first
    * bytes say so; `asText` reads
-   * it as any other file. A paired `device` gets media described instead of granted.
+   * it as any other file. A paired `device` gets media described instead of granted. With
+   * `choiceOf` the text is for showing: in the encoding chosen or recognized. Without it, as for
+   * agents, it is always read as UTF-8.
    */
-  read(root: string, relativePath: string, asText?: boolean): Promise<FileContent>
+  read(root: string, relativePath: string, asText?: boolean): Promise<VersionedFileContent>
   read(
     root: string,
     relativePath: string,
     asText: boolean | undefined,
     device: boolean,
-  ): Promise<FileContent | DeviceFileContent>
+    choiceOf?: EncodingChoiceOf,
+  ): Promise<VersionedFileContent | DeviceFileContent>
   async read(
     root: string,
     relativePath: string,
     asText = false,
     device = false,
-  ): Promise<FileContent | DeviceFileContent> {
+    choiceOf?: EncodingChoiceOf,
+  ): Promise<VersionedFileContent | DeviceFileContent> {
     const relative = this.normalize(relativePath)
     const real = await this.resolveInside(root, relative)
     const info = await this.fileStat(real, relative)
@@ -1002,30 +1527,128 @@ export class FilesService {
       const grant = await this.deps.media(real, info)
       if (grant) return { kind: 'media', path: relative, grant }
     }
-    return this.content(real, relative, info)
+    return this.content(real, relative, await choiceOf?.(this.paths.join(root, relative)))
   }
 
   /**
    * The regular file at `real`, a real path the caller has allowed, read as `read` reads a file
    * named as no media, under the name `shown`.
    */
-  async readAllowed(real: string, shown: string): Promise<FileContent> {
-    return this.content(real, shown, await this.fileStat(real, shown))
+  async readAllowed(real: string, shown: string): Promise<VersionedFileContent> {
+    await this.fileStat(real, shown)
+    return this.content(real, shown)
   }
 
   private readLimit(shown: string): number {
     return fileReadLimit(shown, this.limits.read, this.limits.htmlRead)
   }
 
-  private async content(real: string, shown: string, info: Stats): Promise<FileContent> {
-    const { size } = info
+  private async content(
+    real: string,
+    shown: string,
+    choice?: EncodingChoice,
+  ): Promise<VersionedFileContent> {
     const limit = this.readLimit(shown)
-    if (size > limit) {
-      return { kind: 'too-large', path: shown, size, limit }
+    let handle: FileHandle
+    try {
+      handle = await open(real, 'r')
+    } catch (error) {
+      throw this.fsError(error, shown)
     }
-    const bytes = await this.readFile(real, size)
-    if (isBinary(bytes)) return { kind: 'binary', path: shown, size }
-    return { kind: 'text', path: shown, size, ...decode(bytes), version: versionOf(bytes) }
+    try {
+      const current = await handle.stat({ bigint: true })
+      if (!current.isFile()) {
+        throw invalidParams(
+          t('files.notFile', { path: shown }),
+          current.isDirectory() ? { reason: 'is_directory' } : undefined,
+        )
+      }
+      const size = Number(current.size)
+      if (size > limit) {
+        const version = await oversizeVersionFromHandle(handle, current)
+        return { kind: 'too-large', path: shown, size, limit, version }
+      }
+      let bytes = await readBytes(handle, size)
+      // Re-check for growth during the read so we never hash a truncated prefix.
+      const probe = Buffer.allocUnsafe(1)
+      const { bytesRead } = await handle.read(probe, 0, 1, bytes.byteLength)
+      if (bytesRead > 0) {
+        const grown = await handle.stat({ bigint: true })
+        const grownSize = Number(grown.size)
+        if (grownSize > limit) {
+          const version = await oversizeVersionFromHandle(handle, grown)
+          return { kind: 'too-large', path: shown, size: grownSize, limit, version }
+        }
+        const rest = await readBytesAt(handle, bytes.byteLength, grownSize - bytes.byteLength)
+        bytes = Buffer.concat([bytes, rest])
+      }
+      if (choice) {
+        const read = decodeText(bytes, choice)
+        const file = { path: shown, size: bytes.byteLength, version: versionOf(bytes) }
+        if (!read) return { kind: 'binary', ...file, encoding: { used: null, chosen: choice.file } }
+        return {
+          kind: 'text',
+          ...file,
+          text: read.text,
+          // Saving writes UTF-8, which would convert a file shown in any other encoding.
+          editable: read.encoding === 'utf-8' && read.exact,
+          encoding: {
+            used: read.encoding,
+            chosen: read.chosen,
+            ...(read.passedOver && { passedOver: read.passedOver }),
+          },
+        }
+      }
+      if (isBinary(bytes)) {
+        return { kind: 'binary', path: shown, size: bytes.byteLength, version: versionOf(bytes) }
+      }
+      return {
+        kind: 'text',
+        path: shown,
+        size: bytes.byteLength,
+        ...decode(bytes),
+        version: versionOf(bytes),
+      }
+    } catch (error) {
+      if (error instanceof HostError) throw error
+      throw this.fsError(error, shown)
+    } finally {
+      await handle.close()
+    }
+  }
+
+  private async matchesVersion(
+    real: string,
+    relative: string,
+    expectedVersion: string,
+    limit: number,
+  ): Promise<boolean> {
+    let handle: FileHandle
+    try {
+      handle = await open(real, 'r')
+    } catch (error) {
+      throw this.fsError(error, relative)
+    }
+    try {
+      const info = await handle.stat({ bigint: true })
+      if (!info.isFile()) return false
+      const size = Number(info.size)
+      if (size > limit) {
+        if (!expectedVersion.startsWith(OVERSIZE_VERSION_PREFIX)) return false
+        return (await oversizeVersionFromHandle(handle, info)) === expectedVersion
+      }
+      if (expectedVersion.startsWith(OVERSIZE_VERSION_PREFIX)) return false
+      const bytes = await readBytes(handle, size)
+      const probe = Buffer.allocUnsafe(1)
+      const { bytesRead } = await handle.read(probe, 0, 1, bytes.byteLength)
+      if (bytesRead > 0) return false
+      return versionOf(bytes) === expectedVersion
+    } catch (error) {
+      if (error instanceof HostError) throw error
+      throw this.fsError(error, relative)
+    } finally {
+      await handle.close()
+    }
   }
 
   /**
@@ -1051,6 +1674,38 @@ export class FilesService {
     if (info.isFile()) return { kind: 'file', path: relative }
     if (info.isDirectory()) return { kind: 'folder', path: relative }
     return null
+  }
+
+  /**
+   * Where the link at `relativePath`, or the first link above it that leaves the project, leads. It
+   * goes no further than that link, so nothing beyond it can be asked about, and reads nothing there.
+   */
+  async linkTarget(
+    root: string,
+    relativePath: string,
+  ): Promise<
+    | { kind: 'outside'; path: string; target: string }
+    | { kind: 'inside' | 'file' | 'missing' | 'loop' }
+  > {
+    const relative = this.editable(relativePath)
+    const top = await this.realRoot(root)
+    const segments = relative.split('/')
+    let real = top
+    for (const [i, segment] of segments.entries()) {
+      try {
+        real = await canonicalizePath(this.paths.join(real, segment), this.deps.platform, (value) =>
+          realpath(value),
+        )
+        if (this.within(top, real)) continue
+        if (!(await stat(real)).isDirectory()) return { kind: 'file' }
+      } catch (error) {
+        if (isGone(error)) return { kind: 'missing' }
+        if ((error as NodeJS.ErrnoException).code === 'ELOOP') return { kind: 'loop' }
+        throw this.fsError(error, relative)
+      }
+      return { kind: 'outside', path: segments.slice(0, i + 1).join('/'), target: real }
+    }
+    return { kind: 'inside' }
   }
 
   /**
@@ -1096,25 +1751,28 @@ export class FilesService {
     if (bytes.length > limit) {
       throw invalidParams(t('files.textTooLarge', { bytes: limit }))
     }
-    // Serialize version check and atomic commit per canonical file identity so concurrent saves
-    // against the same base version cannot both pass before either writes.
+    // Serialize version check and atomic commit per canonical file identity while taking shared
+    // locks on ancestor directories so parent folder renames cannot race mid-write.
+    const top = await this.realRoot(root)
     for (let attempt = 0; attempt < 4; attempt++) {
       const real = await this.resolveInside(root, relative)
       const key = this.lockKey(real)
-      const written = await this.locks.run([key], async () => {
-        const currentReal = await this.resolveInside(root, relative)
-        if (this.lockKey(currentReal) !== key) return null
-        const info = await this.fileStat(currentReal, relative)
-        if (version !== null) {
-          const current = info.size > limit ? null : await this.readFile(currentReal, info.size)
-          if (current === null || versionOf(current) !== version) {
-            throw new HostError('conflict', t('files.changedSinceRead', { path: relative }))
+      const written = await this.locks.runLock(
+        { exclusive: [key], shared: this.ancestorLockKeys(top, real) },
+        async () => {
+          const currentReal = await this.resolveInside(root, relative)
+          if (this.lockKey(currentReal) !== key) return null
+          const info = await this.fileStat(currentReal, relative)
+          if (version !== null) {
+            if (!(await this.matchesVersion(currentReal, relative, version, limit))) {
+              throw new HostError('conflict', t('files.changedSinceRead', { path: relative }))
+            }
           }
-        }
-        // A rename would leave the other names of a hard-linked file with the old text.
-        if (info.nlink > 1) return this.writeInPlace(currentReal, bytes, limit)
-        return this.replace(currentReal, bytes, info.mode, limit)
-      })
+          // A rename would leave the other names of a hard-linked file with the old text.
+          if (info.nlink > 1) return this.writeInPlace(currentReal, bytes, limit)
+          return this.replace(currentReal, bytes, info.mode, limit)
+        },
+      )
       if (written !== null) return written
     }
     throw new HostError('conflict', t('files.changedSinceRead', { path: relative }))
@@ -1123,12 +1781,13 @@ export class FilesService {
   /** A new empty file or folder at `relativePath`, with the folders above it made when missing. */
   async create(root: string, relativePath: string, kind: 'file' | 'folder'): Promise<void> {
     const relative = this.editable(relativePath)
-    const parent = await this.makeFolders(root, folderOf(relative))
+    const { dir: parent, created } = await this.makeFoldersWithTracking(root, folderOf(relative))
     const target = this.paths.join(parent, nameOf(relative))
     try {
       if (kind === 'folder') await mkdir(target)
       else await (await open(target, 'wx', 0o666)).close()
     } catch (error) {
+      await this.removeEmptyFolders(created)
       throw this.taken(error, relative)
     }
   }
@@ -1141,60 +1800,324 @@ export class FilesService {
     const source = this.editable(from)
     const target = this.editable(to)
     if (source === target) return
+    const top = await this.realRoot(root)
     const real = await this.entry(root, source)
     const info = await this.entryStat(real, source)
-    if (info.isDirectory() && target.startsWith(`${source}/`)) {
-      throw invalidParams(t('files.moveIntoItself', { path: source }))
-    }
-    const parent = await this.makeFolders(root, folderOf(target))
-    if (info.isDirectory() && this.within(real, parent)) {
-      throw invalidParams(t('files.moveIntoItself', { path: source }))
-    }
-    const destination = this.paths.join(parent, nameOf(target))
-    await this.locks.run([this.lockKey(real), this.lockKey(destination)], async () => {
-      const currentInfo = await this.entryStat(real, source)
-      const there = await lstat(destination).catch((error: unknown) => {
-        if (isGone(error)) return null
-        throw error
+    let realDir: string | null = null
+    let realDirStat: Pick<Stats, 'dev' | 'ino'> | null = null
+    if (info.isDirectory()) {
+      if (isDirectoryRenameIntoItself(source, target, this.deps.platform)) {
+        throw invalidParams(t('files.moveIntoItself', { path: source }))
+      }
+      realDir = await realpath(real).catch((error: unknown) => {
+        throw this.fsError(error, source)
       })
-      // Only a change of case finds the entry itself there; another name of a hard link does not.
-      const itself =
-        there !== null &&
-        there.ino === currentInfo.ino &&
-        there.dev === currentInfo.dev &&
-        nameOf(source).toLowerCase() === nameOf(target).toLowerCase()
-      if (there && !itself)
-        throw new HostError('conflict', t('files.alreadyExists', { path: target }))
-      await rename(real, destination)
-    })
+      if (!this.within(top, realDir)) {
+        throw invalidParams(t('files.outsideProject', { path: source }))
+      }
+      realDirStat = info
+    }
+    await this.precheckParentFolders(top, folderOf(target), realDir, realDirStat, source)
+    const { dir: parent, created } = await this.makeFoldersWithTracking(root, folderOf(target))
+    try {
+      if (realDir !== null && this.within(realDir, parent)) {
+        throw invalidParams(t('files.moveIntoItself', { path: source }))
+      }
+      const destination = this.paths.join(parent, nameOf(target))
+      await this.locks.runLock(
+        {
+          exclusive: [this.lockKey(real), this.lockKey(destination)],
+          shared: [...this.ancestorLockKeys(top, real), ...this.ancestorLockKeys(top, destination)],
+        },
+        async () => {
+          const currentInfo = await this.entryStat(real, source)
+          const there = await lstat(destination).catch((error: unknown) => {
+            if (isGone(error)) return null
+            throw this.nameTooLongError(error)
+          })
+          // Only a change of case finds the entry itself there; another name of a hard link does not.
+          const itself =
+            there !== null &&
+            there.ino === currentInfo.ino &&
+            there.dev === currentInfo.dev &&
+            nameOf(source).toLowerCase() === nameOf(target).toLowerCase()
+          if (there && !itself)
+            throw new HostError('conflict', t('files.alreadyExists', { path: target }))
+          await (this.deps.renameEntry ?? rename)(real, destination)
+        },
+      )
+    } catch (error) {
+      await this.removeEmptyFolders(created)
+      throw this.nameTooLongError(error)
+    }
+  }
+
+  /**
+   * Moves each of `relativePaths` into `folder` ('' for the project's own), keeping each entry's
+   * name. Links are moved themselves, never what they point to. Entries already directly inside
+   * `folder` are left in place and omitted from the result. All sources and destinations are
+   * validated before any filesystem mutation so an invalid batch target leaves zero partial moves.
+   */
+  async move(root: string, relativePaths: string[], folder: string): Promise<string[]> {
+    const into = this.normalizeFolder(folder)
+    if (into.split('/').includes('.git')) throw invalidParams(t('files.insideGit', { path: into }))
+    const top = await this.realRoot(root)
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const initialParent = await this.folder(root, into)
+      const parentLock = this.lockKey(initialParent)
+      const lockKeys = [parentLock]
+      const sharedLockKeys = this.ancestorLockKeys(top, initialParent)
+      for (const relativePath of relativePaths) {
+        const source = this.editable(relativePath)
+        const real = await this.entry(root, source)
+        lockKeys.push(
+          this.lockKey(real),
+          this.lockKey(this.paths.join(initialParent, nameOf(source))),
+        )
+        sharedLockKeys.push(...this.ancestorLockKeys(top, real))
+      }
+      const lockKeySet = new Set(lockKeys)
+
+      const result = await this.locks.runLock(
+        { exclusive: lockKeys, shared: sharedLockKeys },
+        async () => {
+          const parent = await this.folder(root, into)
+          if (this.lockKey(parent) !== parentLock) return null
+          const parentKey = pathKey(parent, this.deps.platform)
+
+          // Pass 1: validate every source (syntax, confinement, existence, self/descendant containment).
+          const validated: Array<{
+            source: string
+            real: string
+            sourceParent: string
+            destination: string
+            target: string
+            isDirectory: boolean
+            realDir: string | null
+            noOp: boolean
+          }> = []
+
+          for (const relativePath of relativePaths) {
+            const source = this.editable(relativePath)
+            const real = await this.entry(root, source)
+            const info = await this.entryStat(real, source)
+            const isDirectory = info.isDirectory()
+            const name = nameOf(source)
+            const target = into === '' ? name : `${into}/${name}`
+            const destination = this.paths.join(parent, name)
+            if (!lockKeySet.has(this.lockKey(real)) || !lockKeySet.has(this.lockKey(destination))) {
+              return null
+            }
+            let realDir: string | null = null
+            if (isDirectory) {
+              realDir = await realpath(real).catch((error: unknown) => {
+                throw this.fsError(error, source)
+              })
+              if (!this.within(top, realDir)) {
+                throw invalidParams(t('files.outsideProject', { path: source }))
+              }
+              if (target.startsWith(`${source}/`) || this.within(realDir, parent)) {
+                throw invalidParams(t('files.moveIntoItself', { path: source }))
+              }
+            }
+            const sourceParent = this.paths.dirname(real)
+            const noOp = pathKey(sourceParent, this.deps.platform) === parentKey
+            validated.push({
+              source,
+              real,
+              sourceParent,
+              destination,
+              target,
+              isDirectory,
+              realDir,
+              noOp,
+            })
+          }
+
+          // Pass 2: check overlapping sources, destination conflicts, and POSIX permissions.
+          const seenSources = new Set<string>()
+          const seenDestinations = new Set<string>()
+          const movedDirs: string[] = []
+          const plan: typeof validated = []
+          for (const item of validated) {
+            if (item.noOp) continue
+            const sourceKey = this.lockKey(item.real)
+            if (seenSources.has(sourceKey)) continue
+            seenSources.add(sourceKey)
+
+            if (movedDirs.some((dir) => this.within(dir, item.real))) {
+              throw invalidParams(t('files.moveIntoItself', { path: item.source }))
+            }
+
+            const destinationKey = this.lockKey(item.destination)
+            if (seenDestinations.has(destinationKey)) {
+              throw new HostError('conflict', t('files.alreadyExists', { path: item.target }))
+            }
+            seenDestinations.add(destinationKey)
+
+            const there = await lstat(item.destination).catch((error: unknown) => {
+              if (isGone(error)) return null
+              throw this.fsError(error, item.target)
+            })
+            if (there !== null) {
+              throw new HostError('conflict', t('files.alreadyExists', { path: item.target }))
+            }
+
+            if (item.isDirectory && item.realDir !== null) movedDirs.push(item.realDir)
+            plan.push(item)
+          }
+
+          if (plan.length === 0) return []
+
+          if (this.deps.platform !== 'win32') {
+            await access(parent, constants.W_OK | constants.X_OK).catch((error: unknown) => {
+              throw this.fsError(error, into || root)
+            })
+            const checkedParents = new Set<string>()
+            for (const item of plan) {
+              const srcParentKey = this.lockKey(item.sourceParent)
+              if (!checkedParents.has(srcParentKey)) {
+                checkedParents.add(srcParentKey)
+                await access(item.sourceParent, constants.W_OK | constants.X_OK).catch(
+                  (error: unknown) => {
+                    throw this.fsError(error, folderOf(item.source) || root)
+                  },
+                )
+              }
+              if (item.isDirectory) {
+                await access(item.real, constants.W_OK | constants.X_OK).catch((error: unknown) => {
+                  throw this.fsError(error, item.source)
+                })
+              }
+            }
+          }
+
+          // Pass 3: execute renames and roll back in reverse order on unexpected I/O failure.
+          const moved: Array<{ from: string; to: string; target: string }> = []
+          try {
+            for (const item of plan) {
+              await rename(item.real, item.destination)
+              moved.push({ from: item.real, to: item.destination, target: item.target })
+            }
+          } catch (error) {
+            for (let i = moved.length - 1; i >= 0; i--) {
+              const done = moved[i]!
+              await rename(done.to, done.from).catch(() => {})
+            }
+            throw this.nameTooLongError(error)
+          }
+          return moved.map((m) => m.target)
+        },
+      )
+      if (result !== null) return result
+    }
+    throw new HostError('conflict', t('files.changedSinceRead', { path: into || '.' }))
   }
 
   /**
    * Copies each of `relativePaths` into `folder` ('' for the project's own), naming a copy whose
-   * name is taken there `name copy.ext`. Links are copied as links. The copies' paths, in order.
+   * name is taken there `name copy.ext`. Links are copied as links. All sources and destinations
+   * are validated before any filesystem mutation so an invalid batch target leaves zero partial
+   * copies on disk.
    */
   async copy(root: string, relativePaths: string[], folder: string): Promise<string[]> {
     const into = this.normalizeFolder(folder)
     if (into.split('/').includes('.git')) throw invalidParams(t('files.insideGit', { path: into }))
-    const parent = await this.folder(root, into)
-    const copies: string[] = []
-    for (const relativePath of relativePaths) {
-      const source = this.editable(relativePath)
-      const real = await this.entry(root, source)
-      const info = await this.entryStat(real, source)
-      if (info.isDirectory() && this.within(real, parent)) {
-        throw invalidParams(t('files.copyIntoItself', { path: source }))
-      }
-      const name = await this.freeName(parent, nameOf(source), info.isDirectory())
-      await cp(real, this.paths.join(parent, name), {
-        recursive: true,
-        errorOnExist: true,
-        force: false,
-        verbatimSymlinks: true,
+    const top = await this.realRoot(root)
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const initialParent = await this.folder(root, into)
+      const parentLock = this.lockKey(initialParent)
+      const result = await this.locks.run([parentLock], async () => {
+        const parent = await this.folder(root, into)
+        if (this.lockKey(parent) !== parentLock) return null
+
+        // Pass 1: validate every source before allocating names or mutating the filesystem.
+        const sources: Array<{ source: string; real: string; isDirectory: boolean }> = []
+        for (const relativePath of relativePaths) {
+          const source = this.editable(relativePath)
+          const real = await this.entry(root, source)
+          const info = await this.entryStat(real, source)
+          const isDirectory = info.isDirectory()
+          const isLink = info.isSymbolicLink()
+          if (!isDirectory && !isLink && !info.isFile()) {
+            throw invalidParams(t('files.notFileOrFolder', { path: source }))
+          }
+          if (isDirectory) {
+            const realDir = await realpath(real).catch((error: unknown) => {
+              throw this.fsError(error, source)
+            })
+            if (!this.within(top, realDir)) {
+              throw invalidParams(t('files.outsideProject', { path: source }))
+            }
+            if (this.within(realDir, parent)) {
+              throw invalidParams(t('files.copyIntoItself', { path: source }))
+            }
+          }
+          if (isLink) {
+            await readlink(real).catch((error: unknown) => {
+              throw this.fsError(error, source)
+            })
+          } else if (this.deps.platform !== 'win32') {
+            const mode = isDirectory ? constants.R_OK | constants.X_OK : constants.R_OK
+            await access(real, mode).catch((error: unknown) => {
+              throw this.fsError(error, source)
+            })
+          }
+          sources.push({ source, real, isDirectory })
+        }
+
+        if (sources.length === 0) return []
+
+        if (this.deps.platform !== 'win32') {
+          await access(parent, constants.W_OK | constants.X_OK).catch((error: unknown) => {
+            throw this.fsError(error, into || root)
+          })
+        }
+
+        // Pass 2: reserve free destination names for the entire batch before writing anything.
+        const reserved = new Set<string>()
+        const plan: Array<{ real: string; name: string }> = []
+        for (const item of sources) {
+          const name = await this.freeName(parent, nameOf(item.source), item.isDirectory, reserved)
+          plan.push({ real: item.real, name })
+        }
+
+        // Pass 3: execute copies and roll back newly created targets on unexpected I/O failure.
+        const copies: string[] = []
+        const created: string[] = []
+        try {
+          for (const item of plan) {
+            const dest = this.paths.join(parent, item.name)
+            try {
+              await cp(item.real, dest, {
+                recursive: true,
+                errorOnExist: true,
+                force: false,
+                verbatimSymlinks: true,
+              })
+            } catch (error) {
+              const code = (error as NodeJS.ErrnoException | undefined)?.code
+              if (code !== 'EEXIST' && code !== 'ERR_FS_CP_EEXIST') {
+                await this.removeCreated(dest)
+              }
+              throw error
+            }
+            created.push(dest)
+            copies.push(into === '' ? item.name : `${into}/${item.name}`)
+          }
+        } catch (error) {
+          for (let i = created.length - 1; i >= 0; i--) {
+            await this.removeCreated(created[i]!)
+          }
+          throw error
+        }
+        return copies
       })
-      copies.push(into === '' ? name : `${into}/${name}`)
+      if (result !== null) return result
     }
-    return copies
+    throw new HostError('conflict', t('files.changedSinceRead', { path: into || '.' }))
   }
 
   /**
@@ -1400,7 +2323,7 @@ export class FilesService {
   }
 
   /** Lines that contain `query`, ignoring case. The query is literal text, not a pattern. */
-  async search(root: string, query: string): Promise<FileSearch> {
+  async search(root: string, query: string, limit = this.limits.search): Promise<FileSearch> {
     if (query === '') throw invalidParams('query must not be empty')
     // Matching is by line, and git would take a line break as two patterns.
     if (/[\r\n]/.test(query)) return EMPTY_SEARCH
@@ -1420,15 +2343,15 @@ export class FilesService {
     ])
     if (result.failure === 'max-buffer') {
       return {
-        ...parseGrep(result.stdout, this.limits.search, this.limits.matchChars),
+        ...parseGrep(result.stdout, query, limit, this.limits.matchChars),
         truncated: true,
       }
     }
     // Without --full-name the paths are relative to `root`, which may be below the repository's top.
     if (result.failure === null && result.code === 1) return EMPTY_SEARCH
     const output = gitOutput('git grep', result)
-    if (output === null) return this.scan(root, query)
-    return parseGrep(output, this.limits.search, this.limits.matchChars)
+    if (output === null) return this.scan(root, query, limit)
+    return parseGrep(output, query, limit, this.limits.matchChars)
   }
 
   private git(root: string, args: string[]): Promise<ExecResult> {
@@ -1457,7 +2380,7 @@ export class FilesService {
     limit: number,
     nestedDepth = 0,
     maxDepth = this.limits.depth,
-  ): Promise<FileList> {
+  ): Promise<InternalFileList> {
     const top = await this.realRoot(root)
     const dirGroups = new Map<string, string[]>()
     const overflowDirGroups = new Set<string>()
@@ -1466,10 +2389,13 @@ export class FilesService {
     const nestedFolders: string[] = []
     const nestedIgnoredFiles: string[] = []
     const nestedIgnoredFolders: string[] = []
+    const walkPartial: string[] = []
+    const nestedPartialFolders: string[] = []
     const externalSymlinks: string[] = []
     const nestedExternalSymlinks: string[] = []
     let truncated = false
     let nestedTruncated = false
+    let walkRootTruncated = false
     let overflowCount = 0
     // Files in non-overflowed branches; once these alone exceed `limit`, deeper levels cannot fit.
     let activeCount = 0
@@ -1496,9 +2422,13 @@ export class FilesService {
       for (const directory of level) {
         const groupKey = directoryGroupKey(directory)
         if (directory !== '') {
-          if (overflowDirGroups.has(groupKey)) continue
+          if (overflowDirGroups.has(groupKey)) {
+            walkPartial.push(directory)
+            continue
+          }
           if ((dirGroups.get(groupKey)?.length ?? 0) >= currentCap()) {
             markDirOverflow(groupKey)
+            walkPartial.push(directory)
             continue
           }
         }
@@ -1541,7 +2471,10 @@ export class FilesService {
             continue
           }
           if (entry.isSymbolicLink()) {
-            if (directory !== '' && overflowDirGroups.has(groupKey)) break
+            if (directory !== '' && overflowDirGroups.has(groupKey)) {
+              walkPartial.push(directory)
+              break
+            }
             // Never recurse into symlinked folders; record external ones so the UI can explain why.
             const kind = await this.linkKind(top, this.paths.join(root, relative))
             if (kind === 'external-folder') {
@@ -1552,6 +2485,7 @@ export class FilesService {
           } else {
             if (overflowDirGroups.has(groupKey)) {
               if (directory === '') continue
+              walkPartial.push(directory)
               break
             }
             if (!entry.isFile()) continue
@@ -1562,7 +2496,11 @@ export class FilesService {
           }
           if (bucket.length >= cap) {
             markDirOverflow(groupKey)
-            if (directory === '') continue
+            if (directory === '') {
+              walkRootTruncated = true
+              continue
+            }
+            walkPartial.push(directory)
             break
           }
           bucket.push(relative)
@@ -1592,7 +2530,8 @@ export class FilesService {
         })
         for (const item of results) {
           if (!item) continue
-          const { prefix, sub } = item
+          const { prefix, sub: subResult } = item
+          const { list: sub, rootTruncated: subRootTruncated } = subResult
           const withPrefix = (entry: string): string => `${prefix}/${entry}`
           if (sub.paths.length > 0) {
             const prefixed = sub.paths.map(withPrefix)
@@ -1606,6 +2545,10 @@ export class FilesService {
           for (const f of sub.folders) nestedFolders.push(withPrefix(f))
           for (const p of sub.ignored ?? []) nestedIgnoredFiles.push(withPrefix(p))
           for (const f of sub.ignoredFolders ?? []) nestedIgnoredFolders.push(withPrefix(f))
+          if (subRootTruncated) nestedPartialFolders.push(prefix)
+          else {
+            for (const f of sub.partialFolders ?? []) nestedPartialFolders.push(withPrefix(f))
+          }
           for (const link of sub.externalSymlinks ?? []) {
             nestedExternalSymlinks.push(withPrefix(link))
           }
@@ -1614,7 +2557,9 @@ export class FilesService {
             sub.folders.length === 0 &&
             (sub.ignored?.length ?? 0) === 0 &&
             (sub.ignoredFolders?.length ?? 0) === 0 &&
-            (sub.externalSymlinks?.length ?? 0) === 0
+            (sub.partialFolders?.length ?? 0) === 0 &&
+            (sub.externalSymlinks?.length ?? 0) === 0 &&
+            !subRootTruncated
           ) {
             nestedFolders.push(prefix)
           }
@@ -1623,7 +2568,10 @@ export class FilesService {
       }
 
       if (depth >= 1 && activeCount > limit) {
-        if (next.length > 0) truncated = true
+        if (next.length > 0) {
+          truncated = true
+          for (const dir of next) walkPartial.push(dir)
+        }
         break
       }
       level = next
@@ -1637,6 +2585,16 @@ export class FilesService {
       nestedFolders.length > 0
         ? sortedUnique([...ownFolders, ...nestedFolders]).slice(0, this.limits.folders)
         : ownFolders
+    const { partialFolders, rootTruncated } =
+      selected.dropped.length > 0 || walkPartial.length > 0 || nestedPartialFolders.length > 0
+        ? collectPartialFolders({
+            keptPaths: kept,
+            keptFolders: allFolders,
+            droppedPaths: selected.dropped,
+            extraPartial: [...walkPartial, ...nestedPartialFolders],
+            limit: this.limits.folders,
+          })
+        : { partialFolders: [], rootTruncated: false }
     const allExternalSymlinks =
       externalSymlinks.length > 0 || nestedExternalSymlinks.length > 0
         ? sortedUnique([...externalSymlinks, ...nestedExternalSymlinks]).slice(
@@ -1647,10 +2605,14 @@ export class FilesService {
 
     if (nestedIgnoredFiles.length === 0 && nestedIgnoredFolders.length === 0) {
       return {
-        paths: kept,
-        folders: allFolders,
-        ...(allExternalSymlinks.length > 0 && { externalSymlinks: allExternalSymlinks }),
-        truncated: truncatedPaths,
+        list: {
+          paths: kept,
+          folders: allFolders,
+          ...(partialFolders.length > 0 && { partialFolders }),
+          ...(allExternalSymlinks.length > 0 && { externalSymlinks: allExternalSymlinks }),
+          truncated: truncatedPaths,
+        },
+        rootTruncated: walkRootTruncated || rootTruncated,
       }
     }
     const ignoredBudget = Math.max(0, limit - kept.length)
@@ -1662,56 +2624,174 @@ export class FilesService {
       ignoredBudget,
     )
     return {
-      paths: kept,
-      folders: allFolders,
-      ignored: mergedIgnored.files,
-      ignoredFolders: mergedIgnored.folders,
-      ...(allExternalSymlinks.length > 0 && { externalSymlinks: allExternalSymlinks }),
-      truncated: truncatedPaths || mergedIgnored.truncated,
+      list: {
+        paths: kept,
+        folders: allFolders,
+        ignored: mergedIgnored.files,
+        ignoredFolders: mergedIgnored.folders,
+        ...(partialFolders.length > 0 && { partialFolders }),
+        ...(allExternalSymlinks.length > 0 && { externalSymlinks: allExternalSymlinks }),
+        truncated: truncatedPaths || mergedIgnored.truncated,
+      },
+      rootTruncated: walkRootTruncated || rootTruncated,
     }
   }
 
   /** Search for a project that git cannot answer for: reads the walk's files one by one. */
-  private async scan(root: string, query: string): Promise<FileSearch> {
-    const { paths, truncated: partial } = await this.walk(root, this.limits.scanFiles)
+  private async scan(root: string, query: string, limit: number): Promise<FileSearch> {
+    const {
+      list: { paths, truncated: walkTruncated },
+    } = await this.walk(root, this.limits.scanFiles)
     const needle = query.toLowerCase()
     const matches: FileMatch[] = []
+    let truncated = walkTruncated
+    let remainingBytes = this.limits.scanBytes
+
     for (let from = 0; from < paths.length; from += SCAN_BATCH) {
-      const batch = await Promise.all(
-        paths.slice(from, from + SCAN_BATCH).map((file) => this.scanFile(root, file, needle)),
+      if (remainingBytes <= 0 && truncated) break
+      const candidates = await Promise.all(
+        paths.slice(from, from + SCAN_BATCH).map((file) => this.prepareScanFile(root, file)),
       )
-      for (const found of batch) {
-        for (const match of found) {
-          if (matches.length >= this.limits.search) return { matches, truncated: true }
-          matches.push(match)
+
+      const toScan: Array<Extract<PreparedScanFile, { kind: 'read' }>> = []
+      for (const candidate of candidates) {
+        if (candidate.kind === 'skip') continue
+        if (candidate.kind === 'oversized') {
+          truncated = true
+          if (remainingBytes <= 0) break
+          continue
+        }
+        if (candidate.size > remainingBytes) {
+          if (!truncated) {
+            if (candidate.probedNonBinary) {
+              truncated = true
+            } else {
+              const binary = await this.isBinaryFile(candidate.real, candidate.size).catch(
+                () => true,
+              )
+              if (!binary) truncated = true
+            }
+          }
+          if (remainingBytes <= 0 && truncated) break
+          continue
+        }
+        remainingBytes -= candidate.size
+        toScan.push(candidate)
+      }
+
+      // Bound concurrent in-flight file bytes so multi-megabyte HTML files do not all allocate at once.
+      let cursor = 0
+      while (cursor < toScan.length) {
+        const chunk: Array<Extract<PreparedScanFile, { kind: 'read' }>> = []
+        let chunkBytes = 0
+        while (cursor < toScan.length) {
+          const item = toScan[cursor]!
+          if (chunk.length > 0 && chunkBytes + item.size > SCAN_BATCH_BYTES) break
+          chunk.push(item)
+          chunkBytes += item.size
+          cursor++
+        }
+        const maxMatches = Math.max(1, limit - matches.length + 1)
+        const results = await Promise.all(
+          chunk.map((item) => this.scanPreparedFile(item, query, needle, maxMatches)),
+        )
+        for (const result of results) {
+          if (result.skipped) truncated = true
+          for (const match of result.matches) {
+            if (matches.length >= limit) return { matches, truncated: true }
+            matches.push(match)
+          }
+          if (matches.length >= limit && truncated) {
+            return { matches, truncated: true }
+          }
         }
       }
     }
-    return { matches, truncated: partial }
+    return { matches, truncated }
   }
 
-  /** Up to one more match than the search limit, so the caller can tell it was exceeded. */
-  private async scanFile(root: string, relative: string, needle: string): Promise<FileMatch[]> {
-    let bytes: Buffer
+  private async isBinaryFile(real: string, size: number): Promise<boolean> {
+    const handle = await open(real, 'r')
+    try {
+      const probe = await readBytes(handle, Math.min(size, BINARY_PROBE_BYTES))
+      return isBinary(probe)
+    } finally {
+      await handle.close()
+    }
+  }
+
+  /**
+   * Resolves a walk entry for non-git scanning, aligning per-file byte limits with `readLimit`
+   * (1 MiB default, 10 MB for HTML) and probing only the binary prefix for oversized or large files.
+   */
+  private async prepareScanFile(root: string, relative: string): Promise<PreparedScanFile> {
     try {
       const real = await this.resolveInside(root, relative)
       const info = await stat(real)
-      if (!info.isFile() || info.size > this.limits.read) return []
-      bytes = await this.readFile(real, info.size)
+      if (!info.isFile() || info.size === 0) return { kind: 'skip' }
+      const limit = this.readLimit(relative)
+      if (info.size > limit) {
+        const binary = await this.isBinaryFile(real, info.size)
+        return binary ? { kind: 'skip' } : { kind: 'oversized' }
+      }
+      if (info.size > BINARY_PROBE_BYTES) {
+        const binary = await this.isBinaryFile(real, info.size)
+        if (binary) return { kind: 'skip' }
+        return { kind: 'read', relative, real, size: info.size, limit, probedNonBinary: true }
+      }
+      return { kind: 'read', relative, real, size: info.size, limit, probedNonBinary: false }
     } catch {
       // Like grep, skip what cannot be read: it vanished, or it points out of the project.
-      return []
+      return { kind: 'skip' }
     }
-    if (isBinary(bytes)) return []
+  }
+
+  /** Up to `maxMatches` matches from one prepared file, or `skipped` if it grew past its limit. */
+  private async scanPreparedFile(
+    item: Extract<PreparedScanFile, { kind: 'read' }>,
+    query: string,
+    needle: string,
+    maxMatches: number,
+  ): Promise<{ matches: FileMatch[]; skipped: boolean }> {
+    let bytes: Buffer
+    try {
+      const handle = await open(item.real, 'r')
+      try {
+        const info = await handle.stat()
+        if (!info.isFile() || info.size === 0) return { matches: [], skipped: false }
+        if (info.size > item.limit) {
+          const probe = await readBytes(handle, Math.min(info.size, BINARY_PROBE_BYTES))
+          return { matches: [], skipped: !isBinary(probe) }
+        }
+        bytes = await readBytes(handle, info.size)
+      } finally {
+        await handle.close()
+      }
+    } catch {
+      // Like grep, skip what cannot be read: it vanished, or it points out of the project.
+      return { matches: [], skipped: false }
+    }
+    if (isBinary(bytes)) return { matches: [], skipped: false }
     const found: FileMatch[] = []
-    const lines = bytes.toString('utf8').split('\n')
-    for (let index = 0; index < lines.length; index++) {
-      const line = lines[index]!
-      if (!line.toLowerCase().includes(needle)) continue
-      found.push({ path: relative, line: index + 1, text: cutLine(line, this.limits.matchChars) })
-      if (found.length > this.limits.search) break
+    const text = bytes.toString('utf8')
+    let start = 0
+    let lineNumber = 1
+    while (start <= text.length) {
+      const end = text.indexOf('\n', start)
+      const line = end < 0 ? text.slice(start) : text.slice(start, end)
+      if (line.length > 0 && line.toLowerCase().includes(needle)) {
+        found.push({
+          path: item.relative,
+          line: lineNumber,
+          text: formatFileMatchPreview(line, query, this.limits.matchChars),
+        })
+        if (found.length >= maxMatches) break
+      }
+      if (end < 0) break
+      start = end + 1
+      lineNumber++
     }
-    return found
+    return { matches: found, skipped: false }
   }
 
   /** The path as `/`-separated segments, or `invalid_params` when it could leave the project. */
@@ -1783,35 +2863,141 @@ export class FilesService {
     }
   }
 
-  /** The real path of `relative`, a folder of the project, making the folders that are missing. */
-  private async makeFolders(root: string, relative: string): Promise<string> {
-    const top = await this.realRoot(root)
-    let real = top
+  /**
+   * Verifies any already-existing prefix of `relative` before `makeFolders` creates missing
+   * directories, preventing `rename` from creating nested folders inside `forbiddenDir` via
+   * symlinks, case-insensitive aliases, or equivalent directory inodes.
+   */
+  private async precheckParentFolders(
+    top: string,
+    relative: string,
+    forbiddenDir: string | null,
+    forbiddenStat: Pick<Stats, 'dev' | 'ino'> | null,
+    forbiddenSource: string,
+  ): Promise<void> {
+    let current = top
     for (const segment of relative === '' ? [] : relative.split('/')) {
-      const next = this.paths.join(real, segment)
+      const next = this.paths.join(current, segment)
+      let resolved: string
       try {
-        await mkdir(next)
+        resolved = await realpath(next)
       } catch (error) {
-        if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EEXIST') throw error
+        if (isGone(error)) return
+        throw this.nameTooLongError(error)
       }
-      // What was there may be a link: it must lead to a folder in the project.
-      real = await realpath(next)
-      if (!this.within(top, real))
+      if (!this.within(top, resolved)) {
         throw invalidParams(t('files.outsideProject', { path: relative }))
-      if (!(await stat(real)).isDirectory())
+      }
+      const resolvedStat = await stat(resolved)
+      if (!resolvedStat.isDirectory()) {
         throw invalidParams(t('files.notFolder', { path: relative }))
+      }
+      const sameInode =
+        forbiddenStat !== null &&
+        resolvedStat.ino !== 0 &&
+        resolvedStat.dev === forbiddenStat.dev &&
+        resolvedStat.ino === forbiddenStat.ino
+      if (forbiddenDir !== null && (this.within(forbiddenDir, resolved) || sameInode)) {
+        throw invalidParams(t('files.moveIntoItself', { path: forbiddenSource }))
+      }
+      current = resolved
     }
-    return real
   }
 
-  /** `name`, or the first of its copy names that nothing in `folder` has. */
-  private async freeName(folder: string, name: string, isFolder: boolean): Promise<string> {
+  /** Removes only empty directories newly created during a failed operation, deepest first. */
+  private async removeEmptyFolders(dirs: readonly string[]): Promise<void> {
+    for (let i = dirs.length - 1; i >= 0; i--) {
+      await rmdir(dirs[i]!).catch(() => {})
+    }
+  }
+
+  /** Removes a path created during an aborted copy, relaxing copied read-only directories on POSIX. */
+  private async removeCreated(target: string): Promise<void> {
+    try {
+      await rm(target, { recursive: true, force: true })
+    } catch {
+      if (this.deps.platform === 'win32') return
+      await this.makeWritableTree(target).catch(() => {})
+      await rm(target, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+
+  private async makeWritableTree(target: string): Promise<void> {
+    const info = await lstat(target)
+    if (!info.isDirectory()) return
+    await chmod(target, (info.mode & 0o7777) | 0o700).catch(() => {})
+    for (const entry of await readdir(target, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        await this.makeWritableTree(this.paths.join(target, entry.name)).catch(() => {})
+      }
+    }
+  }
+
+  /** The real path of `relative`, a folder of the project, making the folders that are missing. */
+  private async makeFolders(root: string, relative: string): Promise<string> {
+    return (await this.makeFoldersWithTracking(root, relative)).dir
+  }
+
+  /**
+   * Creates missing folders along `relative` under `root`, recording every directory actually
+   * created so callers can roll back empty directories on failure; rolls back automatically if
+   * validation fails partway through creation.
+   */
+  private async makeFoldersWithTracking(
+    root: string,
+    relative: string,
+  ): Promise<{ dir: string; created: string[] }> {
+    const top = await this.realRoot(root)
+    let real = top
+    const created: string[] = []
+    try {
+      for (const segment of relative === '' ? [] : relative.split('/')) {
+        const next = this.paths.join(real, segment)
+        let made = false
+        try {
+          await mkdir(next)
+          made = true
+          created.push(next)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EEXIST') throw error
+        }
+        // What was there may be a link: it must lead to a folder in the project.
+        real = await realpath(next)
+        if (made) created[created.length - 1] = real
+        if (!this.within(top, real))
+          throw invalidParams(t('files.outsideProject', { path: relative }))
+        if (!(await stat(real)).isDirectory())
+          throw invalidParams(t('files.notFolder', { path: relative }))
+      }
+      return { dir: real, created }
+    } catch (error) {
+      await this.removeEmptyFolders(created)
+      throw this.nameTooLongError(error)
+    }
+  }
+
+  /** `name`, or the first of its copy names that nothing in `folder` has (and not in `reserved`). */
+  private async freeName(
+    folder: string,
+    name: string,
+    isFolder: boolean,
+    reserved?: Set<string>,
+  ): Promise<string> {
     for (let n = 0; n <= COPY_NAMES; n++) {
-      const candidate = n === 0 ? name : copyName(name, n, isFolder)
+      const candidate = n === 0 ? name : copyName(name, n, isFolder, this.deps.platform)
+      if (candidate === null) {
+        throw invalidParams(t('files.copyNameTooLong', { name }))
+      }
+      const full = this.paths.join(folder, candidate)
+      const key = this.lockKey(full)
+      if (reserved?.has(key)) continue
       try {
-        await lstat(this.paths.join(folder, candidate))
+        await lstat(full)
       } catch (error) {
-        if (isGone(error)) return candidate
+        if (isGone(error)) {
+          reserved?.add(key)
+          return candidate
+        }
         throw error
       }
     }
@@ -1830,6 +3016,13 @@ export class FilesService {
     if ((error as NodeJS.ErrnoException | undefined)?.code === 'EEXIST') {
       return new HostError('conflict', t('files.alreadyExists', { path: relative }))
     }
+    return this.nameTooLongError(error)
+  }
+
+  private nameTooLongError(error: unknown): Error {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENAMETOOLONG') {
+      return invalidParams(t('files.nameTooLong'), { reason: 'name_too_long' })
+    }
     return error instanceof Error ? error : new Error(String(error))
   }
 
@@ -1844,7 +3037,9 @@ export class FilesService {
     const rootKey = pathKey(root, this.deps.platform)
     const prefix = rootKey.endsWith(this.paths.sep) ? rootKey : rootKey + this.paths.sep
     if (!pathKey(real, this.deps.platform).startsWith(prefix)) {
-      throw invalidParams(t('files.outsideProject', { path: relative }))
+      throw invalidParams(t('files.outsideProject', { path: relative }), {
+        reason: 'outside_project',
+      })
     }
     return real
   }
@@ -1875,21 +3070,49 @@ export class FilesService {
     }
   }
 
+  private macosXattrs(): MacosExtendedAttributesOps | null {
+    if (this.deps.platform !== 'darwin') return null
+    if (this.deps.macosExtendedAttributes) return this.deps.macosExtendedAttributes
+    return process.platform === 'darwin' ? DEFAULT_MACOS_XATTR_OPS : null
+  }
+
   /** Writes beside the file and renames over it, so a crash leaves one whole file or the other. */
   private async replace(
     real: string,
     bytes: Buffer,
     mode: number,
     maxBackupBytes: number,
+    check?: () => Promise<void>,
   ): Promise<FileWritten> {
-    const temp = this.paths.join(
-      this.paths.dirname(real),
-      `.${this.paths.basename(real)}.${randomBytes(4).toString('hex')}.kettu-tmp`,
-    )
+    const temp = atomicWriteTempPathFor(real, this.deps.platform)
     const fileMode = mode & 0o7777
-    const handle = await open(temp, 'wx', fileMode || 0o666)
+    const xattrOps = this.macosXattrs()
+    const preserveXattrs = xattrOps !== null && (await xattrOps.hasExtendedAttributes(real))
+    // When seeding macOS extended attributes onto the temporary file, keep it owner-writable even
+    // if the source is read-only (e.g. 0o444); `preserveFileMode` restores `fileMode` before sync.
+    const openMode = preserveXattrs ? (fileMode || 0o666) | 0o600 : fileMode || 0o666
+    const handle = await open(temp, 'wx', openMode)
     try {
-      await handle.writeFile(bytes)
+      if (preserveXattrs && xattrOps) {
+        if (((await handle.stat()).mode & 0o600) !== 0o600) {
+          await preserveFileMode(handle, openMode, this.deps.platform)
+        }
+        await xattrOps.copyExtendedAttributes(real, temp)
+        const [handleInfo, tempInfo] = await Promise.all([handle.stat(), lstat(temp)])
+        if (
+          !tempInfo.isFile() ||
+          tempInfo.ino !== handleInfo.ino ||
+          tempInfo.dev !== handleInfo.dev
+        ) {
+          throw new Error(
+            `Temporary file identity changed while preserving extended attributes: ${temp}`,
+          )
+        }
+        await handle.truncate(0)
+        await writeAll(handle, bytes, 0)
+      } else {
+        await handle.writeFile(bytes)
+      }
       // The mode given to open is reduced by the umask.
       const chmodTarget = this.deps.chmodHandle
         ? { chmod: (nextMode: number) => this.deps.chmodHandle!(handle, nextMode) }
@@ -1903,11 +3126,13 @@ export class FilesService {
     }
     await handle.close()
     try {
+      await check?.()
       await rename(temp, real)
     } catch (error) {
       await unlink(temp).catch(() => {})
       const code = (error as NodeJS.ErrnoException | undefined)?.code ?? ''
       if (this.deps.platform !== 'win32' || !RENAME_REFUSED.has(code)) throw error
+      await check?.()
       return this.writeInPlace(real, bytes, maxBackupBytes)
     }
     return { version: versionOf(bytes), size: bytes.length }
@@ -1937,6 +3162,9 @@ export class FilesService {
     const code = (error as NodeJS.ErrnoException | undefined)?.code
     if (code === 'ENOENT' || code === 'ENOTDIR')
       return notFound(t('files.notExist', { path: subject }))
-    return error instanceof Error ? error : new Error(String(error))
+    if (code === 'EISDIR') {
+      return invalidParams(t('files.notFile', { path: subject }), { reason: 'is_directory' })
+    }
+    return this.nameTooLongError(error)
   }
 }

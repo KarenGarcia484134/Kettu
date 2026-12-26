@@ -11,7 +11,6 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from 'react'
 import {
@@ -26,6 +25,7 @@ import {
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type { UserContent } from '@shared/thread'
+import { modelWaitKind } from '@shared/turn-phase'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { eventOriginTarget } from '@renderer/lib/affect-popover'
 import { queryProtectedOverlayLayers } from '@renderer/lib/protected-surface'
@@ -38,7 +38,8 @@ import { BackgroundDots, TurnDots } from '@renderer/features/session/turn-dots'
 import type { RunningPhase } from '@renderer/features/session/turn-dot-patterns'
 import { replicaTurnPhase } from '@renderer/features/session/turn-phase'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
-import { errorMessage, host } from '@renderer/lib/host'
+import { errorMessage, host, sessionHost } from '@renderer/lib/host'
+import { sendErrorMessage, sendOnce } from '@renderer/lib/send-once'
 import { formatShortcut, isMod } from '@renderer/lib/platform'
 import { agentName } from '@renderer/stores/agents'
 import {
@@ -64,7 +65,6 @@ import { useViewStore } from '@renderer/stores/view'
 import { useNoteSendAvailability, type NoteDisabledReason } from './file-note-send'
 import {
   buildPreviewChatMessage,
-  clampFloatingChatHeight,
   extractRecentChatItems,
   formatContextChipLabel,
   latestAgentSummary,
@@ -72,6 +72,7 @@ import {
   resolveFloatingChatEscape,
   type PreviewChatFeedItem,
 } from './preview-chat-model'
+import { usePreviewChatResize } from './use-preview-chat-resize'
 
 const EMPTY_CONTEXTS: readonly PreviewChatContext[] = []
 const FOLLOW_BOTTOM_PX = 80
@@ -118,6 +119,12 @@ function hasBlockingInnerOverlay(target: EventTarget | null): boolean {
   return candidates.some((el) => !el.closest('[inert]') && isElementVisible(el))
 }
 
+/** The reply's latest line, on its own so a streamed frame re-renders this text and not the chat. */
+function LiveLine({ sessionId, fallback }: { sessionId: string; fallback: string }) {
+  const line = useThreadsStore((s) => latestAgentSummary(s.replicas[sessionId]?.state))
+  return line ?? fallback
+}
+
 export interface PreviewFloatingChatProps {
   panel: string
   sessionId: string
@@ -140,21 +147,31 @@ export function PreviewFloatingChat({ panel, sessionId, paneRef }: PreviewFloati
   const focusTick = usePreviewChatStore((s) => s.focusTickBySession[sessionId] ?? 0)
 
   const summary = useSessionsStore((s) => s.byId[sessionId])
-  const threadState = useThreadsStore((s) => s.replicas[sessionId]?.state ?? null)
+  const loaded = useThreadsStore((s) => Boolean(s.replicas[sessionId]?.state))
+  const sessionView = useThreadsStore((s) => s.replicas[sessionId]?.state?.session ?? null)
+  // The thread changes on every streamed frame, so only the open panel follows all of it.
+  const threadState = useThreadsStore((s) =>
+    mode === 'expanded' ? (s.replicas[sessionId]?.state ?? null) : null,
+  )
   const phaseInfo = useThreadsStore(useShallow((s) => replicaTurnPhase(s.replicas[sessionId])))
   const sendKey = useSettingsStore((s) => s.settings.general.sendKey)
   const availability = useNoteSendAvailability(sessionId)
 
   const [sending, setSending] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [draggingResize, setDraggingResize] = useState(false)
+  const { draggingResize, startResize } = usePreviewChatResize({
+    active: mode === 'expanded',
+    panel,
+    panelHeight,
+    paneRef,
+    onResize: setPreviewChatHeight,
+  })
 
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
   const prevItemCountRef = useRef(0)
 
   const hostId = summary ? hostOfSession(summary) : null
-  const sessionView = threadState?.session ?? null
   const status = sessionView?.status ?? summary?.status ?? 'ready'
   const waitingBackground =
     status === 'running' &&
@@ -172,30 +189,30 @@ export function PreviewFloatingChat({ panel, sessionId, paneRef }: PreviewFloati
   const lastFeedItem = feedItems[feedItems.length - 1]
   const lastAgentLength = lastFeedItem?.kind === 'agent' ? lastFeedItem.markdown.length : 0
 
-  const phaseLabel = t(`session:thread.phase.${phaseInfo.phase}`, { count: phaseInfo.count })
+  const phaseLabel =
+    phaseInfo.phase === 'waiting_model' && modelWaitKind(sessionView?.modelWait) === 'preparing'
+      ? t('session:thread.modelWait.preparing')
+      : t(`session:thread.phase.${phaseInfo.phase}`, { count: phaseInfo.count })
   const dotPhase: RunningPhase =
     phaseInfo.phase === 'approval' ||
     phaseInfo.phase === 'question' ||
     phaseInfo.phase === 'waiting_background'
       ? 'working'
       : phaseInfo.phase
-  const liveSummary = useMemo(() => {
-    if (!running) return null
-    return latestAgentSummary(threadState) ?? phaseLabel
-  }, [running, threadState, phaseLabel])
 
   // Ensure the session thread replica is loaded and stays frame-eligible while visible.
   useLiveSessionViewer(mode !== 'hidden' ? sessionId : null)
   useEffect(() => {
-    if (!threadState) void focusSession(sessionId)
-  }, [sessionId, threadState])
+    if (!loaded) void focusSession(sessionId)
+  }, [sessionId, loaded])
 
   // Auto-focus the floating chat textarea when requested (e.g. Ask Agent or Quote to chat).
   useEffect(() => {
     if (focusTick <= 0 || mode === 'hidden') return
-    requestAnimationFrame(() => {
+    const frame = requestAnimationFrame(() => {
       textareaRef.current?.focus()
     })
+    return () => cancelAnimationFrame(frame)
   }, [focusTick, mode])
 
   // Auto-size textarea height cleanly up to its maximum without layout jitter.
@@ -233,8 +250,27 @@ export function PreviewFloatingChat({ panel, sessionId, paneRef }: PreviewFloati
     setError(null)
     const content: UserContent[] = [{ type: 'text', text }]
     const optimistic = availability.canSend && availability.mode === 'send'
-    const unshow = optimistic ? showSending(sessionId, content) : null
-    void host('sessions.queue', { sessionId, content })
+    let unshow: ReturnType<typeof showSending> | null = null
+    void sendOnce({
+      place: 'preview-chat',
+      hostId: sessionHost(sessionId),
+      scope: sessionId,
+      sent: text,
+      send: (requestId, again) => {
+        // One sent again may be in the thread already.
+        if (optimistic && !again) unshow = showSending(sessionId, content)
+        return host('sessions.queue', { sessionId, content, requestId })
+      },
+      onArrived: () => {
+        setError(null)
+        const now = usePreviewChatStore.getState()
+        const left = now.draftBySession[sessionId] ?? ''
+        const chips = now.contextsBySession[sessionId] ?? EMPTY_CONTEXTS
+        if (left !== draft || chips !== contexts) return
+        setPreviewChatDraft(sessionId, '')
+        clearPreviewChatContexts(sessionId)
+      },
+    })
       .then(({ itemId }) => {
         if (itemId) {
           unshow?.()
@@ -246,7 +282,7 @@ export function PreviewFloatingChat({ panel, sessionId, paneRef }: PreviewFloati
       })
       .catch((reason: unknown) => {
         unshow?.({ restoreSuggestion: true })
-        setError(errorMessage(reason))
+        setError(sendErrorMessage(reason))
       })
       .finally(() => {
         setSending(false)
@@ -325,32 +361,6 @@ export function PreviewFloatingChat({ panel, sessionId, paneRef }: PreviewFloati
       event.preventDefault()
       submit()
     }
-  }
-
-  const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return
-    event.preventDefault()
-    const startY = event.clientY
-    const startHeight = panelHeight
-    const viewportHeight = paneRef.current?.clientHeight ?? window.innerHeight
-    setDraggingResize(true)
-
-    const onMove = (moveEvent: PointerEvent) => {
-      const next = clampFloatingChatHeight(
-        startHeight + (startY - moveEvent.clientY),
-        viewportHeight,
-      )
-      setPreviewChatHeight(panel, next)
-    }
-    const onUp = () => {
-      setDraggingResize(false)
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onUp)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onUp)
   }
 
   const hideShortcut = formatShortcut('Mod+.')
@@ -462,7 +472,11 @@ export function PreviewFloatingChat({ panel, sessionId, paneRef }: PreviewFloati
           <div className="kfc-capsule__status" data-preview-chat-status="">
             {running ? <TurnDots phase={dotPhase} /> : <BackgroundDots />}
             <span className="kfc-capsule__summary">
-              {liveSummary ?? t('session:thread.phase.waiting_background')}
+              {running ? (
+                <LiveLine sessionId={sessionId} fallback={phaseLabel} />
+              ) : (
+                t('session:thread.phase.waiting_background')
+              )}
             </span>
             <button
               type="button"

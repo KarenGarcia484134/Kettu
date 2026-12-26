@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest'
+import { PROMPT_BYTES, promptShare, sentBytes } from './attachments'
 import enComposer from './locales/en/composer.json'
 import enSession from './locales/en/session.json'
 import zhComposer from './locales/zh-CN/composer.json'
 import zhSession from './locales/zh-CN/session.json'
 import {
+  AttachmentRemovalKey,
+  backspaceAttachmentStep,
   filterAddSectionsForAttachmentPolicy,
   isAttachmentAddAction,
   lastVisibleComposerAttachment,
+  putBackAt,
+  queuedAttachmentOverflow,
   resolveComposerPasteAction,
   resolveEmptyBackspaceAttachment,
   resolveRemoteFileAttachmentPath,
@@ -63,13 +68,91 @@ describe('lastVisibleComposerAttachment', () => {
   })
 })
 
+describe('AttachmentRemovalKey (#9506)', () => {
+  it('removes one attachment for each press, however long the key is held', () => {
+    for (const key of ['Backspace', 'Delete']) {
+      const removal = new AttachmentRemovalKey()
+      expect(removal.press({ key })).toBe('remove')
+      expect(removal.press({ key, repeat: true })).toBe('hold')
+      expect(removal.press({ key, repeat: true })).toBe('hold')
+      expect(removal.press({ key })).toBe('remove')
+      expect(removal.press({ key: 'ArrowLeft' })).toBeNull()
+    }
+  })
+
+  it('keeps the rest of that press from the text the focus went to', () => {
+    const removal = new AttachmentRemovalKey()
+    expect(removal.holds({ key: 'Backspace', repeat: true })).toBe(false)
+    removal.press({ key: 'Backspace' })
+    expect(removal.holds({ key: 'Backspace', repeat: true })).toBe(true)
+    expect(removal.holds({ key: 'ArrowLeft', repeat: true })).toBe(false)
+    expect(removal.holds({ key: 'Backspace' })).toBe(false)
+    expect(removal.holds({ key: 'Backspace', repeat: true })).toBe(false)
+  })
+})
+
+describe('backspaceAttachmentStep (#5575)', () => {
+  const images: TestAttachment[] = [
+    { key: 'a1', name: 'Image 1' },
+    { key: 'a2', name: 'Image 2' },
+  ]
+  const press = (
+    selected: string | null,
+    overrides: Partial<BackspaceAttachmentKey> = {},
+    rest: { text?: string; attachments?: TestAttachment[] } = {},
+  ) =>
+    backspaceAttachmentStep({
+      event: backspace(overrides),
+      text: '',
+      selection: null,
+      popoverOpen: false,
+      attachments: images,
+      selected,
+      ...rest,
+    })
+
+  it('selects the last attachment first and removes it only on a second press', () => {
+    expect(press(null)).toEqual({ kind: 'select', attachment: images[1] })
+    expect(press('a2')).toEqual({ kind: 'remove', attachment: images[1] })
+    // The next one is selected again, never removed by the press after.
+    expect(press(null, {}, { attachments: images.slice(0, 1) })).toEqual({
+      kind: 'select',
+      attachment: images[0],
+    })
+  })
+
+  it('selects anew when the selected attachment is no longer the last', () => {
+    expect(press('a1')).toEqual({ kind: 'select', attachment: images[1] })
+  })
+
+  it('never removes or selects while the key is held', () => {
+    expect(press('a2', { repeat: true })).toEqual({ kind: 'hold' })
+    expect(press(null, { repeat: true })).toEqual({ kind: 'clear' })
+  })
+
+  it('drops the selection on any other key and once there is text', () => {
+    expect(press('a2', { key: 'a', keyCode: 65 })).toEqual({ kind: 'clear' })
+    expect(press('a2', { metaKey: true })).toEqual({ kind: 'clear' })
+    expect(press('a2', {}, { text: 'hi' })).toEqual({ kind: 'clear' })
+  })
+})
+
+describe('putBackAt (#5575)', () => {
+  it('restores a removed attachment at its place without doubling it', () => {
+    const [a, b, c] = ['a', 'b', 'c'].map((key) => ({ key }))
+    expect(putBackAt([a!, c!], b!, 1)).toEqual([a, b, c])
+    expect(putBackAt([a!], c!, 2)).toEqual([a, c])
+    expect(putBackAt([a!, b!], b!, 0)).toEqual([a, b])
+  })
+})
+
 describe('resolveEmptyBackspaceAttachment', () => {
   const images: TestAttachment[] = [
     { key: 'a1', name: 'Image 1' },
     { key: 'a2', name: 'Image 2' },
   ]
 
-  it('removes visible attachments from back to front on empty-box Backspace', () => {
+  it('picks visible attachments from back to front on empty-box Backspace', () => {
     const first = resolveEmptyBackspaceAttachment({
       event: backspace(),
       text: '',
@@ -520,5 +603,38 @@ describe('workflow text-only attachment policy (#6716)', () => {
     expect(zhComposer.attachments.addTextOnly.trim().length).toBeGreaterThan(0)
     expect(enSession.newSession.workflow.attachmentsDisabled.trim().length).toBeGreaterThan(0)
     expect(zhSession.newSession.workflow.attachmentsDisabled.trim().length).toBeGreaterThan(0)
+  })
+})
+
+describe('queuedAttachmentOverflow (#7082)', () => {
+  it('allows text-only queued messages and attachments fitting within the 20-attachment cap', () => {
+    expect(queuedAttachmentOverflow(20, 0)).toBe(0)
+    expect(queuedAttachmentOverflow(0, 1)).toBe(0)
+    expect(queuedAttachmentOverflow(19, 1)).toBe(0)
+    expect(queuedAttachmentOverflow(18, 2)).toBe(0)
+  })
+
+  it('reports exact overflow count when merging queued attachments exceeds the cap', () => {
+    expect(queuedAttachmentOverflow(20, 1)).toBe(1)
+    expect(queuedAttachmentOverflow(19, 2)).toBe(1)
+    expect(queuedAttachmentOverflow(20, 3)).toBe(3)
+    expect(queuedAttachmentOverflow(4, 2, 5)).toBe(1)
+    expect(queuedAttachmentOverflow(-2, 1, 1)).toBe(0)
+  })
+})
+
+describe('promptShare for animated GIF attachments (#6688)', () => {
+  it('counts linked animated GIFs as 0 inline prompt bytes while keeping static images base64-counted', () => {
+    const sixteenMb = 16 * 1024 * 1024
+    expect(sentBytes(sixteenMb)).toBeGreaterThan(PROMPT_BYTES)
+    expect(
+      promptShare({ type: 'image', mimeType: 'image/gif', size: sixteenMb, animated: true }),
+    ).toBe(0)
+    expect(promptShare({ type: 'image', mimeType: 'image/gif', size: 120_000 })).toBe(
+      sentBytes(120_000),
+    )
+    expect(promptShare({ type: 'image', mimeType: 'image/png', size: 120_000 })).toBe(
+      sentBytes(120_000),
+    )
   })
 })

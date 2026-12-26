@@ -1,3 +1,4 @@
+import { CLAUDE_OPTIONS_FRESHNESS } from '../agent-manager/options-freshness'
 import { parsePlainVersion } from '../agent-updates'
 import type { AgentDefinition } from '../catalog'
 import { CONFIG_VARIABLES } from '@shared/settings'
@@ -53,8 +54,8 @@ export const CLAUDE_CODE: AgentDefinition = {
     brewCask: 'claude-code',
     winget: 'Anthropic.ClaudeCode',
     npm: '@anthropic-ai/claude-code',
-    // On Windows, npm only writes a `claude.cmd` shim for `cli.js`, which the SDK cannot spawn
-    // directly without a native `claude.exe`.
+    // Older packages only have `cli.js` behind a `claude.cmd` shim on Windows, which the SDK cannot
+    // spawn; newer ones bring `bin/claude.exe`, which npm then updates.
     npmUnsupportedOnWindows: true,
     order: ['script', 'brew', 'winget', 'npm'],
   },
@@ -64,6 +65,7 @@ export const CLAUDE_CODE: AgentDefinition = {
   mcpConfig: { project: '.mcp.json' },
   // Claude Code defers MCP tools behind its tool search; those marked alwaysLoad stay listed.
   defersMcpTools: true,
+  optionsFreshness: CLAUDE_OPTIONS_FRESHNESS,
   modelNotes: [
     {
       match: ['claude-haiku-5-5', 'haiku'],

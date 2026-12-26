@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef } from 'react'
 import { ArrowTurnBackwardIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import { ATTACHMENT_LIMIT } from '@shared/attachments'
 import { referencedModelMentions } from '@shared/model-mentions'
 import { referencedDraftSessionMentions } from '@shared/prompt-stash'
 import { emitAppEvent, onAppEvent } from '@renderer/app/events'
@@ -24,6 +25,7 @@ import {
   removeStashedPrompt,
   removeStashedPromptsByScope,
   removeStashedPromptsForBot,
+  resolveRestoredComments,
   resolveRestoredDelegateTarget,
   restoreRemovedStashedPrompts,
   stashedPromptsForScope,
@@ -34,8 +36,15 @@ import {
   type StashedPrompt,
   type StashedPromptInput,
 } from '@renderer/stores/prompt-stash'
+import {
+  commentsOf,
+  removeComments,
+  setReplyComments,
+  useReplyComments,
+} from '@renderer/stores/reply-comments'
 import { draftArtifactAttachments, setDraftArtifactAttachments } from './artifact-attachments'
 import {
+  attachmentsOverMessage,
   releaseUnusedSavedAttachments,
   restoreSavedAttachments,
   savedAttachmentsOf,
@@ -47,7 +56,7 @@ import { flushDraft, hasMessage } from './drafts'
 import { draftModelMentions, setDraftModelMentions } from './model-mentions'
 import { draftMentions, setDraftMentions } from './plugin-mentions'
 import { draftSessionMentions, setDraftSessionMentions } from './session-mentions'
-import { useBoxText, type PromptBoxState } from './use-prompt-box'
+import type { PromptBoxState, StashDraft } from './use-prompt-box'
 
 const STASH_UNDO_WINDOW_MS = 6_000
 
@@ -105,9 +114,12 @@ function scheduleRemovalUndoToast(
         cleanup.settled = true
         pendingCleanups.delete(cleanup)
         dismissToast(toastId)
-        const { evicted } = restoreRemovedStashedPrompts(removed)
+        const { evicted, persisted } = restoreRemovedStashedPrompts(removed)
         if (evicted.length > 0) {
           releaseUnusedSavedAttachments(evicted.flatMap((item) => item.attachments))
+        }
+        if (!persisted) {
+          toast(i18n.t('composer:stash.stashedMemoryOnly'), undefined, { tone: 'warning' })
         }
       },
     },
@@ -117,7 +129,14 @@ function scheduleRemovalUndoToast(
 
 /** Removes a single stashed entry with an Undo toast and deferred orphan attachment cleanup. */
 export function removeStashedPromptEntry(id: string): void {
-  const { removed } = removeStashedPrompt(id)
+  const { removed, persisted } = removeStashedPrompt(id)
+  if (!persisted) {
+    toast(i18n.t('composer:stash.updateStorageFailed'), undefined, {
+      tone: 'warning',
+      description: i18n.t('composer:stash.updateStorageFailedHint'),
+    })
+    return
+  }
   if (!removed) return
   scheduleRemovalUndoToast(
     [removed],
@@ -128,7 +147,14 @@ export function removeStashedPromptEntry(id: string): void {
 
 /** Clears all stashed entries visible in `scopeKey` with an Undo toast and deferred attachment cleanup. */
 export function clearStashedPromptEntriesForScope(scopeKey: string): void {
-  const { removed } = clearStashedPromptsForScope(scopeKey)
+  const { removed, persisted } = clearStashedPromptsForScope(scopeKey)
+  if (!persisted) {
+    toast(i18n.t('composer:stash.updateStorageFailed'), undefined, {
+      tone: 'warning',
+      description: i18n.t('composer:stash.updateStorageFailedHint'),
+    })
+    return
+  }
   if (removed.length === 0) return
   scheduleRemovalUndoToast(
     removed,
@@ -203,7 +229,8 @@ export function restoreStashedPromptInScope(scopeKey: string, entryId: string): 
 export interface PromptStashController {
   scopeKey: string
   items: readonly StashedPrompt[]
-  canStash: boolean
+  /** What the box holds, for the parts that show whether there is something to stash. */
+  draft: StashDraft
   disabled: boolean
   stashCurrent: () => boolean
   restoreEntry: (id: string) => void
@@ -233,8 +260,15 @@ export function usePromptStash({
     [allItems, scopeKey],
   )
   const effectiveDisabled = disabled || box.disabled
-  const canStash = useBoxText(box, (text) =>
-    hasMessage(text, box.attachments, box.artifacts, box.browserAnnotations),
+  const comments = useReplyComments(box.draft)
+  const { source, attachments, artifacts, browserAnnotations } = box
+  const commented = comments.length > 0
+  const draft = useMemo<StashDraft>(
+    () => ({
+      source,
+      holds: (text) => commented || hasMessage(text, attachments, artifacts, browserAnnotations),
+    }),
+    [source, commented, attachments, artifacts, browserAnnotations],
   )
 
   const pane = usePane()
@@ -275,6 +309,11 @@ export function usePromptStash({
       box.setError(t('attachments.removeFailed'))
       return 'blocked'
     }
+    // The stash keeps no more than a message takes.
+    if (held.length > ATTACHMENT_LIMIT) {
+      box.setError(attachmentsOverMessage(held.length - ATTACHMENT_LIMIT))
+      return 'blocked'
+    }
     const text = box.editor.current?.text() ?? box.source.text
     const savedAttachments = savedAttachmentsOf(held)
     const mentions = draftMentions(box.draft)
@@ -283,6 +322,7 @@ export function usePromptStash({
     const modelMentions = referencedModelMentions(text, draftModelMentions(box.draft))
     const artifacts = draftArtifactAttachments(box.draft)
     const browserAnnotations = draftBrowserAnnotations(box.draft)
+    const comments = commentsOf(box.draft)
     const delegateTarget = draftDelegateTarget(box.draft)
     return {
       scopeKey: box.draft,
@@ -294,6 +334,7 @@ export function usePromptStash({
       modelMentions,
       artifacts,
       browserAnnotations,
+      comments,
       delegateTarget,
     }
   }, [box, t])
@@ -306,15 +347,25 @@ export function usePromptStash({
 
       const hadCurrent = hasStashableContent(current)
       let restored: StashedPrompt | null
+      let takePersisted = true
 
       if (hadCurrent) {
         const result = swapStashedPrompt(id, current)
+        if (!result.persisted) {
+          toast(t('stash.swapStorageFull'), undefined, {
+            tone: 'warning',
+            description: t('stash.storageFullHint'),
+          })
+          return
+        }
         restored = result.restored
         if (result.evicted.length > 0) {
           releaseUnusedSavedAttachments(result.evicted.flatMap((item) => item.attachments))
         }
       } else {
-        restored = takeStashedPrompt(id, scopeKey).entry
+        const result = takeStashedPrompt(id, scopeKey)
+        restored = result.entry
+        takePersisted = result.persisted
       }
 
       if (!restored) return
@@ -327,6 +378,7 @@ export function usePromptStash({
       setDraftModelMentions(box.draft, restored.modelMentions ?? [])
       setDraftArtifactAttachments(box.draft, restored.artifacts)
       setDraftBrowserAnnotations(box.draft, restored.browserAnnotations)
+      setReplyComments(box.draft, resolveRestoredComments(restored, scopeKey))
       setDraftDelegateTarget(box.draft, resolveRestoredDelegateTarget(restored, scopeKey))
       restoreSavedAttachments(box.draft, compatible, hostId)
       box.update(restored.text, restored.text.length)
@@ -335,6 +387,9 @@ export function usePromptStash({
       emitAppEvent({ kind: 'stash-tray', scopeKey, paneId, action: 'close' })
       requestAnimationFrame(() => box.focus())
 
+      if (!takePersisted) {
+        toast(t('stash.restoreStorageFailed'), undefined, { tone: 'warning' })
+      }
       if (otherHost.length > 0) {
         toast(t('stash.skippedOtherHost', { count: otherHost.length }), undefined, {
           tone: 'warning',
@@ -355,19 +410,26 @@ export function usePromptStash({
     if (snapshot === 'blocked') return false
     if (!hasStashableContent(snapshot)) return false
 
-    const { entry, evicted, persisted } = stashPrompt(snapshot)
+    const { entry, evicted, persisted } = stashPrompt(snapshot, Date.now(), {
+      requirePersist: true,
+    })
+    if (!persisted) {
+      toast(t('stash.stashStorageFull'), undefined, {
+        tone: 'warning',
+        description: t('stash.storageFullHint'),
+      })
+      return false
+    }
     if (!entry) return false
 
-    // Clear the composer and draft while keeping host attachments held by the stashed entry.
+    // Clear reply comments before box.take() clears the draft so neither memory nor storage keeps
+    // stale copies or schedules a trailing debounced write; host attachments stay held by the stash.
+    removeComments(box.draft)
     box.take()
     if (evicted.length > 0) {
       releaseUnusedSavedAttachments(evicted.flatMap((item) => item.attachments))
     }
     requestAnimationFrame(() => box.focus())
-
-    if (!persisted) {
-      toast(t('stash.stashedMemoryOnly'), undefined, { tone: 'warning' })
-    }
     return true
   }, [box, effectiveDisabled, readCurrentSnapshot, t])
 
@@ -409,12 +471,13 @@ export function usePromptStash({
   const onShortcut = useEffectEvent(() => {
     if (!focusedRef.current || effectiveDisabled) return
     const text = box.editor.current?.text() ?? box.source.text
-    const hasCurrent = hasMessage(
-      text,
-      draftAttachments(box.draft),
-      draftArtifactAttachments(box.draft),
-      draftBrowserAnnotations(box.draft),
-    )
+    const hasCurrent =
+      hasMessage(
+        text,
+        draftAttachments(box.draft),
+        draftArtifactAttachments(box.draft),
+        draftBrowserAnnotations(box.draft),
+      ) || commentsOf(box.draft).length > 0
     if (hasCurrent) {
       stashCurrent()
       return
@@ -435,7 +498,7 @@ export function usePromptStash({
   return {
     scopeKey,
     items,
-    canStash,
+    draft,
     disabled: effectiveDisabled,
     stashCurrent,
     restoreEntry,

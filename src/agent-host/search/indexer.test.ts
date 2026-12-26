@@ -2,18 +2,20 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { queryWords } from '@shared/search-fold'
 import type { ThreadEntry } from '@shared/thread'
 import { ThreadDb } from '../threads/db'
-import type { ThreadHead, ThreadWrite } from '../threads/model'
+import { INLINE_MEDIA_LIMIT, type ThreadHead, type ThreadWrite } from '../threads/model'
 import { INDEX_FILE, SearchIndex } from './index'
 import { Indexer } from './indexer'
+import { IndexReads } from './reads'
 
 const dirs: string[] = []
 const head: ThreadHead = { agentId: 'claude-code', acpSessionId: 'acp-1' }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
@@ -533,7 +535,7 @@ describe('Indexer streaming deferral and crash recovery', () => {
       await indexer.rebuild(['bot-work-1', 'bot-work-2'])
       expect(
         indexer
-          .current()
+          .current()!
           .find(queryWords('COMMON_EXCLUSION_TOKEN'))
           .map((c) => c.sessionId),
       ).toEqual(['user-keep'])
@@ -544,11 +546,436 @@ describe('Indexer streaming deferral and crash recovery', () => {
       await afterInclude
       expect(
         indexer
-          .current()
+          .current()!
           .find(queryWords('LATE_EXCLUDED_WRITE_TOKEN'))
           .map((c) => c.sessionId),
       ).toEqual(['bot-work-1'])
     } finally {
+      indexer.stop()
+      db.close()
+    }
+  })
+
+  it('indexes >32 KB audio and video blob-ref messages in Indexer.read() and finds them via IndexReads.findInThreadDb()', async () => {
+    const { threadFile, indexFile } = tempPaths()
+    const db = ThreadDb.open(threadFile, () => {})
+    const audioBytes = Buffer.alloc(INLINE_MEDIA_LIMIT + 64, 0x51)
+    const audioBase64 = audioBytes.toString('base64')
+    const videoBytes = Buffer.alloc(INLINE_MEDIA_LIMIT + 64, 0x62)
+    const videoBase64 = videoBytes.toString('base64')
+
+    const makeMediaEntries = (prefix: string) => [
+      {
+        pos: 0,
+        entry: {
+          kind: 'user' as const,
+          id: `${prefix}-u-audio`,
+          content: [
+            { type: 'text' as const, text: `${prefix}_AUDIO_TOKEN summarize voice note` },
+            {
+              type: 'ref' as const,
+              ref: {
+                kind: 'audio' as const,
+                mimeType: 'audio/wav',
+                data: audioBase64,
+                size: audioBytes.byteLength,
+                name: 'memo.wav',
+              },
+            },
+          ],
+        },
+      },
+      {
+        pos: 1,
+        entry: {
+          kind: 'agent' as const,
+          id: `${prefix}-a-video`,
+          markdown: `${prefix}_VIDEO_TOKEN walkthrough reply`,
+          attachments: [
+            {
+              kind: 'video' as const,
+              mimeType: 'video/mp4',
+              data: videoBase64,
+              size: videoBytes.byteLength,
+              name: 'walkthrough.mp4',
+            },
+          ],
+          streaming: false,
+        },
+      },
+      {
+        pos: 2,
+        entry: {
+          kind: 'tool' as const,
+          id: `${prefix}-t-media`,
+          title: 'Record media',
+          toolKind: 'execute' as const,
+          status: 'completed' as const,
+          content: [
+            { type: 'markdown' as const, markdown: `${prefix}_TOOL_MEDIA_TOKEN captured output` },
+            {
+              type: 'ref' as const,
+              ref: {
+                kind: 'audio' as const,
+                mimeType: 'audio/ogg',
+                data: audioBase64,
+                size: audioBytes.byteLength,
+                name: `${prefix}_AUDIO_NAME_TOKEN.ogg`,
+              },
+            },
+            {
+              type: 'ref' as const,
+              ref: {
+                kind: 'video' as const,
+                mimeType: 'video/webm',
+                data: videoBase64,
+                size: videoBytes.byteLength,
+                name: `${prefix}_VIDEO_NAME_TOKEN.webm`,
+              },
+            },
+          ],
+          locations: [],
+          permission: null,
+          permissionResult: null,
+        },
+      },
+    ]
+
+    // Write both sessions directly into threads.db (without live indexer.written()) so
+    // s-media-idx is indexed via Indexer.read() and s-media-excluded uses findInThreadDb().
+    db.write('s-media-idx', { head, entries: makeMediaEntries('REINDEX') })
+    db.write('s-media-excluded', { head, entries: makeMediaEntries('FALLBACK') })
+
+    let resolveIdle: (() => void) | null = null
+    const nextIdle = (): Promise<void> =>
+      new Promise((resolve) => {
+        resolveIdle = resolve
+      })
+    const index = SearchIndex.open(indexFile, () => {})
+    const indexer = new Indexer(db, index, indexFile, () => {}, {
+      startDelayMs: 0,
+      sliceRestMs: 0,
+      excludedSessionIds: ['s-media-excluded'],
+      onIdle: () => resolveIdle?.(),
+    })
+    const reads = new IndexReads(indexFile, db, () => {}, indexer)
+
+    try {
+      const initialIdle = nextIdle()
+      indexer.start()
+      await initialIdle
+
+      const assertIndexedHits = () => {
+        const current = indexer.current()!
+        expect(
+          current.find(queryWords('REINDEX_AUDIO_TOKEN')).map((c) => [c.sessionId, c.pos]),
+        ).toEqual([['s-media-idx', 0]])
+        expect(
+          current.find(queryWords('REINDEX_VIDEO_TOKEN')).map((c) => [c.sessionId, c.pos]),
+        ).toEqual([['s-media-idx', 1]])
+        expect(
+          current
+            .findIn('s-media-idx', queryWords('REINDEX_TOOL_MEDIA_TOKEN'), 10)
+            .matches.map((m) => m.pos),
+        ).toEqual([2])
+        expect(
+          current
+            .findIn('s-media-idx', queryWords('REINDEX_AUDIO_NAME_TOKEN'), 10)
+            .matches.map((m) => m.pos),
+        ).toEqual([2])
+        expect(
+          current
+            .findIn('s-media-idx', queryWords('REINDEX_VIDEO_NAME_TOKEN'), 10)
+            .matches.map((m) => m.pos),
+        ).toEqual([2])
+      }
+
+      // 1) Startup reconcile via Indexer.read() indexes all stored blob-ref messages.
+      assertIndexedHits()
+
+      // 2) Full rebuild via Indexer.read() preserves all stored blob-ref messages.
+      await indexer.rebuild(['s-media-excluded'])
+      assertIndexedHits()
+
+      // 3) Excluded session is absent from search-*.db, so IndexReads.findIn() falls back to
+      // IndexReads.findInThreadDb() -> ThreadDb.messagesIn().
+      expect(indexer.current()!.mark('s-media-excluded')).toBeNull()
+      expect(indexer.current()!.find(queryWords('FALLBACK_AUDIO_TOKEN'))).toEqual([])
+      expect(
+        reads.findIn('s-media-excluded', queryWords('FALLBACK_AUDIO_TOKEN'), 10).matches,
+      ).toEqual([{ pos: 0, entryId: 'FALLBACK-u-audio', role: 'user', occurrences: 1 }])
+      expect(
+        reads.findIn('s-media-excluded', queryWords('FALLBACK_VIDEO_TOKEN'), 10).matches,
+      ).toEqual([{ pos: 1, entryId: 'FALLBACK-a-video', role: 'agent', occurrences: 1 }])
+      expect(
+        reads.findIn('s-media-excluded', queryWords('FALLBACK_TOOL_MEDIA_TOKEN'), 10).matches,
+      ).toEqual([{ pos: 2, entryId: 'FALLBACK-t-media', role: 'agent', occurrences: 1 }])
+      expect(
+        reads.findIn('s-media-excluded', queryWords('FALLBACK_VIDEO_NAME_TOKEN'), 10).matches,
+      ).toEqual([{ pos: 2, entryId: 'FALLBACK-t-media', role: 'agent', occurrences: 1 }])
+
+      // Messages alone: a later tool call takes no place under the limit, indexed or not.
+      for (const [id, prefix] of [
+        ['s-media-idx', 'REINDEX'],
+        ['s-media-excluded', 'FALLBACK'],
+      ] as const) {
+        const words = queryWords(prefix)
+        expect(reads.findIn(id, words, 1).matches.map((m) => m.pos)).toEqual([2])
+        const found = reads.findIn(id, words, 1, true)
+        expect(found).toMatchObject({ matches: [{ pos: 1 }], capped: true })
+        expect(reads.findIn(id, words, 2, true)).toMatchObject({
+          matches: [{ pos: 0 }, { pos: 1 }],
+          capped: false,
+        })
+      }
+    } finally {
+      reads.close()
+      indexer.stop()
+      db.close()
+    }
+  })
+
+  it('recovers from remove failure during damaged-index rebuild without getting stuck on a closed handle (#11753)', async () => {
+    const { threadFile, indexFile } = tempPaths()
+    const db = ThreadDb.open(threadFile, () => {})
+    const index = SearchIndex.open(indexFile, () => {})
+    const logs: Array<{ level: string; message: string }> = []
+    let resolveIdle: (() => void) | null = null
+    const nextIdle = (): Promise<void> =>
+      new Promise((resolve) => {
+        resolveIdle = resolve
+      })
+
+    const indexer = new Indexer(
+      db,
+      index,
+      indexFile,
+      (level, message) => {
+        logs.push({ level, message })
+      },
+      {
+        startDelayMs: 60_000,
+        retryMs: 25,
+        sliceRestMs: 0,
+        onIdle: () => resolveIdle?.(),
+      },
+    )
+    const reads = new IndexReads(indexFile, db, () => {}, indexer)
+
+    try {
+      commitWrite(db, indexer, 's-existing', {
+        head,
+        entries: [{ pos: 0, entry: user('u0', 'EXISTING_BEFORE_CORRUPTION') }],
+      })
+
+      // Simulate transient file-lock failure on the first two remove attempts.
+      const realRemove = SearchIndex.remove.bind(SearchIndex)
+      let removeCalls = 0
+      vi.spyOn(SearchIndex, 'remove').mockImplementation((file: string) => {
+        removeCalls++
+        if (removeCalls <= 2) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        }
+        realRemove(file)
+      })
+
+      // Trigger corruption during a live write.
+      vi.spyOn(index, 'apply').mockImplementationOnce(() => {
+        throw Object.assign(new Error('database disk image is malformed'), { errcode: 11 })
+      })
+
+      const recovered = nextIdle()
+      commitWrite(db, indexer, 's-new', {
+        head,
+        entries: [{ pos: 0, entry: user('u1', 'WRITTEN_AT_CORRUPTION') }],
+      })
+
+      // While rebuild is pending after the lock failure, reads must not throw on a closed handle.
+      expect(() => reads.find(queryWords('EXISTING_BEFORE_CORRUPTION'))).not.toThrow()
+      expect(reads.find(queryWords('EXISTING_BEFORE_CORRUPTION')).candidates).toEqual([])
+      expect(
+        reads.findIn('s-existing', queryWords('EXISTING_BEFORE_CORRUPTION'), 10).matches,
+      ).toEqual([])
+      expect(
+        reads.snippets(queryWords('EXISTING_BEFORE_CORRUPTION'), [
+          { sessionId: 's-existing', pos: 0 },
+        ]),
+      ).toEqual([])
+
+      // Additional writes while waiting for retry must not fail or touch the closed handle.
+      commitWrite(db, indexer, 's-during', {
+        head,
+        entries: [{ pos: 0, entry: user('u2', 'WRITTEN_DURING_LOCK') }],
+      })
+
+      // Wait for the scheduled retries to succeed once the lock clears.
+      await vi.waitFor(() => expect(removeCalls).toBeGreaterThanOrEqual(3), { timeout: 2_000 })
+      await recovered
+
+      expect(
+        reads.find(queryWords('EXISTING_BEFORE_CORRUPTION')).candidates.map((c) => c.sessionId),
+      ).toEqual(['s-existing'])
+      expect(
+        reads.find(queryWords('WRITTEN_AT_CORRUPTION')).candidates.map((c) => c.sessionId),
+      ).toEqual(['s-new'])
+      expect(
+        reads.find(queryWords('WRITTEN_DURING_LOCK')).candidates.map((c) => c.sessionId),
+      ).toEqual(['s-during'])
+
+      // Identical rebuild-failure log must not repeat across consecutive failed retries.
+      const rebuildErrors = logs.filter(
+        (entry) => entry.level === 'error' && entry.message.includes('EBUSY'),
+      )
+      expect(rebuildErrors).toHaveLength(1)
+    } finally {
+      reads.close()
+      indexer.stop()
+      db.close()
+    }
+  })
+
+  it('recovers via scheduled retry when manual rebuild() fails after closing the old index (#11753)', async () => {
+    const { threadFile, indexFile } = tempPaths()
+    const db = ThreadDb.open(threadFile, () => {})
+    const index = SearchIndex.open(indexFile, () => {})
+    let resolveIdle: (() => void) | null = null
+    const nextIdle = (): Promise<void> =>
+      new Promise((resolve) => {
+        resolveIdle = resolve
+      })
+
+    const indexer = new Indexer(db, index, indexFile, () => {}, {
+      startDelayMs: 60_000,
+      retryMs: 25,
+      sliceRestMs: 0,
+      onIdle: () => resolveIdle?.(),
+    })
+    const reads = new IndexReads(indexFile, db, () => {}, indexer)
+
+    try {
+      commitWrite(db, indexer, 's-manual', {
+        head,
+        entries: [{ pos: 0, entry: user('u0', 'MANUAL_REBUILD_TOKEN') }],
+      })
+
+      const realRemove = SearchIndex.remove.bind(SearchIndex)
+      let removeCalls = 0
+      vi.spyOn(SearchIndex, 'remove').mockImplementation((file: string) => {
+        removeCalls++
+        if (removeCalls === 1) {
+          throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+        }
+        realRemove(file)
+      })
+
+      const recovered = nextIdle()
+      await expect(indexer.rebuild()).rejects.toThrow('EBUSY')
+
+      // Reads during recovery wait must not throw on a closed handle.
+      expect(() => reads.find(queryWords('MANUAL_REBUILD_TOKEN'))).not.toThrow()
+      expect(reads.find(queryWords('MANUAL_REBUILD_TOKEN')).candidates).toEqual([])
+
+      await vi.waitFor(() => expect(removeCalls).toBeGreaterThanOrEqual(2), { timeout: 2_000 })
+      await recovered
+
+      expect(
+        reads.find(queryWords('MANUAL_REBUILD_TOKEN')).candidates.map((c) => c.sessionId),
+      ).toEqual(['s-manual'])
+    } finally {
+      reads.close()
+      indexer.stop()
+      db.close()
+    }
+  })
+
+  it('releases a read-only IndexReads before removing the index, keeps reads safe during open failure, and reopens after recovery (#11753)', async () => {
+    const { threadFile, indexFile } = tempPaths()
+    const db = ThreadDb.open(threadFile, () => {})
+    const index = SearchIndex.open(indexFile, () => {})
+    const readerDb = ThreadDb.openReader(threadFile, () => {})
+    const readerReads = new IndexReads(indexFile, readerDb, () => {}, null)
+    const order: string[] = []
+    let resolveIdle: (() => void) | null = null
+    const nextIdle = (): Promise<void> =>
+      new Promise((resolve) => {
+        resolveIdle = resolve
+      })
+
+    const indexer = new Indexer(db, index, indexFile, () => {}, {
+      startDelayMs: 60_000,
+      retryMs: 25,
+      sliceRestMs: 0,
+      beforeRebuild: () => {
+        order.push('suspend-reader')
+        readerReads.suspend()
+      },
+      afterRebuild: () => {
+        order.push('resume-reader')
+        readerReads.resume()
+      },
+      onIdle: () => resolveIdle?.(),
+    })
+
+    try {
+      commitWrite(db, indexer, 's-ro', {
+        head,
+        entries: [{ pos: 0, entry: user('u0', 'READER_RELEASE_TOKEN') }],
+      })
+
+      // Open the read-only handle on the index first.
+      expect(
+        readerReads.find(queryWords('READER_RELEASE_TOKEN')).candidates.map((c) => c.sessionId),
+      ).toEqual(['s-ro'])
+
+      const openReaderSpy = vi.spyOn(SearchIndex, 'openReader')
+      const realRemove = SearchIndex.remove.bind(SearchIndex)
+      vi.spyOn(SearchIndex, 'remove').mockImplementation((file: string) => {
+        order.push('remove')
+        realRemove(file)
+      })
+      const realOpen = SearchIndex.open.bind(SearchIndex)
+      let openAttempts = 0
+      vi.spyOn(SearchIndex, 'open').mockImplementation((file, log, options) => {
+        openAttempts++
+        order.push(`open:${openAttempts}`)
+        if (openAttempts === 1) {
+          throw Object.assign(new Error('EBUSY: cannot open while locked'), { code: 'EBUSY' })
+        }
+        return realOpen(file, log, options)
+      })
+
+      vi.spyOn(index, 'apply').mockImplementationOnce(() => {
+        throw Object.assign(new Error('database disk image is malformed'), { errcode: 11 })
+      })
+
+      const recovered = nextIdle()
+      commitWrite(db, indexer, 's-ro', {
+        head,
+        entries: [{ pos: 1, entry: agent('a1', 'READER_RECOVERED_TOKEN', false) }],
+      })
+
+      // Wait until the first failed open attempt has run, then verify reader stays closed & safe.
+      await vi.waitFor(() => expect(openAttempts).toBeGreaterThanOrEqual(1), { timeout: 2_000 })
+      const opensBefore = openReaderSpy.mock.calls.length
+      if (openAttempts === 1) {
+        const during = readerReads.find(queryWords('READER_RELEASE_TOKEN'))
+        expect(during.candidates).toEqual([])
+        expect(during.indexing).toEqual({ done: 0, total: 1 })
+        expect(openReaderSpy.mock.calls.length).toBe(opensBefore)
+      }
+
+      await vi.waitFor(() => expect(openAttempts).toBeGreaterThanOrEqual(2), { timeout: 2_000 })
+      await recovered
+
+      expect(order.indexOf('suspend-reader')).toBeLessThan(order.indexOf('remove'))
+      expect(order.indexOf('open:2')).toBeLessThan(order.indexOf('resume-reader'))
+
+      expect(
+        readerReads.find(queryWords('READER_RECOVERED_TOKEN')).candidates.map((c) => c.sessionId),
+      ).toEqual(['s-ro'])
+    } finally {
+      readerReads.close()
+      readerDb.close()
       indexer.stop()
       db.close()
     }

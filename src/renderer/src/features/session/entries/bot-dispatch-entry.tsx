@@ -3,7 +3,6 @@
 // external reply delivery status, live status, retry/cancel, open session, and detach-to-normal-session.
 
 import { memo, useEffect, useState } from 'react'
-import { resolveSessionEffectiveEffortLabel } from '@shared/effort'
 import {
   ArrowRight01Icon,
   ComputerIcon,
@@ -23,20 +22,29 @@ import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { CopyWorkSessionDialog } from '@renderer/features/bots/copy-work-session-dialog'
 import { SourceKindBadge } from '@renderer/features/bots/source-kind-badge'
-import { botHost, errorMessage } from '@renderer/lib/host'
-import { onHost } from '@renderer/lib/host-paths'
+import {
+  botHost,
+  errorMessage,
+  hostOfSessionKey,
+  resolveRecordTargetHost,
+  sessionKeyForHost,
+} from '@renderer/lib/host'
+import { hostPath, onHost } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
 import { agentName } from '@renderer/stores/agents'
 import { hydrateSessionSummary } from '@renderer/stores/archived-sessions'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useResolvedHostLabel } from '@renderer/stores/hosts'
 import { useSessionsStore } from '@renderer/stores/sessions'
-import { useThreadsStore } from '@renderer/stores/threads'
 import { useNamesHosts } from '@renderer/stores/window-host'
 import { openSession } from '@renderer/stores/view'
+import { useRequestWorker, type RequestWorkerRef } from '@renderer/features/bots/request-worker'
 import { useEntry, useEntryAnimation } from '../use-thread'
 import { RequestStatusBadge } from './bot-job'
 import './bot-cards.css'
+
+/** Stands in while the card's entry is not there. */
+const NO_WORK: RequestWorkerRef = { agentId: 'claude-code', sessionId: null }
 
 export const BotDispatchEntry = memo(function BotDispatchEntry({
   sessionId,
@@ -51,16 +59,19 @@ export const BotDispatchEntry = memo(function BotDispatchEntry({
   const retryPending = useBotsStore((s) => s.retryPending)
   const cancelRequest = useBotsStore((s) => s.cancelRequest)
   const bot = useBotsStore((s) => (entry ? s.byId[entry.botId] : undefined))
+  const liveRequest = useBotsStore((s) => (entry ? s.requestsById[entry.requestId] : undefined))
   const botHome =
     useBotsStore((s) => (entry ? (s.homes[entry.botId] ?? null) : null)) ??
     (entry ? botHost(entry.botId) : null)
   const targetHostName = useResolvedHostLabel(entry?.targetHostId, entry?.targetHostName, botHome)
   const namesHosts = useNamesHosts()
-  const workSessionId = entry?.sessionId ?? null
-  const workHostId = entry ? (entry.targetHostId ?? botHome) : null
+  const originHost = botHome ?? hostOfSessionKey(sessionId)
+  const workHostId = entry ? resolveRecordTargetHost(originHost, entry.targetHostId) : null
+  const workSessionId = sessionKeyForHost(entry?.sessionId, workHostId)
   const workSummary = useSessionsStore((s) => (workSessionId ? s.byId[workSessionId] : undefined))
-  const workConfig = useThreadsStore((s) =>
-    workSessionId ? s.replicas[workSessionId]?.state?.session.config : undefined,
+  const worker = useRequestWorker(
+    entry ? { ...entry, sessionId: workSessionId } : NO_WORK,
+    workHostId,
   )
   const [busy, setBusy] = useState(false)
   const [copyOpen, setCopyOpen] = useState(false)
@@ -73,10 +84,6 @@ export const BotDispatchEntry = memo(function BotDispatchEntry({
   if (!entry) return null
   const showHost = namesHosts || entry.targetHostId !== null
   const botName = bot?.name ?? t('work.botFallback')
-  const effectiveEffort = resolveSessionEffectiveEffortLabel({
-    summaryEffort: workSummary?.effort,
-    config: workConfig,
-  })
   const canRetry =
     entry.status === 'waiting_host' ||
     entry.status === 'failed' ||
@@ -124,7 +131,7 @@ export const BotDispatchEntry = memo(function BotDispatchEntry({
     >
       <div className="ks-botrow">
         <span className="ks-botrow__mk">
-          <AgentMark agent={entry.agentId} size={16} hostId={entry.targetHostId} />
+          <AgentMark agent={worker.agentId} size={16} hostId={workHostId} />
         </span>
         <div className="ks-botrow__main">
           <span className="ks-botrow__title">{entry.title}</span>
@@ -149,9 +156,9 @@ export const BotDispatchEntry = memo(function BotDispatchEntry({
             <span className="ks-botrow__shrink">{entry.projectName}</span>
             <span className="ks-botsep">·</span>
             <span className="ks-botrow__shrink">
-              {agentName(entry.agentId, entry.targetHostId)}
-              {entry.model ? ` · ${entry.model}` : ''}
-              {effectiveEffort ? ` · ${effectiveEffort}` : ''}
+              {[agentName(worker.agentId, workHostId), worker.model, worker.effort]
+                .filter(Boolean)
+                .join(' · ')}
             </span>
             {entry.branch && (
               <>
@@ -171,7 +178,7 @@ export const BotDispatchEntry = memo(function BotDispatchEntry({
           </span>
         </div>
         <span className="ks-botrow__end">
-          <RequestStatusBadge status={entry.status} />
+          <RequestStatusBadge status={entry.status} continuesAt={liveRequest?.continuesAt} />
         </span>
       </div>
 
@@ -205,20 +212,23 @@ export const BotDispatchEntry = memo(function BotDispatchEntry({
 
       {hasActions && (
         <div className="ks-botdl__acts">
-          {entry.sessionId && (
+          {workSessionId && (
             <Button
               type="button"
               variant={entry.status === 'waiting_user' ? 'default' : 'outline'}
               size="dialog"
               onClick={() =>
-                openSession(entry.sessionId!, onHost(entry.targetHostId, entry.projectPath))
+                openSession(
+                  workSessionId,
+                  workSummary?.projectPath ?? onHost(workHostId, hostPath(entry.projectPath)),
+                )
               }
             >
               {t('work.openSession')}
               <Glyph icon={ArrowRight01Icon} size={12} />
             </Button>
           )}
-          {entry.sessionId && (
+          {workSessionId && (
             <Button
               type="button"
               variant="ghost"
@@ -272,11 +282,11 @@ export const BotDispatchEntry = memo(function BotDispatchEntry({
         </div>
       )}
 
-      {entry.sessionId && (
+      {workSessionId && (
         <CopyWorkSessionDialog
           open={copyOpen}
           onOpenChange={setCopyOpen}
-          sessionId={entry.sessionId}
+          sessionId={workSessionId}
           botId={entry.botId}
           botName={botName}
           projectName={entry.projectName}

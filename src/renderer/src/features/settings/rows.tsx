@@ -1,4 +1,12 @@
-import { useContext, type ComponentProps, type ReactNode } from 'react'
+import {
+  isValidElement,
+  useCallback,
+  useContext,
+  type ComponentProps,
+  type KeyboardEventHandler,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import {
   Alert02Icon,
   AlertCircleIcon,
@@ -9,8 +17,12 @@ import {
 } from '@hugeicons/core-free-icons'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { cn } from '@renderer/lib/utils'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
 import { Skel } from './loading'
+import { attachCardGlide } from './settings-glide'
 import { FlashContext, rowText, type GroupDef, type RowDef, type SectionDef } from './model'
+import { ThemedGroup, ThemedHeader, ThemedItem, ThemedRow } from './themed-rows'
+import { InGroupContext } from './themed-group-context'
 
 /** A section's title and its one line under it, as the settings screens draw a page's head. */
 export function PageHeader({
@@ -22,7 +34,8 @@ export function PageHeader({
   title: ReactNode
   children?: ReactNode
 }) {
-  return (
+  const themed = useThemeComponent('settings.header')
+  const own = (
     <header className="k-page-head">
       <h1 id={id} className="ui-as-page-title">
         {title}
@@ -30,15 +43,50 @@ export function PageHeader({
       {children && <p className="ui-as-page-sub k-page-sub">{children}</p>}
     </header>
   )
+  if (!themed) return own
+  return <ThemedHeader of={themed} id={id} title={title} description={children} fallback={own} />
 }
 
 /** One group's rows on a card, a hairline between rows. */
-export function RowGroup({ children, label }: { children: ReactNode; label?: string }) {
-  return (
-    <div className="ui-sg-card" role={label ? 'group' : undefined} aria-label={label}>
+export function RowGroup({
+  children,
+  label,
+  rowId,
+  ref,
+}: {
+  children: ReactNode
+  label?: string
+  rowId?: string
+  ref?: RefObject<HTMLDivElement | null>
+}) {
+  const attach = useCallback(
+    (card: HTMLDivElement) => {
+      if (ref) ref.current = card
+      const detach = attachCardGlide(card)
+      return () => {
+        if (ref) ref.current = null
+        detach?.()
+      }
+    },
+    [ref],
+  )
+  const themed = useThemeComponent('settings.group')
+  const inGroup = useContext(InGroupContext)
+  const card = (bare: boolean) => (
+    <div
+      ref={attach}
+      data-kettu-slot="card"
+      data-setting-row={rowId}
+      className={bare ? 'ui-sg-card k-card-bare' : 'ui-sg-card'}
+      role={label ? 'group' : undefined}
+      aria-label={label}
+    >
       {children}
     </div>
   )
+  // A theme's group draws the card around the rows itself.
+  if (!themed || inGroup) return card(inGroup)
+  return <ThemedGroup of={themed} card rows={card(true)} fallback={card(false)} />
 }
 
 /** A section's rows, each run of rows that share a group under its heading. */
@@ -53,8 +101,16 @@ export function SectionBody({ section }: { section: SectionDef }) {
   return (
     <div className="k-groups">
       {groups.map(({ group, rows }, i) => (
-        <section key={group?.id ?? i} aria-label={group?.label} className="k-group">
-          {group && !group.unlabeled && <GroupLabel group={group} />}
+        <GroupSection
+          key={group?.id ?? i}
+          label={group?.label}
+          group={group && !group.unlabeled ? group : undefined}
+          first={i === 0}
+          card={!group?.card && !group?.plain}
+          note={
+            group && (!group.noteFor || rows.some((row) => row.id === group.noteFor)) && group.note
+          }
+        >
           {group?.card ? (
             group.card(rows)
           ) : group?.plain ? (
@@ -85,10 +141,55 @@ export function SectionBody({ section }: { section: SectionDef }) {
               )}
             </RowGroup>
           )}
-          {group && (!group.noteFor || rows.some((row) => row.id === group.noteFor)) && group.note}
-        </section>
+        </GroupSection>
       ))}
     </div>
+  )
+}
+
+/** One group of a page: its heading, its rows and its note, which a theme may draw as one. */
+function GroupSection({
+  label,
+  group,
+  first,
+  card,
+  note,
+  children,
+}: {
+  label: string | undefined
+  /** The heading, when it has one. */
+  group: GroupDef | undefined
+  /** Whether it comes first on its page, right under the page's title. */
+  first: boolean
+  /** Whether its rows are a `RowGroup`, whose card is then the theme's. */
+  card: boolean
+  note: ReactNode
+  children: ReactNode
+}) {
+  const themed = useThemeComponent('settings.group')
+  const own = (
+    <>
+      {group && <OwnGroupLabel group={group} />}
+      {children}
+      {note}
+    </>
+  )
+  return (
+    <section aria-label={label} className="k-group">
+      {themed ? (
+        <ThemedGroup
+          of={themed}
+          group={group}
+          first={first}
+          card={card}
+          rows={children}
+          note={note}
+          fallback={own}
+        />
+      ) : (
+        own
+      )}
+    </section>
   )
 }
 
@@ -99,6 +200,17 @@ export function GroupNote({ children }: { children: ReactNode }) {
 
 /** A group's heading, its count after it and its actions at the end, as affectUI's section heads. */
 export function GroupLabel({ group }: { group: GroupDef; first?: boolean }) {
+  const themed = useThemeComponent('settings.group')
+  const own = <OwnGroupLabel group={group} />
+  // What it heads follows it on the page, as a group without a heading of its own.
+  return themed ? (
+    <ThemedGroup of={themed} group={group} card={false} rows={null} fallback={own} />
+  ) : (
+    own
+  )
+}
+
+function OwnGroupLabel({ group }: { group: GroupDef }) {
   const title = (
     <h2>
       {group.label}
@@ -141,11 +253,15 @@ export function Group({
   children: ReactNode
 }) {
   return (
-    <section aria-label={label} className="k-group">
-      {label && <GroupLabel group={{ id: label, label, count, actions }} />}
+    <GroupSection
+      label={label}
+      group={label ? { id: label, label, count, actions } : undefined}
+      first={!label}
+      card
+      note={note}
+    >
       <RowGroup>{children}</RowGroup>
-      {note}
-    </section>
+    </GroupSection>
   )
 }
 
@@ -198,22 +314,37 @@ export function RowText({ name, description }: { name: ReactNode; description?: 
 
 /** A row's line: its text on the left, its control on the right. */
 export function RowLine({ text, children }: { text: ReactNode; children?: ReactNode }) {
-  return (
-    <div className="ui-sg-row">
+  return useRowLine(text, children, false)
+}
+
+/** A line as a theme draws it when it draws rows, or things' rows for a line about a thing. */
+function useRowLine(text: ReactNode, control: ReactNode, block: boolean): ReactNode {
+  const row = useThemeComponent('settings.row')
+  const item = useThemeComponent('settings.item')
+  const own = (
+    <div className={block ? 'k-line' : 'ui-sg-row'}>
       {text}
-      {children && <span className="ui-sg-control">{children}</span>}
+      {control && <span className="ui-sg-control">{control}</span>}
     </div>
   )
+  if (!row && !item) return own
+  if (item && !block && isValidElement<ComponentProps<typeof Thing>>(text) && text.type === Thing) {
+    const { lead, mark, name, children } = text.props
+    return (
+      <ThemedItem of={item} lead={lead} mark={mark} name={name} end={control} fallback={own}>
+        {children}
+      </ThemedItem>
+    )
+  }
+  if (row && isValidElement<ComponentProps<typeof RowText>>(text) && text.type === RowText) {
+    return <ThemedRow of={row} {...text.props} control={control} block={block} fallback={own} />
+  }
+  return own
 }
 
 /** A block row's first line, for a row that puts more under it. */
 export function BlockLine({ text, children }: { text: ReactNode; children?: ReactNode }) {
-  return (
-    <div className="k-line">
-      {text}
-      {children && <span className="ui-sg-control">{children}</span>}
-    </div>
-  )
+  return useRowLine(text, children, true)
 }
 
 /** A group with nothing in it yet: one row with a title and a line, and at most one action. */
@@ -232,7 +363,7 @@ export function EmptyRow({
 /** An empty row on a card of its own, for a section with nothing to list. */
 export function EmptyCard(props: { title: ReactNode; hint?: ReactNode; action?: ReactNode }) {
   return (
-    <div className="ui-sg-card k-empty-card">
+    <div data-kettu-slot="card" className="ui-sg-card k-empty-card">
       <RowShell>
         <EmptyRow {...props} />
       </RowShell>
@@ -271,7 +402,7 @@ export function PendingItemRow({
 /** A pending item row on its own card, in place of a section's content while it loads. */
 export function PendingCard(props: ComponentProps<typeof PendingItemRow>) {
   return (
-    <div className="ui-sg-card k-pending">
+    <div data-kettu-slot="card" className="ui-sg-card k-pending">
       <PendingItemRow {...props} />
     </div>
   )
@@ -303,10 +434,13 @@ export function FlashMark({ id }: { id: string }) {
 
 /** A thing's mark and its lines: an agent, a host, a device, a server. The mark is 24 px, unframed. */
 export function Thing({
+  lead,
   mark,
   name,
   children,
 }: {
+  /** Optional leading control before the mark (such as a drag handle). */
+  lead?: ReactNode
   mark: ReactNode
   /** The first line, with what follows the name, such as a badge. */
   name: ReactNode
@@ -315,6 +449,7 @@ export function Thing({
 }) {
   return (
     <span className="k-thing">
+      {lead}
       <span className="k-mark" aria-hidden>
         {mark}
       </span>
@@ -333,14 +468,19 @@ export function Thing({
 export function ItemRow({
   item,
   label,
+  lead,
   tile,
   name,
   right,
   children,
+  className,
   onOpen,
+  onKeyDown,
 }: {
   item: string
   label: string
+  /** Optional leading control before the mark (such as a drag handle). */
+  lead?: ReactNode
   tile: ReactNode
   /** The name line's content, before the row's end. */
   name: ReactNode
@@ -348,10 +488,13 @@ export function ItemRow({
   right?: ReactNode
   /** The lines under the name. */
   children?: ReactNode
+  className?: string
   onOpen: () => void
+  onKeyDown?: KeyboardEventHandler<HTMLDivElement>
 }) {
-  return (
-    <div className="ui-sg-row k-item">
+  const themed = useThemeComponent('settings.item')
+  const own = (
+    <div className={cn('ui-sg-row k-item', className)} onKeyDown={onKeyDown}>
       {/* Buttons cannot nest, so the row opens through a button laid under its content. */}
       <button
         type="button"
@@ -360,7 +503,7 @@ export function ItemRow({
         onClick={onOpen}
         className="k-hit"
       />
-      <Thing mark={tile} name={name}>
+      <Thing lead={lead} mark={tile} name={name}>
         {children}
       </Thing>
       <span className="k-end">
@@ -370,6 +513,22 @@ export function ItemRow({
         </span>
       </span>
     </div>
+  )
+  if (!themed) return own
+  return (
+    <ThemedItem
+      of={themed}
+      lead={lead}
+      mark={tile}
+      name={name}
+      end={right}
+      open={{ item, label, run: onOpen }}
+      className={className}
+      onKeyDown={onKeyDown}
+      fallback={own}
+    >
+      {children}
+    </ThemedItem>
   )
 }
 
@@ -417,7 +576,8 @@ export function ItemPageHeader({
   /** Kept for callers: the mark always leads the title. */
   iconFirst?: boolean
 }) {
-  return (
+  const themed = useThemeComponent('settings.header')
+  const own = (
     <>
       <button type="button" onClick={onBack} className="k-back">
         <Icon icon={ArrowLeft01Icon} size={14} />
@@ -436,6 +596,18 @@ export function ItemPageHeader({
         {actions && <div className="k-item-head__actions">{actions}</div>}
       </header>
     </>
+  )
+  if (!themed) return own
+  return (
+    <ThemedHeader
+      of={themed}
+      title={title}
+      description={subtitle}
+      thing={{ item, icon, back, onBack }}
+      state={children}
+      actions={actions}
+      fallback={own}
+    />
   )
 }
 
@@ -468,6 +640,7 @@ export function Notice({
   return (
     <div
       role={variant === 'error' ? 'alert' : undefined}
+      data-kettu-slot="callout"
       className={cn('k-notice', className)}
       data-tone={variant}
     >

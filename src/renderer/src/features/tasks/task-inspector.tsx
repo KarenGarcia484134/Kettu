@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
   ArrowDown01Icon,
   Cancel01Icon,
@@ -19,6 +19,7 @@ import {
   type WorkflowPermissionMode,
 } from '@shared/permission-modes'
 import {
+  countCircuitBreakerRounds,
   stepModeOf,
   type AutoModelCandidate,
   type RoundView,
@@ -42,21 +43,30 @@ import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui
 import { MODE_GLYPH, modeLook } from '@renderer/features/session/composer/modes'
 import { Markdown } from '@renderer/features/session/markdown'
 import { useAutoPoolCatalog } from '@renderer/features/session/new-session/workflow-auto-pool'
+import { ModelWords } from '@renderer/features/agents/model-words'
 import { AutoModelPoolPicker } from '@renderer/features/session/new-session/workflow-auto-pool-picker'
 import { SessionView } from '@renderer/features/session/session-view'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
-import { NoDrag } from '@renderer/features/shell/top-bar'
+import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
 import { runningFor } from '@renderer/lib/format'
-import { errorMessage, host } from '@renderer/lib/host'
+import { errorMessage, host, taskHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { agentName } from '@renderer/stores/agents'
+import {
+  clearHandoffNote,
+  readHandoffNote,
+  setHandoffNote,
+  useHandoffNote,
+} from '@renderer/stores/handoff-notes'
+import { useLocalHostLabel } from '@renderer/stores/hosts'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
 import { taskPanel } from '@renderer/stores/view'
 import { updateTask } from './actions'
+import { CardRoomContext, useZoneRoom } from './card-room'
 import { DeliverableRows } from './deliverables'
 import {
   latestRound,
@@ -88,14 +98,21 @@ export function TaskInspector({
   tab,
   onTabChange,
   onClose,
+  overlay,
+  focusNeed = null,
 }: {
   view: TaskView
   selectedStepId: string
   tab: TaskInspectorTab
   onTabChange: (tab: TaskInspectorTab) => void
   onClose: () => void
+  /** Whether it lies over the task instead of beside it, and so takes the window's corner. */
+  overlay: boolean
+  /** Incremented by the pinned needs banner to scroll to and focus the active waiting card. */
+  focusNeed?: { key: string; nonce: number } | null
 }) {
   const { t } = useTranslation(['tasks', 'common'])
+  const asideRef = useRef<HTMLElement>(null)
   const needCount = view.status === 'running' ? view.needs.length : 0
   const deliverables = view.deliverables ?? []
 
@@ -129,11 +146,40 @@ export function TaskInspector({
   const showEmbeddedConversation =
     tab === 'step' && hasEmbeddedSession && stepPane === 'conversation'
 
+  useEffect(() => {
+    if (!focusNeed) return
+    const frame = requestAnimationFrame(() => {
+      const root = asideRef.current
+      if (!root) return
+      const cards = root.querySelectorAll<HTMLElement>('[data-need-key]')
+      let card: HTMLElement | null = null
+      for (const candidate of cards) {
+        if (candidate.dataset.needKey === focusNeed.key) {
+          card = candidate
+          break
+        }
+      }
+      card ??= cards[0] ?? null
+      if (!card) return
+      card.scrollIntoView({ block: 'nearest' })
+      const target =
+        card.querySelector<HTMLElement>(
+          'textarea:not([disabled]), input:not([type="hidden"]):not([disabled])',
+        ) ?? card.querySelector<HTMLElement>('button:not([disabled])')
+      target?.focus()
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [focusNeed])
+
   return (
-    <aside aria-label={t('inspector.label')} className="flex h-full min-h-0 flex-col bg-app">
-      {/* 52px flush top bar aligned with the left sheet's TopBar */}
-      <header className="kp-head flex h-(--top-bar) shrink-0 items-center gap-1 border-b border-(--border-subtle) px-2.5 app-region-drag">
-        <NoDrag className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
+    <aside
+      ref={asideRef}
+      aria-label={t('inspector.label')}
+      className="flex h-full min-h-0 flex-col"
+    >
+      {/* In the title row beside the left sheet's TopBar */}
+      <TopBar cornered={overlay} className="gap-1 px-2.5">
+        <BarGroup className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
           {tabs.map((item) => {
             const active = tab === item.id
             return (
@@ -152,7 +198,7 @@ export function TaskInspector({
                 {item.badge !== undefined && (
                   <span
                     className={cn(
-                      'inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-semibold tabular-nums',
+                      'inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[calc(10px*var(--ui-scale))] font-semibold tabular-nums',
                       item.tone === 'attention'
                         ? 'bg-[color-mix(in_srgb,var(--attention)_14%,transparent)] text-(--attention)'
                         : 'bg-subtle text-secondary',
@@ -164,8 +210,9 @@ export function TaskInspector({
               </button>
             )
           })}
-        </NoDrag>
-        <NoDrag className="shrink-0">
+        </BarGroup>
+        <BarRoom fixed />
+        <BarGroup className="shrink-0">
           <Button
             variant="quiet"
             size="icon-sm"
@@ -175,8 +222,8 @@ export function TaskInspector({
           >
             <Glyph icon={Cancel01Icon} size={14} />
           </Button>
-        </NoDrag>
-      </header>
+        </BarGroup>
+      </TopBar>
 
       {tab === 'step' && selectedStep && selectedSummary && (
         <StepWorkbenchSubbar
@@ -307,9 +354,23 @@ function StepActionZone({
       round.state === 'queued')
   if (!hasStepNeed && !isLiveCollab) return null
   return (
-    <div className="flex max-h-[46%] shrink-0 flex-col gap-2.5 overflow-y-auto border-b border-(--border-subtle) bg-(--bg-app) px-3 py-2.5">
+    <PinnedCards>
       {hasStepNeed && <StepNeedCards view={view} stepId={step.id} />}
       {isLiveCollab && <CollabCompleteBar view={view} step={step} round={round} />}
+    </PinnedCards>
+  )
+}
+
+/** The cards above the conversation, each fitted to the zone; several scroll past one another. */
+function PinnedCards({ children }: { children: ReactNode }) {
+  const { ref, max, room } = useZoneRoom()
+  return (
+    <div
+      ref={ref}
+      style={{ maxHeight: max }}
+      className="flex shrink-0 flex-col gap-2.5 overflow-y-auto border-b border-(--border-subtle) bg-(--bg-app) px-3 py-2.5"
+    >
+      <CardRoomContext value={room}>{children}</CardRoomContext>
     </div>
   )
 }
@@ -325,29 +386,25 @@ function CollabCompleteBar({
   round: RoundView
 }) {
   const { t } = useTranslation('tasks')
-  const [note, setNote] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const { note, busy, error } = useHandoffNote(view.id, round.id)
   const multiOutcome = step.outcomes.length > 1
 
   const complete = async (outcome?: string) => {
-    if (busy) return
-    setBusy(true)
-    setError(null)
+    if (readHandoffNote(view.id, round.id).busy) return
+    setHandoffNote(view.id, round.id, { busy: true, error: null })
     try {
-      const next = await host('tasks.completeStep', {
-        taskId: view.id,
-        stepId: step.id,
-        roundId: round.id,
-        ...(outcome ? { outcome } : {}),
-        ...(note.trim() ? { note: note.trim() } : {}),
-      })
-      useTasksStore.getState().receive(next, useTasksStore.getState().hosts[view.id] ?? null)
-      setNote('')
+      await useTasksStore.getState().request(taskHost(view.id), () =>
+        host('tasks.completeStep', {
+          taskId: view.id,
+          stepId: step.id,
+          roundId: round.id,
+          ...(outcome ? { outcome } : {}),
+          ...(note.trim() ? { note: note.trim() } : {}),
+        }),
+      )
+      clearHandoffNote(view.id, round.id)
     } catch (reason) {
-      setError(errorMessage(reason))
-    } finally {
-      setBusy(false)
+      setHandoffNote(view.id, round.id, { busy: false, error: errorMessage(reason) })
     }
   }
 
@@ -363,7 +420,7 @@ function CollabCompleteBar({
         value={note}
         disabled={busy}
         placeholder={t('workbench.collabNotePlaceholder')}
-        onChange={(e) => setNote(e.target.value)}
+        onChange={(e) => setHandoffNote(view.id, round.id, { note: e.target.value })}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.keyCode === 229) return
           if (e.key === 'Enter' && !multiOutcome) {
@@ -413,7 +470,7 @@ function StepDetailBody({
   onOpenNeeds: () => void
   onOpenPin: () => void
 }) {
-  const { t } = useTranslation(['tasks', 'session', 'common'])
+  const { t, i18n } = useTranslation(['tasks', 'session', 'common'])
   const now = useNow()
   const step = view.workflow.steps.find((s) => s.id === stepId) ?? view.workflow.steps[0]
   const summary = step ? view.steps.find((s) => s.id === step.id) : undefined
@@ -440,6 +497,7 @@ function StepDetailBody({
     round?.by ??
     null
   const models = useModelText(effectiveHostId, pick)
+  const homeLabel = useLocalHostLabel(t('pin.thisComputer'))
   const session = useSessionsStore((s) => (round?.sessionId ? s.byId[round.sessionId] : undefined))
 
   if (!step || !summary) return null
@@ -469,10 +527,12 @@ function StepDetailBody({
           (cb.tripped ? cb.tripped.at : (view.endedAt ?? now)) - view.createdAt - cb.pausedMs,
         )
       : 0
+  const breakerRoundCount =
+    cb?.maxRounds !== null ? countCircuitBreakerRounds(view.rounds).counted : 0
   const breakerParts = cb
     ? [
         cb.maxRounds !== null
-          ? `${view.rounds.length}/${cb.maxRounds} ${t('circuitBreaker.roundsShort', { count: cb.maxRounds }).replace(String(cb.maxRounds), '').trim()}`.trim()
+          ? `${breakerRoundCount}/${cb.maxRounds} ${t('circuitBreaker.roundsShort', { count: cb.maxRounds }).replace(String(cb.maxRounds), '').trim()}`.trim()
           : null,
         cb.maxDurationMinutes !== null
           ? `${runningFor(breakerElapsedMs)} / ${t('circuitBreaker.durationShort', { count: cb.maxDurationMinutes })}`
@@ -539,7 +599,9 @@ function StepDetailBody({
 
         <div className="grid grid-cols-2 gap-2">
           <div className="rounded-lg bg-subtle px-2.5 py-1.5">
-            <div className="text-[10.5px] text-tertiary">{t('inspector.executor')}</div>
+            <div className="text-[calc(10.5px*var(--ui-scale))] text-tertiary">
+              {t('inspector.executor')}
+            </div>
             <div className="mt-0.5 flex items-center gap-1.5 truncate text-meta font-medium text-primary">
               {step.by === 'you' ? (
                 <>
@@ -561,30 +623,38 @@ function StepDetailBody({
           </div>
 
           <div className="rounded-lg bg-subtle px-2.5 py-1.5">
-            <div className="text-[10.5px] text-tertiary">{t('inspector.modelAndEffort')}</div>
+            <div className="text-[calc(10.5px*var(--ui-scale))] text-tertiary">
+              {t('inspector.modelAndEffort')}
+            </div>
             <div className="mt-0.5 truncate text-meta font-medium text-primary">
               {step.by === 'you'
                 ? t('flow.yourCall')
                 : pick
-                  ? (models.model ?? pickLine(pick, effectiveHostId, models))
+                  ? models.model
+                    ? [models.origin, models.model].filter(Boolean).join(' · ')
+                    : pickLine(pick, effectiveHostId, models)
                   : t('flow.picksAtStart')}
             </div>
           </div>
 
           <div className="rounded-lg bg-subtle px-2.5 py-1.5">
-            <div className="text-[10.5px] text-tertiary">{t('inspector.host')}</div>
+            <div className="text-[calc(10.5px*var(--ui-scale))] text-tertiary">
+              {t('inspector.host')}
+            </div>
             <div className="mt-0.5 flex items-center gap-1 truncate text-meta font-medium text-primary">
               <Glyph
                 icon={ComputerIcon}
                 size={12}
                 className={cn('shrink-0', remoteHost ? 'text-(--control-on)' : 'text-icon')}
               />
-              <span className="truncate">{remoteHost ?? t('pin.thisComputer')}</span>
+              <span className="truncate">{remoteHost ?? homeLabel}</span>
             </div>
           </div>
 
           <div className="rounded-lg bg-subtle px-2.5 py-1.5">
-            <div className="text-[10.5px] text-tertiary">{t('inspector.roundAndTime')}</div>
+            <div className="text-[calc(10.5px*var(--ui-scale))] text-tertiary">
+              {t('inspector.roundAndTime')}
+            </div>
             <div className="mt-0.5 truncate text-meta font-medium text-primary tabular-nums">
               {round
                 ? `${t('round', { n: round.n })}${elapsed ? ` · ${elapsed}` : ''}`
@@ -617,7 +687,7 @@ function StepDetailBody({
                   <button
                     type="button"
                     aria-label={t('inspector.permission')}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--thread-line) bg-surface px-1.5 py-0.5 text-[11px] font-medium text-secondary transition-colors hover:text-primary"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--thread-line) bg-surface px-1.5 py-0.5 text-[calc(11px*var(--ui-scale))] font-medium text-secondary transition-colors hover:text-primary"
                   />
                 }
               >
@@ -632,7 +702,7 @@ function StepDetailBody({
                 <DropdownMenuGroup>
                   <DropdownMenuLabel className="flex flex-col gap-0.5">
                     <span>{t('inspector.permission')}</span>
-                    <span className="text-[11px] font-normal text-tertiary">
+                    <span className="text-[calc(11px*var(--ui-scale))] font-normal text-tertiary">
                       {t('inspector.permissionHint')}
                     </span>
                   </DropdownMenuLabel>
@@ -696,6 +766,17 @@ function StepDetailBody({
                 {t('inspector.reassign')}
               </Button>
             )}
+          </div>
+        )}
+        {round?.missingTools && round.missingTools.length > 0 && (
+          <div className="rounded-lg bg-[color-mix(in_srgb,var(--attention)_11%,transparent)] px-2.5 py-2 text-small text-(--attention)">
+            {t('inspector.toolsNotCarried', {
+              host: round.hostName ?? remoteHost ?? round.hostId ?? '',
+              names: new Intl.ListFormat(i18n.language, { type: 'conjunction' }).format(
+                round.missingTools,
+              ),
+              count: round.missingTools.length,
+            })}
           </div>
         )}
         {hasBreaker && breakerParts.length > 0 && (
@@ -779,13 +860,12 @@ function StepDetailBody({
                         disabled={poolBusy}
                         onClick={() => {
                           setPoolBusy(true)
-                          void host('tasks.setAutoPool', { taskId: view.id, pool: draftPool })
-                            .then((nextView) => {
-                              useTasksStore
-                                .getState()
-                                .receive(nextView, useTasksStore.getState().hosts[view.id] ?? null)
-                              setPoolOpen(false)
-                            })
+                          void useTasksStore
+                            .getState()
+                            .request(taskHost(view.id), () =>
+                              host('tasks.setAutoPool', { taskId: view.id, pool: draftPool }),
+                            )
+                            .then(() => setPoolOpen(false))
                             .finally(() => setPoolBusy(false))
                         }}
                       >
@@ -803,16 +883,17 @@ function StepDetailBody({
                 {taskAutoPool.map((candidate) => (
                   <span
                     key={`${candidate.agentId}:${candidate.model}`}
-                    className="inline-flex max-w-full items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] text-primary shadow-[inset_0_0_0_0.5px_var(--border-subtle)]"
+                    className="inline-flex max-w-full items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[calc(11px*var(--ui-scale))] text-primary shadow-[inset_0_0_0_0.5px_var(--border-subtle)]"
                   >
                     <AgentMark agent={candidate.agentId} size={10} hostId={taskHostId} />
                     <span className="truncate font-medium">
                       {agentName(candidate.agentId, taskHostId)}
                     </span>
                     <span className="text-tertiary">·</span>
-                    <span className="max-w-28 truncate text-secondary">
-                      {modelLabel(candidate.agentId, candidate.model)}
-                    </span>
+                    <ModelWords
+                      {...modelLabel(candidate.agentId, candidate.model)}
+                      className="max-w-48 text-secondary"
+                    />
                   </span>
                 ))}
               </div>

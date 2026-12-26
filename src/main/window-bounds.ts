@@ -10,11 +10,13 @@ export interface Rect {
 export interface SavedWindowState {
   bounds: Rect
   maximized: boolean
+  fullScreen?: boolean
 }
 
 export interface WindowPlacement {
   bounds: { x?: number; y?: number; width: number; height: number }
   maximized: boolean
+  fullScreen: boolean
 }
 
 export interface Size {
@@ -27,6 +29,7 @@ export interface CaptureWindowStateInput {
   normalBounds: Rect
   lastNormalBounds: Rect | null
   maximized: boolean
+  fullScreen?: boolean
   workAreas: readonly Rect[]
   platform: NodeJS.Platform
   min?: Size
@@ -59,6 +62,16 @@ function clampSize(size: Size, area: Rect, min: Size): Size {
   return {
     width: Math.max(min.width, Math.min(size.width, area.width)),
     height: Math.max(min.height, Math.min(size.height, area.height)),
+  }
+}
+
+function centerIn(area: Rect, size: Size, min: Size): Rect {
+  const { width, height } = clampSize(size, area, min)
+  return {
+    x: Math.round(area.x + (area.width - width) / 2),
+    y: Math.round(area.y + (area.height - height) / 2),
+    width,
+    height,
   }
 }
 
@@ -106,9 +119,33 @@ export function matchingWorkArea(rect: Rect, workAreas: readonly Rect[]): Rect |
 }
 
 /**
+ * The saved bounds shrunk to fit `home`, moved fully inside it. A window that still spans onto
+ * another connected display keeps its position as long as both ends of its title bar are visible.
+ */
+function fitInto(home: Rect, bounds: Rect, workAreas: readonly Rect[], min: Size): Rect {
+  const size = clampSize(bounds, home, min)
+  const kept: Rect = { x: bounds.x, y: Math.max(home.y, bounds.y), ...size }
+  const spans = workAreas.some((area) => area !== home && overlapArea(kept, area) > 0)
+  const titleBarVisible = [kept.x, kept.x + kept.width - 1].every((x) => {
+    const end: Rect = { x, y: kept.y, width: 1, height: VISIBLE_STRIP.depth }
+    return workAreas.some((area) => {
+      const visible = overlap(end, area)
+      return visible.width > 0 && visible.height >= VISIBLE_STRIP.height
+    })
+  })
+  if (spans && titleBarVisible) return kept
+  return {
+    x: clamp(bounds.x, home.x, Math.max(home.x, home.x + home.width - size.width)),
+    y: clamp(bounds.y, home.y, Math.max(home.y, home.y + home.height - size.height)),
+    ...size,
+  }
+}
+
+/**
  * Where to open the window. A saved position is kept on the display with the largest visible
  * overlap so multi-monitor setups (including negative-x side monitors and menu bar/notch offsets)
- * restore onto their previous display, while disconnected monitors fall back cleanly to `primary`.
+ * restore onto their previous display, while a window from a disconnected monitor opens in the
+ * middle of `current`, the display the user is at.
  */
 export function placeWindow(
   saved: SavedWindowState | null,
@@ -116,9 +153,13 @@ export function placeWindow(
   primary: Rect,
   defaults: Size,
   min: Size,
+  current: Rect = primary,
 ): WindowPlacement {
-  if (!saved) return { bounds: clampSize(defaults, primary, min), maximized: false }
+  if (!saved) {
+    return { bounds: clampSize(defaults, primary, min), maximized: false, fullScreen: false }
+  }
   const { bounds } = saved
+  const fullScreen = saved.fullScreen === true
   const strip: Rect = { x: bounds.x, y: bounds.y, width: bounds.width, height: VISIBLE_STRIP.depth }
   const minVisibleWidth = Math.min(VISIBLE_STRIP.width, bounds.width)
 
@@ -138,11 +179,7 @@ export function placeWindow(
   }
 
   if (home) {
-    const size = clampSize(bounds, home, min)
-    return {
-      bounds: { x: bounds.x, y: Math.max(home.y, bounds.y), ...size },
-      maximized: saved.maximized,
-    }
+    return { bounds: fitInto(home, bounds, workAreas, min), maximized: saved.maximized, fullScreen }
   }
 
   // Fallback for windows whose body sits on a still-connected monitor while the top edge drifted
@@ -154,46 +191,38 @@ export function placeWindow(
       bodyVisible.width >= minVisibleWidth &&
       bodyVisible.height >= Math.min(VISIBLE_STRIP.depth, bounds.height)
     ) {
-      const size = clampSize(bounds, matched, min)
-      const x =
-        bodyVisible.width >= minVisibleWidth
-          ? clamp(
-              bounds.x,
-              matched.x - size.width + minVisibleWidth,
-              matched.x + matched.width - minVisibleWidth,
-            )
-          : clamp(bounds.x, matched.x, Math.max(matched.x, matched.x + matched.width - size.width))
-      const maxTop = Math.max(matched.y, matched.y + matched.height - VISIBLE_STRIP.depth)
-      const y = clamp(bounds.y, matched.y, maxTop)
       return {
-        bounds: { x: Math.round(x), y: Math.round(y), ...size },
+        bounds: fitInto(matched, bounds, workAreas, min),
         maximized: saved.maximized,
+        fullScreen,
       }
     }
   }
 
-  return { bounds: clampSize(bounds, primary, min), maximized: saved.maximized }
+  return { bounds: centerIn(current, bounds, min), maximized: saved.maximized, fullScreen }
 }
 
 /**
- * Resolves the state to persist in window-state.json when a window moves, resizes, maximizes, or
- * closes. On macOS Electron's `getNormalBounds()` keeps the constructor's initial frame on the
- * primary display across user drags and zooms; preferring the last observed unmaximized bounds and
- * re-anchoring to the window's active monitor when maximized prevents reverting to the primary monitor.
+ * Resolves the state to persist in window-state.json when a window moves, resizes, maximizes,
+ * enters or leaves full screen, or closes. On macOS Electron's `getNormalBounds()` keeps the
+ * constructor's initial frame on the primary display across user drags and zooms; preferring the
+ * last observed normal bounds and re-anchoring to the window's active monitor when maximized or
+ * full screen prevents reverting to the primary monitor or losing the normal window frame.
  */
 export function captureWindowState({
   currentBounds,
   normalBounds,
   lastNormalBounds,
   maximized,
+  fullScreen = false,
   workAreas,
   platform,
   min = MIN_WINDOW_SIZE,
 }: CaptureWindowStateInput): CaptureWindowStateResult {
   const current = roundRect(currentBounds)
-  if (!maximized) {
+  if (!maximized && !fullScreen) {
     return {
-      state: { bounds: current, maximized: false },
+      state: { bounds: current, maximized: false, fullScreen: false },
       nextLastNormalBounds: current,
     }
   }
@@ -208,24 +237,19 @@ export function captureWindowState({
         : lastNormalBounds
   const candidate = isValidRect(preferred) ? roundRect(preferred) : current
   const currentHome = matchingWorkArea(current, workAreas)
+  const resolvedMaximized = fullScreen ? false : maximized
   if (!currentHome || matchingWorkArea(candidate, workAreas) === currentHome) {
     return {
-      state: { bounds: candidate, maximized: true },
+      state: { bounds: candidate, maximized: resolvedMaximized, fullScreen },
       nextLastNormalBounds: candidate,
     }
   }
 
-  // The remembered normal bounds live on a different display than the maximized window: re-anchor
-  // the restored size inside the active display so relaunching stays on that display.
-  const size = clampSize(candidate, currentHome, min)
-  const anchored: Rect = {
-    x: Math.round(currentHome.x + (currentHome.width - size.width) / 2),
-    y: Math.round(currentHome.y + (currentHome.height - size.height) / 2),
-    width: size.width,
-    height: size.height,
-  }
+  // The remembered normal bounds live on a different display than the maximized or full-screen
+  // window: re-anchor the restored size inside the active display so relaunching stays on it.
+  const anchored = centerIn(currentHome, candidate, min)
   return {
-    state: { bounds: anchored, maximized: true },
+    state: { bounds: anchored, maximized: resolvedMaximized, fullScreen },
     nextLastNormalBounds: anchored,
   }
 }
@@ -262,7 +286,7 @@ function isFiniteNumber(value: unknown): value is number {
 /** Reads a parsed window-state.json, or null when it does not hold a usable state. */
 export function parseWindowState(raw: unknown): SavedWindowState | null {
   if (typeof raw !== 'object' || raw === null) return null
-  const { version, bounds, maximized } = raw as Record<string, unknown>
+  const { version, bounds, maximized, fullScreen } = raw as Record<string, unknown>
   if (version !== 1 || typeof bounds !== 'object' || bounds === null) return null
   const { x, y, width, height } = bounds as Record<string, unknown>
   if (
@@ -274,6 +298,13 @@ export function parseWindowState(raw: unknown): SavedWindowState | null {
     return null
   }
   const rounded = roundRect({ x, y, width, height })
-  if (rounded.width <= 0 || rounded.height <= 0 || typeof maximized !== 'boolean') return null
-  return { bounds: rounded, maximized }
+  if (
+    rounded.width <= 0 ||
+    rounded.height <= 0 ||
+    typeof maximized !== 'boolean' ||
+    (fullScreen !== undefined && typeof fullScreen !== 'boolean')
+  ) {
+    return null
+  }
+  return { bounds: rounded, maximized, fullScreen: fullScreen ?? false }
 }

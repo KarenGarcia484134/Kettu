@@ -1,7 +1,5 @@
 import { BoundedMap } from '@renderer/lib/bounded-map'
 import {
-  lazy,
-  Suspense,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -30,6 +28,8 @@ import {
 } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { officeFormatOf } from '@shared/artifact-office-file'
 import {
   filePreviewHeaderNoteState,
@@ -48,8 +48,10 @@ import {
   type MarkdownHeading,
 } from '@shared/markdown-toc'
 import { compareVersions } from '@shared/market-publish'
+import { TEXT_ENCODING_NAMES } from '@shared/text-encoding'
 import {
   DOCX_TYPE,
+  isTooLargeToShow,
   MEDIA_DOCUMENT_NAME,
   mediaGrantVersion,
   OFFICE_PREVIEW_LIMIT,
@@ -74,7 +76,10 @@ import {
   PaneIcon,
   PanelButton,
 } from '@renderer/features/shell/panel-button'
+import { openComputerSettings } from '@renderer/features/settings/host-sections'
 import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
+import { usePreviewChoice } from '@renderer/features/slots/preview-choice'
+import { FileSlot, PreviewChoiceMenu } from '@renderer/features/slots/preview-slot'
 import { useHostsStore } from '@renderer/stores/hosts'
 import {
   canDownloadFromProject,
@@ -82,11 +87,12 @@ import {
   downloadProjectFile,
   transferHostIdOf,
 } from '@renderer/stores/transfers'
-import { openSettings, openSettingsItem, panelSession } from '@renderer/stores/view'
+import { panelSession } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import { bytes, clock } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
+import { i18n } from '@renderer/lib/i18n'
 import { fileManagerName, formatShortcut, isMod, isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { playerFailure } from '@renderer/features/session/media/failure'
@@ -114,7 +120,9 @@ import {
   openFile,
   readAgain,
   renewOpenFile,
+  resolveFileTargetPlatform,
   revealFolder,
+  saveEditsAsCopy,
   saveFile,
   showMarkdownRendered,
   showSvgSource,
@@ -123,10 +131,12 @@ import {
 } from '@renderer/stores/files'
 import {
   addFileReview,
+  resolveFileReviewTarget,
   useFileReviews,
   useFileReviewsStore,
   type FileReviewItem,
 } from '@renderer/stores/file-reviews'
+import { sameRepoPath } from '@renderer/stores/project-repos'
 import { addPreviewChatContext, usePreviewFloatingChat } from '@renderer/stores/preview-chat'
 import { ChangeBadge } from './change-badge'
 import { OfficeOpenBar } from './office-open'
@@ -134,23 +144,30 @@ import { PathCopy, PreviewEditToggle } from './file-header'
 import { FileCommentPop, type AnchorBox } from './file-comment-pop'
 import { clampRectToBounds, type AnchorRect } from './file-note-model'
 import { isHtmlFile, previewHtml, useHtmlPreview } from './html-preview'
+import { EncodingPassedOver, EncodingSubmenu } from './encoding-menu'
 import { fileQuote, linesPassage, selectedPassage, type FilePassage } from './file-quote'
 import { mentionPaths, quoteInComposer, useComposerTarget } from './mention-lines'
-import { sendFileSelectionNote, useNoteSendAvailability } from './file-note-send'
+import type { PassageAt } from './passage-actions'
+import { askAboutPassage, usePassageComment } from './passage-send'
 import { resolveFilePath } from './file-location'
-import { copyPaths, isLocalProject } from './operations'
+import { rootFileDisplayPath } from './multi-root'
+import { copyPaths } from './operations'
 import { openInEditor } from './open-in-editor'
 import { nameOf } from './paths'
 import { PreviewSelectionToolbar } from './preview-selection-toolbar'
 import type { DocumentFailure } from './document-failure'
+import { toLocalDesktopPath, useIsLocallyOpenablePath } from './wsl-local'
 
-const CodeEditor = lazy(() => import('./code-editor'))
-const PdfStage = lazy(() => import('./pdf-viewer'))
-const WordStage = lazy(() => import('./word-viewer'))
-const SheetStage = lazy(() => import('./sheet-viewer'))
-const PptxStage = lazy(() => import('./pptx-viewer'))
-const MarkdownReader = lazy(() => import('./markdown-reader'))
-const SelectionActions = lazy(() => import('./selection-actions'))
+const CodeEditor = lazyPart(() => import('./code-editor'))
+const PdfStage = lazyPart(() => import('./pdf-viewer'))
+const WordStage = lazyPart(() => import('./word-viewer'))
+const SheetStage = lazyPart(() => import('./sheet-viewer'))
+const PptxStage = lazyPart(() => import('./pptx-viewer'))
+const MarkdownReader = lazyPart(() => import('./markdown-reader'))
+const SelectionActions = lazyPart(() => import('./selection-actions'))
+const PassageActions = lazyPart(() =>
+  import('./passage-actions').then((module) => ({ default: module.PassageActions })),
+)
 
 /** The picture's controls and zoom, which its stage hands up to the header. */
 export interface Picture {
@@ -202,10 +219,21 @@ export function FilePreview({
     [projectPath, file.path, file.root, file.relativePath, file.agent],
   )
   const { root: fileRoot, path: relPath } = fileTarget
-  const displayPath = displayPathOf(file)
+  const externalRoot = !file.agent && !sameRepoPath(fileRoot, projectPath) ? fileRoot : undefined
+  const displayPath = displayPathOf(projectPath, file)
   const markdown = isMarkdownPath(relPath) && file.content?.kind === 'text'
+  const encoding =
+    file.content?.kind === 'text' || file.content?.kind === 'binary'
+      ? file.content.encoding
+      : undefined
+  const encodingTarget = {
+    projectPath: fileRoot,
+    path: relPath,
+    ...(file.sessionId && { sessionId: file.sessionId }),
+  }
   const office = officeFormatOf(relPath)
-  const local = isLocalProject(fileRoot)
+  const preview = usePreviewChoice(fileRoot, relPath, file)
+  const local = useIsLocallyOpenablePath(fileRoot)
   const remoteDownloadable = canDownloadFromProject(fileRoot)
   const triggerDownload = (): void => downloadOpenFileTarget(fileTarget)
   const sessionId = panelSession(panel)
@@ -222,19 +250,29 @@ export function FilePreview({
     () =>
       allReviews
         .map((item, index) => ({ item, number: index + 1 }))
-        .filter(({ item }) => item.path === file.path),
-    [allReviews, file.path],
+        .filter(({ item }) => {
+          if (file.agent) return false
+          const target = resolveFileReviewTarget(item)
+          return (
+            sameRepoPath(target.root ?? target.projectPath, fileRoot) && target.path === relPath
+          )
+        }),
+    [allReviews, file.agent, fileRoot, relPath],
   )
   const [draftPop, setDraftPop] = useState<{
+    tabId: string
+    root?: string
     path: string
+    displayPath: string
     range: [number, number]
     text: string
     at: AnchorBox
   } | null>(null)
-  const activeDraftPop = draftPop?.path === file.path ? draftPop : null
+  const activeDraftPop = draftPop?.tabId === file.path ? draftPop : null
+  const floatingChatOpen = floatingChat.active && !!floatingChat.sessionId
+  const send = usePassageSend(projectPath, panel, file)
   const isCodeSelectionTrackable =
-    floatingChat.active &&
-    !!floatingChat.sessionId &&
+    (floatingChatOpen || send.actions.canComment || send.actions.agent !== null) &&
     !file.agent &&
     file.content?.kind === 'text' &&
     !rendered(file, source) &&
@@ -242,10 +280,19 @@ export function FilePreview({
   const [codeToolbar, setCodeToolbar] = useState<{
     passage: FilePassage
     rect: AnchorRect
+    place: { at: PassageAt; width: number }
   } | null>(null)
   const activeCodeToolbar = isCodeSelectionTrackable ? codeToolbar : null
 
-  // Track text selections in the code editor during fullscreen preview to float Ask Agent / Quote.
+  // While a comment on code is written its words keep their place.
+  const writingCode = useRef(false)
+  const closeCodeToolbar = () => {
+    writingCode.current = false
+    setCodeToolbar(null)
+  }
+
+  // Track text selections in the code editor to float Comment and Ask beside them, or the floating
+  // chat's own actions during fullscreen preview.
   useEffect(() => {
     if (!isCodeSelectionTrackable) return
     const container = root.current
@@ -254,6 +301,7 @@ export function FilePreview({
     let dragging = false
 
     const read = () => {
+      if (writingCode.current) return
       if (dragging || document.activeElement?.closest('.cm-panel')) {
         setCodeToolbar(null)
         return
@@ -264,7 +312,7 @@ export function FilePreview({
         return
       }
       const rect = measureCodeSelectionRect(container)
-      setCodeToolbar(rect ? { passage, rect } : null)
+      setCodeToolbar(rect ? { passage, rect, place: placeIn(bodyRef.current, rect) } : null)
     }
 
     const schedule = () => {
@@ -274,7 +322,11 @@ export function FilePreview({
 
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target instanceof Node ? event.target : null
-      if (target instanceof HTMLElement && target.closest('[data-preview-selection-toolbar]')) {
+      if (writingCode.current) return
+      if (
+        target instanceof Element &&
+        target.closest('[data-preview-selection-toolbar], .ads-selbar')
+      ) {
         return
       }
       if (target && bodyRef.current?.contains(target)) {
@@ -291,6 +343,7 @@ export function FilePreview({
 
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
+      if (writingCode.current) return
       setCodeToolbar((current) => {
         if (!current) return null
         event.preventDefault()
@@ -299,7 +352,7 @@ export function FilePreview({
     }
 
     const onSelectionChange = () => {
-      if (dragging) return
+      if (dragging || writingCode.current) return
       const passage = passageIn(container, projectPath, file, source)
       if (!passage) setCodeToolbar(null)
     }
@@ -425,9 +478,17 @@ export function FilePreview({
       if (!doc) return
       const passage = linesPassage(doc, range[0], range[1])
       if (!passage?.lines) return
-      setDraftPop({ path: file.path, range: passage.lines, text: passage.text, at })
+      setDraftPop({
+        tabId: file.path,
+        ...(externalRoot && { root: externalRoot }),
+        path: relPath,
+        displayPath,
+        range: passage.lines,
+        text: passage.text,
+        at,
+      })
     },
-    [projectPath, file.path],
+    [projectPath, file.path, externalRoot, relPath, displayPath],
   )
   const openSelectionReview = (): void => {
     const passage = passageIn(root.current, projectPath, file, source)
@@ -448,7 +509,15 @@ export function FilePreview({
             bottom: bodyRect.top + 48,
           }
         : { left: 200, right: 420, top: 160, bottom: 184 }
-    setDraftPop({ path: file.path, range: passage.lines, text: passage.text, at })
+    setDraftPop({
+      tabId: file.path,
+      ...(externalRoot && { root: externalRoot }),
+      path: relPath,
+      displayPath,
+      range: passage.lines,
+      text: passage.text,
+      at,
+    })
   }
   // With a passage selected, only that passage goes, not the whole file.
   const canReference =
@@ -525,6 +594,7 @@ export function FilePreview({
                 </PanelButton>
               </>
             )}
+            <PreviewChoiceMenu choice={preview} />
             {picture?.pages && (
               <span className="px-1.5 text-xs text-tertiary tabular">
                 {t('preview.pageOf', picture.pages)}
@@ -639,6 +709,15 @@ export function FilePreview({
                     {t('preview.showIn', { name: fileManagerName() })}
                   </DropdownMenuItem>
                 )}
+                {encoding && (
+                  <EncodingSubmenu
+                    target={encodingTarget}
+                    shown={encoding}
+                    // The edits are of the text as it was read.
+                    disabled={file.dirty || file.saving}
+                    onChosen={() => readAgain(projectPath, file.path)}
+                  />
+                )}
               </DropdownMenuContent>
             </DropdownMenu>
           </>
@@ -657,39 +736,67 @@ export function FilePreview({
         {change && <ChangeBadge status={change} />}
       </PaneContext>
       <Notes projectPath={projectPath} file={file} />
-      {office && !file.agent && !file.root && !file.missing && (
+      {encoding?.passedOver && (
+        <EncodingPassedOver
+          target={encodingTarget}
+          encoding={encoding.passedOver}
+          disabled={file.dirty || file.saving}
+          onChosen={() => readAgain(projectPath, file.path)}
+        />
+      )}
+      {office && !preview.shown && !file.agent && !file.root && !file.missing && (
         <OfficeOpenBar projectPath={projectPath} panel={panel} path={relPath} format={office} />
       )}
       {showLargeHtmlBanner && file.content?.kind === 'text' && (
         <LargeHtmlBanner size={file.content.size} onDismiss={dismissLargeHtmlBanner} />
       )}
       <div ref={bodyRef} className="kp-doc__body">
-        <Body
-          projectPath={projectPath}
-          panel={panel}
-          file={file}
-          onPicture={onPicture}
-          reviews={fileReviews}
-          hoveredReviewId={hoveredReviewId}
-          draftRange={activeDraftPop?.range ?? null}
-          onGutterSelect={file.agent ? undefined : openGutterPop}
-          onEditorBlur={() => void autoSaveFile(projectPath, file.path)}
-          previewInitialAnchor={previewInitialAnchor}
-          editInitialAnchor={editInitialAnchor}
-          onConsumeModeAnchor={consumeModeAnchor}
-          registerModeAnchorCapture={registerModeAnchorCapture}
-          markdownToc={
-            hasMarkdownToc
-              ? {
-                  headings: tocHeadings,
-                  open: tocOpen,
-                  panelId: tocPanelId,
-                  onOpenChange: setTocOpen,
-                }
-              : undefined
-          }
-        />
-        {activeCodeToolbar && (
+        {preview.shown ? (
+          <FileSlot entry={preview.shown} root={fileRoot} path={relPath} file={file} />
+        ) : (
+          <Body
+            projectPath={projectPath}
+            panel={panel}
+            file={file}
+            onPicture={onPicture}
+            reviews={fileReviews}
+            hoveredReviewId={hoveredReviewId}
+            draftRange={activeDraftPop?.range ?? null}
+            onGutterSelect={file.agent ? undefined : openGutterPop}
+            onEditorBlur={() => void autoSaveFile(projectPath, file.path)}
+            previewInitialAnchor={previewInitialAnchor}
+            editInitialAnchor={editInitialAnchor}
+            onConsumeModeAnchor={consumeModeAnchor}
+            registerModeAnchorCapture={registerModeAnchorCapture}
+            markdownToc={
+              hasMarkdownToc
+                ? {
+                    headings: tocHeadings,
+                    open: tocOpen,
+                    panelId: tocPanelId,
+                    onOpenChange: setTocOpen,
+                  }
+                : undefined
+            }
+          />
+        )}
+        {activeCodeToolbar && !floatingChatOpen && (
+          <PartBoundary>
+            <PassageActions
+              key={`${activeCodeToolbar.passage.lines?.join('-')}:${activeCodeToolbar.passage.text}`}
+              {...send.actions}
+              passage={activeCodeToolbar.passage}
+              {...activeCodeToolbar.place}
+              onAsk={(passage) => {
+                closeCodeToolbar()
+                send.actions.onAsk(passage)
+              }}
+              onWriting={() => (writingCode.current = true)}
+              onClose={closeCodeToolbar}
+            />
+          </PartBoundary>
+        )}
+        {activeCodeToolbar && floatingChatOpen && (
           <PreviewSelectionToolbar
             rect={activeCodeToolbar.rect}
             containerRef={bodyRef}
@@ -699,9 +806,11 @@ export function FilePreview({
         )}
         {activeDraftPop && (
           <FileCommentPop
-            key={`${activeDraftPop.path}:${activeDraftPop.range[0]}-${activeDraftPop.range[1]}`}
+            key={`${activeDraftPop.tabId}:${activeDraftPop.range[0]}-${activeDraftPop.range[1]}`}
             panel={panel}
-            path={activeDraftPop.path}
+            projectPath={projectPath}
+            draftPath={activeDraftPop.tabId}
+            path={activeDraftPop.displayPath}
             range={activeDraftPop.range}
             text={activeDraftPop.text}
             at={activeDraftPop.at}
@@ -709,6 +818,7 @@ export function FilePreview({
             onSubmit={(comment) => {
               addFileReview(panel, {
                 projectPath,
+                ...(activeDraftPop.root && { root: activeDraftPop.root }),
                 path: activeDraftPop.path,
                 startLine: activeDraftPop.range[0],
                 endLine: activeDraftPop.range[1],
@@ -724,12 +834,14 @@ export function FilePreview({
   )
 }
 
+/** The height a comment's card takes, with the gap over it. */
+const COMMENT_CARD_ROOM = 150
+
 /** The file as the bar and a quote name it: under its folder's name when outside the project. */
-function displayPathOf(file: OpenFile): string {
-  const relPath = file.relativePath ?? file.path
-  return file.root
-    ? `${nameOf(file.root.replace(/\\/g, '/').replace(/\/+$/, ''))}/${relPath}`
-    : relPath
+function displayPathOf(projectPath: string, file: OpenFile): string {
+  if (file.agent) return file.relativePath ?? file.path
+  const target = resolveOpenFileTarget(projectPath, file)
+  return rootFileDisplayPath(target.root, target.path, projectPath)
 }
 
 /**
@@ -757,6 +869,15 @@ function passageIn(
   if (read) return read
   const text = selection.toString().trim()
   return text ? { lines: null, text } : null
+}
+
+/** Where selected code lies in the file's body, with room under it for the comment's card. */
+function placeIn(body: HTMLElement | null, rect: AnchorRect): { at: PassageAt; width: number } {
+  const box = body?.getBoundingClientRect() ?? { left: 0, top: 0, width: 0, height: 0 }
+  const y = rect.top - box.top
+  const height = Math.max(0, Math.min(rect.bottom - rect.top, box.height - y - COMMENT_CARD_ROOM))
+  const at = { x: rect.left - box.left, y, width: rect.right - rect.left, height, range: null }
+  return { at, width: box.width }
 }
 
 /** Measures the viewport rect of the active CodeMirror selection clamped to its scroll viewport. */
@@ -870,32 +991,74 @@ function Notes({ projectPath, file }: { projectPath: string; file: OpenFile }) {
     )
   }
   if (file.changedOnDisk) {
+    const canKeepMine = file.diskVersion !== null
+    const isDirectory = file.diskKind === 'directory'
+    const notice = canKeepMine
+      ? file.diskKind === 'binary'
+        ? t('preview.changedOnDiskBinary')
+        : file.diskKind === 'too-large'
+          ? t('preview.changedOnDiskTooLarge')
+          : t('preview.changedOnDisk')
+      : isDirectory
+        ? t('preview.changedOnDiskDirectory')
+        : file.diskKind === 'binary'
+          ? t('preview.changedOnDiskBinaryUnverifiable')
+          : file.diskKind === 'too-large'
+            ? t('preview.changedOnDiskTooLargeUnverifiable')
+            : t('preview.changedOnDiskUnverifiable')
+    const extraSaveError = file.saveError && file.saveError !== notice ? file.saveError : null
     return (
-      <Bar tone="notice">
-        <span className="min-w-0 flex-1">{t('preview.changedOnDisk')}</span>
-        <button
-          type="button"
-          className="kp-btn kp-btn--sm"
-          data-skip-autosave=""
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={(event) => {
-            backToEditor(event.currentTarget)
-            discardEdits(projectPath, file.path)
-          }}
-        >
-          {t('preview.reload')}
-        </button>
-        <button
-          type="button"
-          className="kp-btn kp-btn--sm"
-          onClick={(event) => {
-            backToEditor(event.currentTarget)
-            keepEdits(projectPath, file.path)
-          }}
-        >
-          {t('preview.keepMine')}
-        </button>
-      </Bar>
+      <>
+        <Bar tone="notice">
+          <span className="min-w-0 flex-1">{notice}</span>
+          <button
+            type="button"
+            className="kp-btn kp-btn--sm"
+            data-skip-autosave=""
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={(event) => {
+              backToEditor(event.currentTarget)
+              discardEdits(projectPath, file.path)
+            }}
+          >
+            {isDirectory ? t('preview.discardEdits') : t('preview.reload')}
+          </button>
+          {canKeepMine ? (
+            <button
+              type="button"
+              className="kp-btn kp-btn--sm"
+              onClick={(event) => {
+                backToEditor(event.currentTarget)
+                keepEdits(projectPath, file.path)
+              }}
+            >
+              {t('preview.keepMine')}
+            </button>
+          ) : (
+            !file.agent && (
+              <button
+                type="button"
+                className="kp-btn kp-btn--sm"
+                data-skip-autosave=""
+                disabled={file.saving}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  void saveEditsAsCopy(projectPath, file.path)
+                }}
+              >
+                {t('preview.saveCopy')}
+              </button>
+            )
+          )}
+        </Bar>
+        {extraSaveError && (
+          <Bar tone="error">
+            <span className="min-w-0 flex-1">
+              {t('preview.saveFailed', { message: extraSaveError })}
+            </span>
+          </Bar>
+        )}
+      </>
     )
   }
   if (file.saveError) {
@@ -916,9 +1079,14 @@ function Notes({ projectPath, file }: { projectPath: string; file: OpenFile }) {
     )
   }
   if (file.content?.kind === 'text' && !file.content.editable) {
+    const used = file.content.encoding?.used
     return (
       <Bar tone="muted">
-        <span className="min-w-0 flex-1">{t('preview.readOnly')}</span>
+        <span className="min-w-0 flex-1">
+          {used && used !== 'utf-8'
+            ? t('preview.readOnlyEncoding', { encoding: TEXT_ENCODING_NAMES[used] })
+            : t('preview.readOnly')}
+        </span>
       </Bar>
     )
   }
@@ -952,8 +1120,15 @@ function NextStep({
 
 /** Shows the file in the editor or the file manager; a failure says why in a toast. */
 function openOutside(open: (path: string) => Promise<void>, projectPath: string, path: string) {
-  const target = resolveFilePath(projectPath, path).absolutePath ?? path
-  open(target).catch((failure: unknown) => toast(errorMessage(failure)))
+  const resolved = resolveFilePath(projectPath, path).absolutePath ?? path
+  const target = toLocalDesktopPath(resolved, projectPath)
+  if (!target) {
+    toast(i18n.t('files:preview.openFailed'), undefined, { tone: 'warning' })
+    return
+  }
+  open(target).catch((failure: unknown) =>
+    toast(errorMessage(failure), undefined, { tone: 'warning' }),
+  )
 }
 
 /** Downloads a resolved open-file target using its workspace root and relative (or agent) path. */
@@ -1042,7 +1217,7 @@ function Body({
   const { content, error } = file
   const fileTarget = resolveOpenFileTarget(projectPath, file)
   const { root: fileRoot, path: relPath } = fileTarget
-  const local = isLocalProject(fileRoot)
+  const local = useIsLocallyOpenablePath(fileRoot)
   const downloadable = canDownloadFromProject(fileRoot)
   const onDownload = () => downloadOpenFileTarget(fileTarget)
   if (error && !content) {
@@ -1122,7 +1297,7 @@ function Body({
     )
   }
   return (
-    <Suspense fallback={<Lines />}>
+    <PartBoundary fallback={<Lines />}>
       <CodeEditor
         projectPath={projectPath}
         panel={panel}
@@ -1137,7 +1312,7 @@ function Body({
         onConsumeInitialAnchor={onConsumeModeAnchor}
         registerAnchorCapture={registerModeAnchorCapture}
       />
-    </Suspense>
+    </PartBoundary>
   )
 }
 
@@ -1171,6 +1346,7 @@ function BinaryFile({
   const { t } = useTranslation('files')
   const fileTarget = resolveOpenFileTarget(projectPath, file)
   const { root: fileRoot, path: relPath } = fileTarget
+  const local = useIsLocallyOpenablePath(fileRoot)
   const host = useProjectHost(fileRoot)
   const old =
     host?.version != null &&
@@ -1184,13 +1360,7 @@ function BinaryFile({
         title={t('preview.oldHostTitle', { name: host.name })}
         description={t('preview.oldHostDescription', { version: host.version })}
       >
-        <button
-          type="button"
-          className="kp-btn"
-          onClick={() =>
-            hostId === null ? openSettings('hosts') : openSettingsItem('hosts', hostId)
-          }
-        >
+        <button type="button" className="kp-btn" onClick={() => openComputerSettings(hostId)}>
           {t('preview.oldHostOpen', { name: host.name })}
         </button>
       </Notice>
@@ -1201,7 +1371,7 @@ function BinaryFile({
       title={t('preview.binaryTitle')}
       description={t('preview.binaryDescription', { size: bytes(size) })}
     >
-      {isLocalProject(fileRoot) && (
+      {local && (
         <button
           type="button"
           className="kp-btn"
@@ -1254,8 +1424,15 @@ function FileReader({
   const { root: fileRoot, path: relPath } = resolveOpenFileTarget(projectPath, file)
   // The agent's own folder is read without media, so its images stay text.
   const preview = useMemo(
-    () => (file.agent ? null : { projectPath: fileRoot, path: relPath }),
-    [file.agent, fileRoot, relPath],
+    () =>
+      file.agent
+        ? null
+        : {
+            projectPath: fileRoot,
+            path: relPath,
+            ...(file.sessionId && { sessionId: file.sessionId }),
+          },
+    [file.agent, file.sessionId, fileRoot, relPath],
   )
   const send = usePassageSend(projectPath, panel, file)
   const handleOpenFileLink = useCallback(
@@ -1272,7 +1449,13 @@ function FileReader({
         knownFolders: projectFiles?.knownFolders,
         ignored: projectFiles?.ignored,
         ignoredFolders: projectFiles?.ignoredFolders,
+        normalizedKnown: projectFiles?.normalizedKnown,
+        normalizedIgnored: projectFiles?.normalizedIgnored,
+        normalizedFolders: projectFiles?.normalizedFolders,
+        folderReads: state.folderReads[fileRoot],
         openPaths,
+        platform: resolveFileTargetPlatform(fileRoot),
+        projectPath: fileRoot,
       })
       if (target.kind === 'folder') {
         revealFolder(projectPath, target.path, { fromPanel: true, root: file.root })
@@ -1287,7 +1470,7 @@ function FileReader({
     [file.root, fileRoot, projectPath],
   )
   return (
-    <Suspense fallback={<Lines />}>
+    <PartBoundary fallback={<Lines />}>
       <MarkdownReader
         viewKey={`${projectPath}\0${panel}\0${file.path}`}
         text={text}
@@ -1303,7 +1486,7 @@ function FileReader({
         onTocOpenChange={markdownToc?.onOpenChange}
         {...send.actions}
       />
-    </Suspense>
+    </PartBoundary>
   )
 }
 
@@ -1314,11 +1497,11 @@ function FileReader({
  */
 function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
   const { t } = useTranslation(['files', 'composer'])
-  const path = displayPathOf(file)
+  const path = displayPathOf(projectPath, file)
   const sessionId = panelSession(panel)
   const composerTarget = useComposerTarget(panel)
   const floatingChat = usePreviewFloatingChat()
-  const availability = useNoteSendAvailability(sessionId)
+  const comment = usePassageComment(sessionId, path)
   const summary = useSessionsStore((s) => (sessionId ? s.byId[sessionId] : undefined))
   const agent = useMemo(() => {
     if (!summary || (!composerTarget && !floatingChat.active) || file.agent) return null
@@ -1335,21 +1518,11 @@ function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
     actions: {
       path,
       agent,
-      canComment: availability.canSend && !file.agent,
-      queued: availability.canSend && availability.mode === 'queue',
+      canComment: comment.canComment && !file.agent,
+      queued: comment.queued,
       onSelect: (passage: FilePassage | null) =>
         passage ? readerPassages.set(key, passage) : readerPassages.delete(key),
-      onComment: async (passage: FilePassage, note: string) => {
-        if (!sessionId) throw new Error(t('note.disabled.noSession'))
-        const result = await sendFileSelectionNote({
-          sessionId,
-          path,
-          passage,
-          note,
-          optimistic: availability.canSend && availability.mode === 'send',
-        })
-        if (result.outcome === 'queued') toast(t('note.queuedToast'))
-      },
+      onComment: comment.onComment,
       onAsk: (passage: FilePassage) => {
         if (floatingChat.active && floatingChat.sessionId) {
           const { limitReached } = addPreviewChatContext(
@@ -1368,9 +1541,7 @@ function usePassageSend(projectPath: string, panel: string, file: OpenFile) {
           return
         }
         if (!composerTarget) return
-        const missed = quoteInComposer(composerTarget, fileQuote(path, passage))
-        if (missed === 'no-composer') toast(t('tree.noComposer'))
-        else if (missed === 'full') toast(t('composer:attachments.limit'))
+        askAboutPassage(composerTarget, path, passage)
       },
     },
   }
@@ -1429,7 +1600,7 @@ function FileDocument({
       />
     )
   }
-  const tooLarge = grant.tooLarge || (kind !== 'pdf' && grant.size > OFFICE_PREVIEW_LIMIT)
+  const tooLarge = isTooLargeToShow(grant)
   if (tooLarge || failure) {
     const [title, text] = tooLarge
       ? tooLargeText(t, kind, grant.size)
@@ -1464,7 +1635,7 @@ function FileDocument({
     onFailed: failed,
   }
   return (
-    <Suspense fallback={<Lines />}>
+    <PartBoundary fallback={<Lines />}>
       {kind === 'pdf' && (
         <SelectionActions {...send.actions}>
           <PdfStage {...stage} path={tabPath} onPicture={onPicture} />
@@ -1481,7 +1652,7 @@ function FileDocument({
           <PptxStage {...stage} />
         </SelectionActions>
       )}
-    </Suspense>
+    </PartBoundary>
   )
 }
 
@@ -1622,7 +1793,7 @@ function FileMedia({
           aria-label={name}
           onLoadedMetadata={(event) => setSeconds(event.currentTarget.duration)}
           onError={(event) => failed(playerFailure(event.currentTarget))}
-          className="w-full max-w-[420px]"
+          className="w-full max-w-[calc(420px*var(--ui-scale))]"
         />
         {meta}
       </div>
@@ -1635,6 +1806,7 @@ function FileMedia({
           <video
             src={grant.url}
             controls
+            playsInline
             preload="metadata"
             aria-label={name}
             onLoadedMetadata={(event) => {
@@ -1778,7 +1950,7 @@ export function Notice({
   children,
 }: {
   title: string
-  description: string
+  description?: string
   /** Its next step, a button. */
   children?: ReactNode
 }) {

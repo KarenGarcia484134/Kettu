@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { handleSessionLinkAuxClick, handleSessionLinkClick, useLinkSessionId } from "@renderer/features/session/open-link";
 import { isPageHidden, subscribePageVisibility } from "@renderer/lib/page-visibility";
+import { clearBeat, setBeatTimeout } from "@renderer/lib/beat";
 
 /*
  * Thinking State (Clean) – the "working…" panel of an AI chat, in a single self-contained file.
@@ -292,7 +293,7 @@ function Elapsed({ since }: { since: number }) {
     let timer: number | null = null;
     const stop = () => {
       if (timer !== null) {
-        window.clearTimeout(timer);
+        clearBeat(timer);
         timer = null;
       }
     };
@@ -305,7 +306,7 @@ function Elapsed({ since }: { since: number }) {
           : elapsed < 86_400_000
             ? 60_000 - (elapsed % 60_000) + 50
             : 3_600_000 - (elapsed % 3_600_000) + 500;
-      timer = window.setTimeout(() => {
+      timer = setBeatTimeout(() => {
         timer = null;
         setNow(Date.now());
         schedule();
@@ -377,11 +378,11 @@ const css = /* css */ `
   box-sizing: border-box;
   container-type: inline-size;
   width: 100%;
-  max-width: 440px;
+  max-width: calc(440px * var(--ui-scale));
   /* No card: it sits straight on the page */
-  font-family: "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  font-size: 13px;
-  line-height: 20px;
+  font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: calc(13px * var(--ui-scale));
+  line-height: calc(20px * var(--ui-scale));
   font-weight: 400;
   color: var(--ui-tkc-ink);
   -webkit-font-smoothing: antialiased;
@@ -406,7 +407,7 @@ const css = /* css */ `
   align-items: center;
   gap: 10px;
   max-width: 100%;
-  height: 36px;
+  height: calc(36px * var(--ui-scale));
   padding: 0 8px;
   border-radius: 8px;
   text-align: left;
@@ -524,7 +525,7 @@ const css = /* css */ `
   display: grid;
   place-items: center;
   width: 16px;
-  height: 20px;
+  height: calc(20px * var(--ui-scale));
 }
 .ui-thinkc__globe {
   width: 16px;
@@ -604,13 +605,13 @@ const css = /* css */ `
   align-items: center;
   gap: 6px;
   max-width: 100%;
-  height: 26px;
+  height: calc(26px * var(--ui-scale));
   padding: 0 8px 0 6px;
   border-radius: 6px;
   background: var(--ui-tkc-card);
   box-shadow: var(--ui-tkc-shadow);
-  font-size: 12px;
-  line-height: 16px;
+  font-size: calc(12px * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   color: var(--ui-tkc-ink);
   text-decoration: none;
   animation: ui-thinkc-chip 420ms var(--ui-tkc-ease) both;
@@ -629,7 +630,7 @@ a.ui-thinkc__source:hover {
   padding: 0 8px;
   background: none;
   box-shadow: inset 0 0 0 0.5px var(--ui-tkc-line);
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-scale));
   font-weight: 500;
   color: var(--ui-tkc-text);
 }
@@ -653,10 +654,10 @@ a.ui-thinkc__source:hover {
   background: var(--ui-tkc-card);
   box-shadow: var(--ui-tkc-shadow-pop);
   color: var(--ui-tkc-text);
-  font-size: 12px;
-  line-height: 16px;
+  font-size: calc(12px * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   width: max-content;
-  max-width: min(320px, 80vw);
+  max-width: min(320px * var(--ui-scale), 80vw);
   overflow-wrap: anywhere;
   pointer-events: none;
   opacity: 0;
@@ -771,8 +772,8 @@ a.ui-thinkc__source:hover {
 }
 /* Touch screens: bigger tap targets */
 @media (pointer: coarse) {
-  .ui-thinkc__head { height: 52px; }
-  .ui-thinkc__source { height: 32px; }
+  .ui-thinkc__head { height: calc(52px * var(--ui-scale)); }
+  .ui-thinkc__source { height: calc(32px * var(--ui-scale)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .ui-thinkc *,

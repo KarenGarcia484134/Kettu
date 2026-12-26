@@ -19,10 +19,14 @@ import {
 } from '@renderer/features/settings/harness-install'
 import { confirmCliUpdate } from '@renderer/features/updates/command-confirm-model'
 import { errorMessage } from '@renderer/lib/host'
+import { rowGlide } from '@renderer/lib/row-glide'
 import { hasProgram, useAgentsStore } from '@renderer/stores/agents'
 import { useSettingsStore } from '@renderer/stores/settings'
+import { openProxySettings } from '@renderer/features/settings/proxy-action'
 import { openAgentSettings, openHarnessSettings } from '@renderer/stores/view'
 import type { GuideHarness } from './guide-statuses'
+
+const glideAgents = rowGlide('.kettu-guide__row')
 
 const ABOUT = {
   'claude-code': 'newSession.guide.about.claude-code',
@@ -62,7 +66,7 @@ export function AgentGuide({ statuses, bare }: { statuses: AgentStatus[]; bare?:
           <span>{t('newSession.guide.hint')}</span>
         </header>
       )}
-      <ul className="kettu-guide__rows">
+      <ul ref={glideAgents} className="kettu-guide__rows">
         {statuses.map((status) => (
           <GuideRow key={status.id} status={status} />
         ))}
@@ -129,9 +133,20 @@ function GuideRow({ status }: { status: AgentStatus }) {
       ) : hasProgram(status) ? (
         <span className="kettu-guide__busy">{t('newSession.guide.found')}</span>
       ) : (
-        <Button variant="outline" size="xs" onClick={install}>
-          {reason ? ts('agents.install.failed') : ts('agents.install.button')}
-        </Button>
+        <>
+          {task?.state === 'failed' && task.network && (
+            <Button variant="ghost" size="xs" onClick={() => openProxySettings()}>
+              {ts('agents.task.proxySettings')}
+            </Button>
+          )}
+          <Button variant="outline" size="xs" onClick={install}>
+            {task?.state === 'failed' && task.network
+              ? ts('agents.task.tryAgain')
+              : reason
+                ? ts('agents.install.failed')
+                : ts('agents.install.button')}
+          </Button>
+        </>
       )}
     </li>
   )

@@ -5,6 +5,7 @@
 // each new SDK's declarations.
 
 import type { ChildProcess } from 'node:child_process'
+import type { GatewayRow } from '../agent-gateway/listing'
 
 export type PermissionMode =
   'default' | 'acceptEdits' | 'bypassPermissions' | 'plan' | 'dontAsk' | 'auto'
@@ -87,6 +88,23 @@ export type PreToolUseHook = (
   options: { signal: AbortSignal },
 ) => Promise<PreToolUseHookOutput>
 
+export interface PostToolUseHookInput {
+  hook_event_name: 'PostToolUse'
+  session_id: string
+  tool_name: string
+  tool_use_id: string
+  /** Set for a tool of a subagent. */
+  agent_id?: string
+}
+
+export type PostToolUseHook = (
+  input: PostToolUseHookInput,
+  toolUseId: string | undefined,
+  options: { signal: AbortSignal },
+) => Promise<{
+  hookSpecificOutput?: { hookEventName: 'PostToolUse'; additionalContext?: string }
+}>
+
 /** Claude Code switched the session's model. */
 export interface PostModelSwitchHookInput {
   hook_event_name: 'PostModelSwitch'
@@ -103,13 +121,21 @@ export type PostModelSwitchHook = (
   options: { signal: AbortSignal },
 ) => Promise<Record<string, never>>
 
+/** One scheduled cron or wakeup entry reported by Claude Code's `Stop` hook. */
+export interface SessionCronSummary {
+  id: string
+  schedule: string
+  recurring: boolean
+  prompt: string
+}
+
 /** The session's main thread stopped at the end of a turn. */
 export interface StopHookInput {
   hook_event_name: 'Stop'
   session_id: string
   stop_hook_active: boolean
   /** The cron jobs, wakeups and `/loop`s that will wake the session later; older CLIs leave it out. */
-  session_crons?: unknown[]
+  session_crons?: SessionCronSummary[]
 }
 
 export type StopHook = (
@@ -213,6 +239,8 @@ export interface QueryOptions {
   includePartialMessages?: boolean
   forwardSubagentText?: boolean
   perTaskStopAffordance?: boolean
+  /** The level the session starts at, until its flag settings name another. */
+  effort?: string
   /** A `prompt_suggestion` after each turn, which Claude Code skips on its own in some cases. */
   promptSuggestions?: boolean
   settingSources?: SettingSource[]
@@ -232,6 +260,7 @@ export interface QueryOptions {
   /** Callbacks Claude Code runs on its hook events, even with `disableAllHooks`. */
   hooks?: {
     PreToolUse?: { matcher?: string; hooks: PreToolUseHook[] }[]
+    PostToolUse?: { hooks: PostToolUseHook[] }[]
     PostModelSwitch?: { hooks: PostModelSwitchHook[] }[]
     Stop?: { hooks: StopHook[] }[]
   }
@@ -290,6 +319,11 @@ export interface ApiUsage {
   output_tokens?: number | null
   cache_read_input_tokens?: number | null
   cache_creation_input_tokens?: number | null
+  /** What of the written tokens is kept for five minutes and for an hour. */
+  cache_creation?: {
+    ephemeral_5m_input_tokens?: number | null
+    ephemeral_1h_input_tokens?: number | null
+  } | null
 }
 
 export interface ModelUsage {
@@ -311,7 +345,14 @@ export interface UserInput {
 
 export interface AssistantMessage {
   type: 'assistant'
-  message: { id: string; model?: string; content: ContentBlock[]; usage?: ApiUsage }
+  message: {
+    id: string
+    model?: string
+    content: ContentBlock[]
+    usage?: ApiUsage
+    /** `refusal` on the message Claude Code writes itself when safeguards end the turn. */
+    stop_reason?: string | null
+  }
   parent_tool_use_id: string | null
   /** A message of a subagent: its task id. */
   agent_id?: string
@@ -328,6 +369,8 @@ export interface UserMessage {
   tool_use_result?: unknown
   isSynthetic?: boolean
   isReplay?: boolean
+  /** Claude Code's own message that asks the same model again after safeguards cut its reply. */
+  refusal_retry?: boolean
   priority?: 'now' | 'next' | 'later'
   uuid?: string
   session_id: string
@@ -341,6 +384,8 @@ export interface ResultMessage {
   errors?: string[]
   stop_reason: string | null
   terminal_reason?: string
+  user_message_uuid?: string
+  user_message_uuids?: string[]
   total_cost_usd: number
   usage: ApiUsage
   modelUsage: Record<string, ModelUsage>
@@ -368,6 +413,36 @@ export interface SystemMessage {
   subtype: string
   session_id: string
   [key: string]: unknown
+}
+
+/**
+ * How far the thinking block being written has come, while its text is hidden. An estimate, not the
+ * billed output tokens. Older CLIs do not send it.
+ */
+export interface ThinkingTokensMessage extends SystemMessage {
+  subtype: 'thinking_tokens'
+  /** The running total of the current thinking block. */
+  estimated_tokens: number
+  estimated_tokens_delta: number
+  /** Not in the SDK's types, which name no subagent here; read in case one comes. */
+  agent_id?: string
+  parent_tool_use_id?: string | null
+}
+
+/** Safeguards refused a request, and another model answers it instead. */
+export interface ModelRefusalFallbackMessage extends SystemMessage {
+  subtype: 'model_refusal_fallback'
+  /** Only `retry` is sent today; the others stay for older CLIs. */
+  direction?: 'retry' | 'revert' | 'sticky'
+  /** `session`, also when absent: the session goes on with that model. `local`: one answer only. */
+  scope?: 'session' | 'local'
+  original_model: string
+  fallback_model: string
+  /** An open set, such as `cyber`; null or absent when the API named none. */
+  api_refusal_category?: string | null
+  api_refusal_explanation?: string | null
+  /** What Claude Code tells the user about it. */
+  content: string
 }
 
 export interface ToolUseSummaryMessage {
@@ -411,6 +486,8 @@ export interface ModelInfo {
   supportedEffortLevels?: string[]
   supportsFastMode?: boolean
   supportsAutoMode?: boolean
+  /** Set by Kettu on a model of the gateway the agent's configuration names. */
+  gateway?: GatewayRow
 }
 
 export interface AccountInfo {
@@ -482,6 +559,8 @@ export interface Query extends AsyncIterable<SdkMessage> {
   getContextUsage(options?: { detail?: 'summary' | 'full' }): Promise<ContextUsageAnswer>
   accountInfo(): Promise<AccountInfo>
   stopTask(taskId: string): Promise<void>
+  /** Takes back a message Claude Code has not read, by its uuid; false when it is too late. */
+  cancelAsyncMessage?(uuid: string): Promise<boolean>
   /** Present in the SDK Kettu pins, though not in its published types. */
   getTaskOutput?(taskId: string): Promise<{
     output: string

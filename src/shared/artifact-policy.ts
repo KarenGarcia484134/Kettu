@@ -1,6 +1,8 @@
 // What an artifact's page may load and use, wherever it runs: on the desktop's artifact origins and
 // in the frame the direct port serves the web client.
 
+import { NO_CONNECTIONS } from './plugin-frame/policy'
+
 /** The service's instructions name the same list. */
 export const ARTIFACT_CDNS = [
   'https://cdnjs.cloudflare.com',
@@ -63,14 +65,29 @@ export const ARTIFACT_PERMISSIONS_POLICY = POWERFUL_FEATURES.map((feature) => `$
   ', ',
 )
 
-/** Sandbox shell modes: default web/canvas, strict capability isolation, and built-in viewer. */
-export type SandboxFrameMode = 'default' | 'strict' | 'viewer'
+/**
+ * Keeps a browser from looking up the hosts of a page's links before one is clicked, which no
+ * content policy covers. The desktop app has it off for every page.
+ */
+export const NO_LINK_LOOKUPS = { 'X-DNS-Prefetch-Control': 'off' } as const
+/** The same for a document that is written rather than answered. */
+export const NO_LINK_LOOKUPS_META = '<meta http-equiv="x-dns-prefetch-control" content="off">'
 
-/** Static sandbox shell paths for hosted and relay web clients (without .html suffix). */
+/**
+ * Sandbox shell modes: default web/canvas, strict capability isolation, built-in viewer, and a
+ * plugin's own page.
+ */
+export type SandboxFrameMode = 'default' | 'strict' | 'viewer' | 'plugin'
+
+/**
+ * Static sandbox shell paths of the web clients (without .html suffix). Hosted and relay pages use
+ * them all; the direct port has only the plugin's, which cards of agents' replies are shown in too.
+ */
 export const SANDBOX_FRAME_PATHS: Readonly<Record<SandboxFrameMode, string>> = {
   default: '/_kettu/frame',
   strict: '/_kettu/frame-strict',
   viewer: '/_kettu/frame-viewer',
+  plugin: '/_kettu/frame-plugin',
 }
 
 /** Static asset path prefix for built-in typed viewers (document and slides). */
@@ -100,7 +117,7 @@ export function sandboxFrameCsp(mode: SandboxFrameMode): string {
       "base-uri 'none'",
     ].join('; ')
   }
-  const cdns = mode === 'strict' ? '' : ` ${ARTIFACT_CDNS.join(' ')}`
+  const cdns = mode === 'default' ? ` ${ARTIFACT_CDNS.join(' ')}` : ''
   return [
     SANDBOX_DIRECTIVE,
     "frame-ancestors 'self'",
@@ -116,6 +133,22 @@ export function sandboxFrameCsp(mode: SandboxFrameMode): string {
     "form-action 'none'",
     "base-uri 'none'",
   ].join('; ')
+}
+
+/**
+ * What a shell answers with, besides its type and length. A plugin's page is refused every
+ * connection, WebRTC's too, which its own document cannot ask for; an artifact's is not.
+ */
+export function sandboxFrameHeaders(mode: SandboxFrameMode): Record<string, string> {
+  return {
+    'Content-Security-Policy': sandboxFrameCsp(mode),
+    ...(mode === 'plugin' ? NO_CONNECTIONS : {}),
+    ...NO_LINK_LOOKUPS,
+    'Permissions-Policy': ARTIFACT_PERMISSIONS_POLICY,
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Cache-Control': 'no-cache',
+  }
 }
 
 /**

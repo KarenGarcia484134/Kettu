@@ -5,6 +5,7 @@
 // client closes it. Everything for one artifact runs in turn, so a version and an operation never
 // interleave.
 
+import { append } from '@shared/append'
 import {
   applyCanvasOps,
   CANVAS_FILE,
@@ -15,25 +16,28 @@ import {
   type CanvasDoc,
   type CanvasOp,
 } from '@shared/canvas-doc'
-import { CANVAS_SPLIT_NOTE, type CanvasEvent, type CanvasState } from '@shared/artifact-canvas'
+import {
+  CANVAS_BLANK_PAGE,
+  CANVAS_SPLIT_NOTE,
+  type CanvasEvent,
+  type CanvasSaved,
+  type CanvasState,
+  type CanvasUnsaved,
+} from '@shared/artifact-canvas'
 import { ARTIFACT_ENTRY } from '@shared/artifact-files'
 import { splitLegacyCanvas } from '@shared/canvas-legacy'
 import { HostError } from '../errors'
-import { t } from '../i18n'
+import { t, tEnglish } from '../i18n'
 import type { LogFn } from '../storage'
 import type { ArtifactErrorCode, ArtifactStore, FoundVersion } from './store'
 
 /** How long a canvas stays quiet before the user's operations become a version. */
-export const CANVAS_QUIET_MS = 30_000
+export const CANVAS_QUIET_MS = 1_200
 /** Maximum reload-and-merge retries when `store.write` hits a concurrent version conflict. */
 const MAX_SAVE_CONFLICT_RETRIES = 3
 /** Initial and upper-bound backoff delays for retrying failed canvas saves. */
 const SAVE_RETRY_BASE_MS = 2_000
 const SAVE_RETRY_MAX_MS = 60_000
-
-/** The file of a page the user drew, until an agent writes it. */
-const BLANK_PAGE =
-  '<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width">\n</head>\n<body></body>\n</html>\n'
 
 interface Live {
   /** The version `base` was read from. */
@@ -47,8 +51,12 @@ interface Live {
   timer: ReturnType<typeof setTimeout> | null
   /** Consecutive transient save failures, used to compute exponential retry backoff. */
   saveFailures: number
+  /** Why the last save of the pending operations failed; null once they are in a version. */
+  unsaved: CanvasUnsaved | null
   /** True once the last viewer closed while pending changes awaited a retry. */
   closeAfterSave: boolean
+  /** The client that closed it last, told when the save that follows fails. */
+  closedBy: string | null
   /** Settling handle of an in-flight DB write so an outgoing flush awaits it without duplicating. */
   inFlightWrite: Promise<void> | null
 }
@@ -97,13 +105,38 @@ function canvasHostError(error: CanvasError, message = error.message): HostError
     : new HostError('invalid_params', message)
 }
 
-function isTerminalSaveError(error: unknown): boolean {
-  const reason = artifactErrorReason(error)
-  return reason === 'not_found' || reason === 'deleted'
+/** The artifact is gone for good, so there is nothing left to save the operations to. */
+function isGoneSaveError(error: unknown): boolean {
+  return artifactErrorReason(error) === 'not_found'
 }
 
-function isNonRetryableSaveError(error: unknown): boolean {
-  return error instanceof HostError && error.code === 'invalid_params'
+/** Why a save failed. Only `retrying` is tried again by itself; the others wait for the user. */
+function unsavedReason(error: unknown): CanvasUnsaved {
+  if (artifactErrorReason(error) === 'deleted') return 'refused'
+  if (!(error instanceof HostError) || error.code !== 'invalid_params') return 'retrying'
+  const reason = (error.data as { reason?: unknown } | undefined)?.reason
+  return reason === 'too_large' ? 'too_large' : 'refused'
+}
+
+/**
+ * A write, or a read of the latest version, refused because the user's operations before it are not
+ * in a version yet; `latest` is that version, for a read.
+ */
+export class CanvasUnsavedError extends HostError {
+  /** The message in English, for agents; `message` is in the user's language. */
+  readonly english: string
+
+  constructor(id: string, unsaved: CanvasUnsaved, latest?: number) {
+    const retrying = unsaved === 'retrying'
+    const key =
+      latest === undefined
+        ? (`artifacts.canvasUnsaved${retrying ? '' : 'Refused'}` as const)
+        : (`artifacts.canvasUnsavedRead${retrying ? '' : 'Refused'}` as const)
+    const params = { id, version: latest ?? 0 }
+    super('conflict', t(key, params), { reason: 'canvas_unsaved' })
+    this.name = 'CanvasUnsavedError'
+    this.english = tEnglish(key, params)
+  }
 }
 
 function isRetryableConflict(error: unknown): boolean {
@@ -135,6 +168,32 @@ export class LiveCanvases {
     const base = this.deps.retryMs ?? SAVE_RETRY_BASE_MS
     const max = Math.max(base, SAVE_RETRY_MAX_MS)
     return Math.min(base * 2 ** Math.min(Math.max(0, failures - 1), 5), max)
+  }
+
+  /** Operations not saved, with no save of them under way. */
+  private waitsForUser(live: Live): boolean {
+    return live.pending.length > 0 && live.timer === null
+  }
+
+  /** The whole document again, for the clients showing it. */
+  private sendDoc(id: string, live: Live): void {
+    this.deps.send(this.deps.ports(id), {
+      id,
+      seq: live.seq,
+      doc: live.doc,
+      version: live.version,
+      unsaved: live.unsaved,
+    })
+  }
+
+  private setUnsaved(id: string, live: Live, unsaved: CanvasUnsaved | null): void {
+    if (live.unsaved === unsaved) return
+    live.unsaved = unsaved
+    if (this.live.get(id) !== live) return
+    // The save as the last client closes the canvas has nobody showing it to tell but that client.
+    const ports = [...this.deps.ports(id)]
+    const to = ports.length > 0 || live.closedBy === null ? ports : [live.closedBy]
+    this.deps.send(to, { id, seq: live.seq, unsaved })
   }
 
   /** Runs `work` after everything already queued for the artifact. */
@@ -190,15 +249,15 @@ export class LiveCanvases {
     try {
       found = await this.store.getForAccount(id, accountId)
     } catch (error) {
-      if (!this.stale(gen) && isTerminalSaveError(error)) this.dropRetained(key)
+      if (!this.stale(gen) && isGoneSaveError(error)) this.dropRetained(key)
       throw error
     }
     if (this.stale(gen)) return null
-    if (found.artifact.deletedAt !== null) this.dropRetained(key)
     if (options.writable) this.store.refuseDeleted(found)
     if (!this.live.has(id) && found.artifact.deletedAt === null && this.retained.has(key)) {
       const restored = this.takeRetainedIntoLive(id, key)
       if (restored && restored.pending.length > 0) {
+        restored.unsaved ??= 'retrying'
         this.schedule(id, restored, gen, accountId, this.retryDelayMs(restored.saveFailures))
       }
     }
@@ -234,8 +293,9 @@ export class LiveCanvases {
       current.pending = pending
       current.doc = next
       current.seq += 1
-      if (pending.length === 0 && current.timer) {
-        clearTimeout(current.timer)
+      if (pending.length === 0) {
+        current.unsaved = null
+        if (current.timer) clearTimeout(current.timer)
         current.timer = null
       }
       return current
@@ -248,7 +308,9 @@ export class LiveCanvases {
       seq: 1,
       timer: null,
       saveFailures: 0,
+      unsaved: null,
       closeAfterSave: false,
+      closedBy: null,
       inFlightWrite: null,
     }
   }
@@ -284,7 +346,15 @@ export class LiveCanvases {
       if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
       if (live) {
         live.closeAfterSave = false
-        return { version: live.version, seq: live.seq, doc: live.doc, legacy: false }
+        // Opening it tries once more what does not retry by itself.
+        if (this.waitsForUser(live)) this.schedule(id, live, gen, accountId, this.retryDelayMs(1))
+        return {
+          version: live.version,
+          seq: live.seq,
+          doc: live.doc,
+          legacy: false,
+          unsaved: live.unsaved,
+        }
       }
       const found = await this.store.getForAccount(id, accountId)
       if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
@@ -340,7 +410,7 @@ export class LiveCanvases {
     const live = await this.load(id, gen, accountId)
     if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
     if (!live) throw new HostError('internal', `${id} has no canvas document after its split`)
-    this.deps.send(this.deps.ports(id), { id, seq: live.seq, doc: live.doc, version: live.version })
+    this.sendDoc(id, live)
     return live
   }
 
@@ -385,12 +455,15 @@ export class LiveCanvases {
       if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
       const live = loaded ?? (await this.split(id, gen, accountId))
       if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
-      const pages = touchedPages(live.doc, ops)
+      // Frame positions live in canvas.json apart from the frames' HTML files, so a frame an agent
+      // is writing can still be moved or tidied, but cannot be removed or retargeted until its turn ends.
+      const removed = removedPages(live.doc, ops)
       this.store.refuseHeld(
         id,
         live.version,
-        (piece) => piece.kind === 'frame' && pages.has(piece.id),
+        (piece) => piece.kind === 'frame' && removed.has(piece.id),
       )
+      this.store.refuseWritingFrames(id, live.version, removed)
       let doc: CanvasDoc
       try {
         doc = applyCanvasOps(live.doc, ops)
@@ -399,7 +472,7 @@ export class LiveCanvases {
         throw error
       }
       live.doc = doc
-      live.pending.push(...ops)
+      append(live.pending, ops)
       live.seq++
       live.saveFailures = 0
       live.closeAfterSave = false
@@ -442,6 +515,53 @@ export class LiveCanvases {
     return this.flushForGeneration(id, this.generation, this.store.account())
   }
 
+  /**
+   * As `flush`, for a client that then reads the latest version, as an export does: the version
+   * that holds every operation sent before the call. Makes no version when none is pending.
+   */
+  save(id: string): Promise<CanvasSaved> {
+    const gen = this.generation
+    const accountId = this.store.account()
+    return this.serial(id, async () => {
+      if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
+      await this.store.waitForAccountReady()
+      if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
+      const flushed = await this.flushNow(id, gen, accountId)
+      if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
+      const unsaved = flushed ? null : this.unsavedOf(id, accountId)
+      if (flushed && this.live.get(id)?.closeAfterSave) this.drop(id)
+      const { artifact } = await this.store.getForAccount(id, accountId)
+      return { saved: unsaved === null, version: artifact.head, unsaved }
+    })
+  }
+
+  /**
+   * Saves the user's pending operations before an agent reads the latest version, or refuses the
+   * read. `reach` checks that the agent may read the artifact, before anything is written.
+   */
+  async beforeRead(id: string, reach: () => Promise<FoundVersion>): Promise<void> {
+    const pending = this.unsavedOf(id, this.store.account()) !== null
+    if (!pending && !this.queue.has(id)) return
+    if ((await reach()).artifact.deletedAt !== null) return
+    const { version, unsaved } = await this.save(id)
+    if (unsaved) throw new CanvasUnsavedError(id, unsaved, version)
+  }
+
+  /** Why operations of the user's are still not in a version, after an attempt to save them. */
+  private unsavedOf(id: string, accountId: string | null): CanvasUnsaved | null {
+    const live = this.live.get(id) ?? this.retained.get(retainedKey(accountId, id))?.live
+    if (!live || live.pending.length === 0) return null
+    return live.unsaved ?? 'retrying'
+  }
+
+  /** Writes the user's pending operations as a version, or refuses the write that was to follow. */
+  private async flushOrRefuse(id: string, gen: number, accountId: string | null): Promise<void> {
+    const flushed = await this.flushNow(id, gen, accountId)
+    if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
+    const unsaved = flushed ? null : this.unsavedOf(id, accountId)
+    if (unsaved) throw new CanvasUnsavedError(id, unsaved)
+  }
+
   private async saveLive(
     id: string,
     accountId: string | null,
@@ -473,14 +593,7 @@ export class LiveCanvases {
         didReload = true
         if (live.pending.length === 0) {
           live.saveFailures = 0
-          if (options.active) {
-            this.deps.send(this.deps.ports(id), {
-              id,
-              seq: live.seq,
-              doc: live.doc,
-              version: live.version,
-            })
-          }
+          if (options.active) this.sendDoc(id, live)
           return true
         }
       }
@@ -488,11 +601,31 @@ export class LiveCanvases {
       const has = new Set(found.files.map((f) => f.path))
       const blank = [...new Set(live.doc.pages.map((p) => p.file))].filter((file) => !has.has(file))
       let canvasJson: string
+      let baseJson: string
       try {
         canvasJson = stringifyCanvasDoc(live.doc)
+        baseJson = stringifyCanvasDoc(live.base)
       } catch (error) {
         if (error instanceof CanvasError) throw canvasHostError(error)
         throw error
+      }
+      const savedSeq = live.seq
+      if (blank.length === 0 && canvasJson === baseJson) {
+        live.pending = []
+        live.saveFailures = 0
+        this.setUnsaved(id, live, null)
+        if (options.active) {
+          this.deps.send(this.deps.ports(id), {
+            id,
+            seq: live.seq,
+            doc: live.doc,
+            version: live.version,
+            unsaved: live.unsaved,
+            savedSeq,
+            savedVersion: null,
+          })
+        }
+        return true
       }
       const tracked = this.store
         .writeForAccount(
@@ -502,7 +635,7 @@ export class LiveCanvases {
             baseVersion: live.version,
             changes: [
               { path: CANVAS_FILE, data: Buffer.from(canvasJson, 'utf8') },
-              ...blank.map((path) => ({ path, data: Buffer.from(BLANK_PAGE, 'utf8') })),
+              ...blank.map((path) => ({ path, data: Buffer.from(CANVAS_BLANK_PAGE, 'utf8') })),
             ],
             pages: live.doc.pages.length,
             author: null,
@@ -519,6 +652,7 @@ export class LiveCanvases {
           live.base = live.doc
           live.pending = []
           live.saveFailures = 0
+          this.setUnsaved(id, live, null)
           return version
         })
       const settle = tracked.then(
@@ -527,14 +661,17 @@ export class LiveCanvases {
       )
       live.inFlightWrite = settle
       try {
-        await tracked
+        const savedVersion = await tracked
         if (isStale()) return false
-        if (options.active && didReload) {
+        if (options.active) {
           this.deps.send(this.deps.ports(id), {
             id,
             seq: live.seq,
-            doc: live.doc,
-            version: live.version,
+            version: savedVersion,
+            unsaved: live.unsaved,
+            savedSeq,
+            savedVersion,
+            ...(didReload ? { doc: live.doc } : {}),
           })
         }
         return true
@@ -569,21 +706,28 @@ export class LiveCanvases {
         'warn',
         `The canvas changes of ${id} were not saved: ${(error as Error).message}`,
       )
-      if (isTerminalSaveError(error)) {
-        this.drop(id)
-        return false
-      }
-      const current = this.live.get(id)
-      if (isNonRetryableSaveError(error)) {
-        if (current?.closeAfterSave) this.drop(id)
-        return false
-      }
-      if (current && current.pending.length > 0) {
-        current.saveFailures += 1
-        this.schedule(id, current, gen, accountId, this.retryDelayMs(current.saveFailures))
-      }
+      this.saveFailed(id, gen, accountId, error)
       return false
     }
+  }
+
+  /**
+   * Keeps the pending operations of a save that failed, closed canvas or not, and tells the clients
+   * showing it; tried again only when trying again can help.
+   */
+  private saveFailed(id: string, gen: number, accountId: string | null, error: unknown): void {
+    if (isGoneSaveError(error)) {
+      this.drop(id)
+      return
+    }
+    const live = this.live.get(id)
+    if (!live || live.pending.length === 0) return
+    const unsaved = unsavedReason(error)
+    live.saveFailures += 1
+    if (unsaved === 'retrying') {
+      this.schedule(id, live, gen, accountId, this.retryDelayMs(live.saveFailures))
+    }
+    this.setUnsaved(id, live, unsaved)
   }
 
   /**
@@ -623,24 +767,7 @@ export class LiveCanvases {
                 'warn',
                 `The canvas changes of ${id} were not saved before delete: ${(error as Error).message}`,
               )
-              if (!this.stale(gen)) {
-                const current = this.live.get(id)
-                if (
-                  current &&
-                  current.pending.length > 0 &&
-                  !isTerminalSaveError(error) &&
-                  !isNonRetryableSaveError(error)
-                ) {
-                  current.saveFailures += 1
-                  this.schedule(
-                    id,
-                    current,
-                    gen,
-                    accountId,
-                    this.retryDelayMs(current.saveFailures),
-                  )
-                }
-              }
+              if (!this.stale(gen)) this.saveFailed(id, gen, accountId, error)
               throw error
             }
           }
@@ -656,6 +783,61 @@ export class LiveCanvases {
       }
       return result
     })
+  }
+
+  /**
+   * Runs a restore inside the artifact's serial queue. The user's pending operations stay on top of
+   * the restored version when they all apply to it; else they become their own version first, so
+   * the restore never drops them, and `work` gets the base that version moved to.
+   */
+  restoring<T>(
+    input: { id: string; version: number; baseVersion: number; author: string | null },
+    project: string | undefined,
+    work: (baseVersion: number) => Promise<T>,
+  ): Promise<T> {
+    const { id, version, baseVersion, author } = input
+    const gen = this.generation
+    const accountId = this.store.account()
+    return this.serial(id, async () => {
+      if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
+      await this.store.waitForAccountReady()
+      if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
+      const unsaved = this.unsavedOf(id, accountId)
+      if (!unsaved) return work(baseVersion)
+      const reach = { version, ...(project !== undefined ? { project } : {}) }
+      const target = await this.store.getForAccount(id, accountId, reach)
+      if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
+      const live = this.live.get(id) ?? this.retained.get(retainedKey(accountId, id))?.live ?? null
+      // An agent also waits for a save that failed, as its other writes do.
+      const waits = author !== null && live?.unsaved != null
+      if (!waits && live && (await this.takesAll(target, live.pending))) return work(baseVersion)
+      const before = live?.version
+      await this.flushOrRefuse(id, gen, accountId)
+      return work(before === baseVersion && live ? live.version : baseVersion)
+    })
+  }
+
+  private async takesAll(target: FoundVersion, ops: readonly CanvasOp[]): Promise<boolean> {
+    try {
+      let doc = await this.docOf(target)
+      if (!doc) return false
+      for (const op of ops) {
+        // A change to an object the version does not have is skipped, not refused.
+        if ((op.op === 'set' || op.op === 'order') && !hasObject(doc, op.id)) return false
+        doc = applyCanvasOps(doc, [op])
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** The artifact is back from Recently deleted: what could not be saved meanwhile is tried again. */
+  undeleted(id: string): void {
+    const live = this.live.get(id)
+    if (live && this.waitsForUser(live)) {
+      this.schedule(id, live, this.generation, this.store.account(), this.retryDelayMs(1))
+    }
   }
 
   /** Drops any in-memory live or retained canvas state for an erased artifact without writing. */
@@ -674,7 +856,8 @@ export class LiveCanvases {
   /**
    * An agent's write that carries canvas operations: the user's pending ones become their own
    * version first, so each version names its author, then the agent's apply to the latest
-   * document, which `write` gets to put in its version beside its files.
+   * document, which `write` gets to put in its version beside its files. Refused while the user's
+   * cannot be saved: a version made without them would be based on what the user no longer sees.
    */
   agentWrite<T>(
     id: string,
@@ -687,8 +870,7 @@ export class LiveCanvases {
       if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
       await this.store.waitForAccountReady()
       if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
-      await this.flushNow(id, gen, accountId)
-      if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
+      await this.flushOrRefuse(id, gen, accountId)
       if (ops.length === 0) return write(null)
       const found = await this.store.getForAccount(id, accountId)
       if (this.stale(gen)) throw new HostError('conflict', 'Live canvas state was reset')
@@ -732,17 +914,14 @@ export class LiveCanvases {
       if (before === undefined) return
       const live = await this.load(id, gen, accountId).catch(() => null)
       if (this.stale(gen) || !live || live.version === before) return
-      this.deps.send(this.deps.ports(id), {
-        id,
-        seq: live.seq,
-        doc: live.doc,
-        version: live.version,
-      })
+      this.sendDoc(id, live)
+      // What the version before could not take may fit this one.
+      if (this.waitsForUser(live)) this.schedule(id, live, gen, accountId, this.retryDelayMs(1))
     })
   }
 
   /** The last client stopped showing the artifact: its pending operations are saved. */
-  closed(id: string): void {
+  closed(id: string, port: string | null = null): void {
     const gen = this.generation
     const accountId = this.store.account()
     void this.serial(id, async () => {
@@ -752,6 +931,7 @@ export class LiveCanvases {
       const live = this.live.get(id)
       if (!live) return
       live.closeAfterSave = true
+      live.closedBy = port
       if (await this.flushNow(id, gen, accountId)) {
         if (!this.stale(gen)) this.drop(id)
       }
@@ -819,18 +999,27 @@ export class LiveCanvases {
             'warn',
             `The canvas changes of ${id} were not saved before account change: ${(error as Error).message}`,
           )
-          if (isTerminalSaveError(error) || isNonRetryableSaveError(error)) return
-          if (live.pending.length > 0) this.retainFailed(id, accountId, live, dropGen)
+          if (isGoneSaveError(error)) return
+          if (live.pending.length > 0) {
+            this.retainFailed(id, accountId, live, dropGen, unsavedReason(error))
+          }
         }
       }),
     )
   }
 
-  private retainFailed(id: string, accountId: string | null, live: Live, dropGen: number): void {
+  private retainFailed(
+    id: string,
+    accountId: string | null,
+    live: Live,
+    dropGen: number,
+    unsaved: CanvasUnsaved,
+  ): void {
     if (this.dropGeneration !== dropGen || live.pending.length === 0) return
     const key = retainedKey(accountId, id)
     this.dropRetained(key)
     live.saveFailures += 1
+    live.unsaved = unsaved
     const entry: RetainedCanvas = {
       id,
       accountId,
@@ -839,7 +1028,7 @@ export class LiveCanvases {
       inFlightFlush: null,
     }
     this.retained.set(key, entry)
-    this.scheduleRetained(key, entry, dropGen)
+    if (unsaved === 'retrying') this.scheduleRetained(key, entry, dropGen)
   }
 
   private scheduleRetained(key: string, entry: RetainedCanvas, dropGen: number): void {
@@ -895,13 +1084,10 @@ export class LiveCanvases {
           'warn',
           `The canvas changes of ${entry.id} were not saved: ${(error as Error).message}`,
         )
-        if (isTerminalSaveError(error) || isNonRetryableSaveError(error)) {
-          this.retained.delete(key)
-          return
-        }
-        if (entry.live.pending.length > 0) {
+        if (!isGoneSaveError(error) && entry.live.pending.length > 0) {
           entry.live.saveFailures += 1
-          this.scheduleRetained(key, entry, dropGen)
+          entry.live.unsaved = unsavedReason(error)
+          if (entry.live.unsaved === 'retrying') this.scheduleRetained(key, entry, dropGen)
         } else {
           this.retained.delete(key)
         }
@@ -950,14 +1136,23 @@ export class LiveCanvases {
   }
 }
 
-/** The frames the operations change or remove, those on a removed canvas sheet included. */
-function touchedPages(doc: CanvasDoc, ops: readonly CanvasOp[]): Set<string> {
+function hasObject(doc: CanvasDoc, id: string): boolean {
+  return [...doc.canvases, ...doc.pages, ...doc.notes].some((object) => object.id === id)
+}
+
+/**
+ * The frames removed (including every frame on a removed sheet) or whose backing HTML file is
+ * replaced by `ops`. Moving, resizing, renaming or reordering a frame touches only canvas.json and
+ * is allowed while an agent writes the frame's file.
+ */
+function removedPages(doc: CanvasDoc, ops: readonly CanvasOp[]): Set<string> {
   const pages = new Set<string>()
   for (const op of ops) {
-    if (op.op === 'add') continue
-    pages.add(op.id)
     if (op.op === 'remove') {
+      pages.add(op.id)
       for (const page of doc.pages) if (page.canvas === op.id) pages.add(page.id)
+    } else if (op.op === 'set' && op.key === 'file') {
+      pages.add(op.id)
     }
   }
   return pages

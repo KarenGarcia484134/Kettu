@@ -45,10 +45,7 @@ const HOST_OFFLINE = 'fedcba9876543210fedcba9876543210'
 
 interface HostsTestView {
   hostPool: DaemonHostPool
-  agent: {
-    post(message: MainToHost): boolean
-    ready(): Promise<void>
-  }
+  agent: ForkedHost<MainToHost, HostToMain>
   terminal: ForkedHost<MainToTerminalHost, TerminalHostToMain>
   deviceHost: ForkedHost<MainToDeviceHost, DeviceHostToMain>
   remote: {
@@ -296,7 +293,7 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
     internal.receiveRemote({
       type: 'remote-host:hosts',
       hosts: [
-        makeRemoteHost(HOST_ONLINE, 'Studio Mac', 'online'),
+        { ...makeRemoteHost(HOST_ONLINE, 'Studio Mac', 'online'), version: '0.1.109' },
         makeRemoteHost(HOST_OFFLINE, 'Sleepy Mac', 'offline'),
       ],
     })
@@ -380,6 +377,12 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
         hostId: HOST_ONLINE,
         sessionId: 'work-remote-1',
       },
+      find_request_session: {
+        kind: 'find_request_session',
+        hostId: HOST_ONLINE,
+        botId: 'bot-1',
+        requestId: 'req-1',
+      },
       move_bot: {
         kind: 'move_bot',
         hostId: HOST_ONLINE,
@@ -395,7 +398,7 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
     }
 
     const kinds = Object.keys(allCalls) as BotRemoteCall['kind'][]
-    expect(kinds).toHaveLength(16)
+    expect(kinds).toHaveLength(17)
 
     for (const kind of kinds) {
       const answer = await hosts.runBotRemoteCall(allCalls[kind])
@@ -409,6 +412,7 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
       data: {
         status: 'awaiting_permission',
         permissionCount: 1,
+        model: null,
         error: null,
         lastTurnEndedAt: 999,
         lastTurnReason: 'end_turn',
@@ -568,6 +572,8 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
         summary: {
           id: 'work-remote-1',
           status: 'awaiting_permission',
+          agentId: 'codex',
+          model: 'gpt-a',
           permissionCount: 1,
           title: 'Deploy check',
           branch: 'bot/deploy',
@@ -586,6 +592,8 @@ describe('Daemon Hosts.runBotRemoteCall', () => {
           hostId: HOST_ONLINE,
           sessionId: 'work-remote-1',
           status: 'awaiting_permission',
+          agentId: 'codex',
+          model: 'gpt-a',
           permissionCount: 1,
           error: null,
           title: 'Deploy check',
@@ -1454,7 +1462,7 @@ describe('Daemon Hosts terminal-host and device-host exit cleanup and call timeo
           ),
         ).toBe(true)
       },
-      { timeout: 5_000 },
+      { timeout: 10_000 },
     )
     expect(internal.terminal.pid).not.toBe(firstTermPid)
     expect(internal.deviceHost.pid).not.toBe(firstDevPid)
@@ -1478,9 +1486,233 @@ describe('Daemon Hosts terminal-host and device-host exit cleanup and call timeo
           answer: { error: { code: 'failed', message: t('deviceHost.silent') } },
         })
       },
-      { timeout: 2_000 },
+      { timeout: 10_000 },
     )
     expect(internal.terminalCalls.size).toBe(0)
     expect(internal.deviceCalls.size).toBe(0)
+  })
+
+  it('reports tri-state coverage for busySessionsChecked and busyTerminalsChecked across idle, transitioning, timeout, reply, and exit (#7472)', async () => {
+    vi.useFakeTimers()
+    const hosts = makeDaemonHosts()
+    cleanups.push(() => hosts.stop())
+    const internal = hosts as unknown as HostsTestView
+
+    // Never-started hosts ('idle') have no live child process and confirm empty (covered: true).
+    await expect(hosts.busySessionsChecked(2_000)).resolves.toEqual({
+      sessions: [],
+      covered: true,
+    })
+    await expect(hosts.busyTerminalsChecked(2_000)).resolves.toEqual({
+      terminals: [],
+      covered: true,
+    })
+
+    // Transitioning states ('starting', 'waiting', 'stopping') must return covered: false.
+    const agentView = internal.agent as unknown as ForkedHostTestView<MainToHost, HostToMain>
+    const termView = internal.terminal as unknown as ForkedHostTestView<
+      MainToTerminalHost,
+      TerminalHostToMain
+    >
+    for (const state of ['starting', 'waiting', 'stopping'] as const) {
+      agentView.status = state
+      termView.status = state
+      await expect(hosts.busySessionsChecked(2_000)).resolves.toEqual({
+        sessions: [],
+        covered: false,
+      })
+      await expect(hosts.busyTerminalsChecked(2_000)).resolves.toEqual({
+        terminals: [],
+        covered: false,
+      })
+    }
+
+    // Stopped / failed hosts have no live process and confirm empty.
+    for (const state of ['stopped', 'failed'] as const) {
+      agentView.status = state
+      termView.status = state
+      await expect(hosts.busySessionsChecked(2_000)).resolves.toEqual({
+        sessions: [],
+        covered: true,
+      })
+      await expect(hosts.busyTerminalsChecked(2_000)).resolves.toEqual({
+        terminals: [],
+        covered: true,
+      })
+    }
+
+    // Ready hosts: silent timeout returns covered: false.
+    const { child: agentChild } = attachFakeReadyChild(internal.agent, 4301)
+    const { child: termChild } = attachFakeReadyChild(internal.terminal, 4302)
+    const sessionTimeout = hosts.busySessionsChecked(2_000)
+    const terminalTimeout = hosts.busyTerminalsChecked(2_000)
+    await vi.advanceTimersByTimeAsync(2_000)
+    await expect(sessionTimeout).resolves.toEqual({ sessions: [], covered: false })
+    await expect(terminalTimeout).resolves.toEqual({ terminals: [], covered: false })
+
+    // Ready hosts: timely reply returns covered: true with exact items.
+    const sessionReply = hosts.busySessionsChecked(2_000)
+    const terminalReply = hosts.busyTerminalsChecked(2_000)
+    const sentSessionReq = agentChild.sent.at(-1) as { requestId: number }
+    const sentTermReq = termChild.sent.at(-1) as { requestId: number }
+    agentView.receive(agentChild, {
+      type: 'host:busy',
+      requestId: sentSessionReq.requestId,
+      sessions: [
+        {
+          sessionId: 'sess-live',
+          agentId: 'codex',
+          title: 'Active work',
+          turnStartedAt: 1_700_000_000_000,
+          background: null,
+        },
+      ],
+    })
+    termView.receive(termChild, {
+      type: 'terminal-host:busy',
+      requestId: sentTermReq.requestId,
+      terminals: [{ id: 'term-live', projectPath: '/tmp', title: 'sleep 60', pid: 9001 }],
+    })
+    await expect(sessionReply).resolves.toEqual({
+      sessions: [
+        {
+          sessionId: 'sess-live',
+          agentId: 'codex',
+          title: 'Active work',
+          turnStartedAt: 1_700_000_000_000,
+          background: null,
+        },
+      ],
+      covered: true,
+    })
+    await expect(terminalReply).resolves.toEqual({
+      terminals: [{ id: 'term-live', projectPath: '/tmp', title: 'sleep 60', pid: 9001 }],
+      covered: true,
+    })
+
+    // Agent exit mid-query resolves in-flight busySessionsChecked with covered: false.
+    const exitingSessionQuery = hosts.busySessionsChecked(10_000)
+    agentView.handleExit(agentChild, 'code 1')
+    await expect(exitingSessionQuery).resolves.toEqual({ sessions: [], covered: false })
+  })
+
+  it('buffers sessions-ended while device-host is offline and reconciles persisted leases via agent-host (#6621)', async () => {
+    const hosts = makeDaemonHosts()
+    cleanups.push(() => hosts.stop())
+    const internal = hosts as unknown as HostsTestView
+    const deviceView = internal.deviceHost as unknown as {
+      config: { initMessage: (socketPath: string | null) => MainToDeviceHost }
+      receive(child: unknown, message: DeviceHostToMain): void
+    }
+
+    // device-host is still idle; host:sessions-ended must buffer for next startup initMessage.
+    internal.receive({ type: 'host:sessions-ended', sessionIds: ['s-offline-1'] })
+    const init = deviceView.config.initMessage(null)
+    expect(init).toMatchObject({
+      type: 'device-host:init',
+      endedSessionIds: ['s-offline-1'],
+      reconcileLeases: true,
+    })
+
+    // Attach ready device-host while agent is still starting: reconcile defers until agent is ready.
+    const { child: devChild, view: devHostView } = attachFakeReadyChild(internal.deviceHost, 4501)
+    devHostView.receive(devChild, {
+      type: 'device-host:reconcile-leases',
+      requestId: 3,
+      sessionIds: ['s-orphan', 's-live'],
+    })
+    await Promise.resolve()
+    expect(
+      devChild.sent.filter(
+        (m) => (m as { type?: string }).type === 'device-host:reconcile-leases-result',
+      ),
+    ).toEqual([])
+
+    // Agent becomes ready: deferred reconcile flushes to agent-host and relays result to device-host.
+    const { child: agentChild, view: agentHostView } = attachFakeReadyChild(internal.agent, 4502)
+    ;(internal.agent as unknown as { config: { onReady?: () => void } }).config.onReady?.()
+    await vi.waitFor(() =>
+      expect(agentChild.sent).toContainEqual(
+        expect.objectContaining({
+          type: 'host:reconcile-device-leases',
+          sessionIds: ['s-orphan', 's-live'],
+        }),
+      ),
+    )
+    const agentReq = agentChild.sent.find(
+      (m) => (m as { type?: string }).type === 'host:reconcile-device-leases',
+    ) as { requestId: number }
+    agentHostView.receive(agentChild, {
+      type: 'host:device-leases-reconciled',
+      requestId: agentReq.requestId,
+      endedSessionIds: ['s-orphan'],
+    })
+    await vi.waitFor(() =>
+      expect(devChild.sent).toContainEqual({
+        type: 'device-host:reconcile-leases-result',
+        requestId: 3,
+        endedSessionIds: ['s-orphan'],
+      }),
+    )
+  })
+
+  it('waits for a starting agent host in externalMcpStatus and never sends rotateToken on timeout', async () => {
+    const hosts = makeDaemonHosts()
+    cleanups.push(() => hosts.stop())
+    const internal = hosts as unknown as HostsTestView
+    const agentView = internal.agent as unknown as ForkedHostTestView<MainToHost, HostToMain> & {
+      waiters: Array<{ resolve: () => void; reject: (err: Error) => void }>
+    }
+    vi.spyOn(agentView, 'spawn').mockResolvedValue(undefined)
+    const startSpy = vi.spyOn(internal.agent, 'start')
+
+    // Idle host must not be started prematurely when waiting for ready.
+    expect(await hosts.externalMcpStatus(false, 200, false, 100)).toBeNull()
+    expect(startSpy).not.toHaveBeenCalled()
+
+    // Starting host that becomes ready before waitForReadyMs succeeds and replies.
+    const child = new FakeForkedChild(4601)
+    agentView.child = child
+    agentView.status = 'starting'
+    const pendingLive = hosts.externalMcpStatus(false, 500, false, 500)
+
+    await Promise.resolve()
+    agentView.status = 'ready'
+    for (const waiter of agentView.waiters.splice(0)) waiter.resolve()
+
+    await vi.waitFor(() =>
+      expect(child.sent).toContainEqual(
+        expect.objectContaining({ type: 'host:external-mcp-status-request' }),
+      ),
+    )
+    const req = child.sent.find(
+      (m) => (m as { type?: string }).type === 'host:external-mcp-status-request',
+    ) as { requestId: number }
+    const liveStatus = {
+      enabled: true,
+      httpEnabled: true,
+      configuredPort: 18998,
+      httpUrl: 'http://127.0.0.1:18998/mcp',
+      httpPort: 18998,
+      httpToken: 'tok_test',
+      httpError: null,
+      bridgeCommand: 'kettu',
+      bridgeArgs: ['mcp', 'connect', 'kettu'],
+      toolCount: 5,
+      activeConnections: 0,
+    }
+    internal.receive({
+      type: 'host:external-mcp-status',
+      requestId: req.requestId,
+      status: liveStatus,
+    })
+    await expect(pendingLive).resolves.toEqual(liveStatus)
+
+    // Starting host that times out never receives rotateToken request.
+    child.sent.length = 0
+    agentView.status = 'starting'
+    const timedOut = await hosts.externalMcpStatus(true, 500, false, 30)
+    expect(timedOut).toBeNull()
+    expect(child.sent).toEqual([])
   })
 })

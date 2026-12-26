@@ -1,32 +1,33 @@
 // Builds the structured bots.sendMain payload from a PromptBox draft snapshot so text,
 // file/image attachments, attached artifacts, and plugin mentions are delivered on the first turn.
 
-import { serializeSessionMentionsPrompt } from '@shared/bot-session-mentions'
-import { serializeModelMentionsPrompt } from '@shared/model-mentions'
 import type { UserContent } from '@shared/thread'
-import { formatAttachedArtifactsPrompt } from '@renderer/features/session/composer/artifact-attachments'
 import { attachmentContent } from '@renderer/features/session/composer/attachments'
 import { mentionResolver, NO_SURFACES, pluginRefs } from '@renderer/features/session/composer/chips'
-import { serializeComposerQuotes } from '@renderer/features/session/composer/draft-quotes'
+import { expandComposerPrompt } from '@renderer/features/session/composer/expand-prompt'
 import type { Taken } from '@renderer/features/session/composer/use-prompt-box'
 
 const BOT_SEND_TEXT_LIMIT = 4_096
 
 /**
- * Converts a taken PromptBox draft into the `bots.sendMain` payload:
- * full text, attachment refs, attached artifact refs, referenced project sessions, and plugin
- * mentions live in `content`, while `text` carries a bounded summary within the host RPC limit.
+ * Converts a taken PromptBox draft into the `bots.sendMain` / `bots.sendChat` payload:
+ * full text, attachment refs, attached artifact refs, browser annotations, referenced project
+ * sessions, and plugin mentions live in `content`, while `text` carries a bounded summary within
+ * the host RPC limit.
  */
 export function buildBotFirstPromptContent(
   taken: Pick<Taken, 'prompt' | 'held' | 'artifacts' | 'mentions'> &
-    Partial<Pick<Taken, 'quotes' | 'sessionMentions' | 'modelMentions'>>,
+    Partial<Pick<Taken, 'quotes' | 'sessionMentions' | 'modelMentions' | 'browserAnnotations'>>,
 ): { text: string; content: UserContent[] } {
-  const expandedQuotes = serializeComposerQuotes(taken.prompt, taken.quotes ?? [])
-  const withModels = serializeModelMentionsPrompt(expandedQuotes, taken.modelMentions ?? [], {
-    includeMode: false,
+  const formatted = expandComposerPrompt({
+    text: taken.prompt,
+    quotes: taken.quotes ?? [],
+    modelMentions: taken.modelMentions ?? [],
+    sessionMentions: taken.sessionMentions ?? [],
+    browserAnnotations: taken.browserAnnotations ?? [],
+    artifacts: taken.artifacts,
+    includeModelMode: false,
   })
-  const withSessions = serializeSessionMentionsPrompt(withModels, taken.sessionMentions ?? [])
-  const formatted = formatAttachedArtifactsPrompt(withSessions, taken.artifacts)
   const trimmed = formatted.trim()
   const content: UserContent[] = [
     ...(trimmed ? [{ type: 'text' as const, text: formatted }] : []),

@@ -3,7 +3,7 @@
 //   分组式出口路由（下一步并行多选 / 退回前置步骤 + 禁止误点空目标）、以及可折叠高级区（模型提示、审阅、工具/角色、跨主机）。
 // - 「流程设置」：完整承接原顶栏下方的简介、适用场景 when、全局退回上限、来源与无损多语言保留状态。
 
-import { useState } from 'react'
+import { useImperativeHandle, useState, type ComponentProps, type Ref } from 'react'
 import {
   Add01Icon,
   ArrowDown01Icon,
@@ -22,10 +22,13 @@ import {
 import { useTranslation } from 'react-i18next'
 import {
   MAX_STEP_INPUT_CHOICES,
+  MAX_TASK_STEPS,
   MAX_WORKFLOW_DURATION_MINUTES,
+  MAX_WORKFLOW_PARALLEL,
   MAX_WORKFLOW_ROUNDS,
   STEP_PREFIX_CHARS,
   WORKFLOW_SHORT_NAME_CHARS,
+  hostSupportsWorkflowParallel,
   type StepInputConfig,
   type StepMode,
   type StepOutput,
@@ -41,13 +44,14 @@ import {
   type WorkflowAstOutcome,
   type WorkflowAstStep,
 } from '@shared/workflow-ast'
+import { shownFieldText, type TypedText } from '@shared/workflow-editor'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { Button } from '@renderer/components/ui/button'
 import { Switch } from '@renderer/components/ui/switch'
 import { toast } from '@renderer/components/ui/toast'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { SHEET } from '@renderer/features/shell/sheet'
-import { NoDrag } from '@renderer/features/shell/top-bar'
+import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
 import { cn } from '@renderer/lib/utils'
 
 export type InspectorTab = 'step' | 'workflow'
@@ -57,7 +61,15 @@ interface HostChoice {
   name: string
 }
 
+export interface StepInspectorHandle {
+  /** Commits the fields that otherwise wait for Enter or blur. */
+  commitDrafts: () => void
+  /** True when a blur-committed field holds unsynced user edits. */
+  hasPendingDrafts: () => boolean
+}
+
 export interface StepInspectorProps {
+  ref?: Ref<StepInspectorHandle>
   tab: InspectorTab
   onTabChange: (tab: InspectorTab) => void
   step: WorkflowAstStep | null
@@ -69,6 +81,8 @@ export interface StepInspectorProps {
   workflowDescription: string
   workflowWhen: string
   globalSendBackLimit: number
+  parallelLimit: number
+  hostVersion?: string | null
   maxRounds: number | null
   maxDurationMinutes: number | null
   localesCount: number
@@ -80,12 +94,15 @@ export interface StepInspectorProps {
   otherHosts: readonly HostChoice[]
   localHostLabel: string
   disabled?: boolean
+  saveDisabled?: boolean
   onPatchStep: (patch: Partial<WorkflowAstStep>) => void
   onPatchMeta: (patch: WorkflowAstMetaPatch) => void
   onUpgradeToV2?: () => void
   onSaveAsCopy: () => void
   onCopyYaml: () => void
   onClose?: () => void
+  /** Whether it lies over the editor instead of beside it, and so takes the window's corner. */
+  overlay: boolean
 }
 
 function stepModeDescKey(
@@ -114,7 +131,46 @@ function stepIdErrorKey(
   return 'editor.stepIdErrorFormat'
 }
 
+type TypedFieldProps = {
+  /** The step or branch the text belongs to, so one's spaces never show in another. */
+  owner: string
+  value: string
+  onValueChange: (text: string) => void
+}
+
+/** Holds a text as typed until blur, while each change goes to a document that trims it. */
+function useTypedField({ owner, value, onValueChange }: TypedFieldProps) {
+  const [typed, setTyped] = useState<TypedText | null>(null)
+  return {
+    value: shownFieldText(typed, owner, value),
+    onChange: (e: { target: { value: string } }) => {
+      setTyped({ owner, text: e.target.value })
+      onValueChange(e.target.value)
+    },
+    onBlur: () => setTyped(null),
+  }
+}
+
+function TypedInput({
+  owner,
+  value,
+  onValueChange,
+  ...props
+}: TypedFieldProps & Omit<ComponentProps<'input'>, 'value' | 'onChange' | 'onBlur'>) {
+  return <input type="text" {...props} {...useTypedField({ owner, value, onValueChange })} />
+}
+
+function TypedTextarea({
+  owner,
+  value,
+  onValueChange,
+  ...props
+}: TypedFieldProps & Omit<ComponentProps<'textarea'>, 'value' | 'onChange' | 'onBlur'>) {
+  return <textarea {...props} {...useTypedField({ owner, value, onValueChange })} />
+}
+
 export function StepInspector({
+  ref,
   tab,
   onTabChange,
   step,
@@ -126,6 +182,8 @@ export function StepInspector({
   workflowDescription,
   workflowWhen,
   globalSendBackLimit,
+  parallelLimit,
+  hostVersion,
   maxRounds,
   maxDurationMinutes,
   localesCount,
@@ -137,12 +195,14 @@ export function StepInspector({
   otherHosts,
   localHostLabel,
   disabled = false,
+  saveDisabled = false,
   onPatchStep,
   onPatchMeta,
   onUpgradeToV2,
   onSaveAsCopy,
   onCopyYaml,
   onClose,
+  overlay,
 }: StepInspectorProps) {
   const { t } = useTranslation('tasks')
   const [mcpInput, setMcpInput] = useState('')
@@ -200,6 +260,30 @@ export function StepInspector({
     }
     setProjectDraftState(null)
   }
+
+  // Only one can be pending, since leaving a field commits it. The ID goes last: it renames the
+  // step the others are written to.
+  useImperativeHandle(ref, () => ({
+    commitDrafts: () => {
+      commitRole()
+      commitProject()
+      commitStepId()
+    },
+    hasPendingDrafts: () => {
+      if (!step) return false
+      if (idDraftState?.stepId === step.id && idDraftState.value.trim() !== step.id) return true
+      if (roleDraftState?.stepId === step.id && roleDraftState.value.trim() !== (step.role ?? '')) {
+        return true
+      }
+      if (
+        projectDraftState?.stepId === step.id &&
+        projectDraftState.value.trim() !== (step.project ?? '')
+      ) {
+        return true
+      }
+      return false
+    },
+  }))
 
   const otherSteps = step ? allSteps.filter((s) => s.id !== step.id) : []
   const stepIndex = step ? allSteps.findIndex((s) => s.id === step.id) : -1
@@ -329,10 +413,10 @@ export function StepInspector({
     : 0
 
   return (
-    <aside className={cn(SHEET, 'flex h-full min-h-0 flex-col bg-app')}>
-      {/* 52px 顶栏与左侧 TopBar 严丝合缝对齐：内嵌「步骤属性 | 流程设置」双 Tab 与关闭按钮 */}
-      <header className="kp-head flex h-(--top-bar) shrink-0 items-center justify-between gap-2 border-b border-(--border-subtle) px-3 app-region-drag">
-        <NoDrag className="min-w-0">
+    <aside className={cn(SHEET, 'flex h-full min-h-0 flex-col')}>
+      {/* 与左侧 TopBar 同在标题行：内嵌「步骤属性 | 流程设置」双 Tab 与关闭按钮 */}
+      <TopBar cornered={overlay} className="justify-between gap-2 px-3">
+        <BarGroup className="min-w-0">
           <SegmentedControl<InspectorTab>
             aria-label={t('editor.inspectorTabsLabel')}
             variant="tray"
@@ -344,9 +428,10 @@ export function StepInspector({
               { value: 'workflow', label: t('editor.tabWorkflowSettings') },
             ]}
           />
-        </NoDrag>
+        </BarGroup>
+        <BarRoom fixed />
         {onClose && (
-          <NoDrag className="shrink-0">
+          <BarGroup className="shrink-0">
             <Button
               size="icon-sm"
               variant="quiet"
@@ -356,9 +441,9 @@ export function StepInspector({
             >
               <Glyph icon={Cancel01Icon} size={14} />
             </Button>
-          </NoDrag>
+          </BarGroup>
         )}
-      </header>
+      </TopBar>
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <fieldset
@@ -384,7 +469,7 @@ export function StepInspector({
                   <label className="flex flex-col gap-1">
                     <span className="flex items-center justify-between text-small font-medium text-tertiary">
                       <span>{t('editor.stepId')}</span>
-                      <span className="text-[10px] font-normal opacity-75">
+                      <span className="text-[calc(10px*var(--ui-scale))] font-normal opacity-75">
                         {t('editor.enterToCommit')}
                       </span>
                     </span>
@@ -414,11 +499,13 @@ export function StepInspector({
                   </label>
                 </div>
                 {idValidationError ? (
-                  <p className="text-[11px] text-danger">
+                  <p className="text-[calc(11px*var(--ui-scale))] text-danger">
                     {t(stepIdErrorKey(idValidationError), { id: idInputValue.trim() })}
                   </p>
                 ) : activeIdDraft !== null && activeIdDraft.trim() !== step.id ? (
-                  <p className="text-[11px] text-tertiary">{t('editor.stepIdCommitHint')}</p>
+                  <p className="text-[calc(11px*var(--ui-scale))] text-tertiary">
+                    {t('editor.stepIdCommitHint')}
+                  </p>
                 ) : null}
               </div>
 
@@ -427,14 +514,14 @@ export function StepInspector({
                 <span className="text-small font-medium text-tertiary">
                   {t('editor.stepPrefixLabel')}
                 </span>
-                <input
-                  type="text"
+                <TypedInput
                   maxLength={STEP_PREFIX_CHARS}
+                  owner={step.id}
                   value={step.prefix}
                   placeholder={t('editor.stepPrefixPlaceholder', {
                     fallback: `${String(stepIndex + 1).padStart(2, '0')} ${step.name || step.id}`,
                   })}
-                  onChange={(e) => onPatchStep({ prefix: e.target.value })}
+                  onValueChange={(prefix) => onPatchStep({ prefix })}
                   className="h-8 rounded-lg border border-(--border-subtle) bg-surface px-2.5 text-meta text-primary shadow-(--thread-card-shadow) outline-none focus:border-(--focus) focus:ring-[2px] focus:ring-(--control-on-tint)"
                 />
               </label>
@@ -489,13 +576,11 @@ export function StepInspector({
                     <span className="text-small text-tertiary">
                       {t('editor.inputPlaceholderLabel')}
                     </span>
-                    <input
-                      type="text"
+                    <TypedInput
+                      owner={step.id}
                       value={step.input?.placeholder ?? ''}
                       placeholder={t('editor.inputPlaceholderHint')}
-                      onChange={(e) =>
-                        patchInputConfig({ placeholder: e.target.value || undefined })
-                      }
+                      onValueChange={(text) => patchInputConfig({ placeholder: text || undefined })}
                       className="h-8 rounded-lg bg-subtle px-2.5 text-small text-primary outline-none focus:ring-[1.5px] focus:ring-(--focus)"
                     />
                   </label>
@@ -526,7 +611,7 @@ export function StepInspector({
                         {step.input?.choices?.map((choice) => (
                           <span
                             key={choice}
-                            className="inline-flex items-center gap-1 rounded-md bg-subtle px-2 py-0.5 text-[11px] text-primary"
+                            className="inline-flex items-center gap-1 rounded-md bg-subtle px-2 py-0.5 text-[calc(11px*var(--ui-scale))] text-primary"
                           >
                             <span>{choice}</span>
                             <button
@@ -608,11 +693,11 @@ export function StepInspector({
                         )}
                       >
                         <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
+                          <TypedInput
+                            owner={step.id}
                             value={outcome.name}
                             placeholder={t('editor.outcomeNamePlaceholder')}
-                            onChange={(e) => updateOutcome(oi, { name: e.target.value })}
+                            onValueChange={(name) => updateOutcome(oi, { name })}
                             className="h-7 min-w-0 flex-1 rounded-md border border-(--border-subtle) bg-surface px-2 text-small font-medium text-primary shadow-(--thread-card-shadow) outline-none focus:border-(--focus)"
                           />
                           <select
@@ -653,7 +738,7 @@ export function StepInspector({
                           <div className="flex flex-col gap-2">
                             {forwardCandidates.length > 0 && (
                               <div className="flex flex-col gap-1">
-                                <span className="text-[10.5px] text-tertiary">
+                                <span className="text-[calc(10.5px*var(--ui-scale))] text-tertiary">
                                   {t('editor.outcomeForwardGroup')}
                                 </span>
                                 <div className="flex flex-wrap gap-1">
@@ -665,7 +750,7 @@ export function StepInspector({
                                         type="button"
                                         onClick={() => toggleOutcomeTarget(oi, candidate.id)}
                                         className={cn(
-                                          'inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] transition-colors',
+                                          'inline-flex h-6 items-center gap-1 rounded-md px-2 text-[calc(11px*var(--ui-scale))] transition-colors',
                                           active
                                             ? 'bg-(--control-on-tint) font-medium text-(--control-on)'
                                             : 'bg-subtle text-secondary hover:text-primary',
@@ -681,7 +766,7 @@ export function StepInspector({
 
                             {backCandidates.length > 0 && (
                               <div className="flex flex-col gap-1">
-                                <span className="text-[10.5px] text-tertiary">
+                                <span className="text-[calc(10.5px*var(--ui-scale))] text-tertiary">
                                   {t('editor.outcomeBackGroup')}
                                 </span>
                                 <div className="flex flex-wrap gap-1">
@@ -693,7 +778,7 @@ export function StepInspector({
                                         type="button"
                                         onClick={() => toggleOutcomeTarget(oi, candidate.id)}
                                         className={cn(
-                                          'inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] transition-colors',
+                                          'inline-flex h-6 items-center gap-1 rounded-md px-2 text-[calc(11px*var(--ui-scale))] transition-colors',
                                           active
                                             ? 'bg-(--warning-tint) font-medium text-warning ring-[0.5px] ring-[color-mix(in_srgb,var(--warning)_24%,transparent)]'
                                             : 'bg-subtle text-secondary hover:text-primary',
@@ -709,7 +794,7 @@ export function StepInspector({
                             )}
 
                             {outcome.to.length > 1 && (
-                              <span className="inline-flex items-center gap-1 text-[11px] text-(--control-on)">
+                              <span className="inline-flex items-center gap-1 text-[calc(11px*var(--ui-scale))] text-(--control-on)">
                                 <Glyph icon={GitForkIcon} size={11} />
                                 <span>
                                   {t('editor.parallelTargetHint', { count: outcome.to.length })}
@@ -719,7 +804,7 @@ export function StepInspector({
 
                             {isBack && (
                               <div className="flex items-center justify-between gap-2 pt-0.5">
-                                <span className="inline-flex items-center gap-1 text-[11px] text-warning">
+                                <span className="inline-flex items-center gap-1 text-[calc(11px*var(--ui-scale))] text-warning">
                                   <Glyph icon={UndoIcon} size={11} />
                                   <span>{t('editor.backLimitLabel')}</span>
                                 </span>
@@ -730,7 +815,7 @@ export function StepInspector({
                                       limit: e.target.value ? Number(e.target.value) : null,
                                     })
                                   }
-                                  className="h-6.5 rounded-md border border-(--border-subtle) bg-surface px-1.5 text-[11px] text-primary shadow-(--thread-card-shadow) outline-none"
+                                  className="h-6.5 rounded-md border border-(--border-subtle) bg-surface px-1.5 text-[calc(11px*var(--ui-scale))] text-primary shadow-(--thread-card-shadow) outline-none"
                                 >
                                   <option value="">
                                     {t('editor.inheritGlobalLimit', { count: globalSendBackLimit })}
@@ -761,7 +846,7 @@ export function StepInspector({
                     className="flex h-9.5 w-full items-center justify-between gap-2 px-3 text-left text-small font-semibold text-primary transition-colors hover:bg-hover"
                   >
                     <span>{t('editor.advancedSectionTitle')}</span>
-                    <span className="inline-flex items-center gap-1.5 text-[11px] font-normal text-tertiary">
+                    <span className="inline-flex items-center gap-1.5 text-[calc(11px*var(--ui-scale))] font-normal text-tertiary">
                       {advancedCount > 0 ? (
                         <span className="rounded-md bg-[color-mix(in_srgb,var(--agent-violet)_12%,transparent)] px-1.5 py-0.5 font-medium text-(--agent-violet)">
                           {t('editor.advancedConfiguredCount', { count: advancedCount })}
@@ -785,16 +870,16 @@ export function StepInspector({
                           <span className="text-small font-medium text-tertiary">
                             {t('editor.hintLabel')}
                           </span>
-                          <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_srgb,var(--agent-violet)_12%,transparent)] px-2 py-0.5 text-[10px] font-medium text-(--agent-violet)">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_srgb,var(--agent-violet)_12%,transparent)] px-2 py-0.5 text-[calc(10px*var(--ui-scale))] font-medium text-(--agent-violet)">
                             <Glyph icon={SparklesIcon} size={10} />
                             {t('editor.modelAutoPill')}
                           </span>
                         </div>
-                        <input
-                          type="text"
+                        <TypedInput
+                          owner={step.id}
                           value={step.hint}
                           placeholder={t('editor.hintPlaceholder')}
-                          onChange={(e) => onPatchStep({ hint: e.target.value })}
+                          onValueChange={(hint) => onPatchStep({ hint })}
                           className="h-8 rounded-lg bg-subtle px-2.5 text-meta text-primary outline-none focus:ring-[1.5px] focus:ring-(--focus)"
                         />
                         <div className="flex flex-wrap gap-1.5">
@@ -892,7 +977,7 @@ export function StepInspector({
                               {step.tools.mcp.map((name) => (
                                 <span
                                   key={name}
-                                  className="inline-flex items-center gap-1 rounded-md bg-subtle px-2 py-0.5 font-mono text-[11px] text-primary"
+                                  className="inline-flex items-center gap-1 rounded-md bg-subtle px-2 py-0.5 font-mono text-[calc(11px*var(--ui-scale))] text-primary"
                                 >
                                   <span>{name}</span>
                                   <button
@@ -941,7 +1026,7 @@ export function StepInspector({
                               {step.tools.skills.map((name) => (
                                 <span
                                   key={name}
-                                  className="inline-flex items-center gap-1 rounded-md bg-subtle px-2 py-0.5 font-mono text-[11px] text-primary"
+                                  className="inline-flex items-center gap-1 rounded-md bg-subtle px-2 py-0.5 font-mono text-[calc(11px*var(--ui-scale))] text-primary"
                                 >
                                   <span>{name}</span>
                                   <button
@@ -989,7 +1074,7 @@ export function StepInspector({
                             {t('editor.crossHostTitle')}
                           </span>
                           {step.host && (
-                            <span className="rounded-full bg-(--control-on-tint) px-2 py-0.5 text-[10px] font-medium text-(--control-on)">
+                            <span className="rounded-full bg-(--control-on-tint) px-2 py-0.5 text-[calc(10px*var(--ui-scale))] font-medium text-(--control-on)">
                               {t('editor.remoteTag')}
                             </span>
                           )}
@@ -1066,12 +1151,12 @@ export function StepInspector({
                 <span className="text-small font-medium text-tertiary">
                   {t('editor.shortNameLabel')}
                 </span>
-                <input
-                  type="text"
+                <TypedInput
                   maxLength={WORKFLOW_SHORT_NAME_CHARS}
+                  owner="workflow"
                   value={workflowShortName}
                   placeholder={t('editor.shortNamePlaceholder')}
-                  onChange={(e) => onPatchMeta({ shortName: e.target.value })}
+                  onValueChange={(shortName) => onPatchMeta({ shortName })}
                   className="h-8 rounded-lg border border-(--border-subtle) bg-surface px-2.5 text-meta text-primary shadow-(--thread-card-shadow) outline-none focus:border-(--focus) focus:ring-[2px] focus:ring-(--control-on-tint)"
                 />
               </label>
@@ -1080,11 +1165,12 @@ export function StepInspector({
                 <span className="text-small font-medium text-tertiary">
                   {t('editor.workflowDescLabel')}
                 </span>
-                <textarea
+                <TypedTextarea
                   rows={3}
+                  owner="workflow"
                   value={workflowDescription}
                   placeholder={t('editor.descPlaceholder')}
-                  onChange={(e) => onPatchMeta({ description: e.target.value })}
+                  onValueChange={(description) => onPatchMeta({ description })}
                   className="min-h-20 resize-y rounded-lg border border-(--border-subtle) bg-surface p-2.5 text-meta leading-relaxed text-primary shadow-(--thread-card-shadow) outline-none focus:border-(--focus) focus:ring-[2px] focus:ring-(--control-on-tint)"
                 />
               </label>
@@ -1093,11 +1179,11 @@ export function StepInspector({
                 <span className="text-small font-medium text-tertiary">
                   {t('editor.workflowWhenLabel')}
                 </span>
-                <input
-                  type="text"
+                <TypedInput
+                  owner="workflow"
                   value={workflowWhen}
                   placeholder={t('editor.workflowWhenPlaceholder')}
-                  onChange={(e) => onPatchMeta({ when: e.target.value })}
+                  onValueChange={(when) => onPatchMeta({ when })}
                   className="h-8 rounded-lg border border-(--border-subtle) bg-surface px-2.5 text-meta text-primary shadow-(--thread-card-shadow) outline-none focus:border-(--focus) focus:ring-[2px] focus:ring-(--control-on-tint)"
                 />
               </label>
@@ -1136,6 +1222,55 @@ export function StepInspector({
                 </span>
               </div>
 
+              <div className="flex flex-col gap-2 rounded-xl bg-surface p-3 shadow-(--thread-card-shadow)">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-meta font-medium text-primary">
+                      {t('editor.parallelLimit')}
+                    </div>
+                    <div className="text-small text-tertiary">{t('editor.parallelLimitDesc')}</div>
+                  </div>
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-subtle p-0.5">
+                    <button
+                      type="button"
+                      disabled={workflowFormat === 1 || parallelLimit <= 1}
+                      aria-label={t('editor.parallelLimitDecrease')}
+                      onClick={() => onPatchMeta({ parallel: Math.max(1, parallelLimit - 1) })}
+                      className="grid size-6 place-items-center rounded text-secondary hover:bg-hover hover:text-primary disabled:opacity-40"
+                    >
+                      <Glyph icon={MinusSignIcon} size={11} />
+                    </button>
+                    <span className="min-w-6 text-center text-small font-semibold tabular-nums">
+                      {parallelLimit}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={workflowFormat === 1 || parallelLimit >= MAX_WORKFLOW_PARALLEL}
+                      aria-label={t('editor.parallelLimitIncrease')}
+                      onClick={() =>
+                        onPatchMeta({
+                          parallel: Math.min(MAX_WORKFLOW_PARALLEL, parallelLimit + 1),
+                        })
+                      }
+                      className="grid size-6 place-items-center rounded text-secondary hover:bg-hover hover:text-primary disabled:opacity-40"
+                    >
+                      <Glyph icon={Add01Icon} size={11} />
+                    </button>
+                  </span>
+                </div>
+                {workflowFormat === 1 && (
+                  <p className="text-small text-tertiary">{t('editor.parallelLimitV1Hint')}</p>
+                )}
+                {workflowFormat !== 1 &&
+                  parallelLimit !== MAX_TASK_STEPS &&
+                  hostVersion &&
+                  !hostSupportsWorkflowParallel(hostVersion) && (
+                    <p role="status" className="text-small text-warning">
+                      {t('editor.parallelLimitOlderHostHint', { version: hostVersion })}
+                    </p>
+                  )}
+              </div>
+
               <div className="flex flex-col gap-2.5 rounded-xl bg-surface p-3 shadow-(--thread-card-shadow)">
                 <div className="flex items-center justify-between gap-2">
                   <div className="text-meta font-medium text-primary">
@@ -1143,7 +1278,7 @@ export function StepInspector({
                   </div>
                   <span
                     className={cn(
-                      'shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium tabular-nums',
+                      'shrink-0 rounded-full px-2 py-0.5 text-[calc(10.5px*var(--ui-scale))] font-medium tabular-nums',
                       maxRounds !== null || maxDurationMinutes !== null
                         ? 'bg-(--control-on-tint) text-(--control-on)'
                         : 'bg-subtle text-tertiary',
@@ -1228,7 +1363,7 @@ export function StepInspector({
                   </span>
                   <span
                     className={cn(
-                      'rounded-full px-2 py-0.5 text-[10.5px] font-medium',
+                      'rounded-full px-2 py-0.5 text-[calc(10.5px*var(--ui-scale))] font-medium',
                       isPlugin
                         ? 'bg-(--warning-tint) text-warning'
                         : isCommunity
@@ -1254,7 +1389,7 @@ export function StepInspector({
                   {workflowFormat !== null && (
                     <span
                       className={cn(
-                        'rounded-md px-2 py-0.5 font-mono text-[11px]',
+                        'rounded-md px-2 py-0.5 font-mono text-[calc(11px*var(--ui-scale))]',
                         workflowFormat === 2
                           ? 'bg-(--control-on-tint) font-medium text-(--control-on)'
                           : 'bg-subtle text-secondary',
@@ -1264,17 +1399,17 @@ export function StepInspector({
                     </span>
                   )}
                   {localesCount > 0 && (
-                    <span className="rounded-md bg-subtle px-2 py-0.5 text-[11px] text-secondary">
+                    <span className="rounded-md bg-subtle px-2 py-0.5 text-[calc(11px*var(--ui-scale))] text-secondary">
                       {t('editor.preservedLocales', { count: localesCount })}
                     </span>
                   )}
                   {hasComments && (
-                    <span className="rounded-md bg-subtle px-2 py-0.5 text-[11px] text-secondary">
+                    <span className="rounded-md bg-subtle px-2 py-0.5 text-[calc(11px*var(--ui-scale))] text-secondary">
                       {t('editor.preservedComments')}
                     </span>
                   )}
                   {entry?.hash && (
-                    <span className="rounded-md bg-subtle px-2 py-0.5 font-mono text-[11px] text-tertiary">
+                    <span className="rounded-md bg-subtle px-2 py-0.5 font-mono text-[calc(11px*var(--ui-scale))] text-tertiary">
                       sha256:{entry.hash.slice(0, 8)}
                     </span>
                   )}
@@ -1282,7 +1417,7 @@ export function StepInspector({
 
                 {workflowFormat === 1 && onUpgradeToV2 && (
                   <div className="flex flex-col gap-1.5 rounded-lg bg-subtle px-2.5 py-2">
-                    <p className="text-[11px] leading-relaxed text-secondary">
+                    <p className="text-[calc(11px*var(--ui-scale))] leading-relaxed text-secondary">
                       {t('editor.upgradeToV2Hint')}
                     </p>
                     <div>
@@ -1299,7 +1434,7 @@ export function StepInspector({
                     size="sm"
                     variant="outline"
                     className="flex-1"
-                    disabled={saving}
+                    disabled={saving || saveDisabled}
                     onClick={onSaveAsCopy}
                   >
                     <Glyph icon={Copy01Icon} size={12} />

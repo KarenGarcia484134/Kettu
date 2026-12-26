@@ -1,12 +1,14 @@
 // 模型/服务商切换的共享纯策略函数：统一运行中预约、切回原模型取消预约、跨协议/跨官方拦截及有效展示值计算。
 
+import { harnessOf } from './agents'
 import {
   sameSessionProvider,
   type PendingProviderSwitch,
   type ProviderSwitchMode,
   type SessionProviderTarget,
 } from './agent-providers'
-import type { PendingSessionProvider, SessionProviderView } from './thread'
+import { CODEX_COLLABORATION_OPTION_ID } from './permission-modes'
+import type { AgentId, ConfigOption, PendingSessionProvider, SessionProviderView } from './thread'
 
 export type ProviderHandoffReason = 'protocol' | 'thinking-format' | 'official-boundary'
 
@@ -72,11 +74,74 @@ export function resolveEffectiveProvider(params: {
       ? {
           providerId: params.localSwitch.target.providerId,
           protocol: params.localSwitch.target.protocol,
-          model: params.localSwitch.targetModel,
+          model: params.localSwitch.target.model,
         }
       : null
   }
   return params.sessionProvider ?? null
+}
+
+export interface ProviderHandoffTarget {
+  agentId: AgentId
+  provider: SessionProviderView | null
+  options?: Record<string, string | boolean>
+}
+
+/** Builds the `sessions.switchAgent` / `sessions.retry` target for a staged provider handoff. */
+export function providerHandoffTarget(params: {
+  agentId: AgentId
+  providerSwitch: PendingProviderSwitch | null
+  modelOptionId: string | undefined
+  sessionConfig?: readonly ConfigOption[]
+}): ProviderHandoffTarget | null {
+  const { agentId, providerSwitch, modelOptionId, sessionConfig } = params
+  if (providerSwitch?.mode !== 'handoff') return null
+  const provider: SessionProviderView | null =
+    providerSwitch.target.kind === 'provider'
+      ? {
+          providerId: providerSwitch.target.providerId,
+          protocol: providerSwitch.target.protocol,
+          model: providerSwitch.target.model,
+        }
+      : null
+  const preservedModeOptions: Record<string, string> = {}
+  const modeOption = sessionConfig?.find(
+    (option) => option.category === 'mode' && typeof option.value === 'string',
+  )
+  if (modeOption && typeof modeOption.value === 'string') {
+    const displayedMode =
+      modeOption.pending && typeof modeOption.pending.value === 'string'
+        ? modeOption.pending.value
+        : modeOption.value
+    preservedModeOptions[modeOption.id] = displayedMode
+  }
+  if (harnessOf(agentId) === 'codex') {
+    const collabOption = sessionConfig?.find(
+      (option) => option.id === CODEX_COLLABORATION_OPTION_ID && typeof option.value === 'string',
+    )
+    if (collabOption && typeof collabOption.value === 'string') {
+      const displayedCollab =
+        collabOption.pending && typeof collabOption.pending.value === 'string'
+          ? collabOption.pending.value
+          : collabOption.value
+      preservedModeOptions[collabOption.id] = displayedCollab
+    }
+  }
+  const optionId = providerSwitch.targetModelOptionId ?? modelOptionId
+  const modelValue = providerSwitch.targetModelValue
+  const options: Record<string, string | boolean> =
+    provider === null
+      ? {
+          ...preservedModeOptions,
+          ...(providerSwitch.targetOptions ?? {}),
+          ...(optionId && modelValue ? { [optionId]: modelValue } : {}),
+        }
+      : { ...preservedModeOptions }
+  return {
+    agentId,
+    provider,
+    ...(Object.keys(options).length > 0 ? { options } : {}),
+  }
 }
 
 export type RunningHandoffTitleKey =

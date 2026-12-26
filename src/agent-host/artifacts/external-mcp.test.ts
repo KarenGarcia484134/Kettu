@@ -1,4 +1,6 @@
+import { EventEmitter } from 'node:events'
 import { chmod, mkdtemp, rm, stat } from 'node:fs/promises'
+import http from 'node:http'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -14,7 +16,8 @@ import {
   readExternalMcpToken,
   rotateExternalMcpToken,
 } from '../external-mcp-token'
-import { SessionTools, type SessionToolsDeps, type ToolSession } from '../session-tools'
+import { SessionTools } from '../session-tools'
+import type { SessionToolsDeps, ToolSession } from '../session-tools/types'
 import { ArtifactService, type ArtifactServiceDeps } from './service'
 
 const services: ArtifactService[] = []
@@ -162,6 +165,7 @@ function readJsonLine(socket: net.Socket): Promise<Record<string, unknown>> {
 }
 
 afterEach(async () => {
+  vi.useRealTimers()
   await Promise.all(services.splice(0).map((service) => service.stop()))
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
 })
@@ -260,6 +264,11 @@ describe('外部 MCP 双通道服务（Streamable HTTP + stdio 桥接）', () =>
     await expect(client.callTool({ name: 'change_settings', arguments: {} })).rejects.toThrow(
       /not available over external Kettu MCP/,
     )
+
+    expect([...names].filter((name) => /merge/i.test(name))).toEqual([])
+    for (const name of ['git.mergePullRequest', 'merge_pull_request']) {
+      await expect(client.callTool({ name, arguments: {} })).rejects.toThrow(name)
+    }
 
     // 4. 正常调用工具（list_skills）
     const skillsRes = await client.callTool({ name: 'list_skills', arguments: {} })
@@ -397,6 +406,30 @@ describe('SessionTools 外部 MCP 归属隔离与无父会话编排', () => {
     const renameMock = vi.fn()
     const archiveMock = vi.fn(async () => {})
     const unarchiveMock = vi.fn(async () => {})
+    const switchAgentMock = vi.fn(async (sessionId: string, params: { agentId: string }) => {
+      const target = sessionsMap.get(sessionId)!
+      const previousAgentId = target.agentId
+      target.agentId = params.agentId as typeof target.agentId
+      return {
+        summary: {
+          id: target.id,
+          title: target.title,
+          agentId: target.agentId,
+          status: target.status,
+          updatedAt: target.updatedAt,
+          createdAt: target.createdAt,
+          parentId: target.parentId,
+          archivedAt: target.archived ? 1 : null,
+          projectPath: target.projectPath,
+          origin: target.origin ?? 'user',
+          permissionCount: 0,
+        },
+        previousAgentId,
+        switched: true,
+        mode: null,
+        choices: { model: null, effort: null },
+      }
+    })
 
     const tools = new SessionTools({
       info: (id: string) => sessionsMap.get(id) ?? null,
@@ -418,6 +451,7 @@ describe('SessionTools 外部 MCP 归属隔离与无父会话编排', () => {
       choices: async () => ({ model: null, effort: null }),
       held: () => false,
       send: sendMock,
+      switchAgent: switchAgentMock,
       stop: stopMock,
       started: (ownerId: string) =>
         [...sessionsMap.values()].filter((s) => s.startedBy === ownerId),
@@ -429,6 +463,13 @@ describe('SessionTools 外部 MCP 归属隔离与无父会话编排', () => {
         {
           id: 'claude-code',
           name: 'Claude Code',
+          installed: true,
+          status: 'ready',
+          authenticated: true,
+        } as never,
+        {
+          id: 'codex',
+          name: 'Codex',
           installed: true,
           status: 'ready',
           authenticated: true,
@@ -487,6 +528,13 @@ describe('SessionTools 外部 MCP 归属隔离与无父会话编排', () => {
     expect(unarchiveUser.isError).toBe(true)
     expect(unarchiveMock).not.toHaveBeenCalled()
 
+    const switchUser = await tools.call(extCaller, 'switch_session_agent', {
+      id: userSession.id,
+      agent: 'codex',
+    })
+    expect(switchUser.isError).toBe(true)
+    expect(switchAgentMock).not.toHaveBeenCalled()
+
     // 3. 对外部自己创建的会话执行上述写操作全部允许
     const sendExt = await tools.call(extCaller, 'send_message', {
       id: extSession.id,
@@ -510,6 +558,16 @@ describe('SessionTools 外部 MCP 归属隔离与无父会话编排', () => {
     const stopExt = await tools.call(extCaller, 'stop_session', { id: extSession.id })
     expect(stopExt.isError).toBeFalsy()
     expect(stopMock).toHaveBeenCalledWith(extSession.id, true)
+
+    const switchExt = await tools.call(extCaller, 'switch_session_agent', {
+      id: extSession.id,
+      agent: 'codex',
+    })
+    expect(switchExt.isError).toBeFalsy()
+    expect(switchAgentMock).toHaveBeenCalledWith(
+      extSession.id,
+      expect.objectContaining({ agentId: 'codex' }),
+    )
 
     const archiveExt = await tools.call(extCaller, 'archive_session', { id: extSession.id })
     expect(archiveExt.isError).toBeFalsy()
@@ -841,5 +899,157 @@ describe('external MCP connection cleanup on stateless requests and handshake er
     expect(disconnected).toHaveLength(1)
     expect(internals.externalContexts.size).toBe(0)
     expect(internals.externalBridges.size).toBe(0)
+  })
+
+  function mockExternalHttpServer(occupied: () => boolean) {
+    const listenAttempts: number[] = []
+    const spy = vi.spyOn(http, 'createServer').mockImplementation((() => {
+      const emitter = new EventEmitter()
+      let boundPort: number | null = null
+      const fakeServer = Object.assign(emitter, {
+        listen(port: number, _host: string, cb?: () => void) {
+          listenAttempts.push(port)
+          queueMicrotask(() => {
+            if (occupied()) {
+              const error = Object.assign(
+                new Error(`listen EADDRINUSE: address already in use 127.0.0.1:${port}`),
+                { code: 'EADDRINUSE' },
+              )
+              emitter.emit('error', error)
+            } else {
+              boundPort = port
+              cb?.()
+            }
+          })
+          return fakeServer
+        },
+        close(cb?: () => void) {
+          boundPort = null
+          queueMicrotask(() => cb?.())
+          return fakeServer
+        },
+        closeAllConnections() {},
+        unref() {
+          return fakeServer
+        },
+        address() {
+          return boundPort === null
+            ? null
+            : { address: '127.0.0.1', family: 'IPv4', port: boundPort }
+        },
+      })
+      return fakeServer as unknown as http.Server
+    }) as typeof http.createServer)
+    return { listenAttempts, restore: () => spy.mockRestore() }
+  }
+
+  it('auto-recovers external HTTP server after an occupied fixed port is freed', async () => {
+    const occupiedPort = 45_121
+    let occupied = true
+    let notified = 0
+    const service = await createService({
+      external: {
+        resolveContext: (dir) => ({ project: dir ?? '/repo', folder: dir ?? '/repo' }),
+        onHttpListening: () => {
+          notified++
+        },
+        retryDelaysMs: [20, 40, 80, 160],
+      },
+    })
+    const httpMock = mockExternalHttpServer(() => occupied)
+    vi.useFakeTimers()
+
+    try {
+      const token = 'kettu_mcp_retry_port_token_0123456789012345'
+      const first = await service.configureExternal(
+        { enabled: true, httpEnabled: true, port: occupiedPort },
+        token,
+      )
+      expect(first.port).toBeNull()
+      expect(first.error).toContain(`Port ${occupiedPort} is already in use`)
+
+      occupied = false
+      await vi.advanceTimersByTimeAsync(20)
+
+      expect(service.externalListeningPort).toBe(occupiedPort)
+      expect(service.externalError).toBeNull()
+      expect(service.externalHttpUrl).toBe(`http://127.0.0.1:${occupiedPort}/mcp`)
+      expect(notified).toBe(1)
+      expect(httpMock.listenAttempts).toEqual([occupiedPort, occupiedPort])
+    } finally {
+      vi.useRealTimers()
+      httpMock.restore()
+    }
+  })
+
+  it('retries binding immediately when re-configured with the same port after retries are exhausted', async () => {
+    const occupiedPort = 45_122
+    let occupied = true
+    const service = await createService({
+      external: {
+        resolveContext: (dir) => ({ project: dir ?? '/repo', folder: dir ?? '/repo' }),
+        retryDelaysMs: [],
+      },
+    })
+    const httpMock = mockExternalHttpServer(() => occupied)
+
+    try {
+      const token = 'kettu_mcp_manual_retry_token_01234567890123'
+      const failed = await service.configureExternal(
+        { enabled: true, httpEnabled: true, port: occupiedPort },
+        token,
+      )
+      expect(failed.port).toBeNull()
+      expect(failed.error).toContain(`Port ${occupiedPort} is already in use`)
+
+      occupied = false
+
+      const retried = await service.configureExternal(
+        { enabled: true, httpEnabled: true, port: occupiedPort },
+        token,
+      )
+      expect(retried.error).toBeNull()
+      expect(retried.port).toBe(occupiedPort)
+      expect(service.externalListeningPort).toBe(occupiedPort)
+      expect(httpMock.listenAttempts).toEqual([occupiedPort, occupiedPort])
+    } finally {
+      httpMock.restore()
+    }
+  })
+
+  it('cancels pending external port retries when HTTP is disabled or stopped', async () => {
+    const occupiedPort = 45_123
+    let occupied = true
+    const service = await createService({
+      external: {
+        resolveContext: (dir) => ({ project: dir ?? '/repo', folder: dir ?? '/repo' }),
+        retryDelaysMs: [30, 30, 30],
+      },
+    })
+    const httpMock = mockExternalHttpServer(() => occupied)
+    vi.useFakeTimers()
+
+    try {
+      const token = 'kettu_mcp_cancel_retry_token_01234567890123'
+      const first = await service.configureExternal(
+        { enabled: true, httpEnabled: true, port: occupiedPort },
+        token,
+      )
+      expect(first.port).toBeNull()
+      expect(first.error).toContain(`Port ${occupiedPort} is already in use`)
+
+      await service.configureExternal(
+        { enabled: true, httpEnabled: false, port: occupiedPort },
+        null,
+      )
+      occupied = false
+      await vi.advanceTimersByTimeAsync(120)
+      expect(service.externalListeningPort).toBeNull()
+      expect(service.externalError).toBeNull()
+      expect(httpMock.listenAttempts).toEqual([occupiedPort])
+    } finally {
+      vi.useRealTimers()
+      httpMock.restore()
+    }
   })
 })

@@ -6,6 +6,8 @@ import { cn } from '@renderer/lib/utils'
 import { CarriedImage } from '../media/carried-image'
 import { FRAME, FrameRing } from '../media/frame'
 import { EntryIdContext, SessionIdContext } from '../media/grants'
+import { MessagePicture } from '../media/message-picture'
+import { useFilePicture } from '../media/use-file-picture'
 import { imageSurface } from '../media/surface'
 import { useMediaFile } from '../media/use-media-file'
 import { goneThumbKey, rememberGoneThumb, selectRowThumbs, type RowPicture } from './row-pictures'
@@ -105,6 +107,7 @@ function FileThumb({
   const near = useRef<HTMLSpanElement>(null)
   const media = useMediaFile(picture.path, 'tool', near)
   const { shown, name } = media
+  const file = useFilePicture(picture.path, name)
   const [loaded, setLoaded] = useState(false)
   const asking = shown.kind === 'asking' && media.enabled
   const image = shown.kind === 'granted' && !shown.grant.tooLarge && shown.grant.kind === 'image'
@@ -119,9 +122,10 @@ function FileThumb({
   if (shown.kind !== 'granted') {
     return (
       <span ref={near} className={cn(FRAME, 'block', THUMB)}>
-        {/* Shown only when the file takes a while, so a quick one never flashes. */}
+        {/* Shown only when the file takes a while, so a quick one never flashes. It does not pulse: the
+            rows of an opened turn wait for their pictures out of view, each at the cost of a frame. */}
         <span className="block size-full animate-in fade-in fill-mode-both delay-200 duration-(--duration-fast)">
-          <Skeleton render={<span />} className="block size-full rounded-none" />
+          <Skeleton render={<span />} className="block size-full animate-none rounded-none" />
         </span>
       </span>
     )
@@ -129,27 +133,30 @@ function FileThumb({
   const { grant } = shown
   const surface = imageSurface({ path: name, mimeType: grant.mimeType })
   return (
-    <button
-      type="button"
-      aria-label={t('media.openImage', { name })}
-      data-viewer-key={media.viewerKey}
-      onClick={(event) => media.open(event.currentTarget)}
-      className={cn(FRAME, 'group/media block cursor-zoom-in focus-ring', THUMB)}
-    >
-      <img
-        src={grant.url}
-        alt=""
-        decoding="async"
-        loading="lazy"
-        onLoad={() => setLoaded(true)}
-        onError={() => media.failed(grant, null)}
-        className={cn(
-          'block size-full object-cover transition-opacity duration-(--duration-fast)',
-          surface === 'canvas' ? 'bg-canvas' : 'checkerboard',
-          !loaded && 'opacity-0',
-        )}
-      />
-      <FrameRing />
-    </button>
+    <MessagePicture picture={file} buttons={false} className="shrink-0">
+      <button
+        type="button"
+        aria-label={t('media.openImage', { name })}
+        data-viewer-key={media.viewerKey}
+        onClick={(event) => media.open(event.currentTarget)}
+        className={cn(FRAME, 'group/media block cursor-zoom-in focus-ring', THUMB)}
+      >
+        <img
+          src={grant.url}
+          alt=""
+          draggable={false}
+          decoding="async"
+          loading="lazy"
+          onLoad={() => setLoaded(true)}
+          onError={() => media.failed(grant, null)}
+          className={cn(
+            'block size-full object-cover transition-opacity duration-(--duration-fast)',
+            surface === 'canvas' ? 'bg-canvas' : 'checkerboard',
+            !loaded && 'opacity-0',
+          )}
+        />
+        <FrameRing />
+      </button>
+    </MessagePicture>
   )
 }

@@ -2,16 +2,26 @@
 // it, what the page sends back, and the checks a client makes of it. Everything a page sends is
 // untrusted: only the shapes below pass, each field capped.
 
-import { RUNTIME_PATH, RUNTIME_VERSION, type RuntimeAnswer } from '../artifact-capabilities'
+import type { CommentPinState } from '../artifact-comments'
+import {
+  RUNTIME_MESSAGE_BYTES,
+  RUNTIME_PATH,
+  RUNTIME_VERSION,
+  type RuntimeAnswer,
+} from '../artifact-capabilities'
 import { artifactPathProblem, isHtmlPath } from '../artifact-files'
+import { MAX_ARTIFACT_SCROLL_PX } from '../artifact-scroll'
 import { parseDeckReport, type DeckDrive, type DeckReport } from './deck-sheet'
 import { parseDocReport, type DocDrive, type DocReport } from './document-sheet'
 import { parseBookReport, type BookDrive, type BookReport } from './workbook-sheet'
+import type { EmbeddedDiagramSnapshots } from '../diagram-embed'
 
 export { RUNTIME_PATH, RUNTIME_VERSION, type RuntimeAnswer }
 
 /** The most a page's message may be, as UTF-8 bytes. */
 export const MESSAGE_BYTES = 64 * 1024
+/** The most a message with the cells a user copied may be, which are longer than any report. */
+export const COPY_MESSAGE_BYTES = RUNTIME_MESSAGE_BYTES
 
 export const SNIPPET_CHARS = 120
 /** The most elements a single marquee selection may report. */
@@ -75,6 +85,8 @@ export interface PageSelection {
   ancestors?: string[]
   /** Viewport-relative bounding box of the picked element in iframe CSS pixels. */
   box?: PageBox
+  /** Normalized [0..1] click coordinate when clicking blank space in Comment mode. */
+  point?: { x: number; y: number }
   /** True when the page runtime observed a script modifying this element's text or children. */
   scriptedText?: boolean
   /** Newline-normalized DOM textContent summary for text-only elements, before any Kettu preview. */
@@ -99,6 +111,14 @@ export interface AnchorRectReport {
   viewport: { width: number; height: number }
 }
 
+/** Current document scroll offset reported by an artifact page in CSS pixels. */
+export interface PageScrollReport {
+  /** Served HTML file path the scroll offset belongs to. */
+  path: string
+  x: number
+  y: number
+}
+
 /** The page's report of a pick, or of the pick cleared. */
 export interface SelectMessage {
   v: typeof RUNTIME_VERSION
@@ -112,7 +132,7 @@ export interface SelectMessage {
   /** An answer to `select-locate` instead of a pick: where the element at `src` lies, if anywhere. */
   located?: { src: number; box: PageBox | null }
   /** A key pressed in the page, outside its text fields, instead of a pick, after `select-keys`. */
-  key?: PageKey
+  key?: PageKey | ModeKey
   /** What a document's viewer reports instead of a pick, after `select-doc`. */
   doc?: DocReport
   /** What a deck's viewer reports instead of a pick, after `select-deck`. */
@@ -127,6 +147,50 @@ export interface SelectMessage {
   typed?: { text: string; done: boolean }
   /** Live viewport-relative bounds of the tracked anchor element while a popover is open. */
   anchor?: AnchorRectReport
+  /** Current document scroll offset reported while scroll tracking is active. */
+  scroll?: PageScrollReport
+  /** Pin currently under the pointer in comment mode, or null when leaving a pin. */
+  hoverPin?: { n: number; box: PageBox } | null
+  /** Result of dropping a dragged pin onto an element (or null when nothing lies there). */
+  repinned?: { n: number; selection: PageSelection | null }
+  /** User scrolled or dragged inside the frame while `select-follow` was active. */
+  moved?: true
+}
+
+/**
+ * The most bytes `message` may be, still unchecked: more for copied cells and for what an editor
+ * could not save than for the rest.
+ */
+export function pageMessageLimit(message: unknown): number {
+  if (!isRecord(message)) return MESSAGE_BYTES
+  const { book, doc, deck } = message
+  const long =
+    (isRecord(book) && (book.t === 'copy' || book.t === 'kept')) ||
+    (isRecord(doc) && doc.t === 'kept') ||
+    // A deck reports each text that waits, whole.
+    (isRecord(deck) && deck.t === 'save')
+  return long ? COPY_MESSAGE_BYTES : MESSAGE_BYTES
+}
+
+/** How a frame's messages are counted, each kind on its own. */
+export type SelectRate = 'pick' | 'anchor' | 'save' | 'kept'
+
+/**
+ * The messages of each kind a frame may send in a second; more are dropped. An editor reports how
+ * its changes save apart from the rest, which quick typing uses up: with a save's report dropped,
+ * an export would wait for a save that is done, or take a version without the last changes.
+ */
+export const SELECT_RATES: Record<SelectRate, number> = {
+  pick: 20,
+  anchor: 70,
+  save: 70,
+  kept: 20,
+}
+
+export function selectRate({ anchor, scroll, doc, deck, book }: SelectMessage): SelectRate {
+  if (anchor !== undefined || scroll !== undefined) return 'anchor'
+  const t = (doc ?? deck ?? book)?.t
+  return t === 'save' || t === 'kept' ? t : 'pick'
 }
 
 /**
@@ -136,14 +200,31 @@ export interface SelectMessage {
 export const PAGE_KEYS = ['ArrowLeft', 'ArrowRight', 'Escape', 'g'] as const
 export type PageKey = (typeof PAGE_KEYS)[number]
 
+/**
+ * The keys that change the viewer's mode, which a page passes on only while the viewer comments or
+ * edits: in View they are the page's own.
+ */
+export const MODE_KEYS = ['v', 'c', 'e'] as const
+export type ModeKey = (typeof MODE_KEYS)[number]
+
+export function isModeKey(key: string): key is ModeKey {
+  return (MODE_KEYS as readonly string[]).includes(key)
+}
+
 /** A numbered pin on an element, or on the page when `src` is null or the element is gone. */
 export interface Pin {
   n: number
   src: number | null
-  /** The thread has an answer, so the pin goes grey. */
+  /** The thread has an answer, so the pin goes grey (kept for older runtimes). */
   answered: boolean
   /** `lost`: its element is gone, so it waits dashed on the page; `done`: resolved, a hollow check. */
   kind?: 'lost' | 'done'
+  /** Full 7-state comment pin look; optional for backward compatibility with older clients. */
+  state?: CommentPinState
+  /** Unsent draft currently excluded from the send selection (dashed muted look). */
+  held?: boolean
+  /** Normalized 0..1 position fallback when `src` is null (e.g. point or area comments). */
+  point?: { x: number; y: number }
   /** Its thread is open beside it. */
   active?: boolean
 }
@@ -155,6 +236,10 @@ export interface PinColors {
   text: string
   ground: string
   done: string
+  /** Optional accent/status colors for newer comment states; older runtimes ignore them. */
+  attention?: string
+  muted?: string
+  border?: string
 }
 
 /** What a client posts into a frame. The page only receives these. */
@@ -172,6 +257,8 @@ export type DriveMessage =
   | { v: typeof RUNTIME_VERSION; kind: 'select-point'; x: number; y: number }
   | { v: typeof RUNTIME_VERSION; kind: 'select-leave' }
   | { v: typeof RUNTIME_VERSION; kind: 'select-pick'; x: number; y: number }
+  // Resolves the element under (x, y) when dropping a dragged comment pin.
+  | { v: typeof RUNTIME_VERSION; kind: 'select-repin'; n: number; x: number; y: number }
   // Live marquee drag rectangle in iframe viewport CSS pixels (`rect: null` cancels it).
   | { v: typeof RUNTIME_VERSION; kind: 'select-marquee'; rect: PageBox | null; commit?: boolean }
   // Removes one element by index from the active multi-element marquee selection.
@@ -194,12 +281,20 @@ export type DriveMessage =
   | { v: typeof RUNTIME_VERSION; kind: 'params'; values: Record<string, string | number | boolean> }
   // The frame loads the next version of this page now, which comes back where this one is scrolled.
   | { v: typeof RUNTIME_VERSION; kind: 'keep-scroll' }
-  // Pass PAGE_KEYS on as select messages with `key`, or stop.
-  | { v: typeof RUNTIME_VERSION; kind: 'select-keys'; on: boolean; channel: string }
+  // Pass PAGE_KEYS on as select messages with `key`, or stop; `modes` does the same for MODE_KEYS.
+  | {
+      v: typeof RUNTIME_VERSION
+      kind: 'select-keys'
+      on: boolean
+      modes?: boolean
+      channel: string
+    }
   // How a document's viewer shows its document, and what it does once.
   | DocDrive
   // Which slide a deck's viewer shows and how, and what it does once.
   | DeckDrive
+  // Live snapshots of diagram artifacts embedded in a document or slide deck.
+  | { v: typeof RUNTIME_VERSION; kind: 'select-diagrams'; diagrams: EmbeddedDiagramSnapshots }
   // Which sheet a workbook's viewer shows and how, and what it does once.
   | BookDrive
   // Scrolls the element whose start tag lies at `src` into view, as a thread's card asks; when
@@ -216,6 +311,19 @@ export type DriveMessage =
   | { v: typeof RUNTIME_VERSION; kind: 'select-scroll-anchor'; target?: number | 'picked' }
   // Scrolls the page while a pick layer over it takes the wheel.
   | { v: typeof RUNTIME_VERSION; kind: 'select-scroll'; dx: number; dy: number }
+  // Reports the page's document scroll offset as select messages with `scroll`, or stops.
+  | { v: typeof RUNTIME_VERSION; kind: 'select-scroll-track'; on: boolean; channel: string }
+  // Reports a user wheel or drag gesture inside the frame as `moved: true` while following.
+  | { v: typeof RUNTIME_VERSION; kind: 'select-follow'; on: boolean; channel: string }
+  // Restores the page's document scroll offset for `path` (instant, yielding to anchors/input).
+  | {
+      v: typeof RUNTIME_VERSION
+      kind: 'select-scroll-restore'
+      path: string
+      x: number
+      y: number
+      seq: number
+    }
   // Picks the element around the picked one, reported as a pick.
   | { v: typeof RUNTIME_VERSION; kind: 'select-up'; levels: number }
   // Lets the user type the picked element's text in place, reported as `typed`, or stops.
@@ -350,6 +458,22 @@ function selection(value: unknown): PageSelection | null | undefined {
     const box = parseBox(value.box)
     if (box) picked.box = box
   }
+  if (isRecord(value.point)) {
+    const px = value.point.x
+    const py = value.point.y
+    if (
+      typeof px === 'number' &&
+      Number.isFinite(px) &&
+      px >= 0 &&
+      px <= 1 &&
+      typeof py === 'number' &&
+      Number.isFinite(py) &&
+      py >= 0 &&
+      py <= 1
+    ) {
+      picked.point = { x: px, y: py }
+    }
+  }
   if (value.scriptedText === true) picked.scriptedText = true
   if (value.domText !== undefined) {
     const domText = parseDomText(value.domText)
@@ -415,7 +539,7 @@ export function parseSelectMessage(value: unknown): SelectMessage | null {
     message.located = located
   }
   if (value.key !== undefined) {
-    const key = PAGE_KEYS.find((k) => k === value.key)
+    const key = [...PAGE_KEYS, ...MODE_KEYS].find((k) => k === value.key)
     if (!key || picked !== null || message.selections || message.located) return null
     message.key = key
   }
@@ -511,6 +635,106 @@ export function parseSelectMessage(value: unknown): SelectMessage | null {
     }
     message.anchor = anchor
   }
+  if (value.scroll !== undefined) {
+    const scroll = scrollOf(value.scroll)
+    if (
+      !scroll ||
+      picked !== null ||
+      message.selections ||
+      message.located ||
+      message.key ||
+      message.doc ||
+      message.deck ||
+      message.book ||
+      message.pin !== undefined ||
+      message.typed ||
+      message.anchor
+    ) {
+      return null
+    }
+    message.scroll = scroll
+  }
+  if (value.hoverPin !== undefined) {
+    if (
+      picked !== null ||
+      message.selections ||
+      message.located ||
+      message.key ||
+      message.doc ||
+      message.deck ||
+      message.book ||
+      message.pin !== undefined ||
+      message.typed ||
+      message.anchor ||
+      message.scroll
+    ) {
+      return null
+    }
+    if (value.hoverPin === null) {
+      message.hoverPin = null
+    } else if (
+      isRecord(value.hoverPin) &&
+      Number.isSafeInteger(value.hoverPin.n) &&
+      (value.hoverPin.n as number) >= 1 &&
+      (value.hoverPin.n as number) <= MAX_PINS
+    ) {
+      const box = parseBox(value.hoverPin.box)
+      if (!box) return null
+      message.hoverPin = { n: value.hoverPin.n as number, box }
+    } else {
+      return null
+    }
+  }
+  if (value.repinned !== undefined) {
+    if (
+      picked !== null ||
+      message.selections ||
+      message.located ||
+      message.key ||
+      message.doc ||
+      message.deck ||
+      message.book ||
+      message.pin !== undefined ||
+      message.typed ||
+      message.anchor ||
+      message.scroll ||
+      message.hoverPin !== undefined
+    ) {
+      return null
+    }
+    if (
+      !isRecord(value.repinned) ||
+      !Number.isSafeInteger(value.repinned.n) ||
+      (value.repinned.n as number) < 1 ||
+      (value.repinned.n as number) > MAX_PINS
+    ) {
+      return null
+    }
+    const sel = selection(value.repinned.selection)
+    if (sel === undefined) return null
+    message.repinned = { n: value.repinned.n as number, selection: sel }
+  }
+  if (value.moved !== undefined) {
+    if (
+      value.moved !== true ||
+      picked !== null ||
+      message.selections ||
+      message.located ||
+      message.key ||
+      message.doc ||
+      message.deck ||
+      message.book ||
+      message.pin !== undefined ||
+      message.typed ||
+      message.anchor ||
+      message.scroll ||
+      message.hoverPin !== undefined ||
+      message.repinned !== undefined
+    ) {
+      return null
+    }
+    message.moved = true
+  }
   return message
 }
 
@@ -561,6 +785,25 @@ function locatedOf(value: unknown): { src: number; box: PageBox | null } | null 
   const parsed = parseBox(box)
   if (!parsed) return null
   return { src: src as number, box: parsed }
+}
+
+function scrollCoord(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  if (value < 0 || value > MAX_ARTIFACT_SCROLL_PX) return null
+  const rounded = Math.round(value * 100) / 100
+  return rounded === 0 ? 0 : rounded
+}
+
+function scrollOf(value: unknown): PageScrollReport | null {
+  if (!isRecord(value)) return null
+  const { path, x, y } = value
+  if (typeof path !== 'string' || artifactPathProblem(path) !== null || !isHtmlPath(path)) {
+    return null
+  }
+  const rx = scrollCoord(x)
+  const ry = scrollCoord(y)
+  if (rx === null || ry === null) return null
+  return { path, x: rx, y: ry }
 }
 
 /** The most uncaught errors a page reports in one load; the runtime sends no more. */

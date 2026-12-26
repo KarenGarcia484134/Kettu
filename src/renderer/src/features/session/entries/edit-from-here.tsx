@@ -1,10 +1,16 @@
 import { useState, type ReactNode } from 'react'
 import { useShallow } from 'zustand/react/shallow'
-import { canEditAt, lastSwitchAt, turnsFrom, usedAtEnd } from '@shared/rewind'
+import { canEditAt, lastSwitchAt, steeredTurnStart, turnsFrom, usedAtEnd } from '@shared/rewind'
 import { diffPathOf, toolContentItems, type ThreadState, type ToolEntry } from '@shared/thread'
+import { ATTACHMENT_LIMIT } from '@shared/attachments'
 import { editFromMessage } from '@renderer/app/actions'
 import { toast } from '@renderer/components/ui/toast'
 import { Popover, PopoverContent } from '@renderer/components/ui/popover'
+import {
+  attachmentsOver,
+  sentAttachmentCount,
+} from '@renderer/features/session/composer/attachment-room'
+import { attachmentsOverMessage } from '@renderer/features/session/composer/attachments'
 import { errorMessage } from '@renderer/lib/host'
 import { i18n } from '@renderer/lib/i18n'
 import { agentsOn, useAgentsStore } from '@renderer/stores/agents'
@@ -65,6 +71,24 @@ export function useEditable(sessionId: string, entryId: string): boolean {
   return !!view?.ok && capable && !archived && editable
 }
 
+/**
+ * Whether a message is the user's own, steered into a turn whose first message can be edited from.
+ */
+export function useSteeredEditable(sessionId: string, entryId: string): boolean {
+  const startId = useThreadsStore((s) => {
+    const replica = s.replicas[sessionId]
+    const state = replica?.state
+    if (!state) return null
+    const { at: places } = placeOf(state)
+    const at = places.get(entryId)
+    if (at === undefined) return null
+    const gapAt = replica.gap ? (places.get(replica.gap.beforeEntryId) ?? -1) : -1
+    return state.order[steeredTurnStart(state, at, gapAt)] ?? null
+  })
+  const editable = useEditable(sessionId, startId ?? '')
+  return startId !== null && editable
+}
+
 const FILE_KINDS = new Set<ToolEntry['toolKind']>(['edit', 'delete', 'move'])
 
 export function editFacts(state: ThreadState, entryId: string): EditFacts | null {
@@ -101,9 +125,18 @@ export function editFacts(state: ThreadState, entryId: string): EditFacts | null
 const asks = (facts: EditFacts): boolean =>
   facts.turns > 1 || facts.files > 0 || facts.commands || facts.running || facts.tasks > 0
 
+function sayNoRoom(count: number): void {
+  toast(i18n.t('session:editFrom.noRoom', { count, max: ATTACHMENT_LIMIT }), undefined, {
+    tone: 'warning',
+  })
+}
+
 async function edit(sessionId: string, entryId: string): Promise<void> {
   try {
-    await editFromMessage(sessionId, entryId)
+    const { edited, over } = await editFromMessage(sessionId, entryId)
+    if (over === 0) return
+    if (edited) toast(attachmentsOverMessage(over), undefined, { tone: 'warning' })
+    else sayNoRoom(over)
   } catch (error) {
     toast(i18n.t('session:editFrom.failed', { error: errorMessage(error) }), undefined, {
       tone: 'warning',
@@ -124,6 +157,11 @@ export function useEditFrom(
     const state = useThreadsStore.getState().replicas[sessionId]?.state
     const facts = state ? editFacts(state, entryId) : null
     if (!facts) return
+    const over = attachmentsOver(sessionId, sentAttachmentCount(sessionId, entryId))
+    if (over > 0) {
+      sayNoRoom(over)
+      return
+    }
     if (!asks(facts) || !anchor) {
       void edit(sessionId, entryId)
       return

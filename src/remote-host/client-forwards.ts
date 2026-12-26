@@ -28,6 +28,9 @@ const FREE_ERROR_CODES = new Set([
 
 const FALLBACK_BIND_CODES = new Set(['EADDRINUSE', 'EACCES', 'EADDRNOTAVAIL'])
 
+/** How many ephemeral ports a forward asks for before giving up when each one is reserved. */
+const MAX_EPHEMERAL_ATTEMPTS = 5
+
 export interface ClientForwardsOptions {
   /** A JSON message on the host's session; false while the link has no connection. */
   send(message: ForwardOpen | StreamEnd | StreamCancel): boolean
@@ -132,6 +135,11 @@ export class ClientForwards {
   private readonly locals = new Map<number, Local>()
 
   constructor(private readonly options: ClientForwardsOptions) {}
+
+  /** Whether any browser/preview forward listener or active socket exists for this host. */
+  hasActive(): boolean {
+    return this.listeners.size > 0 || this.locals.size > 0
+  }
 
   /**
    * The port on 127.0.0.1 that reaches `forward` for the session's page; null when none could.
@@ -248,13 +256,22 @@ export class ClientForwards {
     if (listener.closed) return null
 
     try {
-      const bound = await listenOn(0, onConnection)
-      return this.finishBind(listener, bound)
+      for (let attempt = 0; attempt < MAX_EPHEMERAL_ATTEMPTS; attempt++) {
+        const bound = await listenOn(0, onConnection)
+        if (!this.isReserved(bound.port, reservedPorts)) return this.finishBind(listener, bound)
+        bound.server.close()
+        if (listener.closed) return null
+      }
+      throw new Error(`all ${MAX_EPHEMERAL_ATTEMPTS} ephemeral ports were reserved`)
     } catch (error) {
       this.options.log('warn', `Could not listen for a forward: ${(error as Error).message}`)
       if (this.listeners.get(listener.key) === listener) this.listeners.delete(listener.key)
       return null
     }
+  }
+
+  private isReserved(port: number, reservedPorts?: readonly number[]): boolean {
+    return Boolean(this.options.isPortReserved?.(port) || reservedPorts?.includes(port))
   }
 
   private async canTryPreferred(
@@ -263,8 +280,7 @@ export class ClientForwards {
     reservedPorts?: readonly number[],
   ): Promise<boolean> {
     if (port < MIN_PREFERRED_FORWARD_PORT || port > 65_535) return false
-    if (this.options.isPortReserved?.(port)) return false
-    if (reservedPorts?.includes(port)) return false
+    if (this.isReserved(port, reservedPorts)) return false
     for (const existing of this.listeners.values()) {
       if (existing !== listener && existing.localPort === port) return false
     }

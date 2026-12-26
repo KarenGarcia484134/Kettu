@@ -2,11 +2,14 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:net'
 import type { Platform } from '@shared/platform'
 import { t } from '../i18n'
+import { loopbackFetch } from '../network'
 import { processControl } from '../process-tree'
 import {
+  amountLimit,
   balance,
   number,
   object,
+  time,
   vendorSpawnSpec,
   type VendorSpawnFn,
   type VendorUsage,
@@ -27,16 +30,15 @@ export function parseKiloProfile(value: unknown): VendorUsage | null {
   const limits =
     total !== null && used !== null
       ? [
-          {
-            window: 'monthly',
-            label: 'Kilo Pass',
-            usedPercent: total + bonus > 0 ? Math.min(100, (used / (total + bonus)) * 100) : null,
-            resetsAt:
-              typeof pass?.nextBillingAt === 'string' ? Date.parse(pass.nextBillingAt) : null,
-            state: used >= total + bonus ? ('reached' as const) : ('ok' as const),
-            observedAt: Date.now(),
-            amount: { used, total: total + bonus, unit: 'USD' },
-          },
+          amountLimit(
+            'monthly',
+            'Kilo Pass',
+            used,
+            total + bonus,
+            'USD',
+            Date.now(),
+            time(pass?.nextBillingAt),
+          ),
         ]
       : []
   return { limits, balances }
@@ -78,6 +80,8 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 export interface ReadKiloProfileOptions {
   platform?: Platform
   spawn?: VendorSpawnFn
+  /** Picks the port the server is told to listen on; tests pass one already listening. */
+  pickPort?: () => Promise<number>
 }
 
 export async function readKiloProfile(
@@ -86,11 +90,11 @@ export async function readKiloProfile(
   env: NodeJS.ProcessEnv,
   options: ReadKiloProfileOptions = {},
 ): Promise<VendorUsage | null> {
-  const port = await freePort()
+  const port = await (options.pickPort ?? freePort)()
   const {
     file,
     args: spawnArgs,
-    shell,
+    windowsVerbatimArguments,
   } = vendorSpawnSpec(
     command,
     [
@@ -109,7 +113,7 @@ export async function readKiloProfile(
       env,
       stdio: 'ignore',
       windowsHide: true,
-      ...(shell ? { shell: true } : {}),
+      windowsVerbatimArguments,
     })
   } catch (error) {
     throw error instanceof Error ? error : new Error(String(error))
@@ -142,7 +146,7 @@ export async function readKiloProfile(
       checkServer()
       try {
         const remaining = Math.max(1, deadline - Date.now())
-        const response = await fetch(`http://127.0.0.1:${port}/kilo/profile`, {
+        const response = await loopbackFetch(`http://127.0.0.1:${port}/kilo/profile`, {
           signal: AbortSignal.any([stop.signal, AbortSignal.timeout(Math.min(1000, remaining))]),
         })
         if (!response.ok) {
@@ -161,7 +165,7 @@ export async function readKiloProfile(
     stop.abort()
     server.off('exit', onExit)
     if (server.pid !== undefined && server.exitCode === null && server.signalCode === null) {
-      if (shell && process.platform === 'win32' && !options.spawn) {
+      if (windowsVerbatimArguments && process.platform === 'win32' && !options.spawn) {
         // On Windows, killing cmd.exe alone leaves the child `kilo serve` process running.
         void processControl('win32')
           .taskkill([server.pid])

@@ -4,30 +4,50 @@
 // host picker.
 
 import { useContext, useEffect, useState } from 'react'
-import { ArrowRight01Icon, ComputerTerminal01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
+import {
+  ArrowRight01Icon,
+  ComputerTerminal01Icon,
+  InformationCircleIcon,
+  Tick02Icon,
+} from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { deriveBrowserExtensionUpdateOffer } from '@shared/browser-extension-updates'
 import {
   deriveFleetCardGroups,
   FLEET_UPDATE_ROW,
+  fleetHarnessNowTargetOf,
+  fleetHarnessRowId,
   fleetNodeRowId,
+  resolveActiveWaitingHarnessTarget,
   type FleetHarnessItem,
+  type FleetHarnessNowTarget,
 } from '@shared/fleet-harness-updates'
 import {
   containerManualUpdateCommand,
   isActionableManualSkipReason,
   isManualDaemonSkipReason,
   type FleetNodeSnapshot,
+  type FleetSummary,
 } from '@shared/fleet-updates'
-import { shouldShowUpdatesHeroActions } from '@shared/updates'
+import {
+  resolveSelfFleetReleaseNotesTarget,
+  shouldShowUpdatesHeroActions,
+  shownSkippedVersion,
+  skippableVersion,
+} from '@shared/updates'
+import { harnessOf } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { CommandLine } from '@renderer/components/command-line'
+import { useRefresh } from '@renderer/components/refresh'
+import { RefreshIcon as RefreshMark } from '@renderer/components/refresh-icon'
+import { Bar } from '@renderer/components/ui/bar'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { Glyph } from '@renderer/features/shell/glyph'
 import {
   deriveFleetViewModel,
   fleetErrorCause,
+  fleetWaitingText,
   type FleetTaskItem,
 } from '@renderer/features/updates/fleet-view-model'
 import {
@@ -37,13 +57,15 @@ import {
   skipFailedFleetHarness,
   skipFleetHarnessUpdates,
   stopFleetHarnessUpdate,
-  updateFleetHarnessNow,
+  unskipFleetHarnessUpdate,
 } from '@renderer/features/updates/harness-updates'
 import {
   BetaChannelPill,
   BetaVerificationWell,
 } from '@renderer/features/updates/beta-verification-well'
-import { UpdateMark } from '@renderer/features/updates/update-parts'
+import { manualUpdateText } from '@renderer/features/updates/manual-update'
+import { skipVersionOn, stopSkippingOn } from '@renderer/features/updates/skip-version'
+import { UpdateMark, UpdateNowDialog } from '@renderer/features/updates/update-parts'
 import { useHostContext, useHostHas } from '@renderer/lib/host-features'
 import { isWeb } from '@renderer/lib/platform'
 import { useClock } from '@renderer/lib/use-now'
@@ -81,15 +103,16 @@ import {
   useIsLocalBetaBuild,
   useUpdatesStore,
 } from '@renderer/stores/updates'
+import { agentChecksOff, useAgentsStore } from '@renderer/stores/agents'
 import { useMarketplaceStore } from '@renderer/stores/marketplace'
 import { useSettingsStore } from '@renderer/stores/settings'
-import { openMarketplace, openSettings } from '@renderer/stores/view'
-import { useLocalMarketplaceSummary } from '@renderer/features/marketplace/hooks'
+import { openSettings } from '@renderer/stores/view'
 import { useNativePluginsStore } from '@renderer/features/marketplace/native-plugin-hooks'
 import { NoUpdates, UpdateRow } from './about-section'
 import { ControlError, Pill, SetButton } from './controls'
 import { openHostSettingsItem } from './host-sections'
 import { FlashContext } from './model'
+import { openProxySettings } from './proxy-action'
 import { DeviceTile, HostIcon } from './remote-parts'
 import { GroupLabel, GroupNote, PageHeader } from './rows'
 
@@ -117,7 +140,8 @@ function nodeTone(node: FleetNodeSnapshot): 'bad' | 'warn' | 'new' | null {
     node.phase === 'awaiting_confirmation' ||
     node.phase === 'awaiting_host' ||
     (node.phase === 'restarting' && node.restartTimedOut) ||
-    isActionableManualSkipReason(node.skipReason)
+    isActionableManualSkipReason(node.skipReason) ||
+    (node.phase === 'uptodate' && Boolean(node.status?.discardedInstallsOnQuit))
   ) {
     return 'warn'
   }
@@ -127,7 +151,11 @@ function nodeTone(node: FleetNodeSnapshot): 'bad' | 'warn' | 'new' | null {
   return null
 }
 
-function nodeSubtext(node: FleetNodeSnapshot, t: TFunction<'updates'>): string {
+function nodeSubtext(
+  node: FleetNodeSnapshot,
+  t: TFunction<'updates'>,
+  summary: Pick<FleetSummary, 'shouldHoldSelfRestart' | 'selfRestartHoldHosts'>,
+): string {
   switch (node.phase) {
     case 'available':
       return t('fleet.nodeAvailable')
@@ -141,9 +169,17 @@ function nodeSubtext(node: FleetNodeSnapshot, t: TFunction<'updates'>): string {
     case 'ready':
       return t('fleet.nodeReady', { version: node.targetVersion ?? '' })
     case 'ready_self_hold':
-      return t('fleet.nodeReadySelfHold', { version: node.targetVersion ?? '' })
+      if (!summary.shouldHoldSelfRestart) {
+        return t('fleet.nodeReady', { version: node.targetVersion ?? '' })
+      }
+      return summary.selfRestartHoldHosts.length > 0
+        ? t('fleet.nodeReadySelfHoldHosts', {
+            version: node.targetVersion ?? '',
+            hosts: summary.selfRestartHoldHosts.join(t('fleet.hostSeparator')),
+          })
+        : t('fleet.nodeReadySelfHold', { version: node.targetVersion ?? '' })
     case 'waiting_idle':
-      return t('fleet.nodeWaitingIdle')
+      return fleetWaitingText(node, t)
     case 'awaiting_confirmation':
       if (node.error) return fleetErrorCause(node.error, t)
       return node.unsavedFiles > 0
@@ -179,6 +215,11 @@ function nodeSubtext(node: FleetNodeSnapshot, t: TFunction<'updates'>): string {
     case 'unknown':
       return t('fleet.nodeUnknown')
     case 'skipped':
+      if (node.skipReason === 'version_skipped') {
+        return node.status?.skippedInstallsOnQuit
+          ? t('version.skippedInstalls')
+          : t('version.skippedNote')
+      }
       if (node.skipReason === 'container') return t('fleet.nodeContainer')
       if (node.skipReason === 'foreground') return t('fleet.nodeForeground')
       if (node.skipReason === 'old_daemon') return t('fleet.nodeOldDaemon')
@@ -188,7 +229,12 @@ function nodeSubtext(node: FleetNodeSnapshot, t: TFunction<'updates'>): string {
       if (node.skipReason === 'offline') return t('fleet.nodeOffline')
       return t('fleet.nodeUpToDate')
     default:
-      return t('fleet.nodeUpToDate')
+      if (node.status?.discardedInstallsOnQuit) {
+        return t('version.discardedInstalls', { version: node.status.discardedInstallsOnQuit })
+      }
+      return shownSkippedVersion(node.status)
+        ? t('version.skippedVersion', { version: node.status?.skipped ?? '' })
+        : t('fleet.nodeUpToDate')
   }
 }
 
@@ -204,9 +250,11 @@ function harnessSubtext(item: FleetHarnessItem, t: TFunction<'updates'>): string
     case 'failed':
       return `${host} · ${item.failure?.error || t('fleet.failedCauseGeneric')}`
     case 'manual':
-      return `${host} · ${t('fleet.harnessManual')}`
+      return `${host} · ${manualUpdateText(t, item.name, item.manual)}`
     case 'updated':
       return `${host} · ${t('review.updatedNote')}`
+    case 'skipped':
+      return `${host} · ${t('version.skippedNote')}`
     default:
       return host
   }
@@ -228,6 +276,11 @@ export function UpdatesHero() {
   const extChecking = !isWeb && extUpdateStatus?.checking === true
   const marketChecking = useMarketplaceStore((s) => s.checkingUpdates)
   const [checkingLocal, setCheckingLocal] = useState(false)
+  const checking =
+    (hasRemoteHosts ? view.checking : localChecking || checkingLocal) ||
+    extChecking ||
+    marketChecking
+  const { phase } = useRefresh({ busy: checking })
   const showActions = shouldShowUpdatesHeroActions({
     hasRemoteHosts,
     updatable,
@@ -235,11 +288,21 @@ export function UpdatesHero() {
   })
 
   const handleCheckAll = (): void => {
+    if (checking) return
     if (hasRemoteHosts) {
       void checkAllFleetUpdates()
     } else {
       setCheckingLocal(true)
       const tasks: Promise<unknown>[] = [checkForUpdates().catch(() => {})]
+      // Turned off, they are checked only from the Harnesses page.
+      if (!agentChecksOff(useAgentsStore.getState().byId)) {
+        tasks.push(
+          useAgentsStore
+            .getState()
+            .checkUpdates()
+            .catch(() => {}),
+        )
+      }
       if (!isWeb && useBrowserExtensionUpdatesStore.getState().status?.hasOfflineExtension) {
         tasks.push(checkBrowserExtensionUpdates().catch(() => {}))
       }
@@ -257,26 +320,23 @@ export function UpdatesHero() {
       <PageHeader id="settings-updates" title={t('settings:sections.updates')}>
         {t('settings:pages.updates', onHost)}
       </PageHeader>
-      {showActions && (
+      {(showActions || (!isWeb && fleet.harnesses.items.length > 0)) && (
         <div className="k-updates-head__actions">
           <SetButton
             variant="secondary"
             size="md"
-            loading={
-              (hasRemoteHosts ? view.checking : localChecking || checkingLocal) ||
-              extChecking ||
-              marketChecking
-            }
+            icon={<RefreshMark phase={phase} className="size-3.5" />}
+            aria-busy={checking}
             onClick={handleCheckAll}
           >
             {t('updates:fleet.checkUpdates')}
           </SetButton>
-          {hasRemoteHosts && view.state === 'updating' && (
+          {view.state === 'updating' && (
             <SetButton variant="secondary" size="md" onClick={() => void cancelFleetBatch()}>
               {t('updates:fleet.stop')}
             </SetButton>
           )}
-          {hasRemoteHosts && view.canUpdateAll && view.state !== 'updating' && (
+          {view.canUpdateAll && view.state !== 'updating' && (
             <SetButton
               variant="primary"
               size="md"
@@ -389,22 +449,22 @@ function InlineTaskDrawer({
                 className="flex items-center gap-2 text-primary"
               >
                 <Glyph icon={ComputerTerminal01Icon} size={12} className="shrink-0 text-tertiary" />
-                <span className="min-w-0 flex-1 truncate font-mono text-[11px]">
+                <span className="min-w-0 flex-1 truncate font-mono text-[calc(11px*var(--ui-scale))]">
                   {detail.title}
                 </span>
                 {project && (
-                  <span className="max-w-24 shrink-0 truncate text-[11px] text-tertiary">
+                  <span className="max-w-24 shrink-0 truncate text-[calc(11px*var(--ui-scale))] text-tertiary">
                     {project}
                   </span>
                 )}
                 {detail.pid && (
-                  <span className="shrink-0 font-mono text-[11px] text-tertiary tabular">
+                  <span className="shrink-0 font-mono text-[calc(11px*var(--ui-scale))] text-tertiary tabular">
                     PID {detail.pid}
                   </span>
                 )}
                 <span
                   className={cn(
-                    'shrink-0 text-[11px]',
+                    'shrink-0 text-[calc(11px*var(--ui-scale))]',
                     detail.background ? 'font-medium text-danger' : 'text-tertiary',
                   )}
                 >
@@ -416,7 +476,7 @@ function InlineTaskDrawer({
             )
           })}
           {remainingTerminals > 0 && (
-            <li className="pl-5 text-[11px] text-tertiary">
+            <li className="pl-5 text-[calc(11px*var(--ui-scale))] text-tertiary">
               {t('updates:fleet.moreTerminals', { count: remainingTerminals })}
             </li>
           )}
@@ -572,88 +632,7 @@ function BrowserExtensionUpdatesGroup() {
   )
 }
 
-/** Quiet summary card cross-linking to Marketplace › Installed without duplicating extension management. */
-function MarketplaceExtensionsGroup() {
-  const { t } = useTranslation('updates')
-  const summary = useLocalMarketplaceSummary()
-  const { attentionCount, updateCount, deferredUpdateCount, updateNames, attentionNames } = summary
-
-  const namesList = (() => {
-    const combined = attentionCount > 0 ? [...attentionNames, ...updateNames] : updateNames
-    const unique = [...new Set(combined)]
-    if (unique.length === 0) return null
-    return unique.length <= 3 ? unique.join(', ') : `${unique.slice(0, 3).join(', ')}…`
-  })()
-
-  let title: string
-  let dotTone: 'warn' | 'new' | null = null
-  let allUpToDate = false
-
-  if (attentionCount > 0 && updateCount > 0) {
-    title = t('extensions.reviewAndUpdates', {
-      review: t('extensions.reviewCount', { count: attentionCount }),
-      updates: t('extensions.updateCount', { count: updateCount }),
-    })
-    dotTone = 'warn'
-  } else if (attentionCount > 0) {
-    title = t('extensions.reviewOnly', { count: attentionCount })
-    dotTone = 'warn'
-  } else if (updateCount > 0) {
-    title = t('extensions.updatesOnly', { count: updateCount })
-    dotTone = 'new'
-  } else if (deferredUpdateCount > 0) {
-    title = t('extensions.deferredOnly', { count: deferredUpdateCount })
-  } else {
-    title = t('extensions.allUpToDate')
-    allUpToDate = true
-  }
-
-  return (
-    <section className="k-group" aria-label={t('extensions.groupTitle')}>
-      <GroupLabel
-        group={{
-          id: 'marketplace-extensions',
-          label: t('extensions.groupTitle'),
-        }}
-      />
-      <div className="ui-sg-card k-fleet-card">
-        <div className="k-row">
-          <div className="ui-sg-row">
-            <div className="ui-sg-label">
-              <b className="k-row-title">
-                {allUpToDate ? (
-                  <span className="k-ok">
-                    <Icon icon={Tick02Icon} size={14} />
-                  </span>
-                ) : dotTone ? (
-                  <span className="k-dot" data-tone={dotTone} aria-hidden="true" />
-                ) : null}
-                <span>{title}</span>
-              </b>
-              {namesList ? (
-                <small>{namesList}</small>
-              ) : (
-                <small>{t('extensions.managedInMarketplace')}</small>
-              )}
-            </div>
-            <div className="ui-sg-control">
-              <SetButton
-                variant="secondary"
-                size="sm"
-                iconRight={<Icon icon={ArrowRight01Icon} size={13} />}
-                onClick={() => openMarketplace({ tab: 'updates', focusUpdates: true })}
-              >
-                {t('extensions.viewInMarketplace')}
-              </SetButton>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-  )
-}
-
-/** Main body of Settings › Updates: Needs attention, Kettu (all computers), Agent harnesses, and Marketplace summary. */
+/** Main body of Settings › Updates: Needs attention, Kettu (all computers) and Agent harnesses. */
 export function UpdatesOverview() {
   const { t } = useTranslation(['updates', 'settings', 'common'])
   const { t: tUpdates } = useTranslation('updates')
@@ -667,6 +646,8 @@ export function UpdatesOverview() {
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({})
   const [expandedNodes, setExpandedNodes] = useState<Record<string, boolean>>({})
   const [lastFlash, setLastFlash] = useState<string | null>(null)
+  const [confirmNow, setConfirmNow] = useState<FleetHarnessNowTarget | null>(null)
+  const [shownConfirmNow, setShownConfirmNow] = useState<FleetHarnessNowTarget | null>(null)
 
   useEffect(() => {
     if (!isWeb) void refreshBetaStatus(true)
@@ -678,6 +659,12 @@ export function UpdatesOverview() {
     cardState: view.state,
     canUpdateAll: view.canUpdateAll,
   })
+  const activeConfirmNow = resolveActiveWaitingHarnessTarget(groups.harnessItems, confirmNow)
+  if (confirmNow && !activeConfirmNow) {
+    setConfirmNow(null)
+  } else if (activeConfirmNow && activeConfirmNow !== shownConfirmNow) {
+    setShownConfirmNow(activeConfirmNow)
+  }
 
   // Auto-expand the focused task or manual-command computer row when jumped from the sidebar card
   // or Settings › Remote access.
@@ -702,13 +689,230 @@ export function UpdatesOverview() {
     }
   }
 
-  // Single-computer (or web) view: clean Kettu status card + quiet Marketplace extensions summary.
+  const checksOff = useAgentsStore((s) => agentChecksOff(s.byId))
+  const harnessRows = [...groups.harnessItems, ...groups.skippedHarnessItems]
+  const skippedCount = groups.skippedHarnessItems.length
+  // A jump to a harness that is no longer listed lands on the card.
+  const harnessCardFlash =
+    flash?.startsWith('fleet-harness:') &&
+    !harnessRows.some((item) => fleetHarnessRowId(item.hostId, item.agentId) === flash)
+      ? flash
+      : undefined
+  const harnessGroupSection = !isWeb ? (
+    <section className="k-group" aria-label={t('updates:fleet.harnessGroupTitle')}>
+      <GroupLabel
+        group={{
+          id: 'agent-harnesses',
+          label: t('updates:fleet.harnessGroupTitle'),
+          count: groups.harnessItems.length > 0 ? groups.harnessItems.length : undefined,
+          actions:
+            groups.harnessTriggerableItems.length > 0 ? (
+              <SetButton
+                variant="secondary"
+                size="sm"
+                onClick={() => void startFleetUpdateAllHarnesses()}
+              >
+                {t('updates:fleet.updateAllHarnesses')}
+              </SetButton>
+            ) : undefined,
+        }}
+      />
+      <div
+        data-setting-row={harnessCardFlash}
+        data-pulse-focus={harnessCardFlash !== undefined || undefined}
+        className="ui-sg-card k-fleet-card"
+      >
+        {groups.harnessItems.length === 0 && (
+          <div className="k-row">
+            <div className="ui-sg-row">
+              <div className="ui-sg-label">
+                <b className="k-row-title">
+                  {!checksOff && skippedCount === 0 && (
+                    <span className="k-ok">
+                      <Icon icon={Tick02Icon} size={14} />
+                    </span>
+                  )}
+                  {skippedCount > 0
+                    ? t('updates:fleet.harnessesSkipped', { count: skippedCount })
+                    : t(
+                        checksOff
+                          ? 'updates:fleet.harnessChecksOff'
+                          : 'updates:fleet.allHarnessesUpToDate',
+                      )}
+                </b>
+              </div>
+              <div className="ui-sg-control">
+                <SetButton variant="secondary" size="sm" onClick={() => openSettings('harnesses')}>
+                  {t('updates:fleet.manageHarnesses')}
+                </SetButton>
+              </div>
+            </div>
+          </div>
+        )}
+        {harnessRows.map((item) => {
+          const harnessRowId = fleetHarnessRowId(item.hostId, item.agentId)
+          return (
+            <div
+              className="k-row"
+              key={`harness:${item.key}`}
+              data-setting-row={harnessRowId}
+              data-pulse-focus={flash === harnessRowId || undefined}
+            >
+              <div className="k-fleet-item">
+                <UpdateMark agentId={item.agentId} size={18} />
+                <div className="ui-sg-label k-fleet-node-label">
+                  <b className="k-fleet-node-title">
+                    {item.phase === 'failed' && (
+                      <span className="k-dot" data-tone="bad" aria-hidden="true" />
+                    )}
+                    {item.phase === 'manual' && (
+                      <span className="k-dot" data-tone="warn" aria-hidden="true" />
+                    )}
+                    <span className="truncate">{item.name}</span>
+                    {item.versions && <span className="k-fleet-ver">{item.versions}</span>}
+                  </b>
+                  <small>{harnessSubtext(item, tUpdates)}</small>
+                </div>
+                <div className="ui-sg-control k-fleet-actions">
+                  {(item.phase === 'available' || item.phase === 'manual') && (
+                    <SetButton
+                      variant="ghost"
+                      size="sm"
+                      onClick={() =>
+                        skipFleetHarnessUpdates([{ hostId: item.hostId, agentId: item.agentId }])
+                      }
+                    >
+                      {t('updates:version.skip')}
+                    </SetButton>
+                  )}
+                  {item.phase === 'skipped' && (
+                    <SetButton
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => unskipFleetHarnessUpdate(item.hostId, item.agentId)}
+                    >
+                      {t('updates:version.stopSkipping')}
+                    </SetButton>
+                  )}
+                  {(item.phase === 'available' || (item.phase === 'skipped' && item.offer)) && (
+                    <SetButton
+                      variant="secondary"
+                      size="sm"
+                      onClick={() =>
+                        void requestFleetHarnessUpdates([
+                          { hostId: item.hostId, agentId: item.agentId },
+                        ])
+                      }
+                    >
+                      {item.phase === 'skipped'
+                        ? t('updates:version.updateAnyway')
+                        : t('updates:harness.update')}
+                    </SetButton>
+                  )}
+                  {item.phase === 'failed' && (
+                    <>
+                      <SetButton
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => skipFailedFleetHarness(item.hostId, item.agentId)}
+                      >
+                        {t('updates:review.skip')}
+                      </SetButton>
+                      {item.failure?.network && (
+                        <SetButton
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => openProxySettings(item.hostId)}
+                        >
+                          {t('settings:agents.task.proxySettings')}
+                        </SetButton>
+                      )}
+                      <SetButton
+                        variant="secondary"
+                        size="sm"
+                        onClick={() =>
+                          retryFleetHarnessUpdate(
+                            item.hostId,
+                            item.agentId,
+                            item.failure?.retry ?? 'package',
+                          )
+                        }
+                      >
+                        {item.failure?.network
+                          ? t('settings:agents.task.tryAgain')
+                          : t('updates:harness.retry')}
+                      </SetButton>
+                    </>
+                  )}
+                  {item.phase === 'installing' && (
+                    <>
+                      <TurnDots phase="working" className="size-3" />
+                      <SetButton
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => stopFleetHarnessUpdate(item.hostId, item.agentId)}
+                      >
+                        {t('updates:fleet.stop')}
+                      </SetButton>
+                    </>
+                  )}
+                  {item.phase === 'waiting' && (
+                    <>
+                      <SetButton
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => forgetFleetHarnessUpdate(item.hostId, item.agentId)}
+                      >
+                        {t('updates:harness.dontWait')}
+                      </SetButton>
+                      <SetButton
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setConfirmNow(fleetHarnessNowTargetOf(item))}
+                      >
+                        {t('updates:harness.now')}
+                      </SetButton>
+                    </>
+                  )}
+                  {item.phase === 'queued' && (
+                    <span className="k-fleet-hosts">{t('updates:review.queued')}</span>
+                  )}
+                  {(item.phase === 'manual' || (item.phase === 'skipped' && !item.offer)) && (
+                    <SetButton
+                      variant="secondary"
+                      size="sm"
+                      onClick={() =>
+                        openHostSettingsItem(item.hostId, 'harnesses', harnessOf(item.agentId))
+                      }
+                    >
+                      {t('updates:fleet.openSettings')}
+                    </SetButton>
+                  )}
+                  {item.phase === 'updated' && (
+                    <span className="k-fleet-done-tag">
+                      <Icon icon={Tick02Icon} size={13} />
+                      {t('updates:review.updated')}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+    </section>
+  ) : null
+
+  // Single-computer (or web) view: Kettu status, local agent harnesses, and extensions summary.
   if (!hasRemoteHosts) {
+    const selfRowId = fleetNodeRowId(null)
     return (
       <div className="k-groups">
         <div
-          data-setting-row={FLEET_UPDATE_ROW}
-          data-pulse-focus={flash === FLEET_UPDATE_ROW || flash === 'update' || undefined}
+          data-setting-row={flash === selfRowId ? selfRowId : FLEET_UPDATE_ROW}
+          data-pulse-focus={
+            flash === FLEET_UPDATE_ROW || flash === selfRowId || flash === 'update' || undefined
+          }
           className="ui-sg-card k-fleet-card"
         >
           <div className="k-row">
@@ -721,8 +925,20 @@ export function UpdatesOverview() {
             </div>
           </div>
         </div>
+        {harnessGroupSection}
         <BrowserExtensionUpdatesGroup />
-        <MarketplaceExtensionsGroup />
+        {shownConfirmNow && (
+          <UpdateNowDialog
+            agentId={shownConfirmNow.agentId}
+            name={shownConfirmNow.name}
+            hostId={shownConfirmNow.hostId}
+            hostName={shownConfirmNow.hostName}
+            open={activeConfirmNow !== null}
+            onOpenChange={(open) => {
+              if (!open) setConfirmNow(null)
+            }}
+          />
+        )}
       </div>
     )
   }
@@ -767,7 +983,7 @@ export function UpdatesOverview() {
         void window.kettu.updates.download()
         return
       case 'open-harness-settings':
-        openHostSettingsItem(action.hostId, 'harnesses', action.agentId)
+        openHostSettingsItem(action.hostId, 'harnesses', harnessOf(action.agentId))
         return
     }
   }
@@ -872,6 +1088,15 @@ export function UpdatesOverview() {
               )
             })}
           </div>
+          {view.selfRestartHeld && (
+            <GroupNote>
+              {view.selfRestartHoldHosts.length > 0
+                ? t('updates:fleet.subSelfHoldWaitingHosts', {
+                    hosts: view.selfRestartHoldHosts.join(t('updates:fleet.hostSeparator')),
+                  })
+                : t('updates:fleet.subSelfHoldWaiting')}
+            </GroupNote>
+          )}
         </section>
       )}
 
@@ -900,16 +1125,12 @@ export function UpdatesOverview() {
           className="ui-sg-card k-fleet-card"
         >
           {view.state === 'updating' && (
-            <div
+            <Bar
               className="k-fleet-progress"
-              role="progressbar"
-              aria-valuenow={view.progressPercent}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-label={view.title}
-            >
-              <span style={{ width: `${Math.max(6, view.progressPercent)}%` }} />
-            </div>
+              value={view.progressPercent}
+              least={6}
+              label={view.title}
+            />
           )}
           {allKettuNodes.map((node) => {
             const key = nodeKeyOf(node)
@@ -957,23 +1178,19 @@ export function UpdatesOverview() {
                         </b>
                         {node.phase === 'downloading' ? (
                           <span className="k-meter">
-                            <span
-                              role="progressbar"
-                              aria-label={t('updates:fleet.nodeDownloading', {
+                            <Bar
+                              className="k-meter__bar k-meter__bar--long"
+                              value={node.progress ?? 0}
+                              least={4}
+                              label={t('updates:fleet.nodeDownloading', {
                                 version: node.targetVersion ?? '',
                                 percent: node.progress ?? 0,
                               })}
-                              aria-valuenow={node.progress ?? 0}
-                              aria-valuemin={0}
-                              aria-valuemax={100}
-                              className="k-meter__bar k-meter__bar--long"
-                            >
-                              <span style={{ width: `${Math.max(4, node.progress ?? 0)}%` }} />
-                            </span>
+                            />
                             <span className="k-num">{node.progress ?? 0}%</span>
                           </span>
                         ) : (
-                          <small>{nodeSubtext(node, tUpdates)}</small>
+                          <small>{nodeSubtext(node, tUpdates, fleet.summary)}</small>
                         )}
                       </div>
                     </div>
@@ -984,17 +1201,60 @@ export function UpdatesOverview() {
                           size="sm"
                           onClick={() =>
                             openReleaseNotes({
-                              version: node.targetVersion ?? status.current,
-                              fromVersion:
-                                node.targetVersion && node.targetVersion !== status.current
-                                  ? status.current
-                                  : null,
-                              context: node.phase === 'ready' ? 'pending' : 'about',
+                              ...resolveSelfFleetReleaseNotesTarget({
+                                currentVersion: status.current,
+                                targetVersion: node.targetVersion,
+                                phase: node.phase,
+                                localState: status.state,
+                              }),
                               overDialog: true,
                             })
                           }
                         >
                           {t('updates:whatsNew')}
+                        </SetButton>
+                      )}
+                      {(node.phase === 'available' || node.phase === 'ready') &&
+                        skippableVersion(node.status) && (
+                          <SetButton
+                            variant="ghost"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => void skipVersionOn([node.id])}
+                          >
+                            {t('updates:version.skip')}
+                          </SetButton>
+                        )}
+                      {(node.phase === 'skipped' ||
+                        node.phase === 'uptodate' ||
+                        node.phase === 'unknown') &&
+                        node.skipReason !== 'offline' &&
+                        shownSkippedVersion(node.status) && (
+                          <SetButton
+                            variant="ghost"
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => void stopSkippingOn(node.id)}
+                          >
+                            {t('updates:version.stopSkipping')}
+                          </SetButton>
+                        )}
+                      {node.skipReason === 'version_skipped' && (
+                        <SetButton
+                          variant="secondary"
+                          size="sm"
+                          loading={busy}
+                          onClick={() =>
+                            node.status?.state.kind === 'ready' && node.id
+                              ? void restartFleetNodeNow(node.id)
+                              : void updateFleetNode(node.id)
+                          }
+                        >
+                          {node.status?.state.kind === 'ready'
+                            ? t('updates:app.restart')
+                            : node.channel === 'manual-link'
+                              ? t('updates:app.download')
+                              : t('updates:version.updateAnyway')}
                         </SetButton>
                       )}
                       {node.phase === 'available' && (
@@ -1184,7 +1444,7 @@ export function UpdatesOverview() {
                           {t('updates:fleet.checkOne')}
                         </SetButton>
                       )}
-                      {node.phase === 'uptodate' && (
+                      {node.phase === 'uptodate' && !node.status?.discardedInstallsOnQuit && (
                         <span className="k-fleet-done-tag">
                           <Icon icon={Tick02Icon} size={13} />
                           {t('updates:fleet.nodeUpToDate')}
@@ -1206,6 +1466,16 @@ export function UpdatesOverview() {
                       <CommandLine command={inlineCommand} wrap />
                     </div>
                   )}
+                  {node.status?.discardedInstallsOnQuit && node.phase !== 'uptodate' && (
+                    <div className="k-beta-inline-note" role="status">
+                      <Icon icon={InformationCircleIcon} size={13} />
+                      <span>
+                        {t('updates:version.discardedInstalls', {
+                          version: node.status.discardedInstallsOnQuit,
+                        })}
+                      </span>
+                    </div>
+                  )}
                   {node.isSelf && <BetaVerificationWell />}
                 </div>
               </div>
@@ -1216,162 +1486,22 @@ export function UpdatesOverview() {
       </section>
 
       {/* 3. Agent harnesses across all online computers */}
-      <section className="k-group" aria-label={t('updates:fleet.harnessGroupTitle')}>
-        <GroupLabel
-          group={{
-            id: 'agent-harnesses',
-            label: t('updates:fleet.harnessGroupTitle'),
-            count: groups.harnessItems.length > 0 ? groups.harnessItems.length : undefined,
-            actions:
-              groups.harnessTriggerableItems.length > 0 ? (
-                <SetButton
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => void startFleetUpdateAllHarnesses()}
-                >
-                  {t('updates:fleet.updateAllHarnesses')}
-                </SetButton>
-              ) : undefined,
+      {harnessGroupSection}
+
+      {/* 4. Offline browser extension */}
+      <BrowserExtensionUpdatesGroup />
+      {shownConfirmNow && (
+        <UpdateNowDialog
+          agentId={shownConfirmNow.agentId}
+          name={shownConfirmNow.name}
+          hostId={shownConfirmNow.hostId}
+          hostName={shownConfirmNow.hostName}
+          open={activeConfirmNow !== null}
+          onOpenChange={(open) => {
+            if (!open) setConfirmNow(null)
           }}
         />
-        <div className="ui-sg-card k-fleet-card">
-          {groups.harnessItems.length === 0 ? (
-            <div className="k-row">
-              <div className="ui-sg-row">
-                <div className="ui-sg-label">
-                  <b className="k-row-title">
-                    <span className="k-ok">
-                      <Icon icon={Tick02Icon} size={14} />
-                    </span>
-                    {t('updates:fleet.allHarnessesUpToDate')}
-                  </b>
-                </div>
-                <div className="ui-sg-control">
-                  <SetButton
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => openSettings('harnesses')}
-                  >
-                    {t('updates:fleet.manageHarnesses')}
-                  </SetButton>
-                </div>
-              </div>
-            </div>
-          ) : (
-            groups.harnessItems.map((item) => (
-              <div className="k-row" key={`harness:${item.key}`}>
-                <div className="k-fleet-item">
-                  <UpdateMark agentId={item.agentId} size={18} />
-                  <div className="ui-sg-label k-fleet-node-label">
-                    <b className="k-fleet-node-title">
-                      {item.phase === 'failed' && (
-                        <span className="k-dot" data-tone="bad" aria-hidden="true" />
-                      )}
-                      {item.phase === 'manual' && (
-                        <span className="k-dot" data-tone="warn" aria-hidden="true" />
-                      )}
-                      <span className="truncate">{item.name}</span>
-                      {item.versions && <span className="k-fleet-ver">{item.versions}</span>}
-                    </b>
-                    <small>{harnessSubtext(item, tUpdates)}</small>
-                  </div>
-                  <div className="ui-sg-control k-fleet-actions">
-                    {item.phase === 'available' && (
-                      <SetButton
-                        variant="secondary"
-                        size="sm"
-                        onClick={() =>
-                          void requestFleetHarnessUpdates([
-                            { hostId: item.hostId, agentId: item.agentId },
-                          ])
-                        }
-                      >
-                        {t('updates:harness.update')}
-                      </SetButton>
-                    )}
-                    {item.phase === 'failed' && (
-                      <>
-                        <SetButton
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => skipFailedFleetHarness(item.hostId, item.agentId)}
-                        >
-                          {t('updates:review.skip')}
-                        </SetButton>
-                        <SetButton
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            retryFleetHarnessUpdate(
-                              item.hostId,
-                              item.agentId,
-                              item.failure?.retry ?? 'package',
-                            )
-                          }
-                        >
-                          {t('updates:harness.retry')}
-                        </SetButton>
-                      </>
-                    )}
-                    {item.phase === 'installing' && (
-                      <>
-                        <TurnDots phase="working" className="size-3" />
-                        <SetButton
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => stopFleetHarnessUpdate(item.hostId, item.agentId)}
-                        >
-                          {t('updates:fleet.stop')}
-                        </SetButton>
-                      </>
-                    )}
-                    {item.phase === 'waiting' && (
-                      <>
-                        <SetButton
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => forgetFleetHarnessUpdate(item.hostId, item.agentId)}
-                        >
-                          {t('updates:harness.dontWait')}
-                        </SetButton>
-                        <SetButton
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => void updateFleetHarnessNow(item.hostId, item.agentId)}
-                        >
-                          {t('updates:harness.now')}
-                        </SetButton>
-                      </>
-                    )}
-                    {item.phase === 'queued' && (
-                      <span className="k-fleet-hosts">{t('updates:review.queued')}</span>
-                    )}
-                    {item.phase === 'manual' && (
-                      <SetButton
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => openHostSettingsItem(item.hostId, 'harnesses', item.agentId)}
-                      >
-                        {t('updates:fleet.openSettings')}
-                      </SetButton>
-                    )}
-                    {item.phase === 'updated' && (
-                      <span className="k-fleet-done-tag">
-                        <Icon icon={Tick02Icon} size={13} />
-                        {t('updates:review.updated')}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-      </section>
-
-      {/* 4. Offline browser extension & Marketplace extensions summary */}
-      <BrowserExtensionUpdatesGroup />
-      <MarketplaceExtensionsGroup />
+      )}
     </div>
   )
 }

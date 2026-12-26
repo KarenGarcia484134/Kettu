@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Add01Icon, Delete02Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
+import { WORKFLOW_STEPS_NUMBER_FIELD } from '@shared/number-field'
 import { LIGHT_MODEL_CHARS } from '@shared/settings'
 import type { AgentId } from '@shared/thread'
 import {
@@ -12,7 +13,6 @@ import {
   DEFAULT_WORKFLOW_STEP_AGENT,
   isInAutoModelPool,
   normalizeAutoModelPool,
-  WORKING_STEP_LIMITS,
   type AutoModelCandidate,
   type CustomModelTier,
   type WorkflowDefaultStepAgent,
@@ -31,6 +31,7 @@ import {
 } from '@shared/workflow-custom-models'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { AgentMark, AgentTile } from '@renderer/components/agents/agent-mark'
+import { ChooseModelsItems, ChooseModelsRows } from '@renderer/components/providers/choose-models'
 import {
   Combobox,
   ComboboxContent,
@@ -81,14 +82,15 @@ import {
   SettingSwitch,
   Skel,
 } from './controls'
+import { NumberField } from './number-field'
 import { BlockLine, ItemLine, PendingItemRow, RowLine, RowText, Thing } from './rows'
 import { supportsModelProviders } from '@shared/agent-providers'
-import { useHostModelProviders } from '@renderer/stores/agent-providers'
-import { modelGroups, modelName, pinnedValue } from './model-picker-options'
+import { clearedBoundProvidersFor, useHostModelProviders } from '@renderer/stores/agent-providers'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
+import { modelGroups, modelName, pinnedFace, pinnedValue, rowValue } from './model-picker-options'
+import { ModelRadioGroups } from './model-radio-groups'
 import { useApply } from './use-apply'
 import { changedAgents, changeWorkflowSettings } from './workflow-data'
-
-const STEP_LIMITS = WORKING_STEP_LIMITS.map((n) => ({ value: String(n), label: String(n) }))
 
 const AUTO_POOL_LIST_GLIDE: GlideFillOptions = {
   resolve: (target) => {
@@ -130,6 +132,7 @@ export function WorkflowEnabledSwitch({ label }: { label: string }) {
 
 /** Default agent strategy for workflow steps without an explicit pin or role. */
 export function DefaultStepAgentChoice({ label }: { label: string }) {
+  const levelName = useLevelName()
   const { t } = useTranslation('settings')
   const { hostId, useSettingsStore, useAgentsStore } = useHostScope()
   const value: WorkflowDefaultStepAgent = useSettingsStore(
@@ -155,25 +158,31 @@ export function DefaultStepAgentChoice({ label }: { label: string }) {
   )
 
   const pinned = value.mode === 'pinned' ? value : null
-  const current = pinned ? pinnedValue(pinned.agentId, pinned.model) : value.mode
+  const pinnedCustom = pinned && customModels[pinned.agentId]?.includes(pinned.model)
+  const current = pinned
+    ? pinnedValue(
+        pinned.agentId,
+        pinnedCustom ? pinned.model : rowValue(options[pinned.agentId], pinned.model),
+      )
+    : value.mode
   const displayAgentName = (id: AgentId) => agentsById[id]?.name ?? agentName(id, hostId)
   const pinnedProviderCtx = pinned
     ? {
         agentId: pinned.agentId,
         providers: hostProviders,
         config: hostProviderConfigs[pinned.agentId],
+        account: agentsById[pinned.agentId]?.account,
         officialLabel: t('agents.modelProviders.officialDefault'),
       }
     : undefined
-  const shown = pinned
-    ? [
+  const face = pinned
+    ? pinnedFace(
         displayAgentName(pinned.agentId),
-        modelName(options[pinned.agentId], pinned.model, pinnedProviderCtx) ?? pinned.model,
-        pinned.effort ? pinned.effort : null,
-      ]
-        .filter(Boolean)
-        .join(' · ')
-    : t(`agents.workflow.defaultStepAgent.${value.mode}`)
+        modelName(options[pinned.agentId], pinned.model, pinnedProviderCtx),
+        pinned.model,
+        pinned.effort && levelName(pinned.effort),
+      )
+    : { value: t(`agents.workflow.defaultStepAgent.${value.mode}`) }
 
   const pinnedAgentListed =
     pinned !== null && stepAgents.some((agent) => agent.id === pinned.agentId)
@@ -209,7 +218,7 @@ export function DefaultStepAgentChoice({ label }: { label: string }) {
         <DropdownMenuTrigger className="ui-ss-select k-select" aria-label={label}>
           <SelectFace
             mark={pinned ? <AgentMark agent={pinned.agentId} hostId={hostId} /> : undefined}
-            value={shown}
+            {...face}
           />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-68">
@@ -241,8 +250,14 @@ export function DefaultStepAgentChoice({ label }: { label: string }) {
                   agentId: agent.id,
                   providers: hostProviders,
                   config: hostProviderConfigs[agent.id],
+                  account: agent.account,
                   officialLabel: t('agents.modelProviders.officialDefault'),
                 })
+                const cleared = clearedBoundProvidersFor(
+                  agent.id,
+                  hostProviderConfigs[agent.id],
+                  hostProviders,
+                )
                 const saved = customModels[agent.id] ?? []
                 const mark = <AgentMark agent={agent.id} size={15} hostId={hostId} />
                 return (
@@ -279,32 +294,11 @@ export function DefaultStepAgentChoice({ label }: { label: string }) {
                             ))}
                           </DropdownMenuGroup>
                         )}
-                        {groups.map(({ key, group, showHeader, models }) => (
-                          <DropdownMenuGroup key={key}>
-                            {showHeader && <DropdownMenuLabel>{group}</DropdownMenuLabel>}
-                            {models.map((model) => {
-                              const rowTitle =
-                                model.rawModelId && model.rawModelId !== model.label
-                                  ? `${model.label} · ${model.rawModelId}`
-                                  : model.label
-                              return (
-                                <DropdownMenuRadioItem
-                                  key={model.value}
-                                  value={pinnedValue(agent.id, model.value)}
-                                  title={rowTitle}
-                                >
-                                  <span className="min-w-0 flex-1 truncate">{model.label}</span>
-                                  {model.disambiguator && (
-                                    <span className="max-w-32 shrink-0 truncate text-hint text-tertiary">
-                                      {model.disambiguator}
-                                    </span>
-                                  )}
-                                </DropdownMenuRadioItem>
-                              )
-                            })}
-                          </DropdownMenuGroup>
-                        ))}
-                        {groups.length === 0 && saved.length === 0 && (
+                        <ModelRadioGroups
+                          groups={groups}
+                          valueOf={(model) => pinnedValue(agent.id, model.value)}
+                        />
+                        {groups.length === 0 && saved.length === 0 && cleared.length === 0 && (
                           <DropdownMenuItem disabled>
                             {t(
                               firstReads[agentKey(hostId, agent.id)]?.reading === true
@@ -314,6 +308,7 @@ export function DefaultStepAgentChoice({ label }: { label: string }) {
                           </DropdownMenuItem>
                         )}
                       </DropdownMenuRadioGroup>
+                      <ChooseModelsItems providers={cleared} hostId={hostId} />
                       <DropdownMenuSeparator />
                       {/* 支持在设置页直接手填自定义模型 ID 与可选思考深度 Effort。 */}
                       <div
@@ -722,13 +717,14 @@ export function StepLimitSelect({ label }: { label: string }) {
   return (
     <>
       <ControlError error={error} />
-      <SettingSelect
+      <NumberField
         label={label}
-        value={String(limit)}
-        options={STEP_LIMITS}
-        onChange={(value) =>
-          apply({ workflow: { maxWorkingSteps: Number(value) as WorkingStepLimit } })
-        }
+        value={limit}
+        spec={WORKFLOW_STEPS_NUMBER_FIELD}
+        data-number-field="workflow-steps"
+        onChange={(next) => {
+          if (next !== null) apply({ workflow: { maxWorkingSteps: next as WorkingStepLimit } })
+        }}
       />
     </>
   )
@@ -972,6 +968,7 @@ export function AutoPickRow({
                   })
                 )}
               </div>
+              <ChooseModelsRows providers={agentCatalog?.cleared ?? []} hostId={scope.hostId} />
             </PopoverContent>
           </Popover>
         )}

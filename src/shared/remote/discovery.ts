@@ -119,6 +119,11 @@ export interface AccountComputer {
   state: 'added' | 'remote_off' | 'offline'
   /** `offline`: when the account service last saw it, in Unix milliseconds. */
   lastSeenAt?: number
+  /**
+   * `added`: signed in to another account now, so it is folded out of the known hosts. A flag of
+   * its own, so a reader that does not know it still takes the computer as added.
+   */
+  otherAccount?: true
 }
 
 /**
@@ -165,8 +170,15 @@ export type DiscoveryRequestState =
       code: string
       startedAt: number
       expiresAt: number
+      /**
+       * How long the request had left when this was sent, in milliseconds, for a reader whose
+       * clock is not the host's; absent from older hosts.
+       */
+      remainingMs?: number
       /** The device's user confirmed the code; Add waits for it. */
       deviceConfirmed: boolean
+      /** Somebody already said add, so nobody is asked any more; absent from older hosts. */
+      approved?: true
       /** For the code of a batch, which an approver holding every request of it works out. */
       transcript: PairTranscript
       group?: PairGroup
@@ -178,6 +190,34 @@ export type DiscoveryRequestState =
 export interface DiscoveryRequestEvent {
   requestId: number
   request: DiscoveryRequestState
+}
+
+/** The paired device that answered a discovery request. */
+export interface DiscoveryApprover {
+  id: string
+  /** What the other devices are told of where it was answered. */
+  name: string
+}
+
+/** An approver as another process sends it, or null when it is not one. */
+export function parseApprover(value: unknown): DiscoveryApprover | null {
+  if (typeof value !== 'object' || value === null) return null
+  const { id, name } = value as Record<string, unknown>
+  if (typeof id !== 'string' || !id || typeof name !== 'string' || !name) return null
+  return { id, name: name.slice(0, MAX_ANSWERED_ON) }
+}
+
+/** A kept request as the host's own processes hand it on now, with the time it still has. */
+export function discoveryNow(
+  event: DiscoveryRequestEvent | null,
+  now = Date.now(),
+): DiscoveryRequestEvent | null {
+  if (event?.request.state !== 'confirm') return event
+  const { request } = event
+  return {
+    ...event,
+    request: { ...request, remainingMs: Math.max(0, request.expiresAt - now) },
+  }
 }
 
 const CODE_CONTEXT = new TextEncoder().encode('kettu-pair-code/1')
@@ -457,6 +497,7 @@ export function accountComputers(input: {
     name: string
     platform: Platform
     account?: string | null
+    otherAccount?: string
     clientId?: string
     aliases?: readonly string[]
   }[]
@@ -593,7 +634,13 @@ export function accountComputers(input: {
     const key = computerNameKey(host.name)
     if (named.has(key)) continue
     named.add(key)
-    computers.push({ name: host.name, platform: host.platform, state: 'added' })
+    computers.push({
+      name: host.name,
+      platform: host.platform,
+      state: 'added',
+      // It turned this account away since its last welcome, which `foldedHost` folds it for.
+      ...(host.otherAccount === input.account ? { otherAccount: true } : {}),
+    })
   }
 
   for (const client of clients) {
@@ -615,7 +662,7 @@ const COMPUTER_STATES: readonly string[] = ['added', 'remote_off', 'offline']
 
 function parseComputer(value: unknown): AccountComputer | null {
   if (typeof value !== 'object' || value === null) return null
-  const { name, platform, state, lastSeenAt } = value as Record<string, unknown>
+  const { name, platform, state, lastSeenAt, otherAccount } = value as Record<string, unknown>
   if (!isText(name, 100) || !COMPUTER_STATES.includes(state as string)) return null
   if (platform !== '' && !isText(platform, 32)) return null
   if (lastSeenAt !== undefined && !Number.isSafeInteger(lastSeenAt)) return null
@@ -624,6 +671,7 @@ function parseComputer(value: unknown): AccountComputer | null {
     platform: platform as Platform | '',
     state: state as AccountComputer['state'],
     ...(typeof lastSeenAt === 'number' ? { lastSeenAt } : {}),
+    ...(state === 'added' && otherAccount === true ? { otherAccount } : {}),
   }
 }
 
@@ -687,7 +735,7 @@ export function parseDiscoveryEvent(value: unknown): DiscoveryRequestEvent | nul
     }
   }
   if (fields.state !== 'confirm') return null
-  const { device, code, startedAt, expiresAt, deviceConfirmed } = fields
+  const { device, code, startedAt, expiresAt, remainingMs, deviceConfirmed } = fields
   if (typeof code !== 'string' || !/^\d{6}$/.test(code)) return null
   if (typeof deviceConfirmed !== 'boolean') return null
   const transcript = parseTranscript(fields.transcript)
@@ -707,7 +755,11 @@ export function parseDiscoveryEvent(value: unknown): DiscoveryRequestEvent | nul
       code,
       startedAt: startedAt as number,
       expiresAt: expiresAt as number,
+      ...(Number.isSafeInteger(remainingMs) && (remainingMs as number) >= 0
+        ? { remainingMs: remainingMs as number }
+        : {}),
       deviceConfirmed,
+      ...(fields.approved === true ? { approved: true as const } : {}),
       transcript,
       ...(group ? { group } : {}),
     },

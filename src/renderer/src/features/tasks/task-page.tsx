@@ -1,4 +1,12 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import {
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from 'react'
 import {
   Alert02Icon,
   ArrowRight01Icon,
@@ -22,6 +30,21 @@ import { useDefaultLayout } from 'react-resizable-panels'
 import { useShallow } from 'zustand/react/shallow'
 import { githubReferenceOf, type GitHubReference } from '@shared/git'
 import {
+  canSubmitTaskStepDraft,
+  EMPTY_TASK_STEP_DRAFT,
+  getTaskStepDraft,
+  getTaskStepDraftVersion,
+  resolveFocusNeedDocumentId,
+  resolveTaskComposerStepId,
+  resolveTaskStepSendMode,
+  resolveTaskWorkbenchLayout,
+  TASK_INSPECTOR_DEFAULT_SIZE,
+  TASK_INSPECTOR_MIN_WIDTH,
+  TASK_INSPECTOR_PANEL_ID,
+  TASK_MAIN_PANEL_ID,
+  taskStepDraftKey,
+} from '@shared/task-workbench'
+import {
   MAX_STEP_INPUT_ATTACHMENTS,
   stepPrefixOf,
   type TaskSummary,
@@ -33,6 +56,7 @@ import { Icon } from '@renderer/components/affect/app-shell'
 import { ChatComposer } from '@renderer/components/affect/chat-composer'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { ThemeRegionBackground } from '@renderer/components/theme-region-background'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
 import { Button } from '@renderer/components/ui/button'
 import {
   DropdownMenu,
@@ -55,32 +79,49 @@ import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
 import { useReferenceData } from '@renderer/features/git/gh-reference-data'
 import { TrayStyles } from '@renderer/features/session/composer/affect-styles'
+import { SendFace } from '@renderer/features/session/composer/send-face'
+import { ThemedTools } from '@renderer/features/session/composer/themed-tools'
 import { ThreadSkeleton } from '@renderer/features/session/session-states'
 import { Glyph } from '@renderer/features/shell/glyph'
 import { useNarrowWindow } from '@renderer/features/shell/narrow'
+import { RowEndContext } from '@renderer/features/shell/corner'
 import { SHEET, SHEET_PANEL } from '@renderer/features/shell/sheet'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { TITLE_FIELD, TITLE_NAME } from '@renderer/features/shell/title-name'
+import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
+import { BAR_TITLE } from '@renderer/features/shell/top-bar-layout'
 import { useRenaming } from '@renderer/features/sidebar/use-renaming'
-import { errorMessage, host, hostAt, taskHost } from '@renderer/lib/host'
+import { errorMessage, host, hostAt, sessionHost, taskHost } from '@renderer/lib/host'
+import { prepareWorkflowForHostSave } from '@renderer/lib/workflow-host-save'
+import { sendErrorMessage, sendOnce } from '@renderer/lib/send-once'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { layoutStorage } from '@renderer/lib/storage'
 import { cn } from '@renderer/lib/utils'
+import { useArtifactsStore } from '@renderer/stores/artifacts'
 import { loadReference } from '@renderer/stores/git'
 import { isAway, useOtherHost } from '@renderer/stores/hosts'
 import { useSessionsStore } from '@renderer/stores/sessions'
+import { retryTaskLists, useTaskAbsence } from '@renderer/stores/task-absence'
 import { useTasksStore } from '@renderer/stores/tasks'
-import { openNewSession, setTaskFlow, taskPanel } from '@renderer/stores/view'
+import {
+  openArtifact,
+  openArtifactTab,
+  openNewSession,
+  setTaskFlow,
+  taskPanel,
+} from '@renderer/stores/view'
 import { useWorkflowsStore, workflowsKey } from '@renderer/stores/workflows'
 import { DeliverableRows } from './deliverables'
+import { KeptWorktreesCard } from './kept-worktrees'
 import { Flowchart } from './flowchart'
-import { latestRound, progressText, workflowTitle } from './model'
+import { latestRound, needKey, progressText, workflowTitle } from './model'
 import {
   ensureStepAttachmentsUploaded,
   readStepAttachments,
   removeStepAttachment,
   type StepAttachmentDraft,
 } from './step-attachments'
-import { CancelTaskDialog, DeleteTaskDialog, TaskMenuItems, TaskTitleField } from './task-menu'
+import { DeleteTasksDialog } from './delete-task-dialog'
+import { CancelTaskDialog, TaskMenuItems, TaskTitleField } from './task-menu'
 import { updateTask } from './actions'
 import { TaskInspector, type TaskInspectorTab } from './task-inspector'
 import { TaskRing } from './task-ring'
@@ -88,9 +129,6 @@ import { StartedFrom, Timeline } from './timeline'
 import { useTaskSessions, useTaskView } from './use-task'
 
 const PANEL_OPEN_KEY = 'kettu:task-inspector-open'
-const PANEL_DEFAULT_SIZE = '384px'
-const PANEL_MIN_WIDTH = 320
-const MAIN_MIN_WIDTH = 420
 
 function readInspectorOpen(): boolean {
   try {
@@ -123,14 +161,13 @@ function defaultStepOf(view: TaskView): string {
 
 /**
  * Plan A native dual-sheet Task workbench:
- * - Left independent SHEET: 52px top bar (TaskRing, title, workflow chip, Flowchart | Timeline
+ * - Left independent SHEET: top bar (TaskRing, title, workflow chip, Flowchart | Timeline
  *   switch, inspector toggle), top-down vertical flowchart or timeline, and bottom NotesComposer.
- * - Right independent SHEET: flush 52px TaskInspector with Step / Needs / Deliverables / Host & Pin.
+ * - Right independent SHEET: TaskInspector with Step / Needs / Deliverables / Host & Pin.
  */
 export default function TaskPage({ taskId, flow }: { taskId: string; flow: boolean }) {
   const { t } = useTranslation('tasks')
   const task = useTasksStore((s) => s.summaries[taskId])
-  const listLoaded = useTasksStore((s) => s.loaded)
   const away = isAway(useOtherHost(task ? hostOfPath(task.projectPath) : null)?.connection ?? null)
   const { view, error, retry } = useTaskView(taskId, !!task && !away)
   const sessionIds = (task?.steps ?? []).flatMap((step) =>
@@ -142,18 +179,27 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
   useTaskSessions(taskId, missing, !!task && !away)
 
   const narrow = useNarrowWindow()
+  const end = useContext(RowEndContext)
   const [inspectorPref, setInspectorPref] = useState<boolean | null>(null)
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null)
   const [userTab, setUserTab] = useState<TaskInspectorTab | null>(null)
-
-  const { defaultLayout, onLayoutChanged } = useDefaultLayout({
-    id: 'kettu-task-workbench',
-    storage: layoutStorage,
-  })
+  const [focusNeed, setFocusNeed] = useState<{ key: string; nonce: number } | null>(null)
 
   const hasNeeds = !!view && view.status === 'running' && view.needs.length > 0
   const inspectorOpen = inspectorPref ?? (hasNeeds ? true : readInspectorOpen())
   const inspectorTab: TaskInspectorTab = userTab ?? 'step'
+  const workbenchLayout = resolveTaskWorkbenchLayout({
+    hasView: !!view,
+    inspectorOpen,
+    narrow,
+  })
+
+  const { defaultLayout, onLayoutChanged } = useDefaultLayout({
+    id: 'kettu-task-workbench',
+    panelIds: workbenchLayout.panelIds,
+    storage: layoutStorage,
+    onlySaveAfterUserInteractions: true,
+  })
 
   const effectiveStepId = useMemo(() => {
     if (!view) return ''
@@ -183,6 +229,7 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
   const handleFocusNeed = () => {
     if (!view || view.needs.length === 0) return
     const firstNeed = view.needs[0]!
+    setFocusNeed((prev) => ({ key: needKey(firstNeed), nonce: (prev?.nonce ?? 0) + 1 }))
     if (firstNeed.kind === 'circuit_breaker') {
       if (!inspectorOpen) {
         setInspectorPref(true)
@@ -197,6 +244,15 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
       writeInspectorOpen(true)
     }
     setUserTab('step')
+    const docId = resolveFocusNeedDocumentId(view, firstNeed, useArtifactsStore.getState().hidden)
+    if (docId) {
+      const hasSidePanel = Boolean(task && (task.worktreePath ?? task.projectPath))
+      if (hasSidePanel) {
+        openArtifactTab(taskPanel(view.id), docId, { preview: true })
+      } else {
+        openArtifact(docId)
+      }
+    }
   }
 
   // The timeline opens at its end, as a thread does, where what waits for you is.
@@ -207,25 +263,16 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
     if (ready && element) element.scrollTop = element.scrollHeight
   }, [ready, flow])
 
-  // Shown, it counts as read.
-  const unread = task?.unread === true
+  // Shown, it counts as read, but for the user's own mark, which opening it took back already.
+  const unread = task?.unread === true && !task.manualUnread
   useEffect(() => {
     if (unread) void updateTask(taskId, { unread: false }).catch(() => {})
   }, [unread, taskId])
 
   if (!task) {
-    return listLoaded ? (
-      <div className={cn(SHEET, 'flex h-full min-h-0 flex-1 flex-col')}>
-        <Missing />
-      </div>
-    ) : (
-      <div className={cn(SHEET, 'flex h-full min-h-0 flex-1 flex-col')}>
-        <TopBar>
-          <Skeleton className="h-4 w-48" />
-        </TopBar>
-        <div className="ks-thread__column mx-auto w-full px-8 pt-8">
-          <ThreadSkeleton />
-        </div>
+    return (
+      <div data-kettu-region="task" className={cn(SHEET, 'flex h-full min-h-0 flex-1 flex-col')}>
+        <Unlisted key={taskId} taskId={taskId} />
       </div>
     )
   }
@@ -266,8 +313,12 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
       />
       {/* Single pinned top guidance bar whenever any step needs attention (zero duplicate NeedCards) */}
       {view && hasNeeds && <PinnedNeedsBar view={view} onFocusNeed={handleFocusNeed} />}
+      {view?.pendingRemoteStops && view.pendingRemoteStops.length > 0 && (
+        <PendingRemoteStopsBar view={view} />
+      )}
       {/* Top Deliverables Card visible across both Flowchart & Timeline once the task ends */}
       {view && view.status !== 'running' && <TopDeliverablesCard view={view} />}
+      {view && <KeptWorktreesCard view={view} />}
       {flow ? (
         // The vertical flowchart's canvas fills the sheet and pans/zooms smoothly.
         <div className="flex min-h-0 flex-1 flex-col gap-2 px-5 pt-3 pb-3">
@@ -301,65 +352,115 @@ export default function TaskPage({ taskId, flow }: { taskId: string; flow: boole
     </div>
   )
 
-  const showInspector = !!view && inspectorOpen
-  if (!showInspector) return leftSheet
-
-  const rightSheet = (
-    <div className={cn(SHEET, 'flex h-full min-h-0 flex-col')}>
-      <TaskInspector
-        view={view}
-        selectedStepId={effectiveStepId}
-        tab={inspectorTab}
-        onTabChange={setUserTab}
-        onClose={() => {
-          setInspectorPref(false)
-          writeInspectorOpen(false)
-        }}
-      />
-    </div>
-  )
-
-  if (narrow) {
-    return (
-      <div className="relative flex h-full min-h-0 flex-1">
-        {leftSheet}
-        <div className="absolute inset-0 z-20 flex bg-(--bg-desk)">{rightSheet}</div>
+  const rightSheet =
+    workbenchLayout.showInspector && view ? (
+      <div className={cn(SHEET, 'flex h-full min-h-0 min-w-0 flex-1 flex-col')}>
+        <TaskInspector
+          overlay={workbenchLayout.showNarrowInspector}
+          view={view}
+          selectedStepId={effectiveStepId}
+          tab={inspectorTab}
+          onTabChange={setUserTab}
+          focusNeed={focusNeed}
+          onClose={() => {
+            setInspectorPref(false)
+            writeInspectorOpen(false)
+          }}
+        />
       </div>
-    )
-  }
+    ) : null
 
+  // Keep leftSheet mounted in a single stable ResizablePanel slot across wide toggles, narrow
+  // overlays, and width breakpoint transitions so local UI state (cursor, scroll, flowchart
+  // viewport, and composer focus) never resets.
   return (
-    <ResizablePanelGroup
-      orientation="horizontal"
-      defaultLayout={defaultLayout}
-      onLayoutChanged={onLayoutChanged}
-      className="h-full min-h-0 flex-1"
-    >
-      <ResizablePanel
-        id="task-main"
-        minSize={MAIN_MIN_WIDTH}
+    <div data-kettu-region="task" className="relative flex h-full min-h-0 flex-1">
+      <ResizablePanelGroup
+        orientation="horizontal"
+        defaultLayout={defaultLayout}
+        onLayoutChanged={onLayoutChanged}
         style={SHEET_PANEL}
-        className="flex min-w-0 flex-col"
+        className="h-full min-h-0 flex-1"
       >
-        {leftSheet}
-      </ResizablePanel>
-      {/* 补齐 app-region-no-drag，修复 #4110 任务工作台分隔条在标题栏区域无法拖动的问题。 */}
-      <ResizableHandle className="app-region-no-drag w-2 bg-transparent after:hidden" />
-      <ResizablePanel
-        id="task-inspector"
-        defaultSize={PANEL_DEFAULT_SIZE}
-        minSize={PANEL_MIN_WIDTH}
-        maxSize="48%"
-        style={SHEET_PANEL}
-        className="flex min-w-0 flex-col"
-      >
-        {rightSheet}
-      </ResizablePanel>
-    </ResizablePanelGroup>
+        <ResizablePanel
+          id={TASK_MAIN_PANEL_ID}
+          minSize={workbenchLayout.mainMinSize}
+          style={SHEET_PANEL}
+          className="flex min-w-0 flex-col"
+        >
+          <RowEndContext value={end && !(workbenchLayout.showWideInspector && rightSheet)}>
+            {leftSheet}
+          </RowEndContext>
+        </ResizablePanel>
+        {workbenchLayout.showWideInspector && rightSheet && (
+          <>
+            {/* Keep app-region-no-drag so the task workbench divider stays draggable across the title bar (#4110). */}
+            <ResizableHandle className="app-region-no-drag w-2 bg-transparent after:hidden" />
+            <ResizablePanel
+              id={TASK_INSPECTOR_PANEL_ID}
+              defaultSize={TASK_INSPECTOR_DEFAULT_SIZE}
+              minSize={TASK_INSPECTOR_MIN_WIDTH}
+              maxSize="48%"
+              style={SHEET_PANEL}
+              className="flex min-w-0 flex-col"
+            >
+              {rightSheet}
+            </ResizablePanel>
+          </>
+        )}
+      </ResizablePanelGroup>
+      {workbenchLayout.showNarrowInspector && rightSheet && (
+        <div className="absolute inset-0 z-20 flex bg-(--bg-desk)">{rightSheet}</div>
+      )}
+    </div>
   )
 }
 
 /** The page of a task deleted since, or never on this host. */
+/** The page of a task on no list: its lists load, one failed, its computer is away, or it is gone. */
+function Unlisted({ taskId }: { taskId: string }) {
+  const { t } = useTranslation('tasks')
+  const absence = useTaskAbsence(taskId)
+  // Opening the task again tries a list again that failed before.
+  useLayoutEffect(() => retryTaskLists(taskId), [taskId])
+  if (absence.kind === 'gone') return <Missing />
+  if (absence.kind === 'loading') {
+    return (
+      <>
+        <TopBar>
+          <Skeleton className="h-4 w-48" />
+        </TopBar>
+        <div className="ks-thread__column mx-auto w-full px-8 pt-8">
+          <ThreadSkeleton />
+        </div>
+      </>
+    )
+  }
+  return (
+    <div className="flex h-full flex-col">
+      <TopBar>
+        <span />
+      </TopBar>
+      <Empty className="flex-1">
+        <EmptyHeader>
+          <EmptyMedia variant="icon">
+            <Glyph icon={FlowIcon} size={18} />
+          </EmptyMedia>
+          <EmptyTitle>{t('page.unavailable')}</EmptyTitle>
+          <EmptyDescription>
+            {absence.kind === 'away' ? t('page.hostAway') : absence.error}
+          </EmptyDescription>
+        </EmptyHeader>
+        {absence.kind === 'failed' && (
+          <Button size="sm" variant="outline" onClick={() => retryTaskLists(taskId)}>
+            {t('page.retry')}
+          </Button>
+        )}
+      </Empty>
+    </div>
+  )
+}
+
 function Missing() {
   const { t } = useTranslation('tasks')
   return (
@@ -404,32 +505,34 @@ function TaskBar({
   const titleRef = useRef<HTMLButtonElement>(null)
   const rename = useRenaming(() => titleRef.current)
   const [width, setWidth] = useState(0)
+  const measure = () => setWidth(titleRef.current?.getBoundingClientRect().width ?? 0)
   const [moreOpen, setMoreOpen] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const progress = progressText(task)
   return (
     <TopBar>
-      <NoDrag className="min-w-0 gap-2 overflow-x-clip">
+      <BarGroup className={cn('gap-2 overflow-x-clip', BAR_TITLE)}>
         <span className="grid w-4 shrink-0 place-items-center">
           <TaskRing task={task} size={16} />
         </span>
         {rename.renaming ? (
           <TaskTitleField
             task={task}
+            caretAt={rename.caretAt}
             onDone={rename.finish}
-            style={{ minWidth: Math.max(width - 5, 0) }}
-            className="ks-title mx-[2.5px] field-sizing-content h-[23px] rounded-sm bg-transparent px-[1.5px] py-0 font-sans text-label font-medium outline-[1.5px] outline-offset-1 outline-edit-ring outline-solid selection:bg-edit-selection aria-invalid:outline-danger"
+            style={{ minWidth: width }}
+            className={TITLE_FIELD}
           />
         ) : (
           <Button
             ref={titleRef}
             variant="ghost"
             title={task.title}
-            className="ks-title -mx-1 h-7 min-w-16 shrink-10 rounded-md px-1 font-sans text-label font-medium focus-visible:outline-[1.5px] focus-visible:-outline-offset-[1.5px] focus-visible:outline-edit-ring focus-visible:outline-solid active:not-aria-[haspopup]:translate-y-0"
-            onClick={() => {
-              setWidth(titleRef.current?.offsetWidth ?? 0)
-              rename.start()
+            className={cn(TITLE_NAME, 'min-w-16')}
+            onClick={(event) => {
+              measure()
+              rename.start(event)
             }}
           >
             <span className="truncate">{task.title}</span>
@@ -458,7 +561,7 @@ function TaskBar({
               task={task}
               place="page"
               onRename={() => {
-                setWidth(titleRef.current?.offsetWidth ?? 0)
+                measure()
                 rename.menu.onRename()
               }}
               onCancel={() => setCancelling(true)}
@@ -474,9 +577,9 @@ function TaskBar({
           {progress && <span className="ks-chip__dim tabular-nums">{progress}</span>}
         </span>
         <TaskState task={task} />
-      </NoDrag>
-      <span className="flex-1" />
-      <NoDrag className="flex shrink-0 items-center gap-1.5">
+      </BarGroup>
+      <BarRoom />
+      <BarGroup className="flex shrink-0 items-center gap-1.5">
         <SegmentedControl
           aria-label={t('page.view')}
           variant="tray"
@@ -505,10 +608,10 @@ function TaskBar({
             />
           )}
         </Button>
-      </NoDrag>
+      </BarGroup>
       <CancelTaskDialog task={task} open={cancelling} onOpenChange={setCancelling} />
-      <DeleteTaskDialog
-        task={task}
+      <DeleteTasksDialog
+        tasks={[task]}
         open={deleting}
         onOpenChange={setDeleting}
         onDeleted={() => openNewSession(null, null)}
@@ -634,6 +737,46 @@ function PinnedNeedsBar({ view, onFocusNeed }: { view: TaskView; onFocusNeed: ()
   )
 }
 
+/** Notice shown while one or more remote step sessions still wait to be stopped. */
+function PendingRemoteStopsBar({ view }: { view: TaskView }) {
+  const { t, i18n } = useTranslation('tasks')
+  const pending = view.pendingRemoteStops
+  if (!pending || pending.length === 0) return null
+  const fmt = new Intl.ListFormat(i18n.language, { type: 'conjunction' })
+  const offline = pending.filter((item) => (item.reason ?? 'offline') === 'offline')
+  const retrying = pending.filter((item) => item.reason === 'failed')
+  const line = (
+    items: typeof pending,
+    key: 'inspector.pendingRemoteStop' | 'inspector.pendingRemoteStopRetry',
+  ) =>
+    t(key, {
+      hosts: fmt.format([...new Set(items.map((item) => item.hostName ?? item.hostId))]),
+      steps: fmt.format([
+        ...new Set(items.map((item) => stepPrefixOf(view.workflow, item.stepId, i18n.language))),
+      ]),
+      count: items.length,
+    })
+  const lines = [
+    ...(offline.length > 0 ? [line(offline, 'inspector.pendingRemoteStop')] : []),
+    ...(retrying.length > 0 ? [line(retrying, 'inspector.pendingRemoteStopRetry')] : []),
+  ]
+  return (
+    <div className="shrink-0 border-b border-(--border-subtle) px-5 py-2">
+      <div
+        data-thread-column=""
+        className="mx-auto flex w-full max-w-(--thread-column) flex-col gap-1.5 rounded-xl bg-[color-mix(in_srgb,var(--attention)_11%,transparent)] px-3 py-2 text-small text-(--attention)"
+      >
+        {lines.map((text, idx) => (
+          <div key={idx} className="flex items-center gap-2">
+            <Glyph icon={Alert02Icon} size={14} className="shrink-0" />
+            <span className="min-w-0 font-medium">{text}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 const EMPTY_WORKFLOWS: WireWorkflowEntry[] = []
 
 /** Pinned top Deliverables Card rendered once a task finishes, visible in both Flowchart and Timeline. */
@@ -665,11 +808,13 @@ function TopDeliverablesCard({ view }: { view: TaskView }) {
     setSavingWorkflow(true)
     try {
       const yamlText = serializeWorkflowToYamlV2(view.workflow)
-      const saved = await hostAt(hostId, 'workflows.save', { text: yamlText, approve: true })
+      const prepared = prepareWorkflowForHostSave(yamlText, hostId)
+      const saved = await hostAt(hostId, 'workflows.save', { text: prepared.text, approve: true })
       await useWorkflowsStore.getState().load(hostId)
       setSavedToLibrary(true)
       toast(t('workbench.savedWorkflowToast', { name: saved.entry.name }), undefined, {
         tone: 'success',
+        ...(prepared.notice ? { description: prepared.notice } : {}),
       })
     } catch (reason) {
       toast(errorMessage(reason), undefined, { tone: 'warning' })
@@ -734,19 +879,12 @@ function StepActionComposer({
 }) {
   const { t, i18n } = useTranslation('tasks')
   const { t: tc } = useTranslation('composer')
-  const [text, setText] = useState('')
-  const [attachments, setAttachments] = useState<StepAttachmentDraft[]>([])
-  const [uploadingCount, setUploadingCount] = useState(0)
-  const [sending, setSending] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [uploadingByKey, setUploadingByKey] = useState<Record<string, number>>({})
+  const [sendingByKey, setSendingByKey] = useState<Record<string, true>>({})
   const field = useRef<HTMLTextAreaElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const attachmentsRef = useRef<StepAttachmentDraft[]>([])
+  const toolsTheme = useThemeComponent('composer.tools')
   const mountedRef = useRef(true)
-
-  useEffect(() => {
-    attachmentsRef.current = attachments
-  }, [attachments])
 
   useEffect(() => {
     mountedRef.current = true
@@ -760,117 +898,216 @@ function StepActionComposer({
     useTasksStore.getState().hosts[task.id] ??
     hostOfPath(task.projectPath) ??
     null
-  const step = view?.workflow.steps.find((s) => s.id === selectedStepId) ?? view?.workflow.steps[0]
+  const activeStepId = resolveTaskComposerStepId(view, selectedStepId)
+  const step = activeStepId ? view?.workflow.steps.find((s) => s.id === activeStepId) : undefined
   const round = view && step ? latestRound(view, step.id) : undefined
   const stepLabel = view && step ? stepPrefixOf(view.workflow, step.id, i18n.language) : task.title
-  const isSelectedRunningLocal = Boolean(
-    task.status === 'running' &&
-    round &&
-    !round.hostId &&
-    round.sessionId &&
-    (round.state === 'working' || round.state === 'picking' || round.state === 'starting'),
+  const sendMode = resolveTaskStepSendMode({
+    taskStatus: task.status,
+    viewStatus: view?.status,
+    round,
+  })
+  const isSelectedRunningLocal = sendMode === 'queue'
+  const draftKey = activeStepId ? taskStepDraftKey(task.id, activeStepId) : null
+  const draft = useTasksStore((s) =>
+    activeStepId ? getTaskStepDraft(s.stepDrafts, task.id, activeStepId) : EMPTY_TASK_STEP_DRAFT,
   )
-  const uploading = uploadingCount > 0
+  const text = draft.text
+  const attachments = draft.attachments
+  const error = draft.error
+  const uploading = draftKey !== null && (uploadingByKey[draftKey] ?? 0) > 0
+  const sending = draftKey !== null && sendingByKey[draftKey] === true
   const off = disabled || !view || !step
-  const canSend =
-    !off &&
-    !sending &&
-    !uploading &&
-    (isSelectedRunningLocal ? Boolean(text.trim()) : Boolean(text.trim()) || attachments.length > 0)
+  const canSend = !off && !sending && !uploading && canSubmitTaskStepDraft(sendMode, draft)
 
   const handleFiles = async (event: ChangeEvent<HTMLInputElement>) => {
     const picked = Array.from(event.target.files ?? [])
     event.target.value = ''
-    if (picked.length === 0) return
-    setUploadingCount((count) => count + 1)
-    setError(null)
+    if (isSelectedRunningLocal || picked.length === 0 || !activeStepId || !draftKey) return
+    const targetTaskId = task.id
+    const targetStepId = activeStepId
+    const targetKey = draftKey
+    setUploadingByKey((prev) => ({ ...prev, [targetKey]: (prev[targetKey] ?? 0) + 1 }))
+    useTasksStore.getState().setStepDraftError(targetTaskId, targetStepId, null)
     try {
-      const result = await readStepAttachments(picked, attachmentsRef.current.length, {
+      const existingCount = getTaskStepDraft(
+        useTasksStore.getState().stepDrafts,
+        targetTaskId,
+        targetStepId,
+      ).attachments.length
+      const result = await readStepAttachments(picked, existingCount, {
         hostId: targetHostId,
       })
-      if (!mountedRef.current) {
-        for (const draft of result.drafts) {
-          void removeStepAttachment(draft, { hostId: targetHostId })
+      if (!useTasksStore.getState().summaries[targetTaskId]) {
+        for (const item of result.drafts) {
+          void removeStepAttachment(item, { hostId: targetHostId })
         }
         return
       }
       if (result.drafts.length > 0) {
-        const prev = attachmentsRef.current
-        const room = Math.max(0, MAX_STEP_INPUT_ATTACHMENTS - prev.length)
-        const accepted = result.drafts.slice(0, room)
-        const overflow = result.drafts.slice(room)
-        for (const draft of overflow) {
-          void removeStepAttachment(draft, { hostId: targetHostId })
+        const overflow = useTasksStore
+          .getState()
+          .appendStepDraftAttachments(
+            targetTaskId,
+            targetStepId,
+            result.drafts,
+            MAX_STEP_INPUT_ATTACHMENTS,
+          )
+        for (const item of overflow) {
+          void removeStepAttachment(item, { hostId: targetHostId })
         }
-        const next = [...prev, ...accepted]
-        attachmentsRef.current = next
-        setAttachments(next)
       }
       if (result.errors.length > 0) {
-        setError(result.errors.join(' · '))
+        useTasksStore
+          .getState()
+          .setStepDraftError(targetTaskId, targetStepId, result.errors.join(' · '))
       }
     } finally {
-      if (mountedRef.current) setUploadingCount((count) => Math.max(0, count - 1))
+      if (mountedRef.current) {
+        setUploadingByKey((prev) => {
+          const nextCount = Math.max(0, (prev[targetKey] ?? 0) - 1)
+          if (nextCount === 0) {
+            if (!(targetKey in prev)) return prev
+            const next = { ...prev }
+            delete next[targetKey]
+            return next
+          }
+          return { ...prev, [targetKey]: nextCount }
+        })
+      }
     }
   }
 
-  const handleRemoveAttachment = (draft: StepAttachmentDraft) => {
-    void removeStepAttachment(draft, { hostId: targetHostId })
-    const next = attachmentsRef.current.filter((item) => item.id !== draft.id)
-    attachmentsRef.current = next
-    setAttachments(next)
-    const remainingErrors = next.flatMap((item) => (item.error ? [item.error] : []))
-    setError(remainingErrors.length > 0 ? remainingErrors.join(' · ') : null)
+  const handleRemoveAttachment = (item: StepAttachmentDraft) => {
+    if (!activeStepId || sending) return
+    void removeStepAttachment(item, { hostId: targetHostId })
+    useTasksStore.getState().removeStepDraftAttachment(task.id, activeStepId, item.id)
   }
 
   const send = async () => {
-    if (!canSend || !view || !step) return
-    const trimmed = text.trim()
-    setSending(true)
-    setError(null)
+    if (!canSend || !view || !step || !draftKey) return
+    const targetTaskId = task.id
+    const targetStepId = step.id
+    const targetKey = draftKey
+    const targetStepLabel = stepLabel
+    const liveState = useTasksStore.getState()
+    const liveTask = liveState.summaries[targetTaskId] ?? task
+    const liveView = liveState.views[targetTaskId] ?? view
+    const liveRound = liveView ? latestRound(liveView, targetStepId) : round
+    const targetSendMode = resolveTaskStepSendMode({
+      taskStatus: liveTask.status,
+      viewStatus: liveView?.status,
+      round: liveRound,
+    })
+    const targetSessionId = liveRound?.sessionId ?? null
+    const liveDraft = getTaskStepDraft(liveState.stepDrafts, targetTaskId, targetStepId)
+    const sentText = liveDraft.text
+    const sentTextVersion = getTaskStepDraftVersion(
+      liveState.stepDraftVersions,
+      targetTaskId,
+      targetStepId,
+    )
+    if (!canSubmitTaskStepDraft(targetSendMode, liveDraft)) return
+    const trimmed = sentText.trim()
+    setSendingByKey((prev) => ({ ...prev, [targetKey]: true }))
+    const forgetError = () =>
+      useTasksStore.getState().setStepDraftError(targetTaskId, targetStepId, null)
+    forgetError()
     try {
-      if (isSelectedRunningLocal && round?.sessionId) {
-        await host('sessions.queue', {
-          sessionId: round.sessionId,
-          content: [{ type: 'text', text: trimmed }],
-          ...(i18n.language ? { language: i18n.language } : {}),
+      if (targetSendMode === 'queue' && targetSessionId) {
+        const clearSent = () =>
+          useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
+            mode: 'text-only',
+            onlyIfTextEquals: sentText,
+            onlyIfTextVersion: sentTextVersion,
+          })
+        const language = i18n.language
+        await sendOnce({
+          place: 'task-step',
+          hostId: sessionHost(targetSessionId),
+          scope: targetSessionId,
+          sent: [trimmed, language],
+          send: (requestId) =>
+            host('sessions.queue', {
+              sessionId: targetSessionId,
+              content: [{ type: 'text', text: trimmed }],
+              ...(language ? { language } : {}),
+              requestId,
+            }),
+          onArrived: () => {
+            clearSent()
+            forgetError()
+          },
         })
-        setText('')
+        clearSent()
       } else {
-        const currentDrafts = attachmentsRef.current
+        const currentDrafts = liveDraft.attachments
+        const submittedAttachmentIds = new Set(currentDrafts.map((item) => item.id))
         let readyAttachments: StepAttachmentDraft['attachment'][] = []
         if (currentDrafts.length > 0) {
           const prepared = await ensureStepAttachmentsUploaded(currentDrafts, {
             hostId: targetHostId,
           })
-          if (mountedRef.current) {
-            attachmentsRef.current = prepared.drafts
-            setAttachments(prepared.drafts)
+          if (useTasksStore.getState().summaries[targetTaskId]) {
+            useTasksStore
+              .getState()
+              .mergeStepDraftAttachments(targetTaskId, targetStepId, prepared.drafts)
           }
           if (!prepared.ok) {
-            if (mountedRef.current) setError(prepared.error)
+            if (useTasksStore.getState().summaries[targetTaskId]) {
+              useTasksStore.getState().setStepDraftError(targetTaskId, targetStepId, prepared.error)
+            }
             return
           }
           readyAttachments = prepared.attachments
         }
-        const next = await hostAt(targetHostId, 'tasks.retriggerStep', {
-          taskId: task.id,
-          stepId: step.id,
-          ...(trimmed ? { text: trimmed } : {}),
-          ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
+        const clearSent = () =>
+          useTasksStore.getState().clearStepDraft(targetTaskId, targetStepId, {
+            mode: 'all',
+            onlyIfTextEquals: sentText,
+            onlyIfTextVersion: sentTextVersion,
+            onlyAttachmentIds: submittedAttachmentIds,
+          })
+        await sendOnce({
+          place: 'task-retrigger',
+          hostId: targetHostId,
+          scope: targetTaskId,
+          sent: [targetStepId, trimmed, readyAttachments],
+          send: (requestId) =>
+            useTasksStore.getState().request(targetHostId, () =>
+              hostAt(targetHostId, 'tasks.retriggerStep', {
+                taskId: targetTaskId,
+                stepId: targetStepId,
+                ...(trimmed ? { text: trimmed } : {}),
+                ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
+                requestId,
+              }),
+            ),
+          onArrived: () => {
+            clearSent()
+            forgetError()
+          },
         })
-        useTasksStore.getState().receive(next, targetHostId)
-        if (mountedRef.current) {
-          setText('')
-          attachmentsRef.current = []
-          setAttachments([])
-        }
-        toast(t('workbench.retriggerSuccess', { step: stepLabel }), undefined, { tone: 'success' })
+        clearSent()
+        toast(t('workbench.retriggerSuccess', { step: targetStepLabel }), undefined, {
+          tone: 'success',
+        })
       }
     } catch (reason) {
-      if (mountedRef.current) setError(errorMessage(reason))
+      if (useTasksStore.getState().summaries[targetTaskId]) {
+        useTasksStore
+          .getState()
+          .setStepDraftError(targetTaskId, targetStepId, sendErrorMessage(reason))
+      }
     } finally {
-      if (mountedRef.current) setSending(false)
+      if (mountedRef.current) {
+        setSendingByKey((prev) => {
+          if (!(targetKey in prev)) return prev
+          const next = { ...prev }
+          delete next[targetKey]
+          return next
+        })
+      }
     }
   }
 
@@ -883,34 +1120,35 @@ function StepActionComposer({
       )}
       {attachments.length > 0 && (
         <div className="flex flex-wrap gap-1.5 px-1">
-          {attachments.map((draft) => (
+          {attachments.map((item) => (
             <span
-              key={draft.id}
-              title={draft.error}
+              key={item.id}
+              title={item.error}
               className={cn(
-                'inline-flex max-w-full items-center gap-1 rounded-md px-2 py-0.5 text-[11px]',
-                draft.error
+                'inline-flex max-w-full items-center gap-1 rounded-md px-2 py-0.5 text-[calc(11px*var(--ui-scale))]',
+                item.error
                   ? 'border border-danger/40 bg-(--danger-tint) text-danger'
                   : 'bg-subtle text-primary',
               )}
             >
               <Glyph
                 icon={
-                  draft.error
+                  item.error
                     ? Alert02Icon
-                    : draft.attachment.kind === 'image'
+                    : item.attachment.kind === 'image'
                       ? Image01Icon
                       : File01Icon
                 }
                 size={11}
-                className={cn('shrink-0', draft.error ? 'text-danger' : 'text-secondary')}
+                className={cn('shrink-0', item.error ? 'text-danger' : 'text-secondary')}
               />
-              <span className="max-w-36 truncate">{draft.attachment.name}</span>
+              <span className="max-w-36 truncate">{item.attachment.name}</span>
               <button
                 type="button"
                 aria-label="Remove attachment"
-                onClick={() => handleRemoveAttachment(draft)}
-                className="text-tertiary hover:text-danger"
+                disabled={sending}
+                onClick={() => handleRemoveAttachment(item)}
+                className="text-tertiary hover:text-danger disabled:opacity-45"
               >
                 <Glyph icon={Cancel01Icon} size={10} />
               </button>
@@ -933,6 +1171,7 @@ function StepActionComposer({
           addDisabled={isSelectedRunningLocal ? t('composer.textOnly') : undefined}
           models={[]}
           voice={false}
+          tools={toolsTheme && ((controls) => <ThemedTools of={toolsTheme} controls={controls} />)}
           onFieldFocus={() => field.current?.focus()}
           field={
             <textarea
@@ -950,7 +1189,10 @@ function StepActionComposer({
                   ? t('workbench.sendToStepPlaceholder', { step: stepLabel })
                   : t('workbench.retriggerPlaceholder', { step: stepLabel })
               }
-              onChange={(event) => setText(event.target.value)}
+              onChange={(event) => {
+                if (!activeStepId) return
+                useTasksStore.getState().setStepDraftText(task.id, activeStepId, event.target.value)
+              }}
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing || event.keyCode === 229) return
                 if (event.key === 'Enter' && !event.shiftKey) {
@@ -962,9 +1204,8 @@ function StepActionComposer({
             />
           }
           send={
-            <button
-              type="button"
-              className="ui-ccc__send kettu-send"
+            <SendFace
+              state="send"
               aria-label={
                 isSelectedRunningLocal ? t('workbench.sendToStep') : t('workbench.retriggerButton')
               }
@@ -975,7 +1216,7 @@ function StepActionComposer({
               onClick={() => void send()}
             >
               <Glyph icon={isSelectedRunningLocal ? ArrowUp02Icon : RefreshIcon} size={16} />
-            </button>
+            </SendFace>
           }
           labels={{
             composer: t('composer.label'),

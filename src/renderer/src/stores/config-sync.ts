@@ -2,7 +2,9 @@
 
 import { create } from 'zustand'
 import {
+  isSyncDialogActionError,
   isSyncMasterKeyExistsError,
+  resolveSyncActionErrorTarget,
   type ConfigSyncBotTakeoverFallback,
   type ConfigSyncConflictItem,
   type ConfigSyncConflictStrategy,
@@ -13,6 +15,7 @@ import {
   type PendingExecutableApproval,
   type SyncHandoffDialogRole,
 } from '@shared/config-sync'
+import { errorMessage } from '@renderer/lib/host'
 import { useBotsStore } from './bots'
 import { formatStorageBytes } from './remote-data-services'
 
@@ -20,6 +23,7 @@ export {
   buildSyncBackendOptions,
   isConfiguredSyncBackendAvailable,
   isOwnRelaySyncBackendId,
+  isSyncDialogActionError,
   isSyncMasterKeyExistsError,
   isUsingOwnRelaySyncBackend,
   isUsingPluginSyncBackend,
@@ -28,13 +32,17 @@ export {
   OWN_RELAY_SYNC_BACKEND_ID,
   parseOwnRelaySyncBackendId,
   resolveFreePluginBackendRowState,
+  resolveSyncActionErrorTarget,
   resolveSyncHandoffDialogView,
   resolveSyncMasterStatusRowView,
   resolveSyncPageMode,
   shouldShowOnboardingBackendRow,
+  shouldShowSyncRelayPushRow,
   SYNC_MASTER_KEY_EXISTS_CODE,
   SYNC_MASTER_KEY_EXISTS_MESSAGE,
+  syncActionErrorForTarget,
   type FreePluginBackendRowState,
+  type SyncActionErrorTarget,
   type SyncBackendSelectOption,
   type SyncBackendUnavailableReason,
   type SyncHandoffDialogRole,
@@ -225,10 +233,6 @@ export interface ConfigSyncStore {
   resetCloudVault: () => Promise<void>
 }
 
-function errorMessageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 function retainMatchingRecovery(
   prevRecovery: ConfigSyncRecoveryCodeResult | null,
   nextState: ConfigSyncState,
@@ -240,28 +244,13 @@ function retainMatchingRecovery(
   return prevRecovery
 }
 
-function isDialogActionError(action: string | null): boolean {
-  if (!action) return false
-  return (
-    action === 'restore-code' ||
-    action === 'request-handoff' ||
-    action === 'approve-handoff' ||
-    action === 'reject-handoff' ||
-    action === 'get-recovery' ||
-    action === 'resolve-gate' ||
-    action === 'reset-vault' ||
-    action.startsWith('conflict:') ||
-    action.startsWith('snapshot:')
-  )
-}
-
 export const useConfigSyncStore = create<ConfigSyncStore>()((set) => {
   const runAction = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
     set({ busy: name, actionError: null, actionErrorFor: null })
     try {
       return await fn()
     } catch (error) {
-      set({ actionError: errorMessageOf(error), actionErrorFor: name })
+      set({ actionError: errorMessage(error), actionErrorFor: name })
       throw error
     } finally {
       set({ busy: null })
@@ -311,11 +300,11 @@ export const useConfigSyncStore = create<ConfigSyncStore>()((set) => {
               actionErrorFor: null,
             }))
           } catch {
-            set({ actionError: errorMessageOf(error), actionErrorFor: 'enable-fresh' })
+            set({ actionError: errorMessage(error), actionErrorFor: 'enable-fresh' })
           }
           throw error
         }
-        set({ actionError: errorMessageOf(error), actionErrorFor: 'enable-fresh' })
+        set({ actionError: errorMessage(error), actionErrorFor: 'enable-fresh' })
         throw error
       } finally {
         set({ busy: null })
@@ -474,28 +463,34 @@ interface SyncDialogStore {
 export const useSyncDialogStore = create<SyncDialogStore>()((set) => ({
   dialog: null,
   openGate: () => set({ dialog: { kind: 'gate' } }),
-  openKey: (mode, handoffRole) =>
+  openKey: (mode, handoffRole) => {
+    const store = useConfigSyncStore.getState()
+    if (resolveSyncActionErrorTarget(store.actionErrorFor) === 'dialog-key') {
+      store.setActionError(null)
+    }
     set({
       dialog: {
         kind: 'key',
         mode,
         ...(mode === 'handoff'
           ? {
-              handoffRole:
-                handoffRole ??
-                (useConfigSyncStore.getState().state?.keyInitialized ? 'send' : 'receive'),
+              handoffRole: handoffRole ?? (store.state?.keyInitialized ? 'send' : 'receive'),
             }
           : {}),
       },
-    }),
+    })
+  },
   openConflict: () => set({ dialog: { kind: 'conflict' } }),
   openReset: () => {
-    useConfigSyncStore.getState().setActionError(null)
+    const store = useConfigSyncStore.getState()
+    if (store.actionErrorFor === 'reset-vault') {
+      store.setActionError(null)
+    }
     set({ dialog: { kind: 'reset' } })
   },
   close: () => {
     const store = useConfigSyncStore.getState()
-    if (isDialogActionError(store.actionErrorFor)) {
+    if (isSyncDialogActionError(store.actionErrorFor)) {
       store.setActionError(null)
     }
     set({ dialog: null })

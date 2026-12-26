@@ -8,6 +8,13 @@ import { getSchema, type JSONContent } from '@tiptap/core'
 import { MarkdownManager } from '@tiptap/markdown'
 import type { Node as PMNode, Schema } from '@tiptap/pm/model'
 import { markdownBlocks, type MarkdownBlock } from '@shared/artifact-document'
+import { matchStandaloneDiagramLine } from '@shared/diagram-embed'
+import {
+  maskTableMathPipes,
+  restoreTableMathPipeString,
+  splitClosedHtmlBeforeTable,
+  TABLE_MATH_PIPE_MASK,
+} from '@shared/markdown-table-math'
 import { documentExtensions, matchBlockMath } from './schema'
 
 /** Blocks Markdown has no node for, kept as written. */
@@ -35,6 +42,8 @@ export interface Read {
   gaps: string[]
   lead: string
   tail: string
+  /** Link reference definitions extracted from the document for resolving reference images/links. */
+  definitions: string
 }
 
 export interface Written {
@@ -146,12 +155,27 @@ export function documentBlocks(text: string): MarkdownBlock[] {
   const rawBlocks = markdownBlocks(text)
   const out: MarkdownBlock[] = []
   for (const block of rawBlocks) {
+    if (block.kind === 'HTMLBlock') {
+      const slice = text.slice(block.from, block.to)
+      const htmlSplit = splitClosedHtmlBeforeTable(slice)
+      if (htmlSplit) {
+        out.push({ from: block.from, to: block.from + htmlSplit.htmlEnd, kind: 'HTMLBlock' })
+        const tailBase = block.from + htmlSplit.tableStart
+        const tailSlice = slice.slice(htmlSplit.tableStart)
+        for (const sub of markdownBlocks(tailSlice)) {
+          out.push({ from: tailBase + sub.from, to: tailBase + sub.to, kind: sub.kind })
+        }
+        continue
+      }
+      out.push(block)
+      continue
+    }
     if (block.kind !== 'Paragraph') {
       out.push(block)
       continue
     }
     const slice = text.slice(block.from, block.to)
-    if (!slice.includes('$$') && !slice.includes('\\[')) {
+    if (!slice.includes('$$') && !slice.includes('\\[') && !slice.includes('kettu://')) {
       out.push(block)
       continue
     }
@@ -172,6 +196,15 @@ export function documentBlocks(text: string): MarkdownBlock[] {
       const nl = slice.indexOf('\n', pos)
       const lineEnd = nl < 0 ? slice.length : nl > pos && slice[nl - 1] === '\r' ? nl - 1 : nl
       const next = nl < 0 ? slice.length : nl + 1
+      const line = slice.slice(pos, lineEnd)
+      const diagram = backticks === 0 ? matchStandaloneDiagramLine(line) : null
+      if (diagram) {
+        flushPara()
+        parts.push({ from: block.from + pos, to: block.from + lineEnd, kind: 'DiagramEmbed' })
+        split = true
+        pos = next
+        continue
+      }
       const matched = backticks === 0 ? matchBlockMath(slice.slice(pos)) : null
       if (matched) {
         flushPara()
@@ -186,7 +219,7 @@ export function documentBlocks(text: string): MarkdownBlock[] {
       }
       if (paraStart < 0) paraStart = pos
       paraEnd = lineEnd
-      backticks = advanceInlineBackticks(slice.slice(pos, lineEnd), backticks)
+      backticks = advanceInlineBackticks(line, backticks)
       pos = next
     }
     flushPara()
@@ -197,7 +230,7 @@ export function documentBlocks(text: string): MarkdownBlock[] {
 }
 
 /** The link definitions a block needs to read its reference links, which are blocks of their own. */
-function definitionsOf(text: string): string {
+export function definitionsOf(text: string): string {
   return markdownBlocks(text)
     .filter((block) => block.kind === 'LinkReference')
     .map((block) => text.slice(block.from, block.to))
@@ -260,6 +293,55 @@ function protectCodeWhitespace(
   return changed ? { node: { ...node, content }, protected: true } : { node, protected: false }
 }
 
+function restoreTokenTableMathPipes(value: unknown): unknown {
+  if (typeof value === 'string') return restoreTableMathPipeString(value)
+  if (Array.isArray(value)) return value.map(restoreTokenTableMathPipes)
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(value)) out[k] = restoreTokenTableMathPipes(v)
+    return out
+  }
+  return value
+}
+
+function restoreJsonTableMathPipes(node: JSONContent): JSONContent {
+  let changed = false
+  let nextText = node.text
+  if (typeof nextText === 'string' && nextText.includes(TABLE_MATH_PIPE_MASK)) {
+    nextText = restoreTableMathPipeString(nextText)
+    changed = true
+  }
+  let nextAttrs = node.attrs
+  if (
+    nextAttrs &&
+    typeof nextAttrs.latex === 'string' &&
+    nextAttrs.latex.includes(TABLE_MATH_PIPE_MASK)
+  ) {
+    nextAttrs = { ...nextAttrs, latex: restoreTableMathPipeString(nextAttrs.latex) }
+    changed = true
+  }
+  let nextContent = node.content
+  if (nextContent) {
+    let childChanged = false
+    const mapped = nextContent.map((child) => {
+      const restored = restoreJsonTableMathPipes(child)
+      if (restored !== child) childChanged = true
+      return restored
+    })
+    if (childChanged) {
+      nextContent = mapped
+      changed = true
+    }
+  }
+  if (!changed) return node
+  return {
+    ...node,
+    ...(nextText !== undefined ? { text: nextText } : {}),
+    ...(nextAttrs !== undefined ? { attrs: nextAttrs } : {}),
+    ...(nextContent !== undefined ? { content: nextContent } : {}),
+  }
+}
+
 /** Reads and writes a document's Markdown with one schema; make one per page and keep it. */
 export class DocumentCodec {
   readonly schema: Schema
@@ -267,8 +349,11 @@ export class DocumentCodec {
   // A node never changes, so how it writes is worked out once.
   private readonly written = new WeakMap<PMNode, string>()
 
-  constructor() {
-    const extensions = documentExtensions()
+  constructor(options?: { inlineImages?: boolean; readOnlyTaskItems?: boolean }) {
+    const extensions = documentExtensions({
+      inlineImages: options?.inlineImages === true,
+      readOnlyTaskItems: options?.readOnlyTaskItems === true,
+    })
     this.schema = getSchema(extensions)
     this.manager = new MarkdownManager({ extensions })
   }
@@ -296,9 +381,11 @@ export class DocumentCodec {
 
   private lex(source: string): Token[] {
     const marked = this.manager.instance
-    return (new marked.Lexer(marked.defaults).lex(source) as unknown as Token[]).filter(
+    const prepared = maskTableMathPipes(source)
+    const tokens = (new marked.Lexer(marked.defaults).lex(prepared) as unknown as Token[]).filter(
       (token) => token.type !== 'space' && token.type !== 'def',
     )
+    return prepared !== source ? (restoreTokenTableMathPipes(tokens) as Token[]) : tokens
   }
 
   /** Whether `written` says what `source` says, both read with the document's link definitions. */
@@ -323,9 +410,11 @@ export class DocumentCodec {
     if (keepRaw?.(source, kind)) return raw(source, kind)
     try {
       const tail = definitions ? `\n\n${definitions}\n` : ''
-      const nodes = (this.manager.parse(source + tail).content ?? []).filter(
+      const prepared = maskTableMathPipes(source)
+      const parsed = (this.manager.parse(prepared + tail).content ?? []).filter(
         (node) => !(node.type === 'paragraph' && !node.content?.length),
       )
+      const nodes = prepared !== source ? parsed.map(restoreJsonTableMathPipes) : parsed
       if (nodes.length !== 1) return raw(source, kind)
       const node = softBreaks(nodes[0]!)
       this.schema.nodeFromJSON(node).check()
@@ -339,9 +428,11 @@ export class DocumentCodec {
   /** A block's Markdown as the nodes it reads as, however many, to draw a block kept as written. */
   nodesOf(source: string, definitions = ''): JSONContent[] {
     const tail = definitions ? `\n\n${definitions}\n` : ''
-    return (this.manager.parse(source + tail).content ?? []).filter(
+    const prepared = maskTableMathPipes(source)
+    const parsed = (this.manager.parse(prepared + tail).content ?? []).filter(
       (node) => !(node.type === 'paragraph' && !node.content?.length),
     )
+    return prepared !== source ? parsed.map(restoreJsonTableMathPipes) : parsed
   }
 
   private readBlocks(
@@ -363,7 +454,7 @@ export class DocumentCodec {
     })
     const lead = blocks.length ? text.slice(0, blocks[0]!.from) : text
     const tail = blocks.length ? text.slice(blocks[blocks.length - 1]!.to) : ''
-    return { content: { type: 'doc', content }, sources, gaps, lead, tail }
+    return { content: { type: 'doc', content }, sources, gaps, lead, tail, definitions }
   }
 
   read(text: string): Read {

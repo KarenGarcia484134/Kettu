@@ -1,13 +1,28 @@
 // Kettu's own record: a turn's rows, one per model, from what its agent reported.
 
+import { randomUUID } from 'node:crypto'
 import { harnessOf } from '@shared/agents'
 import type { AgentId, HarnessId, TokenTotals, TurnModelUsage, TurnUsage } from '@shared/thread'
 import { turnModelTotalTokens } from '@shared/turn-usage'
-import type { ModelTokens } from '../connection'
-import { estimateRowCost, normalizeModel, PRICES, type UsageRow } from './model'
+import type { CollectedTurn, ModelTokens } from '../connection'
+import { canonicalModel, estimateRowCost, normalizeModel, PRICES, type UsageRow } from './model'
 
 /** Harnesses whose output leaves the reasoning out, so the total adds it (OpenCode's own does). */
 const REASONING_APART: ReadonlySet<HarnessId> = new Set(['opencode'])
+
+/**
+ * Reasoning tokens reported apart from `output` (and therefore not already counted inside
+ * `tokens.output`). Qwen Code uses either convention depending on the backing provider, which
+ * `tokens.total` settles.
+ */
+function separateReasoning(harness: HarnessId, tokens: TokenTotals): number {
+  const thought = tokens.thought ?? 0
+  if (thought <= 0) return 0
+  if (REASONING_APART.has(harness)) return thought
+  if (harness !== 'qwen') return 0
+  const base = tokens.input + tokens.output + (tokens.cacheRead ?? 0) + (tokens.cacheWrite ?? 0)
+  return tokens.total === base + thought ? thought : 0
+}
 
 export interface RecordedTurn {
   /** Kettu's session id. */
@@ -32,7 +47,8 @@ export function recordRows(turn: RecordedTurn): UsageRow[] {
       : turn.tokens
         ? [{ model: turn.model ?? '', tokens: turn.tokens }]
         : []
-  const apart = REASONING_APART.has(harnessOf(turn.agentId))
+  const harness = harnessOf(turn.agentId)
+  const apart = REASONING_APART.has(harness)
   const rows = new Map<string, UsageRow>()
   for (const { model: name, tokens } of reported) {
     const model = normalizeModel(name)
@@ -55,7 +71,8 @@ export function recordRows(turn: RecordedTurn): UsageRow[] {
     }
     row.input += tokens.input
     row.output += tokens.output
-    if (row.reasoning !== null) row.reasoning += tokens.thought ?? 0
+    const reasoning = separateReasoning(harness, tokens)
+    if (apart || reasoning > 0) row.reasoning = (row.reasoning ?? 0) + reasoning
     row.cacheRead += tokens.cacheRead ?? 0
     row.cacheWrite += tokens.cacheWrite ?? 0
     rows.set(key, row)
@@ -63,9 +80,36 @@ export function recordRows(turn: RecordedTurn): UsageRow[] {
   const recorded = [...rows.values()].filter(
     (row) => row.input + row.output + (row.reasoning ?? 0) + row.cacheRead + row.cacheWrite > 0,
   )
-  // The page counts turns by one row each; the models of a turn share its time and key prefix.
-  if (recorded[0]) recorded[0].turn = 1
+  // The page counts turns by one row each, and the turns of a model by its own row in each.
+  recorded.forEach((row, i) => {
+    row.turn = i === 0 ? 1 : 0
+    row.modelTurn = 1
+  })
   return recorded
+}
+
+/**
+ * The rows of a small request Kettu made for itself, such as a title, which is no turn of a
+ * session, or made for a plugin, whose `pluginProject` it then counts under.
+ */
+export function recordHidden(
+  agentId: AgentId,
+  turn: CollectedTurn,
+  sessionId: string,
+  at: number,
+  project: string | null = null,
+): UsageRow[] {
+  return recordRows({
+    sessionId: 'kettu',
+    acpSessionId: sessionId,
+    agentId,
+    project,
+    turnEntryId: `task-${randomUUID()}`,
+    at,
+    tokens: turn.tokens,
+    models: turn.models ?? [],
+    model: turn.model,
+  }).map((row) => ({ ...row, turn: 0, modelTurn: 0 }))
 }
 
 /**
@@ -113,10 +157,11 @@ export function buildTurnUsage(
     const total = row.input + row.output + reasoning + row.cacheRead + row.cacheWrite
     if (total <= 0) continue
     const estimated = estimateRowCost(row)
-    const existing = grouped.get(row.model)
+    const model = canonicalModel(row.model)
+    const existing = grouped.get(model)
     if (!existing) {
-      grouped.set(row.model, {
-        model: row.model,
+      grouped.set(model, {
+        model,
         input: row.input,
         output: row.output,
         reasoning,

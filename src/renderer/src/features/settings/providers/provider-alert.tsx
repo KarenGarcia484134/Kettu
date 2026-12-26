@@ -13,6 +13,7 @@ import { useTranslation } from 'react-i18next'
 import { resolveConvertedProtocolProbe } from '@shared/agent-providers'
 import {
   PROVIDER_PROTOCOLS,
+  providerKeyAddresses,
   type ProviderEndpoints,
   type ProviderErrorKind,
   type ProviderProtocol,
@@ -25,6 +26,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui
 import { openSettingsRow } from '@renderer/stores/view'
 import { SetButton } from '../controls'
 import {
+  consoleInText,
   extractReadableServerError,
   openExternalUrl,
   protocolBrandId,
@@ -67,6 +69,49 @@ export function EndpointHintTooltip({ hint }: { hint: string }) {
   )
 }
 
+/** Shown while the saved key was entered for another address and waits for the user. */
+export function UnconfirmedKeyAlert({
+  endpoints,
+  onConfirm,
+  onReplace,
+}: {
+  endpoints: ProviderEndpoints
+  onConfirm: () => Promise<void>
+  onReplace: () => void
+}) {
+  const { t } = useTranslation('settings')
+  const [busy, setBusy] = useState(false)
+  return (
+    <div className="k-alert kmp-alert" data-tone="amber" role="status">
+      <Icon icon={Alert02Icon} size={18} />
+      <span className="k-alert__body">
+        <b>{t('providers.detail.unconfirmedKey.title')}</b>
+        <small>{t('providers.detail.unconfirmedKey.detail')}</small>
+        {providerKeyAddresses(endpoints).map((address) => (
+          <small key={address} className="kmp-alert__raw k-mono">
+            {address}
+          </small>
+        ))}
+      </span>
+      <span className="kmp-alert__act">
+        <SetButton
+          size="sm"
+          loading={busy}
+          onClick={() => {
+            setBusy(true)
+            void onConfirm().finally(() => setBusy(false))
+          }}
+        >
+          {t('providers.detail.unconfirmedKey.confirm')}
+        </SetButton>
+        <SetButton size="sm" variant="ghost" onClick={onReplace}>
+          {t('providers.list.actionChangeKey')}
+        </SetButton>
+      </span>
+    </div>
+  )
+}
+
 export interface ProviderErrorAlertProps {
   errorKind: ProviderErrorKind
   httpStatus?: number | null
@@ -80,6 +125,8 @@ export interface ProviderErrorAlertProps {
   onEditAddress?: () => void
   onChangeKey?: () => void
   retrying?: boolean
+  /** While adding: one without money left can be added all the same. */
+  adding?: boolean
 }
 
 export function ProviderErrorAlert({
@@ -94,6 +141,7 @@ export function ProviderErrorAlert({
   onEditAddress,
   onChangeKey,
   retrying = false,
+  adding = false,
 }: ProviderErrorAlertProps) {
   const { t } = useTranslation('settings')
   const consoleLabel = consoleName || providerName
@@ -103,17 +151,21 @@ export function ProviderErrorAlert({
       case 'auth_invalid':
         return {
           title: t('providers.errors.authInvalidTitle'),
-          detail: t('providers.errors.authInvalidDetail', { console: consoleLabel }),
+          detail: t('providers.errors.authInvalidDetail', { console: consoleInText(consoleLabel) }),
         }
       case 'auth_forbidden':
         return {
           title: t('providers.errors.authForbiddenTitle'),
-          detail: t('providers.errors.authForbiddenDetail', { console: consoleLabel }),
+          detail: t('providers.errors.authForbiddenDetail', {
+            console: consoleInText(consoleLabel),
+          }),
         }
       case 'insufficient_balance':
         return {
           title: t('providers.errors.insufficientBalanceTitle'),
-          detail: t('providers.errors.insufficientBalanceDetail'),
+          detail: adding
+            ? t('providers.add.outOfBalanceDetail')
+            : t('providers.errors.insufficientBalanceDetail'),
         }
       case 'rate_limited':
         return {
@@ -152,7 +204,11 @@ export function ProviderErrorAlert({
   const topUpHref = dashboardUrl || consoleUrl || null
 
   return (
-    <div className="k-alert kmp-alert" data-tone="red" role="alert">
+    <div
+      className="k-alert kmp-alert"
+      data-tone={adding && errorKind === 'insufficient_balance' ? 'amber' : 'red'}
+      role="alert"
+    >
       <Icon icon={Alert02Icon} size={18} />
       <span className="k-alert__body">
         <b>{title}</b>
@@ -206,7 +262,7 @@ export function ProviderErrorAlert({
           <SetButton
             size="sm"
             variant="ghost"
-            onClick={() => openSettingsRow('browser', null, 'proxy')}
+            onClick={() => openSettingsRow('advanced', null, 'proxy')}
           >
             {t('providers.errors.actionProxySettings')}
           </SetButton>

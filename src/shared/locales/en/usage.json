@@ -68,12 +68,12 @@
   },
   "figures": {
     "label": "Figures",
+    "shared": "{{accounts}} are used through the same agent, so their usage can’t be told apart. These figures are for all of them.",
     "cost": "Est. cost",
     "unpriced": "{{tokens}} tokens of models without a price are not counted",
     "none": "No usage",
     "tokens": "Tokens",
     "cache": "From cache",
-    "mix": "Token mix",
     "since": "Since {{date}}",
     "noneYesterday": "None by this time yesterday",
     "noneBefore_one": "None the day before",
@@ -104,17 +104,23 @@
     },
     "unpricedShort": "{{tokens}} not priced",
     "noPrice": "No model used had a price",
-    "saved": "<ok>{{cost}} saved</ok> at API prices",
+    "saved": "{{cost}} saved",
     "savedNone": "Nothing saved at API prices",
     "cacheNone": "Nothing was read from the cache",
     "cacheParts": "<b>{{read}}</b> read · <b>{{written}}</b> written",
-    "bars": {
-      "day_one": "{{count}} day",
-      "day_other": "{{count}} days",
-      "week_one": "{{count}} week",
-      "week_other": "{{count}} weeks",
-      "month_one": "{{count}} month",
-      "month_other": "{{count}} months"
+    "savedAt": "At API prices",
+    "parts": {
+      "cacheRead": "Read",
+      "cacheWrite": "Write",
+      "input": "Input",
+      "output": "Output",
+      "reasoning": "Reasoning"
+    },
+    "costBefore": {
+      "unpriced": "The previous period's cost can't be estimated",
+      "unpricedShort": "Earlier cost unknown",
+      "partly": "Part of the previous period's cost can't be estimated",
+      "partlyShort": "Earlier cost partial"
     }
   },
   "cache": {
@@ -201,6 +207,7 @@
     "failedNote": "Couldn’t read plan usage",
     "neverRead": "Couldn’t read the plan usage.",
     "lastRead": "Last read {{ago}}",
+    "awaitsRun": "Updates the next time {{name}} runs",
     "nextReset": "Next reset: {{window}}, {{time}}",
     "notStarted": "Not started",
     "reached": "Used up",
@@ -211,9 +218,13 @@
     "extraUsage": "Extra usage",
     "balance": "Balance",
     "addOnCredits": "Add-on credits",
+    "orgResourcePack": "Org resource pack",
+    "dedicatedCredits": "Dedicated credits",
     "workspaceAiCredits": "Workspace AI Credits",
     "rechargeBalance": "Recharge balance",
     "bonusBalance": "Bonus balance",
+    "bonusCredits": "Bonus credits",
+    "paidOverage": "Paid overage on · charges so far",
     "expiresOn": "Expires {{date}}",
     "expiredOn": "Expired {{date}}",
     "units": {
@@ -247,7 +258,11 @@
     "todayTokens": "today’s tokens",
     "last30": "Last 30d <b>{{tokens}}</b>",
     "last30Cost": "Last 30d <b>{{tokens}}</b> · est. <b>{{cost}}</b>",
-    "noRecentUsage": "No usage in last 30 days"
+    "noRecentUsage": "No usage in last 30 days",
+    "day_one": "<b>{{requests}}</b> request",
+    "day_other": "<b>{{requests}}</b> requests",
+    "dayCost_one": "<b>{{requests}}</b> request · est. <b>{{cost}}</b>",
+    "dayCost_other": "<b>{{requests}}</b> requests · est. <b>{{cost}}</b>"
   },
   "quota": {
     "title": "Plan quota",
@@ -255,13 +270,15 @@
     "readingTime": "Reading…",
     "allModels": "All models",
     "thisMonth": "Month",
-    "hoverHint": "Hover a row to see how much of the window has passed",
+    "tickHint": "The line on a bar shows how much of the window has passed",
     "viewAccountUsage": "View account usage",
     "usingCredits": "Using credits",
     "usingExtraUsage": "Using extra usage",
+    "usingResourcePack": "Using resource pack",
     "creditsNote": "Used-up windows draw from credits first",
     "creditsOutWaiting": "Credits ran out too; waiting for reset",
     "failedLastReadKept": "Last read {{ago}}; figures above are from then",
+    "noPlanUsage": "None of its connected providers reports plan usage.",
     "notYetLong": "No plan usage reported yet. It will appear after this agent sends its next request.",
     "remainingOnly": "{{amount}} left",
     "cardsLabel": "Plan quota by account",
@@ -278,7 +295,11 @@
       "outShort_other": "<b>{{count}}</b> running out early",
       "nextReset": "Resets in <b>{{time}}</b>",
       "ok": "All good",
-      "tightest": "Tightest window <b>{{percent}}%</b>"
+      "tightest": "Tightest window <b>{{percent}}%</b>",
+      "outIn": "Runs out in {{time}}",
+      "more": "More",
+      "moreWindows_one": "{{count}} more window",
+      "moreWindows_other": "{{count}} more windows"
     },
     "sort": {
       "label": "Sort",
@@ -295,9 +316,21 @@
       "windowLeft": "Window left",
       "atPace": "At this pace",
       "runsOutAt": "Runs out ~{{time}}",
-      "projectedAtReset": "~{{percent}}% at reset",
+      "projectedUsedAtReset": "~{{percent}}% used at reset",
+      "projectedLeftAtReset": "~{{percent}}% left at reset",
       "status": "Status",
       "resets": "Resets"
+    },
+    "failure": {
+      "networkHost": "Network or proxy error reaching {{host}}",
+      "network": "Network or proxy error",
+      "proxyHint": "Set a per-agent proxy in <link>Settings › Agents</link>",
+      "verifyAccount": "Account verification required",
+      "verifyAction": "Verify account",
+      "learnMore": "Learn more",
+      "auth": "Sign-in expired; sign in again",
+      "openAgentSettings": "Open Settings › Agents",
+      "detail": "Couldn’t read plan usage: {{detail}}"
     },
     "empty": {
       "title": "No subscription agents signed in yet",
@@ -308,6 +341,33 @@
       "withUnreported_one": "{{name}} doesn’t report plan quota; API-key and custom-provider agents have no plan and show only under Usage statistics.",
       "withUnreported_other": "{{name}} don’t report plan quota; API-key and custom-provider agents have no plan and show only under Usage statistics.",
       "apiKeyOnly": "API-key and custom-provider agents have no plan quota and show only under Usage statistics."
+    },
+    "sections": {
+      "native": "Subscription accounts"
+    },
+    "external": {
+      "kindNative": "Subscription",
+      "kindPlugin": "Plugin",
+      "kindProvider": "Model API",
+      "mergedCount_one": "{{count}} merged into existing card",
+      "mergedCount_other": "{{count}} merged into existing cards",
+      "includeInRing": "Include in main ring",
+      "includeInRingAria": "Include {{source}} in sidebar plan ring and summary",
+      "inRingAuto": "Shown in main ring",
+      "ringShort": "Ring",
+      "manage": "Manage",
+      "needsSetup": "Finish setup in plugin or provider settings to read plan quotas.",
+      "configure": "Configure",
+      "noCards": "Connected, but no quota accounts were returned.",
+      "pooled_one": "{{count}} account",
+      "pooled_other": "{{count}} accounts",
+      "activeRoute": "Active",
+      "mergedBadge_one": "{{count}} source",
+      "mergedBadge_other": "Merged {{count}} sources",
+      "provenanceTitle": "Quota sources for this account",
+      "provenanceLatest": "Latest",
+      "hiddenMergedNote_one": "All accounts from {{sources}} matched existing cards and were merged automatically.",
+      "hiddenMergedNote_other": "All accounts from {{sources}} matched existing cards and were merged automatically."
     }
   },
   "activity": {
@@ -386,7 +446,8 @@
     "drillClear": "Clear",
     "filtered": "Filtered",
     "drillAction": "Filter usage by {{name}}",
-    "drillClearAction": "Remove {{name}} filter"
+    "drillClearAction": "Remove {{name}} filter",
+    "sharedTurns": "A turn can use several models, so their turns add up to more than the total."
   },
   "drill": {
     "label": "Active filters",
@@ -395,6 +456,29 @@
     "remove": "Remove {{kind}} filter: {{name}}",
     "clearAgent": "Clear agent filter",
     "clearAll": "Clear filters"
+  },
+  "window": {
+    "label": "Plan window",
+    "names": {
+      "five_hour": "5h window",
+      "daily": "Daily window",
+      "seven_day": "Weekly window",
+      "monthly": "Monthly window",
+      "annual": "Annual window",
+      "minutes": "{{count}}m window",
+      "hours": "{{count}}h window",
+      "days": "{{count}}d window",
+      "other": "{{window}} window"
+    },
+    "span": "{{from}} – {{to}} (reset)",
+    "spanEstimated": "About {{from}} – {{to}} (reset); the start is not reported, so it is worked out from the calendar",
+    "counted_one": "Usage is stored in 15-minute steps: counted from {{time}}, so up to {{count}} minute before the window may be included",
+    "counted_other": "Usage is stored in 15-minute steps: counted from {{time}}, so up to {{count}} minutes before the window may be included",
+    "wholeAccount": "Counts every model used, not only {{pool}}",
+    "read": "Quota read {{ago}}",
+    "notStarted": "{{window}}: the next one has not started. Showing {{range}} until it does.",
+    "over": "{{window}}: reset {{time}}, and the next one has not been read yet. Showing {{range}} until it is.",
+    "open": "View usage in this window"
   },
   "export": {
     "button": "Export",
@@ -425,6 +509,7 @@
     "description_web": "Kettu counts the tokens of every turn it runs from now on. To include what the agents used before, and in a terminal, count from their logs on {{host}}.",
     "fromComputer": "Count usage on this computer",
     "fromComputer_web": "Count usage on {{host}}",
+    "openSettings": "Open Settings",
     "waiting": "Kettu counts the tokens of every turn it runs from now on."
   },
   "error": {
@@ -475,8 +560,8 @@
     "fromComputer": {
       "name": "Usage on this computer",
       "name_web": "Usage on {{host}}",
-      "description": "Also count Claude Code, Codex, opencode, Pi, Google Antigravity, Grok, and ZCode logs from outside Kettu. Token counts, models and times only, never content.",
-      "description_web": "Also count Claude Code, Codex, opencode, Pi, Google Antigravity, Grok, and ZCode logs on {{host}} from outside Kettu. Token counts, models and times only, never content.",
+      "description": "Also count local CLI logs from outside Kettu (Claude Code, Codex, opencode, Pi, Oh My Pi, Google Antigravity, Gemini CLI, GitHub Copilot, CodeBuddy, DeepSeek, Kimi Code, MiniMax, Grok, Qoder, Qoder CN, ZCode, Cline, Qwen Code, Kilo Code, goose, Hermes Agent, Mistral Vibe, and Devin), including auto-discovered profile folders. Token counts, models and times only, never content.",
+      "description_web": "Also count local CLI logs on {{host}} from outside Kettu (Claude Code, Codex, opencode, Pi, Oh My Pi, Google Antigravity, Gemini CLI, GitHub Copilot, CodeBuddy, DeepSeek, Kimi Code, MiniMax, Grok, Qoder, Qoder CN, ZCode, Cline, Qwen Code, Kilo Code, goose, Hermes Agent, Mistral Vibe, and Devin), including auto-discovered profile folders. Token counts, models and times only, never content.",
       "keywords": "logs history import tokens statistics"
     },
     "logToggle": "Scan local logs for {{agent}}",
@@ -497,7 +582,7 @@
     "reimport": {
       "button": "Re-import…",
       "title": "Re-import {{agent}}’s logs?",
-      "description": "Kettu forgets what it imported from {{agent}} and reads its logs again. History the agent has since deleted from its logs cannot come back.",
+      "description": "Kettu clears data imported from {{agent}} and reads its logs again. History already deleted from its logs cannot be recovered.",
       "confirm": "Re-import"
     },
     "sidebar": {
@@ -511,10 +596,11 @@
     "indicators": {
       "name": "Composer usage indicators",
       "description": "Choose which live indicators appear on the session composer bar.",
-      "keywords": "usage indicators composer bar context window model quota reset time status bar",
+      "keywords": "usage indicators composer bar context window model quota reset time cache hit rate status bar",
       "context": "Context window",
       "quota": "Model quota",
-      "reset": "Quota reset"
+      "reset": "Quota reset",
+      "cacheHit": "Cache hit rate"
     },
     "tokenUnit": {
       "name": "Token unit",
@@ -537,12 +623,20 @@
         "bundled": "Bundled"
       }
     },
+    "turnDisplay": {
+      "name": "Reply usage button",
+      "description": "What the per-turn usage button under a reply shows. Models without a known price always show tokens.",
+      "keywords": "turn usage reply button cost tokens both dollars price per turn",
+      "cost": "Cost",
+      "tokens": "Tokens",
+      "both": "Both"
+    },
     "clear": {
       "name": "Clear Kettu’s record",
-      "description": "Deletes what Kettu counted. Agents’ own logs stay.",
+      "description": "Deletes only what Kettu counted; agents’ own logs are not affected.",
       "button": "Clear…",
       "title": "Clear Kettu’s usage record?",
-      "confirm": "Clear record"
+      "confirm": "Clear"
     }
   },
   "timeOfDay": {
@@ -580,12 +674,12 @@
     },
     "confirm": {
       "title": "Use a rate-limit reset?",
-      "body": "This restarts the usage windows of {{account}} now. It can’t be undone.",
-      "one": "It uses the reset that runs out {{time}}.",
-      "oneNever": "It uses the reset you hold, which has no expiry.",
+      "body": "The usage window for {{account}} restarts immediately.",
+      "one": "Uses the card expiring {{time}} (cannot be undone).",
+      "oneNever": "Uses this non-expiring card (cannot be undone).",
       "which": "The reset to use",
       "soonest": "runs out first",
-      "use": "Use reset"
+      "use": "Use"
     },
     "result": {
       "reset": "Reset used: the usage windows of {{account}} started again.",
@@ -600,5 +694,10 @@
     "logs": "{{agents}} from their own logs",
     "kettu": "{{agents}} from Kettu’s record",
     "zone": "Times in {{zone}}"
+  },
+  "missing": {
+    "text": "{{names}} did not answer, so these figures are not complete.",
+    "unknown": "Usage unknown",
+    "why": "This account's usage is on {{names}}, which did not answer."
   }
 }

@@ -7,6 +7,7 @@ import {
   type ControlOverlayState,
   type ControlPoint,
 } from '@shared/control'
+import { shownReduceMotion } from '@shared/settings'
 import { ControlPointer } from '@renderer/components/control/control-pointer'
 import { HeldBubble } from '@renderer/components/control/held-bubble'
 import { PillDock } from '@renderer/components/control/pill-dock'
@@ -14,7 +15,7 @@ import { SurfaceLight } from '@renderer/components/control/surface-light'
 import { SurfacePill } from '@renderer/components/control/surface-pill'
 import { useHeldBubble } from '@renderer/components/control/use-held-bubble'
 import { useOverlaySettings } from '@renderer/components/control/overlay-runtime'
-import { setWindowBlurred } from '@renderer/lib/page-visibility'
+import { setBackgroundMotion, setWindowBlurred } from '@renderer/lib/page-visibility'
 import { useSurfacePill } from '@renderer/stores/surface-pill'
 
 const overlay = (window.kettu as unknown as ControlOverlayApi).overlay
@@ -31,7 +32,7 @@ function isControlTarget(target: EventTarget | null): boolean {
 
 /** The page over a surface an agent uses, in the overlay main stacks on it. */
 export function OverlayRoot() {
-  const reduceMotion = useOverlaySettings((s) => s.appearance.reduceMotion)
+  const reduceMotion = useOverlaySettings((s) => shownReduceMotion(s.appearance))
   return (
     <MotionConfig reducedMotion={reduceMotion === 'always' ? 'always' : 'user'}>
       <OverlayPage />
@@ -47,6 +48,7 @@ function OverlayPage() {
   const { t } = useTranslation('control')
   const [state, setState] = useState<ControlOverlayState | null>(null)
   const [hostFocused, setHostFocused] = useState(true)
+  const backgroundMotion = useOverlaySettings((s) => s.appearance.backgroundMotion)
   const [act, setAct] = useState<{ count: number; at: ControlPoint | null }>({
     count: 0,
     at: null,
@@ -81,6 +83,8 @@ function OverlayPage() {
     held(null)
   }, [held])
 
+  useEffect(() => setBackgroundMotion(backgroundMotion), [backgroundMotion])
+
   useEffect(() => {
     const off = overlay.onEvent((event) => {
       if (event.type === 'state') {
@@ -94,6 +98,8 @@ function OverlayPage() {
           lastScrollHeldAt.current = 0
           clear()
           setPointer(null)
+          // Unmounted ripples never end their animation, so they would play again on hand back.
+          setClicks([])
         }
         return
       }
@@ -268,7 +274,8 @@ function OverlayPage() {
             act={act.count}
             at={act.at}
             radius={state.radius > 0 ? `0 0 ${state.radius}px ${state.radius}px` : 0}
-            paused={!hostFocused}
+            paused={!hostFocused && !backgroundMotion}
+            resizing={state.resizing}
           />
         )}
       </AnimatePresence>

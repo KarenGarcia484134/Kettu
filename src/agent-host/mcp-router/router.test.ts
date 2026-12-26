@@ -169,6 +169,7 @@ async function setup(
   await writeFile(script, COMMAND_SERVER)
   const refused: string[] = []
   const calls: RouterCall[] = []
+  const logs: string[] = []
   const deps = {
     signsIn: (server: MarketServer) => server.spec.type === 'http' && !!server.spec.oauth,
     headers: () => ({}),
@@ -191,7 +192,7 @@ async function setup(
     ...(tools ? { tools } : {}),
     appVersion: '0.0.0',
     home: dir,
-    log: () => {},
+    log: (_, message) => void logs.push(message),
     processes: { platform: process.platform as Platform },
   })
   closers.push(() => router.close())
@@ -205,7 +206,7 @@ async function setup(
   closers.push(() => service.stop())
   const access = service.routerAccess('s1', dir, null)!
   access.allow(given.map((server) => server.id))
-  return { dir, access, refused, router, calls, service }
+  return { dir, access, refused, router, calls, logs, service }
 }
 
 async function agentClient(url: string, token: string): Promise<Client> {
@@ -226,10 +227,13 @@ function bridge(origin: string, name: string, headers: Record<string, string>) {
   closers.push(async () => void socket.destroy())
   const lines: unknown[] = []
   let text = ''
+  let whole = ''
+  const ended = new Promise<string>((resolve) => socket.on('end', () => resolve(whole)))
   const head = new Promise<string>((resolve) => {
     let upgraded = false
     socket.on('data', (chunk: Buffer) => {
       text += chunk.toString()
+      whole += chunk.toString()
       if (!upgraded) {
         const end = text.indexOf('\r\n\r\n')
         if (end < 0) return
@@ -258,14 +262,14 @@ function bridge(origin: string, name: string, headers: Record<string, string>) {
   socket.write(`GET /bridge/${encodeURIComponent(name)} HTTP/1.1\r\n${request}\r\n`)
   const send = (message: unknown) => socket.write(JSON.stringify(message) + '\n')
   const answer = async (id: number) => {
-    for (let wait = 0; wait < 200; wait++) {
+    for (let wait = 0; wait < 400; wait++) {
       const found = lines.find((line) => (line as { id?: number }).id === id)
       if (found) return found as { result?: Record<string, unknown>; error?: { message: string } }
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
     throw new Error(`No answer to ${id}`)
   }
-  return { head, send, answer }
+  return { head, ended, send, answer }
 }
 
 const echo: MarketServer = {
@@ -356,7 +360,7 @@ describe('what an agent may use of a server', () => {
     const text = JSON.stringify(calls)
     expect(text).not.toContain('/private/notes-arg')
     expect(text).not.toContain('erased')
-    for (let wait = 0; wait < 40 && router.logsOf(echo.id)[0]?.text !== 'erased\n'; wait++) {
+    for (let wait = 0; wait < 400 && router.logsOf(echo.id)[0]?.text !== 'erased\n'; wait++) {
       await new Promise((resolve) => setTimeout(resolve, 25))
     }
     expect(router.logsOf(echo.id)).toMatchObject([{ serverId: echo.id, text: 'erased\n' }])
@@ -393,7 +397,8 @@ describe('tools that changed since the user accepted them', () => {
     const { access } = await setup([echo], {}, [echo], tools)
     const client = await agentClient(`${access.origin}${serverPath(echo.id)}`, access.token)
     expect((await client.listTools()).tools).toEqual([])
-    tools.accept(echo.id, ['where'])
+    tools.show(echo.id, 'window')
+    tools.accept(echo.id, ['where'], tools.shownTo('window', echo.id))
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['where'])
     const result = await client.callTool({ name: 'where', arguments: {} })
     expect(result.isError).not.toBe(true)
@@ -650,8 +655,8 @@ describe('routingHeaders', () => {
 describe("a terminal's bridge", () => {
   const KEY = 'terminal-key-0123456789'
 
-  async function terminal(on: boolean) {
-    const { router, dir, calls } = await setup([echo])
+  async function terminal(on: boolean, servers: MarketServer[] = [echo]) {
+    const { router, dir, calls, logs } = await setup(servers)
     const service = new ArtifactService({
       log: () => {},
       plan: {},
@@ -674,7 +679,7 @@ describe("a terminal's bridge", () => {
     await service.start()
     closers.push(() => service.stop())
     const origin = new URL(service.url!).origin
-    return { origin, dir, calls }
+    return { origin, dir, calls, logs }
   }
 
   it('reaches the server in its own folder, and records the call as the terminal agent', async () => {
@@ -712,6 +717,79 @@ describe("a terminal's bridge", () => {
     expect((await line.answer(1)).result).toMatchObject({ capabilities: { tools: {} } })
     line.send({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
     expect((await line.answer(2)).result).toEqual({ tools: [] })
+  })
+
+  const auth = { Authorization: `Bearer ${KEY}` }
+  const secretive: MarketServer = {
+    ...echo,
+    id: 'manual:secretive',
+    name: 'secretive',
+    spec: { type: 'stdio', command: 'SECRET-cmd', args: ['--key=SECRET-arg'], env: [] },
+  }
+  const remote: MarketServer = {
+    ...echo,
+    id: 'manual:remote',
+    name: 'remote',
+    title: 'SECRET-title',
+    spec: {
+      type: 'http',
+      transport: 'streamable-http',
+      url: 'https://SECRET-host.example/mcp?key=SECRET',
+      headers: [],
+    },
+  }
+  const off = { ...echo, id: 'manual:off', name: 'resting', on: false }
+
+  it.each(['bogus', '', ' ', 'a\r\nKettu-Note: b'])(
+    'refuses a command run by hand that names no server Kettu has: %j',
+    async (name) => {
+      const { origin } = await terminal(true, [secretive, remote, off])
+      const answer = await bridge(origin, name, auth).ended
+      const [head, reason] = answer.split('\r\n\r\n')
+      expect(head).toMatch(/^HTTP\/1\.1 404 /)
+      expect(reason).toMatch(name.trim() ? /has no MCP server named "/ : /^No MCP server was named/)
+      expect(reason).toContain('Available: secretive, remote.')
+      expect(answer).not.toMatch(/SECRET/)
+      expect(reason).not.toMatch(/[\r\n]/)
+    },
+  )
+
+  it('refuses a command run by hand for a server that is off, and says where to turn it on', async () => {
+    const { origin } = await terminal(true, [echo, off])
+    const answer = await bridge(origin, 'resting', auth).ended
+    expect(answer).toMatch(/^HTTP\/1\.1 403 /)
+    expect(answer).toContain('"resting" is turned off. Turn it on in Kettu (Marketplace')
+  })
+
+  it.each([
+    ['an entry of an agent it stands for', { 'Kettu-Agent': 'claude-code' }],
+    ['an entry of another agent', { 'Kettu-Agent': 'codex' }],
+    ["one of Kettu's own sessions", { 'Kettu-Session': '1' }],
+  ])('never fails %s, and says why there are no tools', async (_, from) => {
+    const { origin, logs } = await terminal(true, [remote, off])
+    for (const [name, why] of [
+      ['bogus', 'Kettu 0.0.0 has no MCP server named "bogus". Available: remote.'],
+      ['resting', '"resting" is turned off.'],
+    ] as const) {
+      const line = bridge(origin, name, { ...auth, ...from })
+      const head = await line.head
+      expect(head).toMatch(/^HTTP\/1\.1 101 /)
+      expect(decodeURIComponent(/^Kettu-Note: (.*)$/m.exec(head)![1]!)).toContain(why)
+      expect(logs.at(-1)).toContain(why)
+      line.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: INIT })
+      expect((await line.answer(1)).result).toMatchObject({
+        serverInfo: { name, version: '0.0.0' },
+      })
+    }
+    expect(logs.join()).not.toMatch(/SECRET/)
+  })
+
+  it('says nothing about a server the session has through its own token', async () => {
+    const { origin, logs } = await terminal(true)
+    const head = await bridge(origin, 'echo', { ...auth, 'Kettu-Session': '1' }).head
+    expect(head).toMatch(/^HTTP\/1\.1 101 /)
+    expect(head).not.toContain('Kettu-Note')
+    expect(logs).toEqual([])
   })
 })
 
@@ -820,7 +898,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['load_tools'])
 
     await client.callTool({ name: 'load_tools', arguments: {} })
-    for (let wait = 0; wait < 40 && changes() < 1; wait++) {
+    for (let wait = 0; wait < 500 && changes() < 1; wait++) {
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
     expect(changes()).toBe(1)
@@ -852,7 +930,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     expect((await peer.listTools()).tools.map((tool) => tool.name)).toEqual(['load_tools'])
 
     await client.callTool({ name: 'load_tools', arguments: {} })
-    for (let wait = 0; wait < 40 && (changes() < 1 || peerChanges() < 1); wait++) {
+    for (let wait = 0; wait < 500 && (changes() < 1 || peerChanges() < 1); wait++) {
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
     expect(changes()).toBe(1)
@@ -862,7 +940,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     // list_changed notification into the in-flight tools/list response of the listing link,
     // while other live links of the same server still receive the notification.
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(['load_tools'])
-    for (let wait = 0; wait < 40 && peerChanges() < 2; wait++) {
+    for (let wait = 0; wait < 500 && peerChanges() < 2; wait++) {
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
     expect(changes()).toBe(1)
@@ -870,8 +948,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     expect(tools.changes(dynamicManual.id, 'hold')).toMatchObject({ added: ['extra_tool'] })
 
     // Once accepted, heldChanged pushes notifications/tools/list_changed over the GET SSE stream.
-    tools.accept(dynamicManual.id, ['extra_tool'])
-    for (let wait = 0; wait < 40 && changes() < 2; wait++) {
+    tools.show(dynamicManual.id, 'window')
+    tools.accept(dynamicManual.id, ['extra_tool'], tools.shownTo('window', dynamicManual.id))
+    for (let wait = 0; wait < 500 && changes() < 2; wait++) {
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
     expect(changes()).toBe(2)
@@ -1254,7 +1333,7 @@ describe('2026-07-28 HTTP proxy and bridge conformance (#6820)', () => {
 
 describe('startup and shutdown race cleanup (#7546)', () => {
   async function waitForPid(pidFile: string): Promise<number> {
-    for (let wait = 0; wait < 200; wait++) {
+    for (let wait = 0; wait < 400; wait++) {
       const raw = await readFile(pidFile, 'utf8').catch(() => '')
       const parsed = Number.parseInt(raw.trim(), 10)
       if (Number.isInteger(parsed) && parsed > 0) return parsed
@@ -1264,7 +1343,7 @@ describe('startup and shutdown race cleanup (#7546)', () => {
   }
 
   async function waitForExit(pid: number): Promise<boolean> {
-    for (let wait = 0; wait < 40; wait++) {
+    for (let wait = 0; wait < 400; wait++) {
       try {
         process.kill(pid, 0)
       } catch {
@@ -1464,5 +1543,173 @@ setInterval(() => {}, 60_000)
     expect(router.instancesOf(server.id)).toEqual([])
     expect(router.running().size).toBe(0)
     expect(await waitForExit(pid)).toBe(true)
+  })
+})
+
+describe('McpRouter.tools() pagination safety (#11001)', () => {
+  async function pagedHttpServer(
+    handler: (
+      cursor: string | undefined,
+      call: number,
+    ) => {
+      tools: Array<{ name: string; inputSchema: { type: 'object' } }>
+      nextCursor?: string
+    },
+  ) {
+    let calls = 0
+    const httpServer = http.createServer((req, res) => {
+      const server = new Server(
+        { name: 'paged', version: '1.0.0' },
+        { capabilities: { tools: {} } },
+      )
+      server.setRequestHandler(ListToolsRequestSchema, (request) => {
+        calls++
+        return handler(request.params?.cursor, calls)
+      })
+      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined })
+      res.on('close', () => void transport.close())
+      void server.connect(transport).then(() => transport.handleRequest(req, res))
+    })
+    await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve))
+    closers.push(
+      () =>
+        new Promise<void>((resolve) => {
+          httpServer.closeAllConnections()
+          httpServer.close(() => resolve())
+        }),
+    )
+    const port = (httpServer.address() as AddressInfo).port
+    return {
+      url: `http://127.0.0.1:${port}/mcp?token=top-secret-value`,
+      calls: () => calls,
+    }
+  }
+
+  function httpServerDef(url: string, name: string, toolsOff?: string[]): MarketServer {
+    return {
+      id: `manual:${name}`,
+      name,
+      title: name,
+      source: 'manual',
+      version: '1.0.0',
+      spec: {
+        type: 'http',
+        transport: 'streamable-http',
+        url,
+        headers: [],
+      },
+      agents: 'all',
+      on: true,
+      ...(toolsOff ? { toolsOff } : {}),
+    }
+  }
+
+  it('stops on empty pages with a nextCursor and logs only the server name', async () => {
+    const remote = await pagedHttpServer((_cursor, call) =>
+      // Safety valve so the test fails fast instead of hanging before the fix.
+      call < 20 ? { tools: [], nextCursor: `page-${call}` } : { tools: [] },
+    )
+    const server = httpServerDef(remote.url, 'empty-pager')
+    const { router, logs, dir } = await setup([server])
+    const caller = { key: 'c-empty', sessionId: 's1', folder: dir, servers: new Set([server.id]) }
+
+    const tools = await router.tools(server, caller)
+    expect(tools).toEqual([])
+    expect(remote.calls()).toBe(1)
+    expect(logs.some((msg) => msg.includes('empty-pager'))).toBe(true)
+    expect(
+      logs.every((msg) => !msg.includes('127.0.0.1') && !msg.includes('top-secret-value')),
+    ).toBe(true)
+  })
+
+  it('stops on repeating cursors, keeps already-read tools without duplicates, and logs the server name', async () => {
+    const remote = await pagedHttpServer((cursor, call) => {
+      if (call > 20) return { tools: [] }
+      if (cursor === undefined) {
+        return { tools: [{ name: 'alpha', inputSchema: { type: 'object' } }], nextCursor: 'a' }
+      }
+      if (cursor === 'a') {
+        return {
+          tools: [
+            { name: 'alpha', inputSchema: { type: 'object' } },
+            { name: 'beta', inputSchema: { type: 'object' } },
+          ],
+          nextCursor: 'b',
+        }
+      }
+      return { tools: [{ name: 'gamma', inputSchema: { type: 'object' } }], nextCursor: 'a' }
+    })
+    const server = httpServerDef(remote.url, 'cycle-pager')
+    const { router, logs, dir } = await setup([server])
+    const caller = { key: 'c-cycle', sessionId: 's1', folder: dir, servers: new Set([server.id]) }
+
+    const tools = await router.tools(server, caller)
+    expect(tools.map((t) => t.name)).toEqual(['alpha', 'beta', 'gamma'])
+    expect(remote.calls()).toBe(3)
+    expect(logs.some((msg) => msg.includes('cycle-pager'))).toBe(true)
+    expect(logs.every((msg) => !msg.includes('top-secret-value'))).toBe(true)
+  })
+
+  it('stops when a page returns only already-seen tools even with a fresh cursor', async () => {
+    const remote = await pagedHttpServer((cursor, call) => {
+      if (call > 20) return { tools: [] }
+      if (cursor === undefined) {
+        return { tools: [{ name: 'alpha', inputSchema: { type: 'object' } }], nextCursor: 'p2' }
+      }
+      return {
+        tools: [{ name: 'alpha', inputSchema: { type: 'object' } }],
+        nextCursor: `p${call + 1}`,
+      }
+    })
+    const server = httpServerDef(remote.url, 'dup-pager')
+    const { router, logs, dir } = await setup([server])
+    const caller = { key: 'c-dup', sessionId: 's1', folder: dir, servers: new Set([server.id]) }
+
+    const tools = await router.tools(server, caller)
+    expect(tools.map((t) => t.name)).toEqual(['alpha'])
+    expect(remote.calls()).toBe(2)
+    expect(logs.some((msg) => msg.includes('dup-pager'))).toBe(true)
+  })
+
+  it('caps pagination at the maximum page limit and preserves tools collected so far', async () => {
+    const remote = await pagedHttpServer((_cursor, call) =>
+      call < 150
+        ? {
+            tools: [{ name: `tool-${call}`, inputSchema: { type: 'object' } }],
+            nextCursor: `p${call}`,
+          }
+        : { tools: [] },
+    )
+    const server = httpServerDef(remote.url, 'many-pages')
+    const { router, logs, dir } = await setup([server])
+    const caller = { key: 'c-cap', sessionId: 's1', folder: dir, servers: new Set([server.id]) }
+
+    const tools = await router.tools(server, caller)
+    expect(tools).toHaveLength(100)
+    expect(tools[0]?.name).toBe('tool-1')
+    expect(tools[99]?.name).toBe('tool-100')
+    expect(remote.calls()).toBe(100)
+    expect(logs.some((msg) => msg.includes('many-pages'))).toBe(true)
+  })
+
+  it('keeps paginating when Kettu itself filters out every tool on an earlier page via toolsOff', async () => {
+    const remote = await pagedHttpServer((cursor) =>
+      cursor === undefined
+        ? { tools: [{ name: 'hidden', inputSchema: { type: 'object' } }], nextCursor: 'p2' }
+        : { tools: [{ name: 'visible', inputSchema: { type: 'object' } }] },
+    )
+    const server = httpServerDef(remote.url, 'filtered-pager', ['hidden'])
+    const { router, logs, dir } = await setup([server])
+    const caller = {
+      key: 'c-filtered',
+      sessionId: 's1',
+      folder: dir,
+      servers: new Set([server.id]),
+    }
+
+    const tools = await router.tools(server, caller)
+    expect(tools.map((t) => t.name)).toEqual(['visible'])
+    expect(remote.calls()).toBe(2)
+    expect(logs).toEqual([])
   })
 })

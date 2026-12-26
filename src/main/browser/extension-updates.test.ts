@@ -76,6 +76,7 @@ function makeHarness(options?: {
   let appState: AppState = {
     lastRunVersion: '0.1.0',
     dismissedUpdate: null,
+    skippedUpdate: null,
     updateAfterMove: null,
     notifiedUpdate: null,
     updateSources: null,
@@ -83,9 +84,12 @@ function makeHarness(options?: {
     windowsPinnedAppId: null,
     dismissedBrowserExtensionUpdate: options?.dismissed ?? null,
     rolloutSeed: '0'.repeat(32),
+    stableCheck: null,
     versionActiveMinutes: null,
     dismissedBetaPromptVersion: null,
     betaPromptSnooze: null,
+    lastSignedOut: null,
+    localStateMoved: false,
   }
   const emitted: BrowserExtensionUpdateStatus[] = []
   const revealed: string[] = []

@@ -1,7 +1,13 @@
 // Pure helpers for immediate Bot sidebar live working state and Bot-created workflow attribution (#3981).
 
-import { isActivelyRunning, type SessionSummary } from '@shared/agent-host'
+import {
+  hasActiveBackgroundWork,
+  isActivelyRunning,
+  showsFailure,
+  type SessionSummary,
+} from '@shared/agent-host'
 import { botChats, type BotChat, type BotRequest, type BotStatus, type BotView } from '@shared/bots'
+import type { Platform } from '@shared/platform'
 import type { TaskSummary } from '@shared/workflow'
 
 export interface BotLiveSidebarInput {
@@ -20,6 +26,8 @@ export interface BotLiveSidebarState {
   isLiveWorking: boolean
   /** Number of live running open chats, work sessions, workflows, or optimistic in-flight sends. */
   liveWorkingCount: number
+  /** The part of `liveWorkingCount` whose turn runs now, not only work its last turn left behind. */
+  liveForegroundCount: number
   /** Single active running workflow title when work is driven by a single workflow task. */
   singleWorkflowTitle: string | null
   /** Count of live waiting open chats (awaiting_permission) and Bot-owned waiting workflows. */
@@ -30,18 +38,38 @@ export interface BotLiveSidebarState {
   effectiveStatus: BotStatus
 }
 
-function isLiveChatRunning(summary: SessionSummary | undefined): boolean {
-  if (!summary || summary.archivedAt !== null) return false
-  if (summary.status === 'awaiting_permission' || summary.permissionCount > 0) return false
-  return isActivelyRunning(summary) || summary.status === 'starting'
+/**
+ * Whether only work its last turn left behind goes on: sub-agents, commands or reports owed to it.
+ * A timer set for later shows on the session's own row but keeps no Bot busy.
+ */
+export function isPendingInBackground(summary: SessionSummary): boolean {
+  if (summary.archivedAt !== null || showsFailure(summary)) return false
+  if (isActivelyRunning(summary) || summary.status === 'starting') return false
+  if (summary.workPending === true) return true
+  const still = summary.stillRunning
+  if (still) {
+    const { commands, subagents, monitors = 0, workflows = 0 } = still
+    return commands + subagents + monitors + workflows > 0 || still.unnamed === true
+  }
+  return hasActiveBackgroundWork(summary)
 }
 
-function isLiveWorkRunning(summary: SessionSummary): boolean {
+export function isLiveChatRunning(summary: SessionSummary | undefined): boolean {
+  if (!summary || summary.archivedAt !== null) return false
+  if (summary.status === 'awaiting_permission' || summary.permissionCount > 0) return false
+  return (
+    isActivelyRunning(summary) || summary.status === 'starting' || isPendingInBackground(summary)
+  )
+}
+
+export function isLiveWorkRunning(summary: SessionSummary): boolean {
   if (summary.archivedAt !== null) return false
   if ((summary.directPermissionCount ?? 0) > 0) return false
   // bot_work sessions in awaiting_permission without direct user permission are being auto-reviewed by the Bot.
   if (summary.status === 'awaiting_permission') return true
-  return isActivelyRunning(summary) || summary.status === 'starting'
+  return (
+    isActivelyRunning(summary) || summary.status === 'starting' || isPendingInBackground(summary)
+  )
 }
 
 /**
@@ -66,6 +94,7 @@ export function resolveBotLiveSidebarState(input: BotLiveSidebarInput): BotLiveS
     return {
       isLiveWorking: false,
       liveWorkingCount: 0,
+      liveForegroundCount: 0,
       singleWorkflowTitle: null,
       liveWaitingCount: 0,
       waitingWorkflowTitle: null,
@@ -75,6 +104,7 @@ export function resolveBotLiveSidebarState(input: BotLiveSidebarInput): BotLiveS
 
   let runningChats = 0
   let waitingChats = 0
+  let pendingCount = 0
   for (const chat of openChats) {
     if (chat.archived || !chat.sessionId) continue
     const summary = chatSummaries[chat.sessionId]
@@ -83,12 +113,15 @@ export function resolveBotLiveSidebarState(input: BotLiveSidebarInput): BotLiveS
       waitingChats++
     } else if (isLiveChatRunning(summary)) {
       runningChats++
+      if (isPendingInBackground(summary)) pendingCount++
     }
   }
 
   let runningWork = 0
   for (const summary of workSummaries) {
-    if (isLiveWorkRunning(summary)) runningWork++
+    if (!isLiveWorkRunning(summary)) continue
+    runningWork++
+    if (isPendingInBackground(summary)) pendingCount++
   }
 
   const runningWorkflows: TaskSummary[] = []
@@ -114,6 +147,7 @@ export function resolveBotLiveSidebarState(input: BotLiveSidebarInput): BotLiveS
   return {
     isLiveWorking,
     liveWorkingCount,
+    liveForegroundCount: liveWorkingCount - pendingCount,
     singleWorkflowTitle:
       runningWorkflows.length === 1 && runningChats === 0 && runningWork === 0
         ? runningWorkflows[0]!.title
@@ -124,11 +158,15 @@ export function resolveBotLiveSidebarState(input: BotLiveSidebarInput): BotLiveS
   }
 }
 
-/** Collects all non-archived running Workflow tasks initiated from any chat or work session of `bot`. */
+/**
+ * Collects all non-archived running Workflow tasks initiated from any chat or work session of
+ * `bot`. `botIdOf` names the Bot of a session whose chat or request is not loaded.
+ */
 export function collectBotWorkflowTasks(
   bot: BotView,
   requests: readonly BotRequest[],
   summaries: Readonly<Record<string, TaskSummary>>,
+  botIdOf?: (sessionId: string) => string | undefined,
 ): TaskSummary[] {
   const sessionIds = new Set<string>()
   if (bot.mainSessionId) sessionIds.add(bot.mainSessionId)
@@ -138,11 +176,11 @@ export function collectBotWorkflowTasks(
   for (const req of requests) {
     if (req.botId === bot.id && req.sessionId) sessionIds.add(req.sessionId)
   }
-  if (sessionIds.size === 0) return []
   const out: TaskSummary[] = []
   for (const task of Object.values(summaries)) {
-    if (task.archivedAt || task.status !== 'running') continue
-    if (task.from && sessionIds.has(task.from.sessionId)) out.push(task)
+    if (task.archivedAt || task.status !== 'running' || !task.from) continue
+    const { sessionId } = task.from
+    if (sessionIds.has(sessionId) || botIdOf?.(sessionId) === bot.id) out.push(task)
   }
   return out
 }
@@ -275,11 +313,12 @@ export function resolveBotRowRunningHeader(
 }
 
 export type BotPanelHeaderStatus =
-  'offline' | 'paused' | 'working_on' | 'replying' | 'waiting' | 'idle'
+  'offline' | 'paused' | 'working_on' | 'replying' | 'waiting' | 'scheduled' | 'idle'
 
 /**
  * Resolves the Bot right-panel header status, distinguishing background work sessions
- * (`workingTotal > 0`) from main/side chat replies (`workingTotal === 0 && status === 'running'`).
+ * (`workingTotal > 0`), active main/side chat replies (`status === 'running'`), user waits,
+ * waiting scheduled jobs (`scheduledCount > 0`), and idle.
  */
 export function resolveBotPanelStatus(params: {
   offline: boolean
@@ -287,12 +326,14 @@ export function resolveBotPanelStatus(params: {
   status: BotStatus
   workingTotal: number
   totalWaiting: number
+  scheduledCount?: number
 }): BotPanelHeaderStatus {
   if (params.offline) return 'offline'
   if (params.paused) return 'paused'
   if (params.workingTotal > 0) return 'working_on'
   if (params.status === 'running') return 'replying'
   if (params.totalWaiting > 0) return 'waiting'
+  if ((params.scheduledCount ?? 0) > 0) return 'scheduled'
   return 'idle'
 }
 
@@ -312,4 +353,32 @@ export function resolveBotTasksEmptyState(params: {
   if (!params.isIdle || params.notDoneCount !== 0) return 'none'
   if (!params.offline && !params.paused && params.status === 'running') return 'replying'
   return 'idle'
+}
+
+export interface BotSidebarWorkingHost {
+  hostId: string | null
+  name: string
+  platform: Platform
+}
+
+/**
+ * Returns the shared cross-host target when every active working request runs on the same computer
+ * other than the Bot's own `homeHostId`. Renderer-stored requests are already translated into
+ * window-relative coordinates (`null` = this computer, `string` = paired remote host), so comparing
+ * against `homeHostId` hides redundant self-host chips under a remote host's sidebar section while
+ * still surfacing cross-host work delegated to this computer or another paired host.
+ */
+export function resolveBotWorkingHost(
+  working: readonly Pick<BotRequest, 'targetHostId' | 'targetHostName' | 'targetPlatform'>[],
+  homeHostId: string | null,
+): BotSidebarWorkingHost | null {
+  if (working.length === 0) return null
+  const first = working[0]!
+  if (first.targetHostId === homeHostId) return null
+  if (!working.every((request) => request.targetHostId === first.targetHostId)) return null
+  return {
+    hostId: first.targetHostId,
+    name: first.targetHostName,
+    platform: first.targetPlatform,
+  }
 }

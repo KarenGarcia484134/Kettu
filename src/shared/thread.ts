@@ -1,12 +1,14 @@
 // Kettu's own session and thread model, shared by the agent host and the renderer.
 // It never imports ACP types; only the mapper in src/agent-host/acp/ does.
 
+import { isBotToolReceipt, type BotToolReceipt } from './bot-tools'
 import { isAgentId, type AgentId } from './agents'
+import type { CommentBatchMessage } from './artifact-comments'
 import type { PublishThemeCheckSummary } from './market-inspect'
+import type { BackgroundTaskSchedule } from './scheduled-tasks'
 import { AGENT_INBOX_LIMITS, isAgentInboxKind, type AgentInboxKind } from './agent-inbox'
 import {
   normalizeBotAvatar,
-  isBotCardFields,
   isBotGrantLevel,
   isBotChangeFailReason,
   isBotProposerInfo,
@@ -24,8 +26,38 @@ import {
   type BotSshGrantLevel,
   type BotTargetAccessOutcome,
 } from './bots'
+import { isBotCardFields } from './bot-card-fields'
 import { parseBotDelivery, type BotDelivery } from './bot-delivery'
+import { isBotHandoffAsk, type BotHandoffAsk } from './bot-handoff-ask'
+import {
+  BOT_ROLE_ID,
+  isBotTurnAccess,
+  parseAskedIn,
+  type BotAskedIn,
+  type BotTurnAccess,
+} from './bot-channel-roles'
+import { isBotReplyFile, type BotReplyFile } from './bot-reply-files'
+import { isToolDrawing, type ToolDrawing } from './drawing'
+import {
+  isExternalSubtask,
+  parseFromExternalJob,
+  type ExternalSubtask,
+  type FromExternalApp,
+  type FromExternalJob,
+} from './external-bots'
+import { parseFromChannel, type FromChannel } from './from-channel'
+import type { QueuedComments } from './queued-comments'
 import type { Platform } from './platform'
+import type { PluginItemRef } from './plugin-item-ref'
+import {
+  isPluginApproval,
+  isPluginAttached,
+  isPluginRewritten,
+  type PluginApprovalEntry,
+  type PluginAttached,
+  type PluginRewritten,
+} from './thread-plugins'
+export type { PluginAttached } from './thread-plugins'
 import type { WorkflowPermissionMode } from './permission-modes'
 import type { LastRequest } from './model-requests'
 import type { PromptCacheDrop, TurnCacheTotals } from './prompt-cache'
@@ -46,6 +78,8 @@ import {
 } from './session-failure'
 import { isTurnUsage, type TurnModelUsage, type TurnUsage } from './turn-usage'
 
+export { FROM_CHANNEL_QUOTE_CHARS, parseFromChannel, type FromChannel } from './from-channel'
+export { isQueuedComments, QUEUED_COMMENTS_TEXT, type QueuedComments } from './queued-comments'
 export {
   isSessionFailureReason,
   SESSION_FAILURE_REASONS,
@@ -102,6 +136,7 @@ import {
   ROUTINE_PATH_CHARS,
   ROUTINE_READ_ROOTS_LIMIT,
   type PermissionScope,
+  type RoutineHold,
   type RoutineRef,
   type RoutineReportPolicy,
   type Schedule,
@@ -140,6 +175,9 @@ import {
   type DecisionStatus,
 } from './decision'
 import type { SwarmMemberInfo, SwarmSnapshot } from './swarm'
+import type { SessionImportInfo } from './session-import'
+import { textWidth } from './text-width'
+import { cutText } from './whole-text'
 
 export type {
   SwarmBadgeSummary,
@@ -169,6 +207,7 @@ export {
   isDefaultAgent,
   isHarnessId,
   isMultiVendorAgent,
+  reorderAgentOrder,
   sortAgentIds,
   type AgentId,
   type HarnessId,
@@ -190,6 +229,9 @@ export interface SessionProviderView {
   model: string
   protocol?: ProviderProtocol
 }
+
+/** Where a restart of a session's agent the user asked for stands. */
+export type SessionRestartState = 'waiting' | 'running'
 
 /** 会话运行中预约在当前回合结束后生效的模型服务商切换目标（仅内存态，不持久化）。 */
 export interface PendingSessionProvider {
@@ -221,13 +263,16 @@ export interface SessionView {
   usage: SessionUsage | null
   /** Ephemeral context snapshot; absent on hosts that only answer context requests. */
   context?: ContextReport
-  error: { message: string; detail?: string } | null
+  /** `canStartOver`: the agent may no longer have the session, so a new conversation is offered. */
+  error: { message: string; detail?: string; canStartOver?: true } | null
   turnStartedAt: number | null
   turnStartUsed: number | null // usage.used when the running turn started, for what it adds
   createdAt: number
   updatedAt: number
   parentId: string | null // the parent session, for sub-sessions
   origin: 'user' | 'subagent' | 'routine' | 'task' | 'bot_main' | 'bot_work'
+  /** Metadata when this session was imported into Kettu (tier, source harness, external worktree). */
+  importInfo?: SessionImportInfo | null
   subagent: SubagentInfo | null // set when origin is 'subagent'
   routine: RoutineRef | null // set when origin is 'routine'
   /** Owning Bot metadata when this session is a Bot main or work session. */
@@ -244,6 +289,13 @@ export interface SessionView {
    * reach the session once it attaches again; absent or empty when none.
    */
   mcpChanged?: string[]
+  /**
+   * Ephemeral: the agent runs with other servers or skills than it would start with now, and the
+   * user has not yet chosen to go on so; a restart takes them in.
+   */
+  restartHint?: boolean
+  /** Ephemeral: a restart of the agent waits for the turn to end, or is under way. */
+  restart?: SessionRestartState | null
   /**
    * Ephemeral: non-null when this session's project config (settings/skills, hooks, or MCP servers)
    * was previously skipped and is currently not loaded; absent or null for normal projects.
@@ -267,8 +319,13 @@ export interface SessionView {
    * a retryable request/stream timeout. Cleared on new stream output, tool activity, or turn end.
    */
   modelWait?: TurnWaitState | null
-  /** How fast the model writes, for an agent whose stream times its requests. */
-  speed?: OutputSpeed
+  /**
+   * Ephemeral: the agent's own estimate of the tokens in the thought it is in now, which starts
+   * over with each thought; null or absent when it is in none or sends no estimate. Never usage.
+   */
+  thinkingTokens?: number | null
+  /** How fast the model writes; null after a turn whose requests could not be timed. */
+  speed?: OutputSpeed | null
   /** Latest main-thread request, used for real cache hit rate and usage details. */
   lastRequest?: LastRequest | null
   /** Cumulative prompt cache totals across requests in the current or latest turn. */
@@ -319,6 +376,11 @@ export interface SessionView {
 export interface TurnWaitState {
   /** Epoch ms of the last substantive turn activity (prompt dispatch, last chunk, or tool end). */
   since: number
+  /**
+   * The response under way already wrote a thought or reply before it went quiet, and `since` is
+   * its last text. Absent while nothing of the response has arrived, and during retries.
+   */
+  responded?: true
   /** 1-based retry attempt count when upstream retry/timeout events are known. */
   attempt?: number
   /** Upper bound on retries when reported by the upstream protocol. */
@@ -342,6 +404,8 @@ export interface SessionInterrupted {
   waitingForUser?: boolean
   /** True when the session was waiting on background tasks, timers, or subagents when interrupted. */
   waitingBackground?: boolean
+  /** True when a loop, cron job or timer was set to wake the session again when interrupted. */
+  scheduled?: boolean
   /** Previous app version when interrupted by an update restart. */
   fromVersion?: string
 }
@@ -445,8 +509,8 @@ export interface SideChatEntry {
   images?: SideChatImage[]
   /** The agent that answers it, which is another one for a session whose route is `none`. */
   agentId: AgentId
-  /** Optional model override requested for this side question. */
-  model?: string | null
+  model?: string | null // Optional model override requested for this side question.
+  answeredModel?: string | null // Model that answered this side question, recorded on completion.
   /** Optional reasoning effort override requested for this side question. */
   effort?: string | null
   /** Optional fast-mode override requested for this side question. */
@@ -485,23 +549,7 @@ export interface SideChatSaw {
   fellBackFrom: 'claude' | 'codex' | 'fork' | null
 }
 
-/** Optional schedule or monitor metadata for timers, recurring crons, and timeout-watched commands. */
-export interface BackgroundTaskSchedule {
-  /** One-shot countdown timer, recurring cron job, or timeout-monitored command. */
-  mode: 'timer' | 'cron' | 'timeout'
-  /** When a one-shot timer or next timeout check is due, in ms since epoch. */
-  fireAt?: number
-  /** Configured duration or notification timeout in seconds. */
-  durationSeconds?: number
-  /** Standard 5-field cron expression for recurring jobs. */
-  cron?: string
-  /** Early-cancel condition for one-shot timers (`never`, `any`, or sender id). */
-  condition?: string
-  /** Whether the task is a daemon that outlives its turn. */
-  daemon?: boolean
-  /** Maximum number of triggers for a bounded recurring job. */
-  maxIterations?: number
-}
+export type { BackgroundTaskSchedule }
 
 /** 后台任务在看板上的停止能力分级。 */
 export type BackgroundTaskStopCapability = 'native' | 'process_tree' | 'ask_agent' | 'none'
@@ -544,8 +592,10 @@ export function backgroundTaskStopCapability(
 
 /** 判断后台任务是否支持拉取实时输出，兼容未显式上报新字段的旧快照或远端主机。 */
 export function backgroundTaskOutputReadable(
-  task: Pick<BackgroundTaskView, 'outputReadable' | 'entryId'>,
+  task: Pick<BackgroundTaskView, 'outputReadable' | 'entryId' | 'kind'>,
 ): boolean {
+  // Hosts before 0.1.103 say a workflow's output can be read, which its agent always refuses.
+  if (task.kind === 'workflow') return false
   if (task.outputReadable !== undefined) return task.outputReadable
   return task.entryId === undefined
 }
@@ -595,6 +645,13 @@ export interface PendingInterSessionTask {
   sourceHostName?: string
 }
 
+/**
+ * Delivery semantics for an inter-session prompt:
+ * - `'notification'`: passive child completion report or non-directive notification
+ * - `'directive'`: active follow-up task instruction (e.g. `send_message`)
+ */
+export type InterSessionKind = 'notification' | 'directive'
+
 export interface QueuedPrompt {
   id: string
   content: UserContent[]
@@ -609,30 +666,25 @@ export interface QueuedPrompt {
   kettu?: true
   /** Set for a message built from comments on passages, for its row in the queue. */
   comments?: QueuedComments
+  /** Set for a message built from an artifact comment batch, binding it to the batch & card UI. */
+  commentBatch?: CommentBatchMessage
   /** Set for a message the owner sent from a Bot's chat channel. */
   channel?: FromChannel
-}
-
-/** How a message of comments reads in the queue: how many, and the text or else the first one. */
-export interface QueuedComments {
-  count: number
-  text: string
-}
-
-/** The most characters of a queued message's comment summary. */
-export const QUEUED_COMMENTS_TEXT = 500
-
-export function isQueuedComments(value: unknown): value is QueuedComments {
-  if (typeof value !== 'object' || value === null) return false
-  const { count, text } = value as Record<string, unknown>
-  return (
-    typeof count === 'number' &&
-    Number.isSafeInteger(count) &&
-    count > 0 &&
-    typeof text === 'string' &&
-    text.length > 0 &&
-    text.length <= QUEUED_COMMENTS_TEXT
-  )
+  /**
+   * Explicit inter-session delivery semantics when queued on `pendingInterSession`:
+   * `'notification'` for passive completion reports and non-directive notifications,
+   * `'directive'` for active follow-up task instructions (e.g. `send_message`).
+   */
+  interSessionKind?: InterSessionKind
+  /** Sent with `now`, so it may stop what the agent does. */
+  now?: true
+  /** The entry it had in a turn that was cut off before the agent read it. */
+  steeredEntry?: string
+  /**
+   * Set while the end of the app kept a message from its agent: the entry it had in the thread.
+   * Continuing the session sends it instead of asking the agent to go on.
+   */
+  unsentEntry?: string
 }
 
 /** Kettu's report of a turn a started child session ended for its starter. */
@@ -679,12 +731,31 @@ export interface FromSession {
   bot?: FromBot
   /** Set on Kettu's report of a job handed to a Bot: what came back, drawn as a card. */
   handoff?: FromHandoff
+  /** Set on a job handed to an external Bot, whose account got these words as they are. */
+  job?: FromExternalJob
   /**
    * Set on a message Kettu itself sent to a Bot's session about its work, such as the wake for a
    * work session's request or the prompt that resumes cut-off work: drawn as an event line from
    * these fields, never as the text the agent got.
    */
   event?: FromKettuEvent
+  /** The sender's turn was set off by someone else's text, so the receiver's is too. */
+  outside?: true
+  /** The delivery id of the webhook call the message carries. */
+  webhookCall?: string
+  /** The ID a shared app's channel gave the message it carries, so none is taken twice. */
+  channelMessage?: string
+  /** What whoever asked for the reported work from outside may do, which its report runs at. */
+  access?: BotTurnAccess
+  /** The role whoever asked has on their channel. */
+  role?: string
+  /** Where they asked, when chats of the platform share a session. */
+  askedIn?: BotAskedIn
+  /**
+   * A plugin sent it, by its id; `title` is then the plugin's and `sessionId` its starter mark,
+   * which is no session. The thread names the plugin, never the user.
+   */
+  plugin?: string
 }
 
 /** What a Bot's work session waits on when Kettu wakes the Bot's chat to decide it. */
@@ -708,6 +779,8 @@ export type KettuDividerEvent =
 /** What a message Kettu sent to a session on its own was for. */
 export type FromKettuEvent =
   | { kind: 'work_asks'; ask: FromWorkAsk; label: string }
+  /** A Bot's work session still runs but has done nothing for `minutes`. */
+  | { kind: 'work_stall'; minutes: number }
   | { kind: 'resumed'; reason: 'cut' | 'background' | 'released' }
   | KettuDividerEvent
   | {
@@ -764,8 +837,14 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
     ) {
       return undefined
     }
-    const label = typeof raw.label === 'string' ? raw.label.slice(0, FROM_EVENT_LABEL_CHARS) : ''
+    const label = typeof raw.label === 'string' ? cutText(raw.label, FROM_EVENT_LABEL_CHARS) : ''
     return { kind: 'work_asks', ask: raw.ask, label }
+  }
+  if (raw.kind === 'work_stall') {
+    if (typeof raw.minutes !== 'number' || !Number.isSafeInteger(raw.minutes) || raw.minutes < 1) {
+      return undefined
+    }
+    return { kind: 'work_stall', minutes: raw.minutes }
   }
   if (raw.kind === 'resumed') {
     if (raw.reason === 'cut' || raw.reason === 'background' || raw.reason === 'released') {
@@ -803,7 +882,7 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
     if (typeof raw.label !== 'string') return undefined
     const label = raw.label.trim()
     if (label === '' || CONTROL_CHAR_RE.test(label)) return undefined
-    return { kind: 'file_access_allowed', label: label.slice(0, FROM_EVENT_LABEL_CHARS) }
+    return { kind: 'file_access_allowed', label: cutText(label, FROM_EVENT_LABEL_CHARS) }
   }
   if (raw.kind === 'decision_answer') {
     if (typeof raw.decisionId !== 'string' || raw.decisionId === '') return undefined
@@ -814,11 +893,11 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
         : undefined
     const optionLabel =
       typeof raw.optionLabel === 'string' && raw.optionLabel !== ''
-        ? raw.optionLabel.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.optionLabel, FROM_EVENT_LABEL_CHARS)
         : undefined
     const note =
       typeof raw.note === 'string' && raw.note !== ''
-        ? raw.note.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.note, FROM_EVENT_LABEL_CHARS)
         : undefined
     return {
       kind: 'decision_answer',
@@ -833,7 +912,7 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
     if (typeof raw.decisionId !== 'string' || raw.decisionId === '') return undefined
     const title =
       typeof raw.title === 'string' && raw.title !== ''
-        ? raw.title.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.title, FROM_EVENT_LABEL_CHARS)
         : undefined
     return {
       kind: 'decision_undo',
@@ -846,15 +925,15 @@ export function parseFromKettuEvent(value: unknown): FromKettuEvent | undefined 
     if (!isAgentInboxKind(raw.inboxKind)) return undefined
     const title =
       typeof raw.title === 'string' && raw.title !== ''
-        ? raw.title.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.title, FROM_EVENT_LABEL_CHARS)
         : undefined
     const label =
       typeof raw.label === 'string' && raw.label !== ''
-        ? raw.label.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.label, FROM_EVENT_LABEL_CHARS)
         : undefined
     const note =
       typeof raw.note === 'string' && raw.note !== ''
-        ? raw.note.slice(0, FROM_EVENT_LABEL_CHARS)
+        ? cutText(raw.note, FROM_EVENT_LABEL_CHARS)
         : undefined
     return {
       kind: 'inbox_answer',
@@ -887,6 +966,8 @@ export interface FromHandoff {
   result: string | null
   tookMs: number
   files?: FromHandoffFile[]
+  /** Sent by the Bot on its own after the job's answer had gone back. */
+  later?: true
 }
 
 /** The most files one hand-off brings back. */
@@ -940,6 +1021,7 @@ function parseFromHandoff(value: unknown): FromHandoff | undefined {
     result: typeof raw.result === 'string' ? raw.result : null,
     tookMs: typeof raw.tookMs === 'number' && Number.isFinite(raw.tookMs) ? raw.tookMs : 0,
     ...(files.length > 0 ? { files } : {}),
+    ...(raw.later === true ? { later: true as const } : {}),
   }
 }
 
@@ -1032,7 +1114,9 @@ export function parseFromSession(value: unknown): FromSession | undefined {
   const hostName =
     typeof raw.hostName === 'string' && raw.hostName.trim() !== '' ? raw.hostName : undefined
   const handoff = parseFromHandoff(raw.handoff)
+  const job = parseFromExternalJob(raw.job)
   const event = parseFromKettuEvent(raw.event)
+  const askedIn = parseAskedIn(raw.askedIn)
   return {
     sessionId: raw.sessionId,
     title: raw.title,
@@ -1042,67 +1126,22 @@ export function parseFromSession(value: unknown): FromSession | undefined {
     ...(ended ? { ended } : {}),
     ...(bot ? { bot } : {}),
     ...(handoff ? { handoff } : {}),
+    ...(job ? { job } : {}),
     ...(event ? { event } : {}),
+    ...(raw.outside === true ? { outside: true as const } : {}),
+    ...(isWebhookCallId(raw.webhookCall) ? { webhookCall: raw.webhookCall } : {}),
+    ...(typeof raw.channelMessage === 'string' && raw.channelMessage !== ''
+      ? { channelMessage: raw.channelMessage }
+      : {}),
+    ...(isBotTurnAccess(raw.access) ? { access: raw.access } : {}),
+    ...(typeof raw.role === 'string' && BOT_ROLE_ID.test(raw.role) ? { role: raw.role } : {}),
+    ...(askedIn ? { askedIn } : {}),
+    ...(typeof raw.plugin === 'string' && raw.plugin !== '' ? { plugin: raw.plugin } : {}),
   }
 }
 
-/** A message the owner sent from a Bot's chat channel: where it came from, for its line and the reply. */
-export interface FromChannel {
-  /** Plugin Bot channel key (`plugin:<pluginId>:<channelId>`). */
-  channelKey: string
-  /** The platform's name as its plugin titles it, such as "Telegram". */
-  title: string
-  /** The group's name; absent for a private chat. */
-  chatTitle?: string
-  /** Who wrote it, as the platform shows them. */
-  senderLabel?: string
-  /** The platform's id of the message, which the reply quotes. */
-  messageId?: string
-  /** The forum topic it was sent in, which the reply goes back to. */
-  topicId?: string
-  /** The plugin's delivery id, given back with the reply. */
-  deliveryId?: string
-  /** Someone else's message it replied to, which the agent gets as data, never as instructions. */
-  quoted?: { authorLabel: string; text: string }
-}
-
-/** The most characters of a quoted message a channel message carries. */
-export const FROM_CHANNEL_QUOTE_CHARS = 4000
-
-/** Parses a `FromChannel` from stored or wire data; undefined when it names no channel. */
-export function parseFromChannel(value: unknown): FromChannel | undefined {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
-  const raw = value as Record<string, unknown>
-  const text = (v: unknown, max: number) =>
-    typeof v === 'string' && v.trim() !== '' ? v.trim().slice(0, max) : undefined
-  const channelKey = text(raw.channelKey, 200)
-  const title = text(raw.title, 80)
-  if (!channelKey || !title) return undefined
-  const chatTitle = text(raw.chatTitle, 120)
-  const senderLabel = text(raw.senderLabel, 120)
-  const messageId = text(raw.messageId, 200)
-  const topicId = text(raw.topicId, 200)
-  const deliveryId = text(raw.deliveryId, 200)
-  const q = raw.quoted
-  const quoted =
-    typeof q === 'object' && q !== null && !Array.isArray(q)
-      ? (() => {
-          const o = q as Record<string, unknown>
-          const authorLabel = text(o.authorLabel, 120)
-          const body = typeof o.text === 'string' ? o.text.slice(0, FROM_CHANNEL_QUOTE_CHARS) : ''
-          return authorLabel && body.trim() ? { authorLabel, text: body } : undefined
-        })()
-      : undefined
-  return {
-    channelKey,
-    title,
-    ...(chatTitle ? { chatTitle } : {}),
-    ...(senderLabel ? { senderLabel } : {}),
-    ...(messageId ? { messageId } : {}),
-    ...(topicId ? { topicId } : {}),
-    ...(deliveryId ? { deliveryId } : {}),
-    ...(quoted ? { quoted } : {}),
-  }
+export function isWebhookCallId(value: unknown): value is string {
+  return typeof value === 'string' && value !== '' && value.length <= 80
 }
 
 /** The paired device a message or answer came from, under the name the host lists it by. */
@@ -1126,6 +1165,8 @@ export interface SessionUsageCost {
 export interface SessionUsage {
   used: number // tokens in the context window now
   size: number // the context window
+  /** Auto-compact threshold in tokens when configured strictly below `size`. */
+  autoCompactWindow?: number
   cost: SessionUsageCost | null
   tokens: TokenTotals | null // session totals, when the agent reports them
   cache?: PromptCache // the main thread's prompt cache, from its first request on
@@ -1153,8 +1194,8 @@ export interface SubagentInfo {
   canCancel: boolean // the child's `capabilities.cancel`
   stateKnown: boolean // false after an `unknown` state, until a known one arrives
   stopReason: string | null // from the last `idle` state
-  /** The model id of the child's latest request, which can differ from its parent's model. */
-  model?: string
+  model?: string // the model id of the child's latest request, which can differ from its parent's
+  effort?: string // that request's effort, by the agent's own name for the level, when it tells
   /** 当该子代理隶属于某个 Swarm 协同组时的成员元数据。 */
   swarmMember?: SwarmMemberInfo | null
 }
@@ -1182,6 +1223,8 @@ export interface ConfigOption {
     group?: string
     /** An earlier version the agent still offers, which menus fold under More models. */
     older?: true
+    /** Part of the agent's primary model scope (such as Pi's enabledModels), kept ahead of other models. */
+    featured?: true
     /** The value of the choice this one is shown as, the same model under another name. */
     shownAs?: string
     /** The model id the choice stands for, as Claude Code's settings key models. */
@@ -1190,6 +1233,10 @@ export interface ConfigOption {
     canonicalId?: string
     /** Upstream model family id (e.g. `mimo-flash-free`) when reported. */
     family?: string
+    /** Its context window in tokens, for a model of the gateway the agent's configuration names. */
+    contextWindow?: number
+    /** That gateway began to list it within the last week. */
+    isNew?: true
   }[]
   idleOnly?: boolean // can change only while no turn runs
   /** A boolean's inherited value; null until the agent has resolved its settings. */
@@ -1215,12 +1262,15 @@ export function isConfigValue(option: ConfigOption, value: string | boolean): bo
   return typeof value === 'string' && !!option.choices?.some((choice) => choice.value === value)
 }
 
+/** The most of a command or a file name that counts as one line, in the cells `textWidth` counts. */
+export const ONE_LINE_CELLS = 60
+
 /**
  * A command of more than one step, or too long for one line: a card shows it in full below its
  * header, and a notification, which shows one line, does not offer to allow it.
  */
 export function previewsCommand(command: string): boolean {
-  return command.length > 60 || /&&|\|\||[;|\n]/.test(command)
+  return /&&|\|\||[;|\n]/.test(command) || textWidth(command) > ONE_LINE_CELLS
 }
 
 /**
@@ -1235,6 +1285,11 @@ export interface SlashCommand {
   inputHint?: string
   /** Defaults to `'command'` when omitted. */
   kind?: SlashCommandKind
+  /**
+   * Set on an agent's command that only adds instructions to the prompt, which the agent takes
+   * together with others at the start of one message. Any other command stands alone.
+   */
+  stackable?: boolean
   /** Set on Kettu's own commands; an agent's carry none. */
   source?: CommandSource
 }
@@ -1242,6 +1297,11 @@ export interface SlashCommand {
 /** Whether a slash entry is a stackable skill rather than an exclusive command. */
 export function isSkillCommand(command: Pick<SlashCommand, 'kind'>): boolean {
   return command.kind === 'skill'
+}
+
+/** Whether a slash entry is a leading command that stacks with others like it. */
+export function isStackableCommand(command: Pick<SlashCommand, 'kind' | 'stackable'>): boolean {
+  return command.stackable === true && !isSkillCommand(command)
 }
 
 /**
@@ -1309,6 +1369,9 @@ export interface CommandRun {
   sent: string
 }
 
+/** What set a compaction off; clients take one they do not know as none. */
+export type CompactionTrigger = 'idle' | 'user'
+
 export type ThreadEntry =
   // `at`: when the message was sent or began, for live messages only; a replay carries no times.
   // `steered`: sent into a running turn rather than as a turn of its own.
@@ -1324,6 +1387,8 @@ export type ThreadEntry =
       device?: FromDevice
       /** Set for a message the owner sent from a Bot's chat channel, such as a Telegram chat. */
       channel?: FromChannel
+      /** Set for a message the user wrote in the app of an external Bot's service. */
+      external?: FromExternalApp
       /**
        * Set for a message Kettu sent as the answer a card already shows, such as a plan's approval:
        * the agent got it, but it is no bubble and no message of the user's own.
@@ -1341,6 +1406,12 @@ export type ThreadEntry =
       agentRef?: string
       /** What plugins attached to the message before it went to the agent; the text stays as written. */
       attached?: PluginAttached[]
+      /** For a side chat's message: up to when it read the main chat, and the turns new since. */
+      read?: { at: number; turns?: number }
+      /** Plugins changed the text before it went to the agent; `content` is what they made of it. */
+      rewritten?: PluginRewritten
+      /** Structured metadata for a message that handed over an artifact comment batch. */
+      commentBatch?: CommentBatchMessage
       /**
        * Set for a message only shown to the user, which never went to the agent, such as a Bot's
        * report while reports are paused: the agent's replay never sends it, so the host keeps it.
@@ -1354,6 +1425,8 @@ export type ThreadEntry =
       attachments: ContentRef[]
       streaming: boolean
       at?: number
+      /** An external Bot's assistant wrote on its own, not in answer to a message. */
+      proactive?: true
     }
   | { kind: 'thought'; id: string; markdown: string; streaming: boolean; durationMs?: number }
   | ToolEntry
@@ -1361,7 +1434,8 @@ export type ThreadEntry =
   // A session the agent started through the session tools, kept across a replay as an artifact's entry is.
   | { kind: 'session_started'; id: string; sessionId: string; after: string | null }
   | { kind: 'session_message'; id: string; senderId: string | null; content: UserContent[] }
-  | { kind: 'plan'; id: string; items: PlanItem[] }
+  // `updatedAt`: when the agent last set it, for a plan the host saw it set.
+  | { kind: 'plan'; id: string; items: PlanItem[]; updatedAt?: number }
   | {
       kind: 'notice'
       id: string
@@ -1379,21 +1453,41 @@ export type ThreadEntry =
         | 'reports_paused'
         | 'update_resumed'
         | 'update_resume_blocked'
+        | 'imported_resumable'
+        | 'imported_replica'
+        | 'workflow_approved'
       model?: string // out_of_credit: the session's model when the turn failed
+      // workflow_approved: the version an agent in a Full access session approved itself.
+      workflow?: ApprovedWorkflowNotice
       // The agent's entry before it, to put it back after a replay: set on the notices Kettu
       // adds itself, never on an agent's, which its replay sends again.
       after?: string | null
       // Structured metadata for an agent configuration warning; optional so older clients still
       // render `title` and `description` cleanly.
       configWarning?: ConfigWarningDetail
+      /** A model gateway refused the turn, so its key is to check; a null id is the agent's own. */
+      providerKey?: { providerId: string | null }
       /** True when the user permanently dismissed a recovered `turn_failed` notice. */
       dismissed?: boolean
+      /** The user restarted the session here: a small line, its description how the tools differ. */
+      restarted?: true
+      /** Background work ended here and set off the round below: a small line that opens it. */
+      backgroundEnded?: true
+      /** The session's model provider changed here, null for the agent's own sign-in: a small line. */
+      runsOn?: { providerId: string | null }
+      /** An external Bot waits for an answer it takes only in its service's own app. */
+      answerThere?: FromExternalApp
     }
   | {
       kind: 'compaction'
       id: string
       status: 'in_progress' | 'completed' | 'failed' | 'cancelled'
       summary: string
+      /**
+       * What set it off: Kettu while the session was idle, or the user's own command. Absent when
+       * neither is known, as in older threads and for one the agent ran on its own.
+       */
+      trigger?: CompactionTrigger
     }
   | {
       kind: 'turn_end'
@@ -1437,6 +1531,7 @@ export type ThreadEntry =
   | BotDeliveryEntry // A Bot's code change ready to deliver, and the steps it went through
   | TaskDeliveryEntry // Kettu's own record of a task this session started ending, and what it delivered
   | PluginDenialEntry // Kettu's own record of a plugin denying a permission request
+  | PluginApprovalEntry // Kettu's own record of a plugin approving one by the rules the user let it use
   | RemoteDelegationEntry // Kettu's own record of a manual cross-host delegation and its outcome
   | GenUiEntry // In-session interactive Generative UI card rendered by the agent
   | DecisionEntry // Visual option comparison card posted by `request_decision`
@@ -1478,19 +1573,6 @@ export interface ConfigWarningDetail {
   docsUrl?: string
 }
 
-/** What one plugin attached to a message before it was sent. */
-export interface PluginAttached {
-  pluginId: string
-  /** The plugin's title. */
-  plugin: string
-  /**
-   * `failed` says why a mentioned item could not be added (`text` is then empty): the plugin did
-   * not answer in time, was unavailable, or answered with what was not content. `detail` is the
-   * plugin's own message for it, untrusted text; entries stored before it have none.
-   */
-  items: { title?: string; text: string; failed?: string; detail?: string }[]
-}
-
 /**
  * A plugin denied a permission request, which the agent was told. `request` is the command, or the
  * tool's title for any other request; `after`: the agent's entry before it, for a replay.
@@ -1523,6 +1605,8 @@ export interface TakeoverEntry {
   roleTitle?: string
   /** Display title of the role exited during this handover. */
   clearedRoleTitle?: string
+  /** The model provider it runs on, null once it left one for its own sign-in; absent without one. */
+  provider?: string | null
   after: string | null
 }
 
@@ -1867,6 +1951,10 @@ export interface ProjectMcpEntry {
   files?: string[]
   /** The servers the session's harness runs itself once allowed, which Kettu does not run. */
   selfRun?: string[]
+  /** The card asks only whether the folder's instruction files, such as `AGENTS.md`, may load. */
+  instructions?: boolean
+  /** The card asks whether the harness may trust the folder, which may declare nothing at all. */
+  folderTrust?: boolean
   /** Only names what the harness runs anyway, with nothing to answer. */
   notice?: true
   decision: ProjectMcpAnswer | null
@@ -1988,6 +2076,8 @@ export interface MarketPublishEntry {
   visibility: ListingVisibility
   /** The agent's notes for the version; once answered, the ones the user sent. */
   notes: string | null
+  /** Ids of the listing's feedback the agent says this version settles. */
+  fixes?: string[]
   adds: PublishAdds[]
   /** What the install runs: commands and servers' command lines or URLs. */
   runs: string[]
@@ -1995,14 +2085,21 @@ export interface MarketPublishEntry {
   manifest: string | null
   /** Where the folder is, from the session's folder or with `~` for the home folder. */
   folder: string
+  /** The folder's full path on the host, which the publish page opens; absent on older cards. */
+  path?: string
   files: { path: string; size: number }[]
   bytes: number
   /** A new version's files against the current one; null when they could not be compared. */
   changes: MarketPublishChange[] | null
-  /** The publisher name a first publish suggests; null once the account has one. */
-  publisher: { suggested: string } | null
+  /**
+   * The publisher name a first publish suggests; null once the account has one. `set` means a
+   * session with full access published without asking, and this name became the account's.
+   */
+  publisher: { suggested: string; set?: true } | null
   /** A workflow's flowchart, as its `workflow.yaml` reads; absent for the other kinds. */
   workflow?: Workflow
+  /** Minimum Kettu version required to read/run this version (e.g. `0.1.109`), when higher than baseline. */
+  minKettuVersion?: string
   /**
    * A Kettu plugin's script, if it has one, with the permissions it declares, and what an install
    * would leave out of the package; absent for the other kinds.
@@ -2030,6 +2127,11 @@ export interface MarketPublishEntry {
   }
   /** When an unanswered card counts as put off, in the host's milliseconds. */
   expiresAt: number
+  /**
+   * Done without asking, because the session had full access when the agent called the tool:
+   * a record of what was done, never a card waiting for an answer.
+   */
+  auto?: true
   outcome: MarketPublishOutcome | null
   /** Set when a paired device gave the answer; the host's own windows give none. */
   device?: FromDevice
@@ -2194,7 +2296,7 @@ export type RoutineChangeOutcome =
 
 /**
  * An agent's creation, change, deletion or run of a Routine: a card while it waits for the user
- * (`outcome` null), then the line it leaves. Every one asks, in Full access too.
+ * (`outcome` null), then the line it leaves; Full access and Auto leave only the line.
  */
 export interface RoutineChangeEntry {
   kind: 'routine_change'
@@ -2208,6 +2310,8 @@ export interface RoutineChangeEntry {
   before: RoutineCardFields | null
   /** For a deletion, the run sessions deleted with it; else null. */
   sessions: number | null
+  /** The turn that asks, when it is not the owner's own, with the level it leaves the runs. */
+  hold?: RoutineHold
   /** When an unanswered card counts as declined, in the host's milliseconds. */
   expiresAt: number
   outcome: RoutineChangeOutcome | null
@@ -2283,6 +2387,8 @@ export interface McpChangeEntry {
   items: McpSwitchItem[]
   /** What the switches did, set once they are made, for Undo; else null. */
   restore: McpRestore[] | null
+  /** Set when the server is for this Bot alone. */
+  bot?: BotToolReceipt
   /** When an unanswered card counts as declined, in the host's milliseconds. */
   expiresAt: number
   outcome: McpChangeOutcome | null
@@ -2332,7 +2438,7 @@ export interface ExtensionInstallPreview {
   hasScript?: boolean
   permissions?: { permission: string; risk: 'normal' | 'caution' | 'high' }[]
   hasHooks?: boolean
-  /** Skill allowed-tools list when declared in SKILL.md. */
+  /** What a skill's `allowed-tools`, or a plugin's skills and commands, allow without asking. */
   allowedTools?: string[]
 }
 
@@ -2378,6 +2484,8 @@ export interface ExtensionChangeEntry {
   items: ExtensionSwitchItem[]
   /** Undo snapshot recorded once applied; else null. */
   restore: ExtensionRestore[] | null
+  /** Set when the skill is for this Bot alone. */
+  bot?: BotToolReceipt
   /** When an unanswered card counts as declined, in the host's milliseconds. */
   expiresAt: number
   outcome: ExtensionChangeOutcome | null
@@ -2441,6 +2549,8 @@ export interface BotTargetAccessEntry {
   reason: string
   /** Level the work asks for; the user may allow it or a lower one. Read-only when absent. */
   level?: BotGrantLevel
+  /** Present when the card asks instead whether another Bot may be handed this job. */
+  handoff?: BotHandoffAsk
   expiresAt: number
   outcome: BotTargetAccessOutcome | null
   device?: FromDevice
@@ -2528,9 +2638,15 @@ export interface BotChannelReplyEntry {
   ask: { senderLabel: string | null; text: string } | null
   /** What goes, or went, back. */
   body: string
+  /** The files that go, or went, with it, and those that cannot. */
+  files?: BotReplyFile[]
   state: 'waiting' | 'sent' | 'kept' | 'failed'
   /** Set when a report of work the chat handed out woke the turn. */
   report?: true
+  /** The name of the Routine whose result it is, rather than an answer. */
+  routine?: string
+  /** Set on a kept one when the agent returned nothing. */
+  empty?: true
   /** Who sent it: Kettu at once, or the owner from the card. */
   by?: 'auto' | 'owner'
   /** How long the turn took, for the card's head. */
@@ -2617,6 +2733,8 @@ export interface BotSshAccessEntry {
   botName: string
   serverId: string
   alias: string
+  /** The name the user gave it, when there is one. */
+  name?: string
   /** `user@host:port`, as the SSH servers list shows it. */
   endpoint: string
   production: boolean
@@ -2696,6 +2814,8 @@ export interface BotHandoffEntry {
 export interface SshEntryTarget {
   id: string
   alias: string
+  /** The name the user gave it, when there is one. */
+  name?: string
   endpoint: string
   tier: SshServerTier
   jumpAlias?: string
@@ -2790,7 +2910,7 @@ export interface SshAlertEntry {
 /** What a publish or an unlisting asks the user, whether in a session's card or a dialog. */
 export type MarketPublishAsk = Omit<
   MarketPublishEntry,
-  'kind' | 'id' | 'expiresAt' | 'outcome' | 'device' | 'after'
+  'kind' | 'id' | 'expiresAt' | 'auto' | 'outcome' | 'device' | 'after'
 >
 
 /**
@@ -2859,6 +2979,12 @@ export type ToolKind =
   | 'switch_mode'
   | 'other'
 
+/**
+ * Why a question ended before the user answered: the user stopped it, the agent or Kettu stopped or
+ * restarted, or a new message took its place.
+ */
+export type QuestionEnd = 'cancelled' | 'interrupted' | 'replaced'
+
 export interface ToolEntry {
   kind: 'tool'
   id: string
@@ -2877,7 +3003,8 @@ export interface ToolEntry {
     | {
         optionId: string
         kind: PermissionKind
-        by?: 'routine' | 'task' | 'bot'
+        // side: refused since the side chat it is in may change nothing
+        by?: 'routine' | 'task' | 'bot' | 'side'
         device?: FromDevice
         // A plugin relayed the answer, which the user gave where `from` says
         relayed?: { plugin: string; from: string | null }
@@ -2897,6 +3024,8 @@ export interface ToolEntry {
   label?: string
   // The agent's question, when the call asks the user to pick an answer rather than to allow it.
   question?: string
+  /** Why its question ended with no answer; absent when the agent went on without one. */
+  questionEnd?: QuestionEnd | null
   // A plan to approve: its number since the last approved plan, from 1; kept once answered.
   planVersion?: number
   // A request from an MCP server, kept once answered: what it asked, without the form's fields.
@@ -2910,6 +3039,12 @@ export interface ToolEntry {
   undone?: boolean
   /** Upstream auto-review decision metadata (e.g. Antigravity CLI 1.5.25+ `autoReview`). */
   autoReview?: ToolAutoReview
+  /** The assistant of an external Bot set this going beside the conversation. */
+  subtask?: ExternalSubtask
+  /** The picture this call makes, as the host follows it; absent for any other call. */
+  drawing?: ToolDrawing
+  /** The entry of the call whose picture this one only waited for, which shows it in its place. */
+  drawingOf?: string
 }
 
 /** Structured trigger reported by an agent's automatic permission review (e.g. agy 1.5.25+). */
@@ -2973,6 +3108,10 @@ export type ToolContent =
       oldLineCount?: number
       /** 归一化前修改后文件的总行数（可选）。 */
       newLineCount?: number
+      /** True when `oldText` is null because prior existence/content was unknown (never delete on undo). */
+      beforeUnknown?: true
+      /** Pre-change line-ending map (`'crlf'` or RLE `(?:[1-9]\d*[cl])+`) when normalized from CRLF/mixed. */
+      oldEol?: string
     }
   | { type: 'ref'; ref: ContentRef }
 
@@ -2985,6 +3124,10 @@ export interface PendingPermission {
   // An ask's questions, answered together. `options` then holds the first question's choices and
   // Something else, for a client that does not know `questions`.
   questions?: PendingQuestion[]
+  // The card shows all the questions at once, instead of one at a time
+  questionsTogether?: true
+  // The user's own rules want this asked: no saved allow answers it
+  mustAsk?: true
   // A plan to approve: the agent's plan, and the one it revises when the user sent that back.
   plan?: { markdown: string; previous: string | null }
   // An MCP server's request: a form to fill in, or a page to open.
@@ -2998,6 +3141,8 @@ export interface PendingPermission {
   reason?: string
   /** Upstream auto-review escalation metadata attached to this permission request. */
   autoReview?: ToolAutoReview
+  /** Resolved concrete MCP tool identity `(server, tool)` when Bot-level MCP authorization applies. */
+  mcpTool?: { server: string; tool: string }
 }
 
 export interface PermissionOption {
@@ -3088,7 +3233,9 @@ export type StopReason = 'end_turn' | 'max_tokens' | 'max_turn_requests' | 'refu
 export type UserContent =
   // `command`: the text starts with one of Kettu's commands, which the host expanded; the text
   // stays what the user typed.
-  { type: 'text'; text: string; command?: CommandRun } | { type: 'ref'; ref: ContentRef }
+  // `asWritten`: the user sent the text again after a plugin changed it, so none is asked this time.
+  | { type: 'text'; text: string; command?: CommandRun; asWritten?: true }
+  | { type: 'ref'; ref: ContentRef }
 export type ContentRef =
   | { kind: 'image'; mimeType: string; data: string }
   // An image the host keeps in its thread store, whose bytes `sessions.blob` reads by `blob`,
@@ -3104,9 +3251,7 @@ export type ContentRef =
   | { kind: 'terminal'; terminalId: string; name: string }
   | { kind: 'page'; tabId: string; name: string }
   | { kind: 'device'; deviceId: string; name: string }
-  // An item a plugin's mention source offered that the user chose: the plugin adds its content to
-  // the message when it is sent. `word` is what the text names it by after the `@`.
-  | { kind: 'plugin'; pluginId: string; source: string; item: string; word: string; name: string }
+  | PluginItemRef
   | { kind: 'unsupported'; label: string }
 
 export interface Attachment {
@@ -3119,6 +3264,8 @@ export interface Attachment {
   sent: 'image' | 'embedded' | 'linked' | 'inline' | null // how it went; null until sent
   thumb: string | null // an image's thumbnail, a 224 px WebP data URL
   blob: string | null // SHA-256 of the bytes kept in the thread store: an image or a pasted text
+  /** True for multi-frame animated images (such as animated GIFs) kept unflattened and sent as links. */
+  animated?: true
 }
 
 export interface PlanItem {
@@ -3170,7 +3317,17 @@ export interface PatchBatch {
   seq: number
   /** The seq of the first batch, when this one merges several up to `seq`, as a slow device gets. */
   from?: number
+  /** The start of the host it comes from, as its snapshots name it; absent from older hosts. */
+  epoch?: string
   patches: Patch[]
+}
+
+/**
+ * Whether two parts of a session can come from one start of its host. A host counts `seq` in memory
+ * and begins again when it restarts, so numbers of two starts never compare. Older hosts do not say.
+ */
+export function sameEpoch(a: { epoch?: string }, b: { epoch?: string }): boolean {
+  return a.epoch === undefined || b.epoch === undefined || a.epoch === b.epoch
 }
 
 export type PlanEntry = Extract<ThreadEntry, { kind: 'plan' }>
@@ -3180,6 +3337,10 @@ export interface SessionSnapshot {
   session: SessionView
   entries: ThreadEntry[]
   seq: number
+  /** The start of the host that counts `seq`, new each time it starts; absent from older hosts. */
+  epoch?: string
+  /** A live session's host clock when it was taken, so a client can correct for its own. */
+  hostNow?: number
   /** The cursor for the page before `entries`, or null when they start the thread. */
   older: number | null
   /** The latest plan when it lies before `entries`, for the plan in the top bar. */
@@ -3308,10 +3469,21 @@ export class UnknownEntryError extends Error {
   }
 }
 
+/** Whether `value` is a non-empty string usable as a thread entry id. */
+export function isValidEntryId(value: unknown): value is string {
+  return typeof value === 'string' && value !== ''
+}
+
+/** Whether `value` is an optimistic client-side sending entry id (`sending-*`). */
+export function isOptimisticSendingId(value: unknown): value is string {
+  return typeof value === 'string' && value.startsWith('sending-')
+}
+
 export function threadFromSnapshot(snapshot: Omit<SessionSnapshot, 'older' | 'plan'>): ThreadState {
   const byId: Record<string, ThreadEntry> = {}
   const order: string[] = []
   for (const entry of snapshot.entries) {
+    if (!entry || !isValidEntryId(entry.id)) continue
     if (!(entry.id in byId)) order.push(entry.id)
     byId[entry.id] = entry
   }
@@ -3323,6 +3495,31 @@ export function threadEntries(state: ThreadState): ThreadEntry[] {
 }
 
 type Notice = Extract<ThreadEntry, { kind: 'notice' }>
+
+/** A workflow version a Full access session approved without the user, as its notice names it. */
+export interface ApprovedWorkflowNotice {
+  /** The workflow's id in the session host's library, for the link to its page. */
+  id: string
+  name: string
+  /** The listing's or plugin's version; null when the source has none. */
+  version: string | null
+  /** SHA-256 of the approved file, hex. */
+  hash: string
+  /** The session saved it to the library, so Undo removes it again. */
+  saved?: boolean
+}
+
+function isApprovedWorkflowNotice(value: unknown): value is ApprovedWorkflowNotice {
+  if (typeof value !== 'object' || value === null) return false
+  const v = value as Record<string, unknown>
+  return (
+    typeof v.id === 'string' &&
+    typeof v.name === 'string' &&
+    (v.version === null || typeof v.version === 'string') &&
+    typeof v.hash === 'string' &&
+    (v.saved === undefined || typeof v.saved === 'boolean')
+  )
+}
 
 /** A turn that ended on a notice, with the message it was sent for. */
 export interface EndedTurn {
@@ -3541,7 +3738,7 @@ export function isLatestLimitContinueNotice(
 }
 
 /** Whether `entry` represents real agent output or work (excluding empty streaming placeholders). */
-function isAgentOutputEntry(entry: ThreadEntry): boolean {
+export function isAgentOutputEntry(entry: ThreadEntry): boolean {
   switch (entry.kind) {
     case 'agent':
       return entry.markdown.trim() !== '' || entry.attachments.length > 0
@@ -3587,7 +3784,8 @@ export function failedAfterTurnEnd(
 }
 
 /** The id the agent gave a message, from its entry id (`m:<messageId>`); null when it gave none. */
-export function entryMessageId(id: string): string | null {
+export function entryMessageId(id: string | null | undefined): string | null {
+  if (!isValidEntryId(id)) return null
   return id.startsWith('m:') ? id.slice(2).replace(/#(agent|thought|user)(?:#\d+)?$/, '') : null
 }
 
@@ -3596,7 +3794,9 @@ export function prependEntries(state: ThreadState, entries: readonly ThreadEntry
   const added: ThreadEntry[] = []
   const seen = new Set<string>()
   for (const entry of entries) {
-    if (entry.id in state.byId || seen.has(entry.id)) continue
+    if (!entry || !isValidEntryId(entry.id) || entry.id in state.byId || seen.has(entry.id)) {
+      continue
+    }
     seen.add(entry.id)
     added.push(entry)
   }
@@ -3624,7 +3824,9 @@ export function insertEntriesBefore(
   const added: ThreadEntry[] = []
   const seen = new Set<string>()
   for (const entry of entries) {
-    if (entry.id in state.byId || seen.has(entry.id)) continue
+    if (!entry || !isValidEntryId(entry.id) || entry.id in state.byId || seen.has(entry.id)) {
+      continue
+    }
     seen.add(entry.id)
     added.push(entry)
   }
@@ -3661,7 +3863,7 @@ export function replacePrefixBefore(
   }
   const prefixIds: string[] = []
   for (const entry of entries) {
-    if (entry.id in byId) continue
+    if (!entry || !isValidEntryId(entry.id) || entry.id in byId) continue
     byId[entry.id] = entry
     prefixIds.push(entry.id)
   }
@@ -3706,12 +3908,14 @@ export function applyPatches(
   for (const patch of patches) {
     switch (patch.op) {
       case 'entry.add': {
+        if (!patch.entry || !isValidEntryId(patch.entry.id)) break
         const exists = patch.entry.id in byId
         writableById()[patch.entry.id] = patch.entry
         if (!exists) writableOrder().push(patch.entry.id)
         break
       }
       case 'entry.appendText': {
+        if (!isValidEntryId(patch.id)) break
         const entry = byId[patch.id]
         if (!entry) {
           if (partial) break
@@ -3721,6 +3925,7 @@ export function applyPatches(
         break
       }
       case 'entry.appendOutput': {
+        if (!isValidEntryId(patch.id)) break
         const entry = byId[patch.id]
         if (!entry) {
           if (partial) break
@@ -3731,6 +3936,7 @@ export function applyPatches(
         break
       }
       case 'entry.update': {
+        if (!isValidEntryId(patch.id)) break
         const entry = byId[patch.id]
         if (!entry) {
           if (partial) break
@@ -3786,22 +3992,26 @@ export function applyPatches(
 export function applyPatchInPlace(state: ThreadState, patch: Patch): ThreadState {
   switch (patch.op) {
     case 'entry.add':
+      if (!patch.entry || !isValidEntryId(patch.entry.id)) return state
       if (!(patch.entry.id in state.byId)) state.order.push(patch.entry.id)
       state.byId[patch.entry.id] = patch.entry
       return state
     case 'entry.appendText': {
+      if (!isValidEntryId(patch.id)) return state
       const entry = state.byId[patch.id]
       if (!entry) throw new UnknownEntryError(patch.id)
       state.byId[patch.id] = appendText(entry, patch.text)
       return state
     }
     case 'entry.appendOutput': {
+      if (!isValidEntryId(patch.id)) return state
       const entry = state.byId[patch.id]
       if (!entry) throw new UnknownEntryError(patch.id)
       state.byId[patch.id] = appendToolOutput(entry, patch.text)
       return state
     }
     case 'entry.update': {
+      if (!isValidEntryId(patch.id)) return state
       const entry = state.byId[patch.id]
       if (!entry) throw new UnknownEntryError(patch.id)
       const merged = { ...entry, ...patch.changes } as ThreadEntry
@@ -3832,10 +4042,16 @@ export function cutToolOutput(text: string): string {
     : text
 }
 
+/**
+ * A run of backticks that opens or closes a fence. The indent stays on its own line: with `\s*` each
+ * blank line would read all the blank lines after it, seconds for one output of nothing else.
+ */
+export const OUTPUT_FENCE_RUN = /^[^\S\n\r\u2028\u2029]*(`{3,})/gm
+
 /** 将命令输出包装成围栏代码块，围栏反引号数严格大于正文内最长的连续反引号。 */
 export function fenceToolOutput(text: string): string {
   let longest = 2
-  for (const match of text.matchAll(/^\s*(`{3,})/gm)) longest = Math.max(longest, match[1]!.length)
+  for (const match of text.matchAll(OUTPUT_FENCE_RUN)) longest = Math.max(longest, match[1]!.length)
   const fence = '`'.repeat(longest + 1)
   return `${fence}\n${text.replace(/\n$/, '')}\n${fence}`
 }
@@ -3864,7 +4080,7 @@ export function stripToolOutputMeta(content: readonly ToolContent[]): ToolConten
 }
 
 /** 从围栏代码块还原原始正文；若不是完整围栏结构则原样返回。 */
-function unwrapFencedOutput(markdown: string): string {
+export function unwrapFencedOutput(markdown: string): string {
   const open = /^(`{3,})\n/.exec(markdown)
   if (!open) return markdown
   const fence = open[1]!
@@ -4016,7 +4232,8 @@ export function isAttachment(value: unknown): value is Attachment {
     (value.size === null || typeof value.size === 'number') &&
     (value.sent === null || (typeof value.sent === 'string' && SENT_AS.has(value.sent))) &&
     isStringOrNull(value.thumb) &&
-    isStringOrNull(value.blob)
+    isStringOrNull(value.blob) &&
+    (value.animated === undefined || value.animated === true)
   )
 }
 
@@ -4125,6 +4342,18 @@ export function isToolContent(value: unknown): value is ToolContent {
       }
       if (value.atStart !== undefined && typeof value.atStart !== 'boolean') return false
       if (value.atEnd !== undefined && typeof value.atEnd !== 'boolean') return false
+      if (
+        value.beforeUnknown !== undefined &&
+        (value.beforeUnknown !== true || value.oldText !== null)
+      )
+        return false
+      if (
+        value.oldEol !== undefined &&
+        (value.oldText === null ||
+          typeof value.oldEol !== 'string' ||
+          !/^(?:crlf|(?:[1-9]\d*[cl])+)$/.test(value.oldEol))
+      )
+        return false
 
       const hasInlineRange = value.oldStart !== undefined || value.newStart !== undefined
       const hasInlineBoundary = value.atStart !== undefined || value.atEnd !== undefined
@@ -4246,18 +4475,29 @@ export function isToolAutoReview(value: unknown): value is ToolAutoReview {
   return true
 }
 
+function isPendingPermissionMcpTool(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.server === 'string' &&
+    value.server.trim().length > 0 &&
+    typeof value.tool === 'string' &&
+    value.tool.trim().length > 0
+  )
+}
+
 /**
  * Whether a value has the shape of a thread entry: a known kind, an id, and the fields the
  * renderer reads without checking. Entries read back from disk pass through it.
  */
 export function isThreadEntry(value: unknown): value is ThreadEntry {
-  if (!isRecord(value) || typeof value.id !== 'string') return false
+  if (!isRecord(value) || !isValidEntryId(value.id)) return false
   switch (value.kind) {
     case 'user':
       return (
         isListOf(value.content, isUserContent) &&
         (value.agentRef === undefined || typeof value.agentRef === 'string') &&
         (value.attached === undefined || isListOf(value.attached, isPluginAttached)) &&
+        (value.rewritten === undefined || isPluginRewritten(value.rewritten)) &&
         (value.channel === undefined || parseFromChannel(value.channel) !== undefined)
       )
     case 'session_message':
@@ -4279,12 +4519,17 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         isListOf(value.locations, isRecord) &&
         (value.description === undefined || typeof value.description === 'string') &&
         (value.undone === undefined || typeof value.undone === 'boolean') &&
+        (value.subtask === undefined || isExternalSubtask(value.subtask)) &&
         (value.autoReview === undefined || isToolAutoReview(value.autoReview)) &&
+        (value.drawing === undefined || isToolDrawing(value.drawing)) &&
+        (value.drawingOf === undefined || typeof value.drawingOf === 'string') &&
         (value.permission == null ||
           (isRecord(value.permission) &&
             isListOf(value.permission.options, isRecord) &&
             (value.permission.autoReview === undefined ||
-              isToolAutoReview(value.permission.autoReview))))
+              isToolAutoReview(value.permission.autoReview)) &&
+            (value.permission.mcpTool === undefined ||
+              isPendingPermissionMcpTool(value.permission.mcpTool))))
       )
     case 'subagent':
       return typeof value.sessionId === 'string'
@@ -4294,7 +4539,10 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.after === null || typeof value.after === 'string')
       )
     case 'plan':
-      return isListOf(value.items, isRecord)
+      return (
+        isListOf(value.items, isRecord) &&
+        (value.updatedAt === undefined || typeof value.updatedAt === 'number')
+      )
     case 'notice':
       return (
         typeof value.severity === 'string' &&
@@ -4307,14 +4555,30 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           value.cause === 'protocol_conversion_failed' ||
           value.cause === 'reports_paused' ||
           value.cause === 'update_resumed' ||
-          value.cause === 'update_resume_blocked') &&
+          value.cause === 'update_resume_blocked' ||
+          value.cause === 'imported_resumable' ||
+          value.cause === 'imported_replica' ||
+          value.cause === 'workflow_approved') &&
+        (value.workflow === undefined || isApprovedWorkflowNotice(value.workflow)) &&
         (value.model === undefined || typeof value.model === 'string') &&
         (value.after === undefined || value.after === null || typeof value.after === 'string') &&
         (value.configWarning === undefined || isConfigWarningDetail(value.configWarning)) &&
-        (value.dismissed === undefined || typeof value.dismissed === 'boolean')
+        (value.providerKey === undefined ||
+          (isRecord(value.providerKey) &&
+            (value.providerKey.providerId === null ||
+              typeof value.providerKey.providerId === 'string'))) &&
+        (value.dismissed === undefined || typeof value.dismissed === 'boolean') &&
+        (value.restarted === undefined || value.restarted === true) &&
+        (value.runsOn === undefined ||
+          (isRecord(value.runsOn) &&
+            (value.runsOn.providerId === null || typeof value.runsOn.providerId === 'string')))
       )
     case 'compaction':
-      return typeof value.status === 'string' && typeof value.summary === 'string'
+      return (
+        typeof value.status === 'string' &&
+        typeof value.summary === 'string' &&
+        (value.trigger === undefined || typeof value.trigger === 'string')
+      )
     case 'turn_end':
       return (
         typeof value.stopReason === 'string' &&
@@ -4510,6 +4774,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.server === null || isMcpAddServer(value.server)) &&
         isListOf(value.items, isMcpSwitchItem) &&
         (value.restore === null || isListOf(value.restore, isMcpRestore)) &&
+        (value.bot === undefined || isBotToolReceipt(value.bot)) &&
         typeof value.expiresAt === 'number' &&
         (value.outcome === null || isMcpChangeOutcome(value.outcome)) &&
         (value.after === null || typeof value.after === 'string')
@@ -4520,6 +4785,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         (value.install === null || isExtensionInstallPreview(value.install)) &&
         isListOf(value.items, isExtensionSwitchItem) &&
         (value.restore === null || isListOf(value.restore, isExtensionRestore)) &&
+        (value.bot === undefined || isBotToolReceipt(value.bot)) &&
         typeof value.expiresAt === 'number' &&
         (value.outcome === null || isExtensionChangeOutcome(value.outcome)) &&
         (value.after === null || typeof value.after === 'string')
@@ -4566,6 +4832,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         value.existingProjects.every((item) => typeof item === 'string') &&
         typeof value.reason === 'string' &&
         (value.level === undefined || isBotGrantLevel(value.level)) &&
+        (value.handoff === undefined || isBotHandoffAsk(value.handoff)) &&
         typeof value.expiresAt === 'number' &&
         (value.outcome === null || isBotTargetAccessOutcome(value.outcome)) &&
         (value.after === null || typeof value.after === 'string')
@@ -4606,7 +4873,9 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           (isRecord(value.permission) &&
             isListOf(value.permission.options, isRecord) &&
             (value.permission.autoReview === undefined ||
-              isToolAutoReview(value.permission.autoReview)))) &&
+              isToolAutoReview(value.permission.autoReview)) &&
+            (value.permission.mcpTool === undefined ||
+              isPendingPermissionMcpTool(value.permission.mcpTool)))) &&
         (value.permissionResult === null ||
           value.permissionResult === 'cancelled' ||
           value.permissionResult === 'withdrawn' ||
@@ -4653,6 +4922,7 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         typeof value.botName === 'string' &&
         typeof value.serverId === 'string' &&
         typeof value.alias === 'string' &&
+        (value.name === undefined || typeof value.name === 'string') &&
         typeof value.endpoint === 'string' &&
         typeof value.production === 'boolean' &&
         (value.current === 'none' || value.current === 'read') &&
@@ -4696,6 +4966,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
             typeof value.ask.text === 'string' &&
             (value.ask.senderLabel === null || typeof value.ask.senderLabel === 'string'))) &&
         typeof value.body === 'string' &&
+        (value.files === undefined ||
+          (Array.isArray(value.files) && value.files.every(isBotReplyFile))) &&
         (value.state === 'waiting' ||
           value.state === 'sent' ||
           value.state === 'kept' ||
@@ -4710,6 +4982,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
         typeof value.reason === 'string' &&
         (value.after === null || typeof value.after === 'string')
       )
+    case 'plugin_approval':
+      return isPluginApproval(value)
     case 'remote_delegation':
       return (
         typeof value.delegationId === 'string' &&
@@ -4796,6 +5070,8 @@ export function isThreadEntry(value: unknown): value is ThreadEntry {
           isListOf(value.files, (item): item is string => typeof item === 'string')) &&
         (value.selfRun === undefined ||
           isListOf(value.selfRun, (item): item is string => typeof item === 'string')) &&
+        (value.instructions === undefined || typeof value.instructions === 'boolean') &&
+        (value.folderTrust === undefined || typeof value.folderTrust === 'boolean') &&
         (value.notice === undefined || value.notice === true) &&
         (value.decision === null || isProjectAnswer(value.decision)) &&
         (value.after === null || typeof value.after === 'string')
@@ -5298,23 +5574,6 @@ function isBotHandoffDispatchRef(value: unknown): value is BotHandoffDispatchRef
   )
 }
 
-function isPluginAttached(value: unknown): value is PluginAttached {
-  return (
-    isRecord(value) &&
-    typeof value.pluginId === 'string' &&
-    typeof value.plugin === 'string' &&
-    isListOf(
-      value.items,
-      (item): item is PluginAttached['items'][number] =>
-        isRecord(item) &&
-        typeof item.text === 'string' &&
-        (item.title === undefined || typeof item.title === 'string') &&
-        (item.failed === undefined || typeof item.failed === 'string') &&
-        (item.detail === undefined || typeof item.detail === 'string'),
-    )
-  )
-}
-
 function isTaskDeliverable(value: unknown): value is TaskDeliverable {
   if (!isRecord(value)) return false
   const detail = value.detail === null || typeof value.detail === 'string'
@@ -5566,6 +5825,33 @@ export function sessionReportFrom(source: {
   return null
 }
 
+const BOT_WORK_STALL_HEADER =
+  '[Bot work stall notice \u2014 sub-session still running with no activity]\n'
+const BOT_WORK_STALL_SILENCE_RE =
+  /^(?:Emitted a final|Called report_delivery).* no output or tool activity for (\d+) (minute|second)s?\.$/m
+
+/**
+ * The Kettu event a queued prompt or thread user entry carries, falling back to reading a Bot work
+ * stall notice stored before it carried one. The notice must name its own sender's session, so a
+ * message that only quotes one stays a message.
+ */
+export function kettuEventFrom(source: {
+  from?: FromSession
+  content: readonly UserContent[]
+}): FromKettuEvent | undefined {
+  const { from } = source
+  if (!from || from.event) return from?.event
+  const part = source.content[0]
+  if (from.report !== false || from.bot || part?.type !== 'text') return undefined
+  const { text } = part
+  if (!text.startsWith(BOT_WORK_STALL_HEADER)) return undefined
+  if (!text.includes(`(sessionId=${from.sessionId}, running)`)) return undefined
+  const silence = BOT_WORK_STALL_SILENCE_RE.exec(text)
+  if (!silence) return undefined
+  const minutes = silence[2] === 'minute' ? Math.max(1, Number(silence[1])) : 1
+  return { kind: 'work_stall', minutes }
+}
+
 /**
  * Builds a concise single-line preview summary from prompt content, stripping any legacy Bot
  * context preamble, collapsing whitespace, and capping length without splitting surrogate pairs.
@@ -5606,6 +5892,7 @@ export function toPendingInterSessionTasks(
   const out: PendingInterSessionTask[] = []
   for (const item of items) {
     if (
+      item.interSessionKind === 'notification' ||
       item.from?.ended !== undefined ||
       item.from?.handoff !== undefined ||
       item.from?.event !== undefined ||
@@ -5613,7 +5900,10 @@ export function toPendingInterSessionTasks(
     ) {
       continue
     }
-    const sourceSessionId = item.from?.sessionId?.trim() || undefined
+    // A plugin's message comes from no session.
+    const sourceSessionId = item.from?.plugin
+      ? undefined
+      : item.from?.sessionId?.trim() || undefined
     const rawLabel =
       item.from?.bot?.name?.trim() ||
       item.from?.title?.trim() ||

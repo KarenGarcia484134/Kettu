@@ -2,6 +2,7 @@
 
 import type { ArtifactOfficeFile } from './artifact-office-file'
 import { artifactPathProblem, isHtmlPath } from './artifact-files'
+import { isDiagramId } from './diagram/format'
 import type { ArtifactPlace } from './artifact-links'
 import type { ArtifactTypeInfo, ArtifactTypeName } from './artifact-types'
 
@@ -121,6 +122,40 @@ export interface ArtifactSummary {
   officeFile?: ArtifactOfficeFile | null
 }
 
+/**
+ * When an artifact's content was last modified: `updatedAt` when present and valid, falling back
+ * to `createdAt` for legacy rows missing `updatedAt`, or `null` when neither timestamp is valid.
+ */
+export function artifactModifiedAt(
+  artifact: Pick<ArtifactSummary, 'updatedAt' | 'createdAt'>,
+): number | null {
+  if (
+    typeof artifact.updatedAt === 'number' &&
+    Number.isFinite(artifact.updatedAt) &&
+    artifact.updatedAt > 0
+  ) {
+    return artifact.updatedAt
+  }
+  if (
+    typeof artifact.createdAt === 'number' &&
+    Number.isFinite(artifact.createdAt) &&
+    artifact.createdAt > 0
+  ) {
+    return artifact.createdAt
+  }
+  return null
+}
+
+/** Compares two artifacts newest content modification first, placing missing timestamps last. */
+export function compareArtifactsByModifiedAt(
+  a: Pick<ArtifactSummary, 'id' | 'updatedAt' | 'createdAt'>,
+  b: Pick<ArtifactSummary, 'id' | 'updatedAt' | 'createdAt'>,
+): number {
+  const aAt = artifactModifiedAt(a) ?? 0
+  const bAt = artifactModifiedAt(b) ?? 0
+  return bAt - aAt || a.id.localeCompare(b.id)
+}
+
 /** A session using an artifact now: its running turn read it, or changed it. */
 export interface ArtifactSession {
   sessionId: string
@@ -136,6 +171,10 @@ export interface ArtifactSession {
   held?: ArtifactPiece[]
   /** Where its call is writing now, or wrote last in this turn; absent from older hosts. */
   writing?: ArtifactWriting
+  /** Comment thread id this session is currently working on, when known with confidence; null when unknown. */
+  activeThreadId?: string | null
+  /** Active comment batch id this session is working through; null when none. */
+  activeBatchId?: string | null
 }
 
 /**
@@ -159,6 +198,14 @@ export interface ArtifactWriting {
   name?: string | null
 }
 
+/**
+ * The version an agent's running turn is on, with `head` the latest: the next one only while a
+ * write is going on, as one that landed made `head` itself.
+ */
+export function versionInHand(head: number, writing: ArtifactWriting | null | undefined): number {
+  return writing?.live ? head + 1 : head
+}
+
 /** Where agents write an artifact now, as a card in a thread names it. */
 export interface ArtifactWritingPlace {
   place: ArtifactPlace
@@ -167,13 +214,14 @@ export interface ArtifactWritingPlace {
 
 /**
  * A piece of an artifact a turn wrote: a canvas frame by its id and file, a document's section by
- * its slug, a slide from 1, or the whole artifact, as a web page is one piece and a new artifact
+ * its slug, a slide from 1, a diagram's node on its page, or the whole artifact, as a web page is one piece and a new artifact
  * is all its turn's.
  */
 export type ArtifactPiece =
   | { kind: 'frame'; id: string; file: string }
   | { kind: 'section'; slug: string }
   | { kind: 'slide'; number: number }
+  | { kind: 'node'; page: string; id: string }
   | { kind: 'whole' }
 
 export type ArtifactDoing = 'read' | 'write' | 'draw' | 'move'
@@ -190,6 +238,8 @@ export interface VersionSummary {
   author: string | null // a session id; null for the user
   note: string | null
   size: number
+  /** Comment batch id when written while addressing a comment batch; null/absent otherwise. */
+  batchId?: string | null
 }
 
 /** A file of an artifact's version: its path, its size in bytes and the type it is served with. */
@@ -235,6 +285,8 @@ export type ThumbnailPart =
   | { file: string }
   // A workbook's sheet, from 0.
   | { sheet: number }
+  // A diagram's page by its id.
+  | { page: string }
   // A document's section by its slug, drawn from its heading down in one theme.
   | { section: string; theme: 'light' | 'dark' }
 
@@ -261,6 +313,7 @@ export function parseThumbnailPart(value: unknown): ThumbnailPart | null {
   ) {
     return { slide: o.slide as number }
   }
+  if (isDiagramId(o.page)) return { page: o.page }
   if (o.theme === 'light' || o.theme === 'dark') return { theme: o.theme }
   if (
     Number.isSafeInteger(o.sheet) &&

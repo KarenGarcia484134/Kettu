@@ -1,17 +1,15 @@
-import { memo, useMemo, useRef, useState } from 'react'
-import { useShallow } from 'zustand/react/shallow'
+import { memo, useMemo, useRef, useState, type MouseEvent } from 'react'
 import { ArrowLeft01Icon, ArrowRight01Icon, BubbleChatIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
+import { resolveBotSessionTargetId } from '@shared/bot-nav'
 import { countSwarmActivity } from '@shared/swarm'
 import type { SessionView } from '@shared/thread'
 import { useBotWorkReadOnly } from '@renderer/stores/bots'
-import { backTo } from '@renderer/app/history'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { GlideHighlight } from '@renderer/components/glide-highlight'
 import { useGlideRows } from '@renderer/components/glide-rows'
-import { AgentDotWrap, AgentMark } from '@renderer/components/agents/agent-mark'
-import { useAgentDot } from '@renderer/components/agents/use-agent-dot'
+import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Button } from '@renderer/components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { usePane } from '@renderer/features/split/pane-context'
@@ -24,16 +22,14 @@ import { useSwarmContext } from '@renderer/features/swarm/use-swarm'
 import { useSwarmApprovals } from '@renderer/features/swarm/use-swarm-approvals'
 import { StepRoundBadge, TaskCrumb, TaskCrumbLink } from '@renderer/features/tasks/step-crumb'
 import { useStepTitleParts } from '@renderer/features/tasks/use-step-title'
+import { HeaderChips } from './header-chip'
 import { BranchNavigator } from './branch-navigator'
 import { PlanChip } from './plan-chip'
 import { SessionFamilyMenu } from './session-family-menu'
-import {
-  buildSessionFamily,
-  selectSessionFamilyMembers,
-  summarizeFamilyTrigger,
-} from './session-family-model'
+import { summarizeFamilyTrigger } from './session-family-model'
 import {
   useBranchNavigatorState,
+  useSessionFamily,
   useSessionPlanState,
   useSessionWorkspaceModel,
 } from './session-header-hooks'
@@ -45,18 +41,27 @@ import {
 } from './session-header-layout'
 import { SessionHeaderOverflow } from './session-header-overflow'
 import { SessionWorkspaceChip, SessionWorkspacePopover } from './session-workspace-chip'
-import { SUBAGENT_ICON } from './subagent/icon'
-import { normalizeSubagentModel, subagentModelName } from './subagent/model'
+import { subagentRan, useSubagentNames } from './subagent/model'
 import { useSubagentDigest } from './subagent/progress'
 import { TurnDots } from './turn-dots'
-import { useSessionView } from './use-thread'
 import { useSessionViewers } from './use-session-viewers'
 import { ViewersChip } from './viewers-chip'
-import { NoDrag, TopBar } from '@renderer/features/shell/top-bar'
+import { TITLE_FIELD, TITLE_NAME } from '@renderer/features/shell/title-name'
+import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
+import { BAR_TITLE } from '@renderer/features/shell/top-bar-layout'
+import { RemoteHostPill } from '@renderer/features/sidebar/host-pill'
+import type { RemoteHostPillData } from '@renderer/features/sidebar/host-pill-model'
 import { SessionTitleField } from '@renderer/features/sidebar/session-menu'
 import { useRenaming } from '@renderer/features/sidebar/use-renaming'
 import { agentName } from '@renderer/stores/agents'
 import { useGitStore } from '@renderer/stores/git'
+import {
+  isAway,
+  otherHosts,
+  useHostsStore,
+  useLocalHostLabel,
+  useOtherHost,
+} from '@renderer/stores/hosts'
 import { isSessionInArchivedProject, useProjectsStore } from '@renderer/stores/projects'
 import { useRoutinesStore } from '@renderer/stores/routines'
 import { taskFrom, useTasksStore } from '@renderer/stores/tasks'
@@ -67,8 +72,12 @@ import {
   useSessionsStore,
 } from '@renderer/stores/sessions'
 import { useBotsStore } from '@renderer/stores/bots'
-import { openBot, openRoutine, openSession } from '@renderer/stores/view'
+import { openBot, openRoutine } from '@renderer/stores/view'
+import { useActiveHostWorkspace, useWindowHosts } from '@renderer/stores/window-host'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
+import { backToSession } from '@renderer/features/bots/open-bot-chat'
+import { botRequestHost } from '@renderer/lib/host'
+import { platform } from '@renderer/lib/platform'
 import { sessionFolder } from '@renderer/lib/session-folder'
 import { cn } from '@renderer/lib/utils'
 
@@ -79,8 +88,6 @@ const BAR_GLIDE = 'rounded-[7px] bg-hover'
 /** A sub-session's parent at the start of the top bar, then a slash: back to the parent. */
 export function ParentLink({ parent }: { parent: SessionSummary }) {
   const { t } = useTranslation('session')
-  const parentHostId = hostOfSession(parent)
-  const parentDot = useAgentDot(parent.origin === 'subagent' ? parent.agentId : null, parentHostId)
   const title = sessionTitle(parent)
   const label = t('subSession.back', { title })
   return (
@@ -93,27 +100,17 @@ export function ParentLink({ parent }: { parent: SessionSummary }) {
               size="compact"
               aria-label={label}
               className="ks-crumb h-6.5 min-w-16 shrink-1000 justify-start gap-1.5 pr-2 pl-1 font-normal"
-              onClick={() =>
-                backTo({ kind: 'session', sessionId: parent.id }, () =>
-                  openSession(parent.id, parent.projectPath),
-                )
-              }
+              onClick={() => backToSession(parent)}
             />
           }
         >
           <Glyph icon={ArrowLeft01Icon} size={13} className="shrink-0" />
-          {parent.origin === 'subagent' ? (
-            <AgentDotWrap color={parentDot} size={14}>
-              <Glyph icon={SUBAGENT_ICON} size={14} className="shrink-0" />
-            </AgentDotWrap>
-          ) : (
-            <AgentMark
-              agent={parent.agentId}
-              size={14}
-              hostId={parentHostId}
-              className="shrink-0"
-            />
-          )}
+          <AgentMark
+            agent={parent.agentId}
+            size={14}
+            hostId={hostOfSession(parent)}
+            className="shrink-0"
+          />
           <span className="ks-crumb__label min-w-0 max-w-24 truncate">{title}</span>
         </TooltipTrigger>
         <TooltipContent>{label}</TooltipContent>
@@ -129,7 +126,20 @@ export function ParentLink({ parent }: { parent: SessionSummary }) {
 function BotCrumb({ summary }: { summary: SessionSummary }) {
   const { t } = useTranslation('bots')
   const ref = summary.bot!
-  const bot = useBotsStore((s) => s.byId[ref.botId])
+  const sessionHostId = hostOfSession(summary)
+  const requestBotId = useBotsStore((s) =>
+    ref.requestId ? s.requestsById[ref.requestId]?.botId : undefined,
+  )
+  const hosts = useHostsStore((s) => s.status?.hosts)
+  const targetBotId = resolveBotSessionTargetId({
+    bot: ref,
+    sessionHostId,
+    requestBotId,
+    requestHostId: ref.requestId ? botRequestHost(ref.requestId) : null,
+    isKnownRemoteHost: (id) =>
+      hosts ? otherHosts(useHostsStore.getState()).some((h) => h.id === id) : false,
+  })
+  const bot = useBotsStore((s) => s.byId[targetBotId])
   const name = bot?.name ?? ref.botName ?? ''
   return (
     <>
@@ -139,7 +149,7 @@ function BotCrumb({ summary }: { summary: SessionSummary }) {
         className="ks-crumb min-w-16 shrink-1000 justify-start gap-1.5 px-1.5"
         aria-label={t('page.back', { name })}
         title={t('page.back', { name })}
-        onClick={() => openBot(ref.botId)}
+        onClick={() => openBot(targetBotId)}
       >
         {bot && (
           <BotAvatar
@@ -175,32 +185,33 @@ export const SessionHeader = memo(function SessionHeader({
   const { t: ts } = useTranslation('session')
   const { t: tt } = useTranslation('tasks')
   const sessionHostId = hostOfSession(summary)
-  const subagentDot = useAgentDot(
-    summary.origin === 'subagent' ? summary.agentId : null,
-    sessionHostId,
+  const activeWorkspace = useActiveHostWorkspace()
+  const windowHostList = useWindowHosts()
+  const sessionRemoteHost = useOtherHost(sessionHostId)
+  const localHostName = useLocalHostLabel(ts('newSession.thisComputer'))
+  const outOfWorkspacePill = useMemo<RemoteHostPillData | null>(() => {
+    if (!activeWorkspace || windowHostList.includes(sessionHostId)) return null
+    if (sessionHostId === null) {
+      return { name: localHostName, platform, away: false }
+    }
+    if (!sessionRemoteHost) return null
+    return {
+      name: sessionRemoteHost.name,
+      platform: sessionRemoteHost.platform,
+      away: isAway(sessionRemoteHost.connection),
+    }
+  }, [activeWorkspace, windowHostList, sessionHostId, localHostName, sessionRemoteHost])
+  const isSubagent = summary.origin === 'subagent'
+  const ownRan = isSubagent ? subagentRan(session?.subagent) : null
+  const subagentDigest = useSubagentDigest(isSubagent && !ownRan?.model ? summary.id : undefined)
+  const ranOn = useSubagentNames(
+    isSubagent ? summary.parentId : null,
+    ownRan?.model ? ownRan : subagentDigest?.ran,
   )
-  const parentConfig = useSessionView(
-    summary.origin === 'subagent' ? (summary.parentId ?? '') : '',
-  )?.config
-  const ownSubagentModel =
-    summary.origin === 'subagent' ? normalizeSubagentModel(session?.subagent?.model) : null
-  const subagentDigest = useSubagentDigest(
-    summary.origin === 'subagent' && !ownSubagentModel ? summary.id : undefined,
-  )
-  const subagentModel =
-    summary.origin === 'subagent'
-      ? subagentModelName(parentConfig, ownSubagentModel ?? subagentDigest?.model)
-      : null
-  const titleDescription = [agentName(summary.agentId, sessionHostId), subagentModel]
+  const titleDescription = [agentName(summary.agentId, sessionHostId), ranOn.label]
     .filter(Boolean)
     .join(' · ')
-  const familyMembers = useSessionsStore(
-    useShallow((s) => selectSessionFamilyMembers(s.byId, summary.id)),
-  )
-  const family = useMemo(
-    () => buildSessionFamily(familyMembers, summary.id),
-    [familyMembers, summary.id],
-  )
+  const family = useSessionFamily(summary.id)
   const routine = useRoutinesStore((s) =>
     summary.routine ? s.byId[summary.routine.routineId] : undefined,
   )
@@ -209,7 +220,8 @@ export const SessionHeader = memo(function SessionHeader({
   const rename = useRenaming(() => titleButtonRef.current)
   // The field starts at the button's width, so a short title does not jump wider.
   const [titleWidth, setTitleWidth] = useState(0)
-  const measureTitle = () => setTitleWidth(titleButtonRef.current?.offsetWidth ?? 0)
+  const measureTitle = () =>
+    setTitleWidth(titleButtonRef.current?.getBoundingClientRect().width ?? 0)
   const stepTitleParts = useStepTitleParts({
     density: 'tree',
     summary: summary.task ? summary : null,
@@ -325,8 +337,14 @@ export const SessionHeader = memo(function SessionHeader({
       list.push({
         id: 'family',
         priority,
-        fullWidth: alert ? (trig.showSubduedTotal ? 124 : 96) : 44,
-        compactWidth: alert ? 96 : 44,
+        fullWidth: alert
+          ? trig.running > trig.primaryCount
+            ? 148
+            : 96
+          : trig.running > 0
+            ? 44
+            : 30,
+        compactWidth: alert ? 96 : trig.running > 0 ? 44 : 30,
       })
     }
     if (pr) {
@@ -407,11 +425,12 @@ export const SessionHeader = memo(function SessionHeader({
       className={cn(compactBar && 'gap-1.5 pr-2.5', compactBar && !pane?.cornered && 'pl-3.5')}
     >
       {/* The session first: its crumbs, mark, title and the chevron of its More menu. */}
-      <NoDrag
+      <BarGroup
         ref={groupRef}
         data-header-tier={layout.tier}
         className={cn(
-          'ks-header-group ks-glide-zone min-w-0 overflow-x-clip',
+          'ks-header-group ks-glide-zone overflow-x-clip',
+          BAR_TITLE,
           compactBar ? 'gap-1' : 'gap-1.5',
         )}
       >
@@ -439,10 +458,6 @@ export const SessionHeader = memo(function SessionHeader({
         <span className="grid w-4 shrink-0 place-items-center">
           {originTask ? (
             <Icon icon={BubbleChatIcon} size={16} />
-          ) : summary.origin === 'subagent' ? (
-            <AgentDotWrap color={subagentDot} size={16}>
-              <Icon icon={SUBAGENT_ICON} size={16} />
-            </AgentDotWrap>
           ) : (
             <AgentMark agent={summary.agentId} size={16} hostId={sessionHostId} />
           )}
@@ -451,7 +466,7 @@ export const SessionHeader = memo(function SessionHeader({
           <span
             data-step-prefix=""
             title={stepTitleParts.full}
-            className="inline-flex h-5 shrink-0 items-center rounded bg-(--shell-chip) px-1.5 text-[11px] font-medium text-(--shell-muted) tabular-nums"
+            className="inline-flex h-5 shrink-0 items-center rounded bg-(--shell-chip) px-1.5 text-[calc(11px*var(--ui-scale))] font-medium text-(--shell-muted) tabular-nums"
           >
             {stepTitleParts.prefix}
           </span>
@@ -459,11 +474,10 @@ export const SessionHeader = memo(function SessionHeader({
         {rename.renaming && !botWork ? (
           <SessionTitleField
             summary={summary}
+            caretAt={rename.caretAt}
             onDone={rename.finish}
-            // The ring's outer edge is the button's box (26 px tall, text 4 px in, 7 px radius), so
-            // the hover fill and the ring match and the text does not move.
-            style={{ minWidth: Math.max(titleWidth - 5, 0) }}
-            className="ks-title mx-[2.5px] field-sizing-content h-[21px] rounded-sm bg-transparent px-[1.5px] py-0 font-sans text-label font-medium outline-[1.5px] outline-offset-1 outline-edit-ring outline-solid selection:bg-edit-selection aria-invalid:outline-danger"
+            style={{ minWidth: titleWidth }}
+            className={TITLE_FIELD}
           />
         ) : (
           <TitleButton
@@ -477,9 +491,9 @@ export const SessionHeader = memo(function SessionHeader({
             onRename={
               botWork
                 ? undefined
-                : () => {
+                : (press) => {
                     measureTitle()
-                    rename.start()
+                    rename.start(press)
                   }
             }
           />
@@ -497,65 +511,79 @@ export const SessionHeader = memo(function SessionHeader({
           onNewSubSession={rename.menu.onLeave}
           menu={rename.menu}
         />
-      </NoDrag>
-      <span className="flex-1" />
+        {outOfWorkspacePill && activeWorkspace && (
+          <RemoteHostPill
+            host={outOfWorkspacePill}
+            title={ts('workspace.outsideSessionHint', {
+              host: outOfWorkspacePill.name,
+              workspace: activeWorkspace.name,
+            })}
+            className="ml-0.5 max-w-36"
+          />
+        )}
+      </BarGroup>
+      <BarRoom />
       {/* What is happening in it, quiet icons and counts; what does not fit folds into +N. */}
       {hasChips && (
         <>
-          <NoDrag
+          <BarGroup
             ref={chipsRef}
             data-header-tier={layout.tier}
             className="ks-header-group ks-glide-zone ks-header-chips"
           >
             <GlideHighlight className={BAR_GLIDE} />
-            {swarm.hasSwarm && visibleChipSet.has('swarm') && (
-              <SwarmHeaderChip sessionId={summary.id} />
-            )}
-            {session && planEligible && visibleChipSet.has('plan') && (
-              <PlanChip sessionId={summary.id} status={session.status} planState={planState} />
-            )}
-            {family && !family.parent && visibleChipSet.has('family') && (
-              <SessionFamilyMenu family={family} variant="chip" />
-            )}
-            {visibleChipSet.has('pr') && <PrBarChip projectPath={folder} sessionId={summary.id} />}
-            {!botWork && visibleChipSet.has('branch') && (
-              <BranchNavigator
-                summary={summary}
-                session={session}
-                archived={archived}
-                state={branchState}
-              />
-            )}
-            {visibleChipSet.has('viewers') && (
-              <ViewersChip
-                sessionId={summary.id}
-                projectPath={summary.projectPath}
-                viewersState={viewersState}
-              />
-            )}
-            {visibleChipSet.has('workspace') && (
-              <SessionWorkspaceChip
-                summary={summary}
-                session={session}
-                model={workspaceModel}
-                open={workspaceOpen}
-                onOpenChange={setWorkspaceOpen}
-              />
-            )}
-            {layout.hiddenIds.length > 0 && (
-              <SessionHeaderOverflow
-                hiddenIds={layout.hiddenIds}
-                summary={summary}
-                family={family}
-                branchState={branchState}
-                workspaceModel={workspaceModel}
-                pr={pr}
-                planState={planState}
-                viewersState={viewersState}
-                swarmState={swarmOverflowState}
-              />
-            )}
-          </NoDrag>
+            <HeaderChips tier={layout.tier}>
+              {swarm.hasSwarm && visibleChipSet.has('swarm') && (
+                <SwarmHeaderChip sessionId={summary.id} />
+              )}
+              {session && planEligible && visibleChipSet.has('plan') && (
+                <PlanChip sessionId={summary.id} status={session.status} planState={planState} />
+              )}
+              {family && !family.parent && visibleChipSet.has('family') && (
+                <SessionFamilyMenu family={family} variant="chip" />
+              )}
+              {visibleChipSet.has('pr') && (
+                <PrBarChip projectPath={folder} sessionId={summary.id} />
+              )}
+              {!botWork && visibleChipSet.has('branch') && (
+                <BranchNavigator
+                  summary={summary}
+                  session={session}
+                  archived={archived}
+                  state={branchState}
+                />
+              )}
+              {visibleChipSet.has('viewers') && (
+                <ViewersChip
+                  sessionId={summary.id}
+                  projectPath={summary.projectPath}
+                  viewersState={viewersState}
+                />
+              )}
+              {visibleChipSet.has('workspace') && (
+                <SessionWorkspaceChip
+                  summary={summary}
+                  session={session}
+                  model={workspaceModel}
+                  open={workspaceOpen}
+                  onOpenChange={setWorkspaceOpen}
+                />
+              )}
+              {layout.hiddenIds.length > 0 && (
+                <SessionHeaderOverflow
+                  hiddenIds={layout.hiddenIds}
+                  summary={summary}
+                  family={family}
+                  branchState={branchState}
+                  workspaceModel={workspaceModel}
+                  pr={pr}
+                  planState={planState}
+                  viewersState={viewersState}
+                  swarmState={swarmOverflowState}
+                />
+              )}
+            </HeaderChips>
+          </BarGroup>
           <span aria-hidden className="ks-header-sep" />
         </>
       )}
@@ -599,7 +627,7 @@ function TitleButton({
   regenerating?: boolean
   description: string
   focused: boolean
-  onRename?: () => void
+  onRename?: (press: MouseEvent) => void
 }) {
   const { t } = useTranslation('sidebar')
   const drag = usePaneDragSource(paneId ?? '', sessionId, !paneId)
@@ -612,7 +640,11 @@ function TitleButton({
         }}
         title={`${label} · ${description}`}
         data-unfocused={focused ? undefined : ''}
-        className="ks-title inline-flex h-6.5 min-w-0 shrink-10 items-center px-1 font-sans text-label font-medium text-foreground select-none"
+        className={cn(
+          'ks-title inline-flex h-6.5 min-w-0 shrink-10 items-center px-1 font-sans text-label font-medium text-foreground select-none',
+          // In a pane it drags the pane, not the window.
+          paneId && 'app-region-no-drag',
+        )}
       >
         <span className="truncate">{label}</span>
       </span>
@@ -629,10 +661,7 @@ function TitleButton({
       data-unfocused={focused ? undefined : ''}
       data-regenerating-title={regenerating ? '' : undefined}
       aria-busy={regenerating || undefined}
-      className={cn(
-        'ks-title -mx-1 h-6.5 min-w-0 shrink-10 justify-start rounded-[7px] px-1 font-sans text-label font-medium focus-visible:outline-[1.5px] focus-visible:-outline-offset-[1.5px] focus-visible:outline-edit-ring focus-visible:outline-solid active:not-aria-[haspopup]:translate-y-0',
-        regenerating && 'gap-1.5 text-tertiary',
-      )}
+      className={cn(TITLE_NAME, regenerating && 'gap-1.5 text-tertiary')}
       onClick={regenerating ? undefined : onRename}
     >
       {regenerating && <TurnDots phase="working" className="size-3 shrink-0" />}

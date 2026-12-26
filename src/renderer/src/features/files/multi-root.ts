@@ -3,7 +3,12 @@
 // zero behavioral or visual changes.
 
 import type { Project, SessionSummary } from '@shared/agent-host'
-import type { FileMatch, FileSearch } from '@shared/files'
+import {
+  mergeRootFileSearchResults,
+  type FileSearch,
+  type MergedRootFileSearch,
+  type RootFileSearchMatch,
+} from '@shared/files'
 import { hostPath } from '@renderer/lib/host-paths'
 import { findProjectForPath, isFolderMissing, projectFolders } from '@renderer/stores/projects'
 import { repoPathBasename, sameRepoPath } from '@renderer/stores/project-repos'
@@ -38,12 +43,14 @@ function parentSegment(folderPath: string): string | null {
  *   one of the project's registered `folders`) return a single root `[projectPath]`.
  * - Multi-folder projects return the primary root plus every non-missing added folder, with
  *   disambiguating parent hints when two folders share the same basename.
+ * `projectOwner` is the project the session was started from, when others may have the folder too.
  */
 export function resolveWorkspaceRoots(
   projectPath: string,
   projects: readonly Project[],
+  projectOwner?: string,
 ): WorkspaceRoot[] {
-  const owner = findProjectForPath(projects, projectPath)
+  const owner = findProjectForPath(projects, projectPath, projectOwner)
   const fallbackName = repoPathBasename(projectPath)
   const single: WorkspaceRoot[] = [
     { path: projectPath, name: fallbackName, hint: null, label: fallbackName, isPrimary: true },
@@ -79,7 +86,7 @@ export function resolveWorkspaceRoots(
  */
 export function sessionWorkspaceRoots(
   primary: string,
-  summary: Pick<SessionSummary, 'folders' | 'worktree'>,
+  summary: Pick<SessionSummary, 'folders' | 'worktree' | 'projectOwner'>,
   projects: readonly Project[],
 ): string[] {
   const roots: string[] = primary ? [primary] : []
@@ -90,7 +97,9 @@ export function sessionWorkspaceRoots(
     roots.push(candidate)
   }
   if (primary) {
-    for (const root of resolveWorkspaceRoots(primary, projects)) add(root.path)
+    for (const root of resolveWorkspaceRoots(primary, projects, summary.projectOwner)) {
+      add(root.path)
+    }
   }
   if (summary.worktree) {
     add(summary.worktree.path)
@@ -112,10 +121,74 @@ export function parseRootFileTabId(
   tabId: string,
 ): { root: string; path: string; isExternal: boolean } {
   const sep = tabId.indexOf('\0')
-  if (sep <= 0) return { root: projectPath, path: tabId, isExternal: false }
+  if (sep <= 0 || sep === tabId.length - 1 || tabId.indexOf('\0', sep + 1) >= 0) {
+    return { root: projectPath, path: tabId, isExternal: false }
+  }
   const root = tabId.slice(0, sep)
   const path = tabId.slice(sep + 1)
   return { root, path, isExternal: !sameRepoPath(root, projectPath) }
+}
+
+/**
+ * User-visible path for a workspace file: plain `relativePath` for the primary project root,
+ * or `<folderName>/<relativePath>` when the file lives under an attached workspace root.
+ * Never leaks internal NUL tab separators.
+ */
+export function rootFileDisplayPath(
+  rootPath: string | undefined,
+  relativePath: string,
+  projectPath?: string,
+): string {
+  const sep = relativePath.indexOf('\0')
+  if (sep > 0 && sep < relativePath.length - 1 && relativePath.indexOf('\0', sep + 1) < 0) {
+    const encodedRoot = relativePath.slice(0, sep)
+    const encodedPath = relativePath.slice(sep + 1)
+    return rootFileDisplayPath(rootPath ?? encodedRoot, encodedPath, projectPath)
+  }
+  if (!rootPath || (projectPath && sameRepoPath(rootPath, projectPath))) {
+    return relativePath
+  }
+  const folder = repoPathBasename(rootPath).replace(/[\\/]+$/, '')
+  return folder ? `${folder}/${relativePath}` : relativePath
+}
+
+export interface ResolvedRootFileRef {
+  /** Primary workspace project path owning the panel. */
+  projectPath: string
+  /** Attached workspace root folder when outside `projectPath`; undefined for primary-root files. */
+  root: string | undefined
+  /** Path relative to `root ?? projectPath` (never a NUL-encoded tab id when valid). */
+  path: string
+  /** Internal Files workspace tab id (`path` for primary root, `root\0path` for attached root). */
+  tabId: string
+  /** User-visible path (`folder/path` for attached root, `path` for primary root). */
+  displayPath: string
+}
+
+/**
+ * Resolves a file reference that may carry an explicit `root` or a NUL-encoded multi-root tab id
+ * into its clean attached root, relative path, canonical tab id, and display path.
+ */
+export function resolveRootFileRef(
+  projectPath: string,
+  path: string,
+  root?: string,
+): ResolvedRootFileRef {
+  const parsed = parseRootFileTabId(projectPath, path)
+  const decoded = parsed.path !== path ? parsed : null
+  const candidateRoot = root ?? decoded?.root
+  const cleanPath = decoded ? decoded.path : path
+  const externalRoot =
+    candidateRoot && !sameRepoPath(candidateRoot, projectPath) ? candidateRoot : undefined
+  const tabId = externalRoot ? rootFileTabId(projectPath, externalRoot, cleanPath) : cleanPath
+  const displayPath = rootFileDisplayPath(externalRoot, cleanPath, projectPath)
+  return {
+    projectPath,
+    root: externalRoot,
+    path: cleanPath,
+    tabId,
+    displayPath,
+  }
 }
 
 export interface MultiRootPathMatch extends PathMatch {
@@ -152,26 +225,13 @@ export function rankMultiRootPaths(
   return { matches: merged.slice(0, limit), total }
 }
 
-export interface MultiRootSearchMatch extends FileMatch {
-  root: WorkspaceRoot
-}
+export type MultiRootSearchMatch = RootFileSearchMatch<WorkspaceRoot>
 
-export interface MergedFileSearch {
-  matches: MultiRootSearchMatch[]
-  truncated: boolean
-}
+export type MergedFileSearch = MergedRootFileSearch<WorkspaceRoot>
 
 /** Merges content search results returned from parallel `files.search` calls across workspace roots. */
 export function mergeFileSearchResults(
   results: readonly { root: WorkspaceRoot; result: FileSearch }[],
 ): MergedFileSearch {
-  const matches: MultiRootSearchMatch[] = []
-  let truncated = false
-  for (const entry of results) {
-    if (entry.result.truncated) truncated = true
-    for (const match of entry.result.matches) {
-      matches.push({ ...match, root: entry.root })
-    }
-  }
-  return { matches, truncated }
+  return mergeRootFileSearchResults(results)
 }

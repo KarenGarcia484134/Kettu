@@ -11,6 +11,8 @@ import {
   DialogPortal,
   DialogTitle,
 } from '@renderer/components/ui/dialog'
+import { useDialogFrame, useOffersClose } from '@renderer/components/ui/dialog-frame-context'
+import { DialogPiece } from '@renderer/components/ui/themed-dialog'
 import { RadioGroupItem } from '@renderer/components/ui/radio-group'
 import { eventOriginTarget } from '@renderer/lib/affect-popover'
 import { isShortcutRecordingActive } from '@renderer/lib/shortcuts'
@@ -100,8 +102,9 @@ export function SettingsDialogContent({
     <DialogContent
       showCloseButton={false}
       forceOverlay
+      scope="ui-as kettu-sd"
       className={cn(
-        'ui-as kettu-sd max-h-[calc(100%-64px)] max-w-[calc(100%-64px)] grid-cols-1 gap-0 overflow-hidden overflow-y-auto p-0 data-open:slide-in-from-bottom-1 data-open:zoom-in-100 sm:max-w-130',
+        'max-h-[min(calc(100%-64px),var(--dialog-room))] max-w-[calc(100%-64px)] grid-cols-1 gap-0 overflow-hidden overflow-y-auto p-0 data-open:slide-in-from-bottom-1 data-open:zoom-in-100 sm:max-w-130',
         className,
       )}
       {...props}
@@ -115,29 +118,51 @@ export function SettingsDialogContent({
 export function SettingsDialogHeader({
   title,
   actions,
+  showCloseButton = true,
   children,
 }: {
   title: ReactNode
   /** Optional compact actions placed beside the close button. */
   actions?: ReactNode
+  /** Hide the top-right close button when the footer provides an explicit Cancel/Reject action. */
+  showCloseButton?: boolean
   /** The line under the title. */
   children?: ReactNode
 }) {
   const { t } = useTranslation('common')
+  const framed = useDialogFrame() !== null
+  useOffersClose(showCloseButton)
+  if (framed) {
+    return (
+      <>
+        <DialogTitle>{title}</DialogTitle>
+        {actions && <DialogPiece name="tools">{() => actions}</DialogPiece>}
+        {children && <DialogDescription>{children}</DialogDescription>}
+      </>
+    )
+  }
   return (
     <div className="kettu-sd__head">
       <div className="kettu-sd__titles">
         <DialogTitle className="kettu-sd__title">{title}</DialogTitle>
-        <div className="kettu-sd__title-actions">
-          {actions}
-          <DialogClose
-            render={
-              <button type="button" className="ui-as-icon-btn" aria-label={t('actions.close')} />
-            }
-          >
-            <Icon icon={Cancel01Icon} size={16} />
-          </DialogClose>
-        </div>
+        {(actions || showCloseButton) && (
+          <div className="kettu-sd__title-actions">
+            {actions}
+            {showCloseButton && (
+              <DialogClose
+                render={
+                  <button
+                    type="button"
+                    className="ui-as-icon-btn"
+                    aria-label={t('actions.close')}
+                  />
+                }
+              >
+                <Icon icon={Cancel01Icon} size={16} />
+              </DialogClose>
+            )}
+          </div>
+        )}
       </div>
       {children && <DialogDescription className="kettu-sd__desc">{children}</DialogDescription>}
     </div>
@@ -165,10 +190,14 @@ export function SettingsDialogFooter({
   start?: ReactNode
 }) {
   return (
-    <div className={DIALOG_FOOTER}>
-      <div className="kettu-sd__start">{start}</div>
-      {children}
-    </div>
+    <DialogPiece name="footer">
+      {(moved) => (
+        <div className={moved ? 'flex w-full items-center gap-2' : DIALOG_FOOTER}>
+          <div className="kettu-sd__start">{start}</div>
+          {children}
+        </div>
+      )}
+    </DialogPiece>
   )
 }
 

@@ -23,7 +23,8 @@ import { Diagnostics } from '../diagnostics'
 import type { HostedContext } from '../driver'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from '../sessions/deps'
 import { returnedFile, sessionsFile, type SessionRecord } from '../storage'
 import { FakeChild, FakeClaudeSdk } from '../testing/fake-claude-sdk'
 import { AgentProviderManager } from './manager'
@@ -213,11 +214,125 @@ describe('ClaudeConnection 单会话服务商隔离（不变量 #1 / #4）', () 
     expect(sdk.queries[0].options.env?.ANTHROPIC_MODEL).toBeUndefined()
     expect(sdk.queries[0].options.extraArgs?.settings).toBeUndefined()
   })
+
+  it('clears a leaked CLAUDE_CODE_AUTO_COMPACT_WINDOW from a foreign settings.json gateway without clobbering clean or explicit user config (#11240)', async () => {
+    const providerEnv = {
+      ANTHROPIC_BASE_URL: 'https://api.example.com/anthropic',
+      ANTHROPIC_AUTH_TOKEN: 'sk-provider-token',
+      ANTHROPIC_API_KEY: '',
+      ANTHROPIC_CUSTOM_HEADERS: '',
+      ANTHROPIC_MODEL: 'custom-1m',
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1000000',
+    }
+    const openWithSettings = async (settingsJson: Record<string, unknown>) => {
+      const dir = await makeTempDir('kettu-claude-compact-leak-')
+      const entry = path.join(dir, 'sdk.mjs')
+      await writeFile(path.join(dir, 'package.json'), JSON.stringify({ version: '0.3.314' }))
+      const claudeDir = path.join(dir, '.claude')
+      await mkdir(claudeDir, { recursive: true })
+      await writeFile(path.join(claudeDir, 'settings.json'), JSON.stringify(settingsJson))
+      const sdk = new FakeClaudeSdk()
+      sdk.settings = settingsJson
+      const context: HostedContext = {
+        def: CLAUDE_CODE,
+        hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+        spec: {
+          command: entry,
+          args: [],
+          env: { CLAUDE_CODE_EXECUTABLE: '/opt/claude/bin/claude' },
+          shell: false,
+          display: { command: entry, args: [], env: {} },
+        },
+        env: { PATH: '/usr/bin', HOME: dir, CLAUDE_CONFIG_DIR: claudeDir },
+        claudeSettingsDir: path.join(dir, 'claude-settings'),
+        spawn: () => new FakeChild() as never,
+      }
+      const connection = claudeSdkDriver(async () => sdk).connect(context)
+      await connection.initialize('1.0.0')
+      await connection.newSession(dir, {
+        providerLaunch: { env: providerEnv, claudeFlagEnv: providerEnv },
+      })
+      return sdk.queries[0]
+    }
+
+    // 1) Foreign gateway settings.json with stale CLAUDE_CODE_AUTO_COMPACT_WINDOW -> cleared to ''.
+    const fromForeign = await openWithSettings({
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: '128000',
+      },
+    })
+    expect(fromForeign.options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('')
+    expect(
+      (fromForeign.flagSettings?.env as Record<string, unknown>)?.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
+    ).toBe('')
+
+    // 2) Clean settings.json (no foreign gateway) -> CLAUDE_CODE_AUTO_COMPACT_WINDOW stays unset.
+    const fromClean = await openWithSettings({ autoCompactWindow: 800_000 })
+    expect('CLAUDE_CODE_AUTO_COMPACT_WINDOW' in (fromClean.options.env ?? {})).toBe(false)
+    expect(
+      'CLAUDE_CODE_AUTO_COMPACT_WINDOW' in
+        ((fromClean.flagSettings?.env as Record<string, unknown>) ?? {}),
+    ).toBe(false)
+
+    // 3) User's own settings.json without foreign gateway explicitly sets CLAUDE_CODE_AUTO_COMPACT_WINDOW -> not cleared.
+    const fromUserExplicit = await openWithSettings({
+      env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '400000' },
+    })
+    expect(
+      'CLAUDE_CODE_AUTO_COMPACT_WINDOW' in
+        ((fromUserExplicit.flagSettings?.env as Record<string, unknown>) ?? {}),
+    ).toBe(false)
+
+    // 4) When providerLaunch itself sets CLAUDE_CODE_AUTO_COMPACT_WINDOW (e.g. claude-* < 1M),
+    // clearing a foreign gateway must not wipe out the provider's cap.
+    const cappedDir = await makeTempDir('kettu-claude-compact-cap-')
+    const cappedEntry = path.join(cappedDir, 'sdk.mjs')
+    await writeFile(path.join(cappedDir, 'package.json'), JSON.stringify({ version: '0.3.314' }))
+    const cappedClaudeDir = path.join(cappedDir, '.claude')
+    await mkdir(cappedClaudeDir, { recursive: true })
+    const cappedSdk = new FakeClaudeSdk()
+    cappedSdk.settings = {
+      env: {
+        ANTHROPIC_BASE_URL: 'http://127.0.0.1:3425',
+        CLAUDE_CODE_AUTO_COMPACT_WINDOW: '128000',
+      },
+    }
+    const cappedConnection = claudeSdkDriver(async () => cappedSdk).connect({
+      def: CLAUDE_CODE,
+      hooks: { traffic: () => {}, account: () => {}, ignored: () => {}, log: () => {} },
+      spec: {
+        command: cappedEntry,
+        args: [],
+        env: { CLAUDE_CODE_EXECUTABLE: '/opt/claude/bin/claude' },
+        shell: false,
+        display: { command: cappedEntry, args: [], env: {} },
+      },
+      env: { PATH: '/usr/bin', HOME: cappedDir, CLAUDE_CONFIG_DIR: cappedClaudeDir },
+      claudeSettingsDir: path.join(cappedDir, 'claude-settings'),
+      spawn: () => new FakeChild() as never,
+    })
+    await cappedConnection.initialize('1.0.0')
+    const cappedEnv = {
+      ...providerEnv,
+      ANTHROPIC_MODEL: 'claude-opus-4-8',
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: '200000',
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200000',
+    }
+    await cappedConnection.newSession(cappedDir, {
+      providerLaunch: { env: cappedEnv, claudeFlagEnv: cappedEnv },
+    })
+    expect(cappedSdk.queries[0].options.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('200000')
+    expect(
+      (cappedSdk.queries[0].flagSettings?.env as Record<string, unknown>)
+        ?.CLAUDE_CODE_AUTO_COMPACT_WINDOW,
+    ).toBe('200000')
+  })
 })
 
 describe('SessionManager 纯静态服务商硬不变量（#1 / #2 / #4 / #5）', () => {
   async function createHarness(params?: {
-    agentId?: 'claude-code' | 'deepseek'
+    agentId?: 'claude-code' | 'deepseek' | 'hermes'
     agentProvidersConfig?: Partial<Record<AgentId, AgentProvidersConfig>>
     newSessionError?: Error
     rememberedModel?: string
@@ -225,6 +340,8 @@ describe('SessionManager 纯静态服务商硬不变量（#1 / #2 / #4 / #5）',
     claudeSettings?: Record<string, unknown>
     account?: AgentAccount | null
     seedSessions?: (repoDir: string) => SessionRecord[]
+    newSessionConfig?: ConfigOption[]
+    seedNativeOptions?: ConfigOption[]
   }) {
     const agentId = params?.agentId ?? 'claude-code'
     const dir = await makeTempDir('kettu-session-iso-')
@@ -252,7 +369,12 @@ describe('SessionManager 纯静态服务商硬不变量（#1 / #2 / #4 / #5）',
     const agentProviders = new AgentProviderManager({
       agents: {
         harnessOf: (id) => (id === agentId ? agentId : null),
-        nameOf: () => (agentId === 'deepseek' ? 'DeepSeek Harness' : 'Claude Code'),
+        nameOf: () =>
+          agentId === 'deepseek'
+            ? 'DeepSeek Harness'
+            : agentId === 'hermes'
+              ? 'Hermes Agent'
+              : 'Claude Code',
         envOf: () => ({}),
         configDirOf: () => null,
         listAgentIds: () => [agentId],
@@ -303,20 +425,21 @@ describe('SessionManager 纯静态服务商硬不变量（#1 / #2 / #4 / #5）',
       ],
     }
 
+    const sessionConfig = params?.newSessionConfig ?? [modelOption]
     const fakeConnection: Partial<AgentConnection> = {
       isClosed: false,
       newSession: async (_cwd, opts) => {
         receivedOptions.push(opts ?? {})
         if (params?.newSessionError) throw params.newSessionError
-        return { sessionId: `acp-${receivedOptions.length}`, config: [modelOption] }
+        return { sessionId: `acp-${receivedOptions.length}`, config: sessionConfig }
       },
       resumeSession: async (sessionId, _cwd, opts) => {
         resumedOptions.push(opts ?? {})
-        return { sessionId, config: [modelOption] }
+        return { sessionId, config: sessionConfig }
       },
       loadSession: async (_sessionId, _cwd, opts) => {
         resumedOptions.push(opts ?? {})
-        return { config: [modelOption], commands: [] }
+        return { config: sessionConfig, commands: [] }
       },
       setConfigOption: async (_sid, optionId, value) => {
         setConfigCalls.push({ optionId, value })
@@ -336,6 +459,9 @@ describe('SessionManager 纯静态服务商硬不变量（#1 / #2 / #4 / #5）',
       changed: () => {},
     })
     await optionsStore.load()
+    if (params?.seedNativeOptions) {
+      optionsStore.started(agentId, params.seedNativeOptions, repoDir)
+    }
     if (params?.rememberedModel) {
       optionsStore.started(agentId, [modelOption], repoDir)
       optionsStore.chose(agentId, modelOption, params.rememberedModel, [modelOption])
@@ -357,7 +483,12 @@ describe('SessionManager 纯静态服务商硬不变量（#1 / #2 / #4 / #5）',
       platform: 'darwin',
       agents: {
         has: () => true,
-        name: () => (agentId === 'deepseek' ? 'DeepSeek Harness' : 'Claude Code'),
+        name: () =>
+          agentId === 'deepseek'
+            ? 'DeepSeek Harness'
+            : agentId === 'hermes'
+              ? 'Hermes Agent'
+              : 'Claude Code',
         isDisabled: () => false,
         assertEnabled: () => {},
         runningConfig: () => null,
@@ -402,6 +533,7 @@ describe('SessionManager 纯静态服务商硬不变量（#1 / #2 / #4 / #5）',
     return {
       sessions,
       agentProviders,
+      optionsStore,
       store,
       dir,
       repoDir,
@@ -1006,4 +1138,169 @@ describe('SessionManager 纯静态服务商硬不变量（#1 / #2 / #4 / #5）',
       expect(sessions.has(prepared.id)).toBe(false)
     })
   })
+
+  it('keeps Hermes native agent-options cache isolated from provider-run prepare/create and drops prepared sessions on unbind (#8383)', async () => {
+    const nativeHermesOptions: ConfigOption[] = [
+      {
+        id: 'edit_approval_policy',
+        name: 'Edits',
+        category: 'mode',
+        type: 'select',
+        value: 'ask',
+        choices: [
+          { value: 'ask', name: 'Ask' },
+          { value: 'auto', name: 'Auto' },
+        ],
+      },
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'native-openrouter-model',
+        choices: [
+          { value: 'native-openrouter-model', name: 'Native OpenRouter', group: 'OpenRouter' },
+        ],
+      },
+    ]
+    const providerRunConfig: ConfigOption[] = [
+      nativeHermesOptions[0]!,
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'custom:kettu:deepseek-chat',
+        choices: [
+          { value: 'custom:kettu:deepseek-chat', name: 'kettu · deepseek-chat' },
+          { value: 'custom:kettu:models/leaked', name: 'kettu · models/leaked' },
+        ],
+      },
+      {
+        id: 'reasoning_effort',
+        name: 'Reasoning effort',
+        category: 'thought_level',
+        type: 'select',
+        value: 'default',
+        choices: [
+          { value: 'default', name: 'default' },
+          { value: 'low', name: 'low' },
+          { value: 'high', name: 'high' },
+        ],
+      },
+    ]
+
+    const { sessions, agentProviders, optionsStore, repoDir } = await createHarness({
+      agentId: 'hermes',
+      seedNativeOptions: nativeHermesOptions,
+      newSessionConfig: providerRunConfig,
+      providerOverrides: {
+        endpoints: { chat: 'https://api.deepseek.com/v1' },
+      },
+      agentProvidersConfig: {
+        hermes: {
+          bindings: [{ providerId: 'deepseek', mainModel: 'deepseek-chat' }],
+          defaultSelection: { kind: 'provider', providerId: 'deepseek', model: 'deepseek-chat' },
+        },
+      },
+    })
+
+    // 1. Preparing a Hermes provider-run session must not overwrite cached native models or levels.
+    const prepared = await sessions.prepare(
+      {
+        agentId: 'hermes',
+        projectPath: repoDir,
+        provider: { providerId: 'deepseek', model: 'deepseek-chat' },
+      },
+      'win-1',
+    )
+    expect(sessions.has(prepared.id)).toBe(true)
+    expect(optionsStore.get('hermes')?.config.find((o) => o.id === 'model')?.choices).toEqual([
+      { value: 'native-openrouter-model', name: 'Native OpenRouter', group: 'OpenRouter' },
+    ])
+    expect(Object.keys(optionsStore.get('hermes')?.levels ?? {})).toEqual([])
+
+    // 2. Unbinding the provider immediately drops the stale prepared Hermes provider session.
+    await agentProviders.disconnectProvider('hermes', 'deepseek')
+    await vi.waitFor(() => {
+      expect(sessions.has(prepared.id)).toBe(false)
+    })
+
+    // 3. Re-binding and creating a non-prepared provider session also leaves native options untouched.
+    await agentProviders.setSelectedProviders('hermes', [
+      { providerId: 'deepseek', mainModel: 'deepseek-chat' },
+    ])
+    const created = await sessions.create({
+      agentId: 'hermes',
+      projectPath: repoDir,
+      provider: { providerId: 'deepseek', model: 'deepseek-chat' },
+    })
+    expect(created.provider?.providerId).toBe('deepseek')
+    expect(optionsStore.get('hermes')?.config.find((o) => o.id === 'model')?.choices).toEqual([
+      { value: 'native-openrouter-model', name: 'Native OpenRouter', group: 'OpenRouter' },
+    ])
+    expect(Object.keys(optionsStore.get('hermes')?.levels ?? {})).toEqual([])
+  })
+
+  it.each(['claude-code', 'deepseek', 'hermes'] as const)(
+    'remembers the mode of %s used on a model provider alone, and none of its models (#10794)',
+    async (agentId) => {
+      const mode: ConfigOption = {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        value: 'default',
+        choices: [
+          { value: 'default', name: 'Ask' },
+          { value: 'plan', name: 'Plan' },
+        ],
+      }
+      const model: ConfigOption = {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        value: 'deepseek-chat',
+        choices: [{ value: 'deepseek-chat', name: 'DeepSeek Chat' }],
+      }
+      const level: ConfigOption = {
+        id: 'effort',
+        name: 'Effort',
+        category: 'thought_level',
+        type: 'select',
+        value: 'high',
+        choices: [{ value: 'high', name: 'High' }],
+      }
+      const provider = { providerId: 'deepseek', model: 'deepseek-chat' }
+      const { sessions, optionsStore, repoDir } = await createHarness({
+        agentId,
+        newSessionConfig: [mode, model, level],
+        providerOverrides: {
+          endpoints: {
+            anthropic: 'https://api.deepseek.com/anthropic',
+            chat: 'https://api.deepseek.com/v1',
+          },
+        },
+        agentProvidersConfig: {
+          [agentId]: { bindings: [{ providerId: 'deepseek', mainModel: 'deepseek-chat' }] },
+        },
+      })
+      const expectModeAlone = () => {
+        const kept = optionsStore.get(agentId)
+        expect(kept?.config).toEqual([mode])
+        expect(optionsStore.known(agentId)).toBe(false)
+      }
+
+      await sessions.prepare({ agentId, projectPath: repoDir, provider }, 'win-1')
+      expectModeAlone()
+      const created = await sessions.create({ agentId, projectPath: repoDir, provider })
+      expect(created.provider?.providerId).toBe('deepseek')
+      expectModeAlone()
+
+      await sessions.setConfigOption(created.id, 'mode', 'plan')
+      expect(optionsStore.rememberedOf(agentId)).toEqual({ mode: 'plan' })
+      expectModeAlone()
+    },
+  )
 })

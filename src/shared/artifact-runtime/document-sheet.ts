@@ -9,6 +9,9 @@ import { RUNTIME_VERSION } from '../artifact-capabilities'
 import type { ChangedPassage } from '../artifact-changes'
 import { imagePathOf, isImagePath } from '../artifact-document'
 import { artifactPathProblem } from '../artifact-files'
+import { isKeptLength, KEPT_WHOLE_CHARS } from '../artifact-kept'
+import { parseArtifactLink } from '../artifact-links'
+import { isValidDiagramId, isValidDiagramPageId } from '../diagram-embed'
 
 /**
  * The most headings a layout report carries, and the most tracked blocks; the viewer drops the
@@ -67,6 +70,8 @@ export interface DocKept {
   at: number
   was: string
   now: string
+  /** How many characters `now` replaces, in a long edit, whose `was` is left empty. */
+  cut?: number
   /** The base version the diff span applies to; absent from older viewers. */
   version?: number
   /** 16-hex-char fingerprint of the full target document text, used to detect landed flushes. */
@@ -141,7 +146,15 @@ export type DocReport =
   /** A block clicked in comment mode: where it starts, its element and the start of its words. */
   | { t: 'pick'; at: number; tag: string; text: string; box: DocBox }
   /** Words selected in one block, or the selection gone when `at` is null. */
-  | { t: 'select'; at: number; tag: string; text: string; quote: string; box: DocBox }
+  | {
+      t: 'select'
+      at: number
+      tag: string
+      text: string
+      quote: string
+      box: DocBox
+      final?: boolean
+    }
   | { t: 'select'; at: null }
   /**
    * Where the caret is while the document is typed in: its block's kind, the marks on its words,
@@ -168,12 +181,32 @@ export type DocReport =
        */
       kept?: DocKept | null
     }
+  /** An edit not saved yet that is too long for a save report, numbered in the order made. */
+  | { t: 'kept'; seq: number; kept: DocKept }
   /** Code the viewer asks the window to put on the clipboard, which it cannot write itself. */
   | { t: 'copy'; id: number; text: string }
   /** A Mermaid diagram the user asked to open larger in the window's viewer. */
   | { t: 'diagram'; code: string }
   /** An embedded document image under `images/` the user asked to open larger. */
   | { t: 'image'; src: string; alt: string }
+  /** The user chose Diagram from `/` or an inline prompt; open the diagram picker in the window. */
+  | { t: 'pick-diagram' }
+  /** The user clicked an embedded diagram artifact to open it in the viewer. */
+  | { t: 'open-diagram'; id: string; page?: string }
+  /** The user clicked a `kettu://artifact/...` link inside the document. */
+  | { t: 'open-artifact'; href: string }
+  /** The user asked to view an embedded diagram artifact larger in the media viewer. */
+  | { t: 'expand-diagram'; id: string; page?: string }
+  /** The user clicked Restore on a deleted diagram placeholder. */
+  | { t: 'restore-diagram'; id: string }
+  /** The user clicked Retry on an unavailable diagram placeholder. */
+  | { t: 'retry-diagram'; id: string }
+  /** Asks the host scroller to reveal a newly inserted block (e.g. a diagram) in view. */
+  | { t: 'reveal'; box: DocBox }
+  /** User attempted to edit text inside a section currently held by an agent's turn. */
+  | { t: 'held' }
+  /** User scrolled or dragged (>4px) inside the document viewer, stopping active follow. */
+  | { t: 'moved' }
 
 /**
  * An agent writing the document: the section it holds, by its slug, or null for all of it, the
@@ -183,6 +216,8 @@ export type DocReport =
 export interface DocWriting {
   section: string | null
   tag: string
+  /** Agent id for the section pill mark when no live cursor is drawn; absent from older windows. */
+  agent?: string
   cursor?: {
     agent: string
     name: string
@@ -194,6 +229,8 @@ export interface DocWriting {
 
 /** How the window wants the document shown. */
 export interface DocState {
+  /** The window, as it names itself to the host; older windows leave it out. */
+  client?: string
   /** The window scrolls the sheet and the viewer lays the whole document out at its height. */
   embed: boolean
   /** The room on either side of the text, in pixels. */
@@ -241,7 +278,12 @@ export interface DocState {
 }
 
 /** What the window asks of the viewer once: undo or redo typing, save again, or a command. */
-export type DocAsk = 'undo' | 'redo' | 'retry' | DocCommand
+export type DocAsk =
+  | 'undo'
+  | 'redo'
+  | 'retry'
+  | DocCommand
+  | { op: 'insert-diagram'; id: string; page?: string; alt: string }
 
 export type DocDrive =
   | { v: typeof RUNTIME_VERSION; kind: 'select-doc'; channel: string; state: DocState }
@@ -253,11 +295,20 @@ export type DocDrive =
 
 /** Whether the window's ask is one this viewer knows. */
 export function isDocAsk(value: unknown): value is DocAsk {
-  return (
+  if (
     value === 'undo' ||
     value === 'redo' ||
     value === 'retry' ||
     (DOC_COMMANDS as readonly unknown[]).includes(value)
+  ) {
+    return true
+  }
+  if (!isRecord(value) || value.op !== 'insert-diagram') return false
+  return (
+    isValidDiagramId(value.id) &&
+    (value.page === undefined || isValidDiagramPageId(value.page)) &&
+    typeof value.alt === 'string' &&
+    value.alt.length <= DOC_TEXT_CHARS
   )
 }
 
@@ -309,13 +360,20 @@ function box(value: unknown): DocBox | null {
     : { x, y, width, height }
 }
 
-/** What the page says it typed, or null when it is not that or too long to keep. */
-export function parseDocKept(value: unknown): DocKept | null {
+/**
+ * What the page says it typed, or null when it is not that or too long to keep; `long` takes one of
+ * any length a document may have.
+ */
+export function parseDocKept(value: unknown, long = false): DocKept | null {
   if (!isRecord(value)) return null
   const at = offset(value.at)
-  const { was, now, version, hash, autoSave } = value
+  const { was, now, version, hash, autoSave, cut } = value
   if (at === null || typeof was !== 'string' || typeof now !== 'string') return null
-  if (was.length > DOC_KEPT_CHARS || now.length > DOC_KEPT_CHARS) return null
+  if (was.length > DOC_KEPT_CHARS) return null
+  if (now.length > (long ? KEPT_WHOLE_CHARS : DOC_KEPT_CHARS)) return null
+  if (cut !== undefined && (!long || was !== '' || version === undefined || !isKeptLength(cut))) {
+    return null
+  }
   if (version !== undefined && (!Number.isSafeInteger(version) || (version as number) < 1)) {
     return null
   }
@@ -325,6 +383,7 @@ export function parseDocKept(value: unknown): DocKept | null {
     at,
     was,
     now,
+    ...(cut !== undefined && { cut }),
     ...(version !== undefined && { version: version as number }),
     ...(hash !== undefined && { hash }),
     ...(autoSave !== undefined && { autoSave }),
@@ -347,13 +406,14 @@ export function hashDocumentText(text: string): string {
 
 /**
  * Computes the minimal single changed span between `was` and `now`, or null when unchanged or
- * larger than `DOC_KEPT_CHARS`.
+ * larger than `DOC_KEPT_CHARS`; with `long`, one of any length the document may have.
  */
 export function docKeptOf(
   was: string,
   now: string,
   version?: number | null,
   autoSave?: boolean,
+  long = false,
 ): DocKept | null {
   if (was === now) return null
   let start = 0
@@ -368,15 +428,18 @@ export function docKeptOf(
   }
   const before = was.slice(start, was.length - end)
   const after = now.slice(start, now.length - end)
-  if (before.length > DOC_KEPT_CHARS || after.length > DOC_KEPT_CHARS) return null
+  const cut = before.length > DOC_KEPT_CHARS || after.length > DOC_KEPT_CHARS
+  if (cut && (!long || after.length > KEPT_WHOLE_CHARS)) return null
   const validVersion =
     typeof version === 'number' && Number.isSafeInteger(version) && version >= 1
       ? version
       : undefined
+  if (cut && validVersion === undefined) return null
   return {
     at: start,
-    was: before,
+    was: cut ? '' : before,
     now: after,
+    ...(cut && { cut: before.length }),
     ...(validVersion !== undefined && { version: validVersion }),
     hash: hashDocumentText(now),
     ...(autoSave !== undefined && { autoSave }),
@@ -399,10 +462,10 @@ export function applyDocKept(
   if (
     (kept.version === undefined || loaded.version === kept.version) &&
     kept.at <= loaded.text.length &&
-    loaded.text.slice(kept.at, kept.at + kept.was.length) === kept.was
+    loaded.text.startsWith(kept.was, kept.at)
   ) {
-    const text =
-      loaded.text.slice(0, kept.at) + kept.now + loaded.text.slice(kept.at + kept.was.length)
+    const end = kept.at + (kept.cut ?? kept.was.length)
+    const text = loaded.text.slice(0, kept.at) + kept.now + loaded.text.slice(end)
     if (kept.hash === undefined || hashDocumentText(text) === kept.hash) {
       return { kind: 'patched', text }
     }
@@ -491,7 +554,15 @@ export function parseDocReport(value: unknown): DocReport | null {
       const where = box(value.box)
       if (at === null || words === null || !quote || !where) return null
       if (typeof value.tag !== 'string' || !TAG.test(value.tag)) return null
-      return { t: 'select', at, tag: value.tag, text: words, quote, box: where }
+      return {
+        t: 'select',
+        at,
+        tag: value.tag,
+        text: words,
+        quote,
+        box: where,
+        ...(value.final === true ? { final: true } : {}),
+      }
     }
     case 'format': {
       const block = value.block === null ? null : DOC_BLOCKS.find((b) => b === value.block)
@@ -546,6 +617,10 @@ export function parseDocReport(value: unknown): DocReport | null {
       if (value.kept === undefined) return save
       return { ...save, kept: value.kept === null ? null : parseDocKept(value.kept) }
     }
+    case 'kept': {
+      const kept = parseDocKept(value.kept, true)
+      return kept && isKeptLength(value.seq) ? { t: 'kept', seq: value.seq, kept } : null
+    }
     case 'copy': {
       if (!isCopyId(value.id)) return null
       if (typeof value.text !== 'string' || value.text.length > DOC_COPY_CHARS) return null
@@ -566,6 +641,35 @@ export function parseDocReport(value: unknown): DocReport | null {
       if (alt === null) return null
       return { t: 'image', src: normalized, alt }
     }
+    case 'pick-diagram':
+      return { t: 'pick-diagram' }
+    case 'open-diagram':
+    case 'expand-diagram': {
+      if (!isValidDiagramId(value.id)) return null
+      if (value.page !== undefined && !isValidDiagramPageId(value.page)) return null
+      return {
+        t: value.t,
+        id: value.id,
+        ...(value.page !== undefined ? { page: value.page } : {}),
+      }
+    }
+    case 'open-artifact':
+      return typeof value.href === 'string' &&
+        value.href.length <= 2048 &&
+        parseArtifactLink(value.href) !== null
+        ? { t: 'open-artifact', href: value.href }
+        : null
+    case 'restore-diagram':
+    case 'retry-diagram':
+      return isValidDiagramId(value.id) ? { t: value.t, id: value.id } : null
+    case 'reveal': {
+      const where = box(value.box)
+      return where ? { t: 'reveal', box: where } : null
+    }
+    case 'held':
+      return { t: 'held' }
+    case 'moved':
+      return { t: 'moved' }
     default:
       return null
   }

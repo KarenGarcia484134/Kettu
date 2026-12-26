@@ -1,6 +1,12 @@
 // The artifact records the thread worker keeps, and the calls the host makes on them.
 
-import type { CommentAnchor, CommentAuthor, CommentThread } from '@shared/artifact-comments'
+import type {
+  CommentAnchor,
+  CommentAuthor,
+  CommentBatch,
+  CommentThread,
+  SentThreadScope,
+} from '@shared/artifact-comments'
 import type { ArtifactSummary } from '@shared/artifacts'
 import type { ArtifactTypeInfo } from '@shared/artifact-types'
 import type { ArtifactBrief } from '@shared/host-control'
@@ -28,6 +34,7 @@ export interface VersionRecord {
   author: string | null
   note: string | null
   createdAt: number
+  batchId?: string | null
 }
 
 /** One file of a version: its path in the artifact, and the content file holding its bytes. */
@@ -121,6 +128,8 @@ export interface ArtifactCalls {
       type?: ArtifactTypeInfo | null
       /** Paths written from the latest version's state, such as merged canvas operations, which no base check refuses. */
       unchecked?: string[]
+      /** Active comment batch id when written by a session working on a comment batch. */
+      batchId?: string | null
     }
     result: { version: number }
   }
@@ -211,6 +220,87 @@ export interface ArtifactCalls {
     }
     result: CommentThread | null
   }
+  /** Edits the body of one unsent user comment in place. */
+  editComment: {
+    params: {
+      id: string
+      project: string | null
+      accountId?: string | null
+      threadId: string
+      commentN: number
+      body: string
+    }
+    result: CommentThread
+  }
+  /** Marks a thread as changed by an agent (via `resolve_comment`), awaiting user review. */
+  markThreadChanged: {
+    params: {
+      id: string
+      project: string | null
+      accountId?: string | null
+      threadId: string
+      sessionId: string
+      at: number
+    }
+    result: CommentThread
+  }
+  /** Lists comment batches for an artifact, newest first. */
+  commentBatches: {
+    params: { id: string; project: string | null; accountId?: string | null }
+    result: CommentBatch[]
+  }
+  /** Lists all active (`running` or `queued`) comment batches across artifacts for a session (or all sessions if null). */
+  activeCommentBatches: {
+    params: { sessionId: string | null; accountId?: string | null }
+    result: CommentBatch[]
+  }
+  /** Creates a comment batch and marks its threads sent in one transaction. */
+  startCommentBatch: {
+    params: {
+      id: string
+      batchId: string
+      sentBy: string
+      sessionId: string
+      threadIds: string[]
+      note: string | null
+      sentComments?: SentThreadScope[]
+      queued: boolean
+      at: number
+      accountId?: string | null
+    }
+    result: CommentBatch
+  }
+  /** Finishes or stops a comment batch, returning unreached threads to unsent draft state. */
+  settleCommentBatch: {
+    params: {
+      id: string
+      batchId: string
+      status: 'completed' | 'stopped'
+      at: number
+      accountId?: string | null
+    }
+    result: { batch: CommentBatch; returnedThreadIds: string[] }
+  }
+  /** Promotes a queued comment batch to running and refreshes its `beforeVersion` to current head. */
+  promoteCommentBatch: {
+    params: {
+      id: string
+      batchId: string
+      at: number
+      accountId?: string | null
+    }
+    result: CommentBatch | null
+  }
+  /** Marks a finished batch's review banner dismissed by the user. */
+  dismissCommentBatch: {
+    params: {
+      id: string
+      batchId: string
+      at: number
+      accountId?: string | null
+    }
+    result: null
+  }
   /** The owner had `version` open in a viewer; the newer of it and the record, up to the latest. */
   see: {
     params: { id: string; version: number; accountId?: string | null }
@@ -223,6 +313,7 @@ export interface ArtifactCalls {
       threadIds: string[]
       sessionId: string
       at: number
+      sentComments?: SentThreadScope[]
       accountId?: string | null
     }
     result: null

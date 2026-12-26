@@ -14,20 +14,32 @@ import type { ToolCallLabels } from '@renderer/components/affect/tool-call-card'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { ToolCallGroup } from '@renderer/components/affect/tool-call-card'
 import { cn } from '@renderer/lib/utils'
-import { useFindRevealGroupNonce } from '@renderer/stores/find'
-import { useThreadsStore } from '@renderer/stores/threads'
+import { uiScale } from '@renderer/lib/ui-scale'
+import { useFindMatches, useFindRevealGroupNonce, useFindRevealedId } from '@renderer/stores/find'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
+import { isFresh, useThreadsStore } from '@renderer/stores/threads'
+import { coveredMs } from '../tool-times'
 import { useEntryAnimation } from '../use-thread'
 import { NoticeEntry } from './basic'
-import { GeneratedImageGallery } from './generated-images'
-import { runLabels, runSummary, type RunStep, type SummaryPart } from './helpers'
+import { DrawnGallery } from './generated-images'
+import {
+  labelText,
+  runLabels,
+  runSummary,
+  toolLabel,
+  type RunStep,
+  type SummaryPart,
+} from './helpers'
 import { RowThumbs } from './row-thumbs'
 import {
+  runProgress,
   runSnapshotCacheKey,
   selectCachedRunSnapshot,
   type CachedRunSelection,
-  type RunItemSnapshot,
   type RunSnapshot,
 } from './run-group-model'
+import { StepBlock } from './step-block'
+import { BLOCK_STEPS, holdsReader, WINDOWED_STEPS } from './step-window'
 import { StepCard, StepStub } from './tool-call'
 import { useToolCallLabels, type StepFacts } from './tool-call-model'
 import { cachedStats, useDiffStats } from './use-diff-stats'
@@ -80,6 +92,9 @@ function OwnStep({ children }: { status: StepFacts['status']; children: ReactNod
 // What an agent's own label for a run names, so the counts after it leave these out.
 const LABELLED = new Set(['read', 'search', 'fetch'])
 
+// More than the widest line shows, so a script passed as a command is not laid out whole.
+const NAMED_CHARS = 500
+
 // A step's row is 30 px tall, so a window this tall shows at most its height over this many.
 const STEP_PX = 30
 
@@ -109,6 +124,18 @@ function useRunSnapshot(
   })
 }
 
+/** A call in words as its card's row has them, alone in changing with the call. */
+function useCallText(sessionId: string, entryId: string | null, projectPath: string): string {
+  return useThreadsStore((s) => {
+    const entry = entryId === null ? undefined : s.replicas[sessionId]?.state?.byId[entryId]
+    if (entry?.kind !== 'tool') return ''
+    return labelText(toolLabel(entry, projectPath, entry.status === 'completed')).slice(
+      0,
+      NAMED_CHARS,
+    )
+  })
+}
+
 /**
  * A step of an opened run, which reads its own entry: a change to one step re-renders that step's
  * card alone. Its facts come as props too, since the run's line reads them off its children.
@@ -118,6 +145,7 @@ const OpenedStep = memo(function OpenedStep({
   entryId,
   glyph,
   late,
+  leads,
   ...rest
 }: Omit<StepFacts, 'glyph'> & {
   sessionId: string
@@ -125,9 +153,12 @@ const OpenedStep = memo(function OpenedStep({
   glyph: IconSvgElement
   projectPath: string
   labels: Partial<ToolCallLabels>
+  note?: string
   rail: boolean
   /** Mounted after the run's first open, below the window, so it takes no entrance. */
   late: boolean
+  /** A step just arrived after it, which its rail draws down to. */
+  leads: boolean
 }) {
   const entry = useThreadsStore((s) => s.replicas[sessionId]?.state?.byId[entryId])
   if (!entry) return null
@@ -138,6 +169,7 @@ const OpenedStep = memo(function OpenedStep({
       sessionId={sessionId}
       entry={entry}
       late={late}
+      leads={leads}
     />
   )
 })
@@ -146,13 +178,15 @@ const OpenedStep = memo(function OpenedStep({
  * The work between messages on affectUI's Tool Call Group: one line that says what it did ("Read
  * plan.md · Edited ui.md +3 −0 · Ran 3 commands") over the stacked icons of its last steps, how
  * many failed and how long it took, opening to a card per step. An agent's own label for the work
- * comes first. While the work runs, or is the last thing in a turn that still runs, the line ends
- * with the latest thought's heading. A lone step shows as its card alone.
+ * comes first. While the work runs, or is the last thing in a turn that still runs, the line names
+ * the call that runs, or ran last, and how many are done; the latest thought's heading follows
+ * between two calls. A lone step shows as its card alone.
  */
 export const RunGroup = memo(function RunGroup({
   sessionId,
   entryIds,
   projectPath,
+  agentName,
   latest,
   fold,
 }: RunGroupProps) {
@@ -183,6 +217,16 @@ export const RunGroup = memo(function RunGroup({
     },
     [autoOpenChange, foldOpenChange],
   )
+  // A long run draws only the steps near the view, which leave a space of a row each when they are
+  // away from it: not when steps open by themselves or a theme draws them, at heights of their own.
+  const themedTool = useThemeComponent('thread.tool')
+  const themedThought = useThemeComponent('thread.thought')
+  const long =
+    snapshot.items.length > WINDOWED_STEPS &&
+    prefs.autoExpandTools === 'none' &&
+    prefs.thoughtExpand !== 'expanded' &&
+    themedTool === null &&
+    themedThought === null
   // A first open mounts the steps a window can show, with their entrance; the rest follow in a
   // transition, without one. Search reveals mount all steps immediately so the target renders now.
   const [shownSteps, setShownSteps] = useState(Number.POSITIVE_INFINITY)
@@ -196,20 +240,44 @@ export const RunGroup = memo(function RunGroup({
   }
   const open = useCallback(
     (next: boolean) => {
-      if (next && !opened) {
-        const fit = Math.ceil(window.innerHeight / STEP_PX)
+      if (next && !opened && !long) {
+        const fit = Math.ceil(window.innerHeight / (STEP_PX * uiScale()))
         setShownSteps(fit)
         setLateFrom(fit)
       }
       onOpenChange(next)
     },
-    [opened, onOpenChange],
+    [opened, long, onOpenChange],
   )
   useEffect(() => {
     if (shownSteps !== Number.POSITIVE_INFINITY) {
       startTransition(() => setShownSteps(Number.POSITIVE_INFINITY))
     }
   }, [shownSteps])
+
+  const [windowed, setWindowed] = useState(false)
+  const [wasOpened, setWasOpened] = useState(false)
+  if (opened && !wasOpened) {
+    setWasOpened(true)
+    setWindowed(long)
+  }
+  // One that grew long while open changes over once that takes nothing of the reader's away.
+  const firstId = snapshot.items[0]?.id
+  const outgrown = opened && long && !windowed
+  useEffect(() => {
+    if (!outgrown || firstId === undefined) return
+    const frame = requestAnimationFrame(() => {
+      const step = document.querySelector(`[data-entry-id="${CSS.escape(firstId)}"]`)
+      const steps = step?.closest('.ui-tcc-group__list')
+      if (steps && !holdsReader(steps)) setWindowed(true)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [outgrown, firstId, snapshot])
+  const inBlocks = opened && long && windowed
+  const revealedId = useFindRevealedId(sessionId, inBlocks)
+  // The find bar counts and marks its words in what is drawn, so the steps with a match all are.
+  const matches = useFindMatches(sessionId, inBlocks)
+  const matched = useMemo(() => new Set(matches?.map((match) => match.entryId)), [matches])
 
   const computed = useMemo(() => {
     if (!grouped) return null
@@ -230,6 +298,9 @@ export const RunGroup = memo(function RunGroup({
     // The time the run took, when this window saw each of its steps start and end.
     let total = 0
     let known = true
+    // Pictures are mostly made side by side.
+    const drawn: { startedAt: number; durationMs: number }[] = []
+    const draws = new Set(snapshot.drawn.map((tile) => tile.entryId))
     for (const item of snapshot.items) {
       if (
         item.kind === 'thought' &&
@@ -240,12 +311,17 @@ export const RunGroup = memo(function RunGroup({
       } else if (item.kind === 'tool') {
         const duration = item.facts?.duration
         const startedAt = item.facts?.startedAt
-        if (duration !== undefined) total += duration
+        if (duration !== undefined && draws.size > 1 && draws.has(item.id)) {
+          if (startedAt === undefined) known = false
+          else drawn.push({ startedAt, durationMs: duration })
+        } else if (duration !== undefined) total += duration
         else if (!summary.running || startedAt === undefined) known = false
       } else if (item.kind !== 'memory' && item.kind !== 'notice') {
         known = false
       }
     }
+
+    total += coveredMs(drawn)
 
     const icons: { key: string; icon: ReactNode }[] = []
     const seenGlyphs: IconSvgElement[] = []
@@ -261,6 +337,13 @@ export const RunGroup = memo(function RunGroup({
     return { summary, parts, total, known, icons }
   }, [snapshot, grouped])
 
+  // A folded turn is over, whatever a call of it still says.
+  const progress = useMemo(
+    () => (grouped && !fold ? runProgress(snapshot.items, latest) : null),
+    [grouped, fold, snapshot, latest],
+  )
+  const callText = useCallText(sessionId, progress?.entryId ?? null, projectPath)
+
   const trail = useMemo(
     () =>
       snapshot.pictures.length > 0 ? (
@@ -269,7 +352,27 @@ export const RunGroup = memo(function RunGroup({
     [sessionId, snapshot.pictures],
   )
 
-  const card = (item: RunItemSnapshot, index: number, folded: boolean) => {
+  // Where one run draws with several tools, each row says which it used.
+  const servers = useMemo(
+    () => new Map(snapshot.drawn.map((tile) => [tile.entryId, tile.server])),
+    [snapshot.drawn],
+  )
+  const mixed = new Set(servers.values()).size > 1
+  const toolNote = (id: string): string | undefined =>
+    mixed && servers.has(id)
+      ? (servers.get(id) ?? t('drawing.own', { agent: agentName }))
+      : undefined
+  const drawnLabels = useMemo(
+    () => ({ ...labels, failedCount: (count: number) => t('drawing.failedCount', { count }) }),
+    [labels, t],
+  )
+  const failedSteps = snapshot.items.filter((item) => item.facts?.status === 'error')
+  const onlyDrawingsFailed =
+    failedSteps.length > 0 &&
+    failedSteps.every(({ step }) => step?.kind === 'tool' && step.drawn !== undefined)
+
+  const card = (index: number, folded: boolean, late = false) => {
+    const item = snapshot.items[index]!
     if (item.kind === 'notice') {
       if (folded) return null
       return (
@@ -299,14 +402,18 @@ export const RunGroup = memo(function RunGroup({
         entryId={item.id}
         projectPath={projectPath}
         labels={labels}
+        note={toolNote(item.id)}
         rail={grouped}
-        late={index >= lateFrom}
+        late={late}
+        leads={
+          index + 1 < snapshot.items.length && isFresh(sessionId, snapshot.items[index + 1]!.id)
+        }
       />
     )
   }
 
   if (!grouped && snapshot.items.length === 1) {
-    return <div className={cn('min-w-0', animation)}>{card(snapshot.items[0]!, 0, false)}</div>
+    return <div className={cn('min-w-0', animation)}>{card(0, false)}</div>
   }
 
   if (!computed) return null
@@ -320,6 +427,26 @@ export const RunGroup = memo(function RunGroup({
   if (snapshot.lastThoughtTitle) texts.push(snapshot.lastThoughtTitle)
   if (fold) texts.push(...fold.extra)
   const label = texts.join(t('summary.separator'))
+  const ongoing = progress !== null && callText !== ''
+  const thinking =
+    ongoing && !progress.running && snapshot.items.at(-1)?.kind === 'thought'
+      ? snapshot.lastThoughtTitle
+      : null
+  const pending = snapshot.drawn.filter((tile) => tile.state === 'drawing').length
+  const drawing =
+    pending > 0 && snapshot.drawn.some((tile) => tile.entryId === progress?.entryId)
+      ? { count: snapshot.drawn.length, ready: snapshot.drawn.length - pending }
+      : null
+  const runningNote = drawing
+    ? drawing.ready > 0 && t('drawing.ready', { count: drawing.ready })
+    : ongoing && progress.done > 0 && t('summary.done', { done: progress.done })
+  const runningLabel = !ongoing
+    ? label
+    : drawing && drawing.count > 1
+      ? t('drawing.makingMany', { count: drawing.count })
+      : thinking
+        ? `${callText}${t('summary.separator')}${thinking}`
+        : callText
 
   // The fold's rows go before the step they came before; one whose step is gone goes last.
   const rowsBefore = new Map<string | null, ReactNode[]>()
@@ -337,22 +464,60 @@ export const RunGroup = memo(function RunGroup({
     }
   }
   const children: ReactNode[] = []
+  // The steps from here on that go into the next block, by their place among the run's items.
+  let block: number[] = []
+  const endBlock = (): void => {
+    const steps = block
+    if (steps.length === 0) return
+    block = []
+    children.push(
+      <StepBlock
+        key={`block:${snapshot.items[steps[0]!]!.id}`}
+        steps={steps.length}
+        open={groupOpen}
+        pinned={
+          steps[0] === 0 ||
+          steps.at(-1) === snapshot.items.length - 1 ||
+          steps.some((index) => {
+            const { id } = snapshot.items[index]!
+            return id === revealedId || matched.has(id)
+          })
+        }
+      >
+        {() => steps.map((index) => card(index, false, true))}
+      </StepBlock>,
+    )
+  }
   snapshot.items.forEach((item, index) => {
-    children.push(...(rowsBefore.get(item.id) ?? []))
-    children.push(card(item, index, !opened || index >= shownSteps))
+    const rows = rowsBefore.get(item.id)
+    if (rows) {
+      endBlock()
+      children.push(...rows)
+    }
+    if (inBlocks && item.kind !== 'notice' && item.facts && !fold?.own.has(item.id)) {
+      // The run's line reads each step's facts off its children, drawn or not.
+      children.push(card(index, true))
+      block.push(index)
+      if (block.length === BLOCK_STEPS) endBlock()
+      return
+    }
+    endBlock()
+    children.push(card(index, !opened || index >= shownSteps, index >= lateFrom))
   })
+  endBlock()
   children.push(...(rowsBefore.get(null) ?? []))
-
-  const showGeneratedGallery = !groupOpen && snapshot.generatedPictures.length > 0
 
   return (
     <>
       <ToolCallGroup
         className={cn('min-w-0', animation, opening && 'ks-run-opening')}
         label={label}
-        runningLabel={label}
+        runningLabel={runningLabel}
+        runningNote={runningNote || undefined}
+        runningAnnouncement={labels.usingTools}
+        ongoing={ongoing}
         chevron="before"
-        labels={labels}
+        labels={onlyDrawingsFailed ? drawnLabels : labels}
         time={computed.known}
         duration={computed.summary.running ? undefined : computed.total}
         icons={computed.icons}
@@ -362,12 +527,8 @@ export const RunGroup = memo(function RunGroup({
       >
         {children}
       </ToolCallGroup>
-      {showGeneratedGallery && (
-        <GeneratedImageGallery
-          sessionId={sessionId}
-          pictures={snapshot.generatedPictures}
-          className={animation}
-        />
+      {snapshot.drawn.length > 0 && (
+        <DrawnGallery sessionId={sessionId} tiles={snapshot.drawn} className={animation} />
       )}
     </>
   )

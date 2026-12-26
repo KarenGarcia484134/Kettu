@@ -63,7 +63,7 @@ export interface DelegateTarget {
 }
 
 /** The artifact kind badge shown on an attached artifact chip and reference block. */
-export type AttachedArtifactKind = 'document' | 'slides' | 'web' | 'canvas' | 'sheet'
+export type AttachedArtifactKind = 'document' | 'slides' | 'web' | 'canvas' | 'sheet' | 'diagram'
 
 /** A project artifact attached to a composer draft as a lightweight reference. */
 export interface AttachedArtifact {
@@ -100,6 +100,46 @@ export interface DraftQuote {
   end?: number
   /** 1-based conversation turn number of the source reply, when known. */
   turnNumber?: number
+  /** The session `entryId` is in, when it is not the one the draft is for. */
+  sessionId?: string
+  /** Set on what was brought over from a side chat. */
+  side?: SideQuote
+}
+
+/** What a quote brought over from a side chat is. */
+export interface SideQuote {
+  /** The side chat, and the name it had. */
+  sessionId: string
+  name: string
+  what: 'passage' | 'answer' | 'summary' | 'whole'
+  /** The summary of a whole one, or the whole of a summary: what the chip can be switched to. */
+  other?: string
+}
+
+/** File location metadata when a composer comment comes from the Files pane's inline review. */
+export interface DraftFileComment {
+  projectPath: string
+  /** Attached workspace root folder when the file lives outside `projectPath`. */
+  root?: string
+  path: string
+  startLine: number
+  endLine: number
+  text: string
+}
+
+/**
+ * A comment on a passage of an agent message or a code range of a file, waiting in the composer:
+ * `start` and `end` are the passage's offsets in the text of the message `entryId`, which mark it
+ * in the thread again; `file`, when present, identifies a file review comment instead.
+ */
+export interface DraftComment {
+  id: string
+  entryId: string
+  passage: string
+  start: number
+  end: number
+  comment: string
+  file?: DraftFileComment
 }
 
 /** Snapshot of a single stashed prompt entry. */
@@ -116,6 +156,7 @@ export interface StashedPrompt {
   modelMentions?: ModelMentionRef[]
   artifacts: AttachedArtifact[]
   browserAnnotations: BrowserElementAnnotation[]
+  comments?: DraftComment[]
   delegateTarget: DelegateTarget | null
 }
 
@@ -131,6 +172,7 @@ export interface StashedPromptInput {
   modelMentions?: readonly ModelMentionRef[]
   artifacts: readonly AttachedArtifact[]
   browserAnnotations: readonly BrowserElementAnnotation[]
+  comments?: readonly DraftComment[]
   delegateTarget?: DelegateTarget | null
 }
 
@@ -152,6 +194,7 @@ const ARTIFACT_KINDS: ReadonlySet<string> = new Set([
   'web',
   'canvas',
   'sheet',
+  'diagram',
 ])
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -186,6 +229,48 @@ export function isPluginMentionRef(value: unknown): value is PluginMentionRef {
   )
 }
 
+const SIDE_QUOTES: ReadonlySet<unknown> = new Set(['passage', 'answer', 'summary', 'whole'])
+
+function isSideQuote(value: unknown): value is SideQuote {
+  return (
+    isRecord(value) &&
+    typeof value.sessionId === 'string' &&
+    typeof value.name === 'string' &&
+    SIDE_QUOTES.has(value.what) &&
+    (value.other === undefined || typeof value.other === 'string')
+  )
+}
+
+/** What a quote knows of where it comes from, without its id and its text. */
+export function quoteSource(
+  quote: Omit<DraftQuote, 'id' | 'text'>,
+): Omit<DraftQuote, 'id' | 'text'> {
+  const { entryId, start, end, turnNumber, sessionId, side } = quote
+  return {
+    ...(entryId !== undefined ? { entryId } : {}),
+    ...(start !== undefined ? { start } : {}),
+    ...(end !== undefined ? { end } : {}),
+    ...(turnNumber !== undefined ? { turnNumber } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(side !== undefined ? { side: { ...side } } : {}),
+  }
+}
+
+/** Whether two quotes hold the same text of the same place. */
+export function sameQuote(a: DraftQuote, b: DraftQuote): boolean {
+  return (
+    a.text === b.text &&
+    a.entryId === b.entryId &&
+    a.start === b.start &&
+    a.end === b.end &&
+    a.turnNumber === b.turnNumber &&
+    a.sessionId === b.sessionId &&
+    a.side?.sessionId === b.side?.sessionId &&
+    a.side?.name === b.side?.name &&
+    a.side?.what === b.side?.what
+  )
+}
+
 export function isDraftQuote(value: unknown): value is DraftQuote {
   return (
     isRecord(value) &&
@@ -200,7 +285,9 @@ export function isDraftQuote(value: unknown): value is DraftQuote {
     (value.turnNumber === undefined ||
       (typeof value.turnNumber === 'number' &&
         Number.isInteger(value.turnNumber) &&
-        value.turnNumber >= 1))
+        value.turnNumber >= 1)) &&
+    (value.sessionId === undefined || typeof value.sessionId === 'string') &&
+    (value.side === undefined || isSideQuote(value.side))
   )
 }
 
@@ -224,6 +311,69 @@ export function isDelegateTarget(value: unknown): value is DelegateTarget {
     value.name.trim().length > 0 &&
     (value.hostId === undefined || typeof value.hostId === 'string')
   )
+}
+
+export function isDraftFileComment(value: unknown): value is DraftFileComment {
+  return (
+    isRecord(value) &&
+    typeof value.projectPath === 'string' &&
+    (value.root === undefined || typeof value.root === 'string') &&
+    typeof value.path === 'string' &&
+    typeof value.startLine === 'number' &&
+    Number.isFinite(value.startLine) &&
+    typeof value.endLine === 'number' &&
+    Number.isFinite(value.endLine) &&
+    typeof value.text === 'string'
+  )
+}
+
+export function isDraftComment(value: unknown): value is DraftComment {
+  return (
+    isRecord(value) &&
+    typeof value.id === 'string' &&
+    typeof value.entryId === 'string' &&
+    typeof value.passage === 'string' &&
+    typeof value.start === 'number' &&
+    Number.isFinite(value.start) &&
+    typeof value.end === 'number' &&
+    Number.isFinite(value.end) &&
+    typeof value.comment === 'string' &&
+    (value.file === undefined || isDraftFileComment(value.file))
+  )
+}
+
+function cloneDraftComment(item: DraftComment): DraftComment {
+  return {
+    id: item.id,
+    entryId: item.entryId,
+    passage: item.passage,
+    start: item.start,
+    end: item.end,
+    comment: item.comment,
+    ...(item.file !== undefined
+      ? {
+          file: {
+            projectPath: item.file.projectPath,
+            ...(item.file.root !== undefined ? { root: item.file.root } : {}),
+            path: item.file.path,
+            startLine: item.file.startLine,
+            endLine: item.file.endLine,
+            text: item.file.text,
+          },
+        }
+      : {}),
+  }
+}
+
+function dedupeComments(items: readonly DraftComment[]): DraftComment[] {
+  const seen = new Set<string>()
+  const out: DraftComment[] = []
+  for (const item of items) {
+    if (!isDraftComment(item) || seen.has(item.id)) continue
+    seen.add(item.id)
+    out.push(cloneDraftComment(item))
+  }
+  return out
 }
 
 function dedupeAttachments(items: readonly SavedAttachment[]): SavedAttachment[] {
@@ -251,7 +401,11 @@ function dedupeMentions(items: readonly PluginMentionRef[], text: string): Plugi
   return out
 }
 
-function referencedQuotesInText(text: string, quotes: readonly DraftQuote[]): DraftQuote[] {
+/**
+ * Deduplicated list of draft `DraftQuote` items referenced by `[[quote:<id>]]` tokens in `text`,
+ * in order of appearance.
+ */
+export function referencedDraftQuotes(text: string, quotes: readonly DraftQuote[]): DraftQuote[] {
   if (quotes.length === 0 || !text.includes('[[quote:')) return []
   const byId = new Map<string, DraftQuote>()
   for (const quote of quotes) {
@@ -326,15 +480,19 @@ function dedupeBrowserAnnotations(
   return out
 }
 
-/** Whether an input payload contains stashable content (non-empty text, attachments, artifacts, or page annotations). */
+/** Whether an input payload contains stashable content (non-empty text, attachments, artifacts, page annotations, or comments). */
 export function hasStashableContent(
-  input: Pick<StashedPromptInput, 'text' | 'attachments' | 'artifacts' | 'browserAnnotations'>,
+  input: Pick<
+    StashedPromptInput,
+    'text' | 'attachments' | 'artifacts' | 'browserAnnotations' | 'comments'
+  >,
 ): boolean {
   return (
     input.text.trim().length > 0 ||
     input.attachments.length > 0 ||
     input.artifacts.length > 0 ||
-    input.browserAnnotations.length > 0
+    input.browserAnnotations.length > 0 ||
+    (input.comments?.length ?? 0) > 0
   )
 }
 
@@ -346,11 +504,12 @@ export function normalizeStashedPromptInput(
   const text = normalizeLineBreaks(input.text)
   const attachments = dedupeAttachments(input.attachments)
   const mentions = dedupeMentions(input.mentions, text)
-  const quotes = referencedQuotesInText(text, input.quotes)
+  const quotes = referencedDraftQuotes(text, input.quotes)
   const sessionMentions = referencedDraftSessionMentions(text, input.sessionMentions ?? [])
   const modelMentions = referencedModelMentions(text, input.modelMentions ?? [])
   const artifacts = dedupeArtifacts(input.artifacts)
   const browserAnnotations = dedupeBrowserAnnotations(input.browserAnnotations)
+  const comments = dedupeComments(input.comments ?? [])
   const delegateTarget = isDelegateTarget(input.delegateTarget) ? input.delegateTarget : null
   return {
     scopeKey,
@@ -362,6 +521,7 @@ export function normalizeStashedPromptInput(
     ...(modelMentions.length > 0 ? { modelMentions } : {}),
     artifacts,
     browserAnnotations,
+    ...(comments.length > 0 ? { comments } : {}),
     delegateTarget,
   }
 }
@@ -393,7 +553,7 @@ function parseEntry(value: unknown): StashedPrompt | null {
         return true
       })
     : []
-  const quotes = referencedQuotesInText(text, rawQuotes)
+  const quotes = referencedDraftQuotes(text, rawQuotes)
   const rawSessionMentions = Array.isArray(value.sessionMentions)
     ? value.sessionMentions.filter(isSessionMentionRef)
     : []
@@ -408,9 +568,14 @@ function parseEntry(value: unknown): StashedPrompt | null {
   const browserAnnotations = Array.isArray(value.browserAnnotations)
     ? dedupeBrowserAnnotations(value.browserAnnotations.filter(isBrowserElementAnnotation))
     : []
+  const comments = Array.isArray(value.comments)
+    ? dedupeComments(value.comments.filter(isDraftComment))
+    : []
   const delegateTarget = isDelegateTarget(value.delegateTarget) ? value.delegateTarget : null
 
-  if (!hasStashableContent({ text, attachments, artifacts, browserAnnotations })) return null
+  if (!hasStashableContent({ text, attachments, artifacts, browserAnnotations, comments })) {
+    return null
+  }
 
   return {
     id: value.id,
@@ -424,6 +589,7 @@ function parseEntry(value: unknown): StashedPrompt | null {
     ...(modelMentions.length > 0 ? { modelMentions } : {}),
     artifacts,
     browserAnnotations,
+    ...(comments.length > 0 ? { comments } : {}),
     delegateTarget,
   }
 }
@@ -492,6 +658,22 @@ export function resolveRestoredDelegateTarget(
   const targetScope = normalizePromptStashScopeKey(targetScopeKey)
   if (entryScope === null || targetScope === null || entryScope !== targetScope) return null
   return entry.delegateTarget
+}
+
+/**
+ * Returns cloned passage/file comments from a stashed entry only when it belongs to the exact same
+ * composer scope; legacy unscoped or mismatched entries return an empty array so thread passage
+ * offsets from one session never leak into another.
+ */
+export function resolveRestoredComments(
+  entry: Pick<StashedPrompt, 'scopeKey' | 'comments'>,
+  targetScopeKey: string | null | undefined,
+): DraftComment[] {
+  if (!entry.comments || entry.comments.length === 0) return []
+  const entryScope = normalizePromptStashScopeKey(entry.scopeKey)
+  const targetScope = normalizePromptStashScopeKey(targetScopeKey)
+  if (entryScope === null || targetScope === null || entryScope !== targetScope) return []
+  return dedupeComments(entry.comments)
 }
 
 /** Produces a single-line compact preview with inline quote and session tokens expanded. */

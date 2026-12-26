@@ -7,14 +7,20 @@
 // pass, each field capped, and it is only ever data.
 
 import { RUNTIME_VERSION } from '../artifact-capabilities'
+import { isKeptLength, KEPT_WHOLE_CHARS } from '../artifact-kept'
 import { isSheetName, parseRange, SHEET_LIMITS } from '../artifact-sheet'
 
 /** The most ranges the window asks the viewer to find or tint, and a layout reports. */
 export const BOOK_TRACKED = 100
 /** The most characters of a cell's text a report carries. */
 export const BOOK_TEXT_CHARS = 120
-/** The most characters the formula bar hands or a selection reports of a cell's input. */
-export const BOOK_INPUT_CHARS = SHEET_LIMITS.formula
+/**
+ * The most characters the formula bar hands or a selection reports of a cell's input: all a cell
+ * holds, since a report left out would have the bar go on showing the cell before it.
+ */
+export const BOOK_INPUT_CHARS = SHEET_LIMITS.text
+/** The characters a selection reports of an input too long to report whole. */
+export const BOOK_START_CHARS = 2_000
 /** The most characters of each side of a kept workbook diff span. */
 export const BOOK_KEPT_CHARS = 16_000
 
@@ -55,6 +61,8 @@ export interface BookSelection {
   range: string
   cell: string
   input: string
+  /** Set when `input` is only the start of what the cell holds, so it must not be written back. */
+  cut?: true
   stats: BookStats | null
 }
 
@@ -71,6 +79,8 @@ export interface BookKept {
   at: number
   was: string
   now: string
+  /** How many characters `now` replaces, in a long edit, whose `was` is left empty. */
+  cut?: number
   /** 16-hex-char fingerprint of the full target workbook text, used to detect landed flushes. */
   hash: string
   /** True when kept as a safety net for an unmount flush that should auto-save if still pending. */
@@ -109,6 +119,8 @@ export type BookReport =
       t: 'layout'
       version: number
       sheets: string[]
+      /** Which of them, from 0, are hidden and get no tab; older viewers leave it out. */
+      hidden?: number[]
       sheet: number
       selection: BookSelection | null
       places: BookPlace[]
@@ -126,6 +138,8 @@ export type BookReport =
        */
       kept?: BookKept | null
     }
+  /** An edit not saved yet that is too long for a save report, numbered in the order made. */
+  | { t: 'kept'; seq: number; kept: BookKept }
   /**
    * The pointer resting on a changed cell: the cell, where it lies, what names it (its row's and
    * column's labels) and its text as shown before and now; `cell` null once it leaves.
@@ -139,9 +153,20 @@ export type BookReport =
       after: string
     }
   | { t: 'hover'; cell: null }
+  /** The cell the formula bar typed into no longer holds what the bar showed: nothing is written. */
+  | { t: 'unwritten'; cell: string }
+  /**
+   * Cells the user copied or cut, for the window to put on the clipboard: tabbed text and an HTML
+   * table, `html` null when both are too long together and `text` null when it is by itself.
+   */
+  | { t: 'copy'; text: string | null; html: string | null }
+  /** Result of hit-testing a viewport point inside the grid when dropping a dragged comment pin. */
+  | { t: 'hit'; seq: number; sheet: number; cell: string | null }
 
 /** How the window wants the workbook shown. */
 export interface BookState {
+  /** The window, as it names itself to the host; older windows leave it out. */
+  client?: string
   /** The sheet to show, from 0. */
   sheet: number
   mode: 'view' | 'comment' | 'edit'
@@ -157,15 +182,30 @@ export interface BookState {
   before?: number | null
   /** What an earlier frame edited and has not confirmed saved yet, to verify or restore. */
   kept?: BookKept | null
+  /** The window writes the clipboard for the viewer; older windows leave it out. */
+  copies?: true
 }
 
 export type BookDrive =
   | { v: typeof RUNTIME_VERSION; kind: 'select-book'; channel: string; state: BookState }
   | { v: typeof RUNTIME_VERSION; kind: 'select-book-do'; do: 'undo' | 'retry' | 'add-sheet' }
-  /** What the formula bar typed into the active cell, a formula when it starts with `=`. */
-  | { v: typeof RUNTIME_VERSION; kind: 'select-book-input'; text: string }
+  /**
+   * What the formula bar typed into `cell`, a formula when it starts with `=`. The bar hands it
+   * over as it loses the focus too, when a click has already made another cell the active one.
+   * `sheet` and `was` are the sheet and the text the bar showed, checked before it is written.
+   */
+  | {
+      v: typeof RUNTIME_VERSION
+      kind: 'select-book-input'
+      text: string
+      cell: string
+      sheet: string
+      was: string
+    }
   /** A format the tools apply to the selection; `color` for a fill. */
   | { v: typeof RUNTIME_VERSION; kind: 'select-book-format'; format: BookFormat; color?: string }
+  /** Hit-tests `(x, y)` inside the grid iframe to resolve the cell under a dropped comment pin. */
+  | { v: typeof RUNTIME_VERSION; kind: 'select-book-hit'; seq: number; x: number; y: number }
 
 /** The event the sheet viewer dispatches on its window for the page script to report. */
 export const BOOK_REPORT_EVENT = 'kettu:book-report'
@@ -248,8 +288,40 @@ function selection(value: unknown): BookSelection | null | undefined {
   const cell = bookRange(value.cell)
   const counted = stats(value.stats)
   if (!range || !cell || cell.includes(':') || counted === undefined) return undefined
-  if (typeof value.input !== 'string' || value.input.length > BOOK_INPUT_CHARS) return undefined
-  return { range, cell, input: value.input, stats: counted }
+  if (typeof value.input !== 'string') return undefined
+  // Never turned down for its length, or the bar would go on showing the cell before it.
+  const cut = value.cut === true || value.input.length > BOOK_INPUT_CHARS
+  const input = cut ? inputStart(value.input) : value.input
+  return { range, cell, input, ...(cut && { cut }), stats: counted }
+}
+
+/** The start of a long input, never ending in half a character. */
+function inputStart(input: string): string {
+  return input.slice(0, BOOK_START_CHARS).replace(/[\ud800-\udbff]$/, '')
+}
+
+/** A layout within `maxBytes`, `bytes` telling a report's size: a long input is cut to its start. */
+export function fitBookLayout(
+  layout: Extract<BookReport, { t: 'layout' }>,
+  maxBytes: number,
+  bytes: (report: BookReport) => number,
+): BookReport {
+  const { selection: picked } = layout
+  if (!picked || (picked.input.length <= BOOK_INPUT_CHARS && bytes(layout) <= maxBytes)) {
+    return layout
+  }
+  return { ...layout, selection: { ...picked, input: inputStart(picked.input), cut: true } }
+}
+
+/** Whether a cell still is the one the formula bar showed; an older window does not say. */
+export function sameBookCell(
+  shown: { sheet: string | null; was: string | null },
+  now: { sheet: string; held: string },
+): boolean {
+  return (
+    (shown.sheet === null || shown.sheet === now.sheet) &&
+    (shown.was === null || shown.was === now.held)
+  )
 }
 
 const SAVE_STATES: readonly BookSaveState[] = [
@@ -261,14 +333,19 @@ const SAVE_STATES: readonly BookSaveState[] = [
   'refused',
 ]
 
-/** What the sheet viewer says changed in the workbook, or null when malformed or too large. */
-export function parseBookKept(value: unknown): BookKept | null {
+/**
+ * What the sheet viewer says changed in the workbook, or null when malformed or too large; `long`
+ * takes one of any length a workbook may have.
+ */
+export function parseBookKept(value: unknown, long = false): BookKept | null {
   if (!isRecord(value)) return null
-  const { version, at, was, now, hash, autoSave } = value
+  const { version, at, was, now, hash, autoSave, cut } = value
   if (!Number.isSafeInteger(version) || (version as number) < 1) return null
   if (!Number.isSafeInteger(at) || (at as number) < 0 || (at as number) > MAX_OFFSET) return null
   if (typeof was !== 'string' || typeof now !== 'string') return null
-  if (was.length > BOOK_KEPT_CHARS || now.length > BOOK_KEPT_CHARS) return null
+  if (was.length > BOOK_KEPT_CHARS) return null
+  if (now.length > (long ? KEPT_WHOLE_CHARS : BOOK_KEPT_CHARS)) return null
+  if (cut !== undefined && (!long || was !== '' || !isKeptLength(cut))) return null
   if (typeof hash !== 'string' || !KEPT_HASH.test(hash)) return null
   if (autoSave !== undefined && typeof autoSave !== 'boolean') return null
   return {
@@ -276,6 +353,7 @@ export function parseBookKept(value: unknown): BookKept | null {
     at: at as number,
     was,
     now,
+    ...(cut !== undefined && { cut }),
     hash,
     ...(autoSave !== undefined && { autoSave }),
   }
@@ -297,6 +375,8 @@ export function parseBookReport(value: unknown): BookReport | null {
       ) {
         return null
       }
+      const hidden = value.hidden ?? []
+      if (!Array.isArray(hidden) || !hidden.every((n) => sheetIndex(n) !== null)) return null
       const picked = selection(value.selection)
       if (picked === undefined) return null
       if (!Array.isArray(value.places) || value.places.length > BOOK_TRACKED) return null
@@ -311,6 +391,7 @@ export function parseBookReport(value: unknown): BookReport | null {
         t: 'layout',
         version: version as number,
         sheets: value.sheets as string[],
+        ...(hidden.length > 0 && { hidden: hidden as number[] }),
         sheet: shown,
         selection: picked,
         places,
@@ -340,6 +421,10 @@ export function parseBookReport(value: unknown): BookReport | null {
       if (value.kept === undefined) return save
       return { ...save, kept: value.kept === null ? null : parseBookKept(value.kept) }
     }
+    case 'kept': {
+      const kept = parseBookKept(value.kept, true)
+      return kept && isKeptLength(value.seq) ? { t: 'kept', seq: value.seq, kept } : null
+    }
     case 'hover': {
       if (value.cell === null) return { t: 'hover', cell: null }
       const cell = bookRange(value.cell)
@@ -350,6 +435,26 @@ export function parseBookReport(value: unknown): BookReport | null {
       if (!cell || cell.includes(':') || !where || label === null || before === null) return null
       if (after === null) return null
       return { t: 'hover', cell, box: where, label, before, after }
+    }
+    case 'unwritten': {
+      const cell = bookRange(value.cell)
+      return cell && !cell.includes(':') ? { t: 'unwritten', cell } : null
+    }
+    case 'copy': {
+      const { text, html } = value
+      if (text !== null && typeof text !== 'string') return null
+      if (html !== null && (typeof html !== 'string' || text === null)) return null
+      return { t: 'copy', text, html }
+    }
+    case 'hit': {
+      const shown = sheetIndex(value.sheet)
+      const seq = value.seq
+      if (shown === null || !Number.isSafeInteger(seq) || (seq as number) < 1) return null
+      if (value.cell === null) return { t: 'hit', seq: seq as number, sheet: shown, cell: null }
+      const cell = bookRange(value.cell)
+      return cell && !cell.includes(':')
+        ? { t: 'hit', seq: seq as number, sheet: shown, cell }
+        : null
     }
     default:
       return null

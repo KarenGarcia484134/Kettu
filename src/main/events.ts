@@ -1,5 +1,7 @@
 import { BrowserWindow, type WebContents } from 'electron'
 import type { AppCommand, IpcEventChannel, IpcEventContract } from '@shared/ipc'
+import { liveContents } from './live-contents'
+import { createLogger } from './log'
 import {
   isDevToolsWindow,
   isHiddenBrowserHostWindow,
@@ -7,12 +9,17 @@ import {
   showMainWindow,
 } from './window'
 
+const log = createLogger('events')
+
+// Chromium net::ERR_ABORTED: navigation cancelled (e.g. window.stop()) or superseded by another load.
+const ERR_ABORTED = -3
+
 export function sendEvent<C extends IpcEventChannel>(
-  webContents: WebContents,
+  webContents: WebContents | null,
   channel: C,
   payload: IpcEventContract[C],
 ): void {
-  if (!webContents.isDestroyed()) webContents.send(channel, payload)
+  if (webContents && !webContents.isDestroyed()) webContents.send(channel, payload)
 }
 
 // Pages that take only some broadcasts, as the menu bar panel takes its few while it shows.
@@ -20,9 +27,10 @@ const limited = new WeakMap<WebContents, ReadonlySet<IpcEventChannel>>()
 
 /** Sends `webContents` only the broadcasts on `channels` from now on; null lifts the limit. */
 export function limitBroadcasts(
-  webContents: WebContents,
+  webContents: WebContents | null,
   channels: readonly IpcEventChannel[] | null,
 ): void {
+  if (!webContents) return
   if (channels) limited.set(webContents, new Set(channels))
   else limited.delete(webContents)
 }
@@ -32,19 +40,96 @@ export function broadcast<C extends IpcEventChannel>(
   payload: IpcEventContract[C],
 ): void {
   for (const window of BrowserWindow.getAllWindows()) {
+    const contents = liveContents(window)
+    if (!contents) continue
     if (isOverlayWindow(window) || isHiddenBrowserHostWindow(window) || isDevToolsWindow(window)) {
       continue
     }
-    if (limited.get(window.webContents)?.has(channel) === false) continue
-    sendEvent(window.webContents, channel, payload)
+    if (limited.get(contents)?.has(channel) === false) continue
+    sendEvent(contents, channel, payload)
   }
 }
 
-/** Brings a window forward and sends it a command once its page has loaded. */
+const pendingCommands = new WeakMap<WebContents, AppCommand[]>()
+
+function queueCommand(webContents: WebContents, command: AppCommand): void {
+  const existing = pendingCommands.get(webContents)
+  if (existing) {
+    existing.push(command)
+    return
+  }
+
+  const commands: AppCommand[] = [command]
+  let settled = false
+
+  const detach = (): void => {
+    if (settled) return
+    settled = true
+    pendingCommands.delete(webContents)
+    commands.length = 0
+    webContents.off('did-finish-load', onFinish)
+    webContents.off('did-fail-load', onFailLoad)
+    webContents.off('did-fail-provisional-load', onFailLoad)
+    webContents.off('render-process-gone', onRenderProcessGone)
+    webContents.off('destroyed', onDestroyed)
+  }
+
+  const drop = (reason: string, detail?: Record<string, unknown>): void => {
+    if (settled) return
+    const count = commands.length
+    detach()
+    if (count > 0) {
+      log.warn('Dropped queued app commands before delivery', { count, reason, ...detail })
+    }
+  }
+
+  const onFinish = (): void => {
+    if (settled) return
+    const batch = commands.slice()
+    detach()
+    for (const queued of batch) {
+      if (webContents.isDestroyed()) break
+      sendEvent(webContents, 'app:command', queued)
+    }
+  }
+
+  const onFailLoad = (
+    _event: Electron.Event,
+    errorCode: number,
+    _errorDescription: string,
+    _validatedURL: string,
+    isMainFrame: boolean,
+  ): void => {
+    // Subframe load failures do not end the main window's load.
+    if (isMainFrame === false) return
+    drop(errorCode === ERR_ABORTED ? 'load-aborted' : 'load-failed', { errorCode })
+  }
+
+  const onRenderProcessGone = (
+    _event: Electron.Event,
+    details: Electron.RenderProcessGoneDetails,
+  ): void => {
+    drop('render-process-gone', { goneReason: details?.reason })
+  }
+
+  const onDestroyed = (): void => {
+    drop('destroyed')
+  }
+
+  pendingCommands.set(webContents, commands)
+  webContents.on('did-finish-load', onFinish)
+  webContents.on('did-fail-load', onFailLoad)
+  webContents.on('did-fail-provisional-load', onFailLoad)
+  webContents.on('render-process-gone', onRenderProcessGone)
+  webContents.on('destroyed', onDestroyed)
+}
+
+/** Brings a window forward and sends it a command once its current page load succeeds. */
 export function sendCommand(command: AppCommand): void {
-  const { webContents } = showMainWindow()
+  const webContents = liveContents(showMainWindow())
+  if (!webContents) return
   if (webContents.isLoadingMainFrame()) {
-    webContents.once('did-finish-load', () => sendEvent(webContents, 'app:command', command))
+    queueCommand(webContents, command)
   } else {
     sendEvent(webContents, 'app:command', command)
   }

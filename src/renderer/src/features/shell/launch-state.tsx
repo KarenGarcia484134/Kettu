@@ -10,10 +10,10 @@ export function LaunchState() {
   const { t } = useTranslation('shell')
   const error = useProjectsStore((s) => s.error)
 
-  if (!error) return <div className="h-full" />
+  if (!error) return <div data-kettu-region="launch" className="h-full" />
   return (
-    <div className="flex h-full items-center justify-center px-6 pb-10">
-      <div className="w-full max-w-[460px]">
+    <div data-kettu-region="launch" className="flex h-full items-center justify-center px-6 pb-10">
+      <div className="w-full max-w-[calc(460px*var(--ui-scale))]">
         <FailedState
           title={t('launch.loadFailed')}
           message={error}

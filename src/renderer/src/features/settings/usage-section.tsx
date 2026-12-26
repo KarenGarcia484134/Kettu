@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import {
+  isTurnUsageDisplay,
   TOKEN_UNITS,
+  TURN_USAGE_DISPLAYS,
   USAGE_INDICATORS,
   type SettingsFile,
   type UsageIndicator,
@@ -32,7 +34,6 @@ import { useNow } from '@renderer/lib/use-now'
 import { agentName } from '@renderer/stores/agents'
 import { useHostScope } from '@renderer/stores/host-scope'
 import {
-  CONFIRM,
   ControlError,
   DangerButton,
   Pill,
@@ -239,7 +240,7 @@ export function LogRow({ agentId }: { agentId: AgentId }) {
               {customPaths.map((customPath) => (
                 <span
                   key={customPath}
-                  className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[11px] font-mono text-muted-foreground"
+                  className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[calc(11px*var(--ui-scale))] font-mono text-muted-foreground"
                   title={customPath}
                 >
                   <span className="max-w-64 truncate">{customPath}</span>
@@ -305,8 +306,8 @@ export function LogRow({ agentId }: { agentId: AgentId }) {
           />
         </span>
       </div>
-      <AlertDialog open={open} onOpenChange={setOpen}>
-        <AlertDialogContent className={CONFIRM}>
+      <AlertDialog protected surface="confirm" open={open} onOpenChange={setOpen}>
+        <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('settings.reimport.title', { agent: name })}</AlertDialogTitle>
             <AlertDialogDescription>
@@ -316,6 +317,7 @@ export function LogRow({ agentId }: { agentId: AgentId }) {
           <AlertDialogFooter>
             <AlertDialogCancel>{t('common:actions.cancel')}</AlertDialogCancel>
             <AlertDialogAction
+              variant="destructive"
               onClick={() => {
                 void reimport()
                 setOpen(false)
@@ -435,6 +437,30 @@ export function SyncModelPrices() {
   )
 }
 
+export function TurnUsageDisplayChoice() {
+  const { useSettingsStore } = useHostScope()
+  const { t } = useTranslation('usage')
+  const value = useSettingsStore((s) => {
+    const raw = s.settings.usage.turnDisplay
+    return isTurnUsageDisplay(raw) ? raw : 'cost'
+  })
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <Segmented
+        label={t('settings.turnDisplay.name')}
+        value={value}
+        options={TURN_USAGE_DISPLAYS.map((mode) => ({
+          value: mode,
+          label: t(`settings.turnDisplay.${mode}`),
+        }))}
+        onChange={(turnDisplay) => apply({ usage: { turnDisplay } })}
+      />
+    </>
+  )
+}
+
 /** The tray shows a plan's reset time only once it is used up, so `reset` is no longer a choice. */
 const TRAY_INDICATORS = USAGE_INDICATORS.filter((item) => item !== 'reset')
 
@@ -500,8 +526,8 @@ export function ClearRecord() {
       <DangerButton busy={busy} disabled={empty} onClick={() => setOpen(true)}>
         {t('settings.clear.button')}
       </DangerButton>
-      <AlertDialog open={open} onOpenChange={setOpen}>
-        <AlertDialogContent className={CONFIRM}>
+      <AlertDialog protected surface="confirm" open={open} onOpenChange={setOpen}>
+        <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('settings.clear.title')}</AlertDialogTitle>
             <AlertDialogDescription>{t('settings.clear.description')}</AlertDialogDescription>

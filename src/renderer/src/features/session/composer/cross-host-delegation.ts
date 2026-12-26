@@ -5,9 +5,16 @@
 // session creation parameters that never carry over origin permissions.
 
 import type { AccountStatus } from '@shared/account'
+import {
+  resolveTargetAgentState,
+  type AgentProviderOverlay,
+  type TargetAgentAvailabilityState,
+} from '@shared/agent-availability'
 import type { AgentStatus, Project } from '@shared/agent-host'
 import { buildTargetSessionCreateParams, promptPreviewOf } from '@shared/cross-host-delegation'
+import { mayHaveArrived } from '@shared/pending-send'
 import type { Platform } from '@shared/platform'
+import { portErrorCode } from '@shared/port-rpc'
 import {
   foldedHost,
   hostDisplayName,
@@ -16,6 +23,7 @@ import {
 } from '@shared/remote/hosts'
 import {
   harnessOf,
+  kettuEventFrom,
   sessionReportFrom,
   type AgentId,
   type HarnessId,
@@ -168,7 +176,7 @@ export function targetHostProjects(
   )
 }
 
-export type RemoteTargetAgentState = 'ready' | 'needs_sign_in' | 'installing' | 'failed'
+export type RemoteTargetAgentState = TargetAgentAvailabilityState
 
 export interface RemoteTargetAgent {
   id: AgentId
@@ -179,28 +187,26 @@ export interface RemoteTargetAgent {
   selectable: boolean
 }
 
-function remoteAgentState(status: AgentStatus): RemoteTargetAgentState {
-  if (
-    status.state === 'installing' ||
-    (status.task?.kind === 'install' && status.task.state === 'running')
-  ) {
-    return 'installing'
-  }
-  if (status.state === 'failed') return 'failed'
-  if (status.signIn === 'required') return 'needs_sign_in'
-  return 'ready'
+function remoteAgentState(
+  status: AgentStatus,
+  providerOverlay?: AgentProviderOverlay,
+): RemoteTargetAgentState {
+  return resolveTargetAgentState(status, providerOverlay)
 }
 
 /**
  * Lists installed, enabled, visible agents on a target computer in menu order, marking actively
- * installing or errored agents as non-selectable.
+ * installing, errored, or source-less agents as non-selectable.
  */
-export function selectDelegatableHostAgents(agents: HostAgents): RemoteTargetAgent[] {
+export function selectDelegatableHostAgents(
+  agents: HostAgents,
+  providerOverlay?: AgentProviderOverlay,
+): RemoteTargetAgent[] {
   const result: RemoteTargetAgent[] = []
   for (const id of agents.order) {
     const status = agents.byId[id]
     if (!status || !isDelegatableAgentStatus(status)) continue
-    const state = remoteAgentState(status)
+    const state = remoteAgentState(status, providerOverlay)
     result.push({
       id: status.id,
       name: status.name,
@@ -269,7 +275,7 @@ export function buildOriginContextPreview(
       const entry = thread.byId[thread.order[i]!]
       if (!entry) continue
       if (entry.kind === 'user') {
-        if (entry.approval || entry.from?.event || sessionReportFrom(entry)) continue
+        if (entry.approval || kettuEventFrom(entry) || sessionReportFrom(entry)) continue
         const text = entry.content
           .flatMap((part) => (part.type === 'text' ? [part.text] : []))
           .join('\n')
@@ -306,4 +312,17 @@ export function composeCrossHostPrompt(input: {
   const context = input.includeContext ? input.contextText.trim() : ''
   if (!context) return task
   return `${task}\n\n---\nShared context from ${input.originHostName} (${input.originSessionTitle}):\n${context}`
+}
+
+/** What the user chose for a delegation, which one submitted again has the same of. */
+export function delegationKey(target: object, context: string | null): string {
+  return JSON.stringify([target, context])
+}
+
+/** Whether a failed start leaves open that the session was started: the call went, unanswered. */
+export function startUnanswered(error: unknown): boolean {
+  if (!mayHaveArrived(error)) return false
+  // A computer known to be offline before the call is `unavailable` and names no code of the call.
+  const { data } = error as { data?: { remoteCode?: string } | null }
+  return portErrorCode(error) !== 'unavailable' || data?.remoteCode !== undefined
 }

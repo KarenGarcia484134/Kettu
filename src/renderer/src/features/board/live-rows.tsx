@@ -1,20 +1,14 @@
 import { memo, useId, useMemo, useState } from 'react'
 import {
-  Clock01Icon,
-  ComputerTerminal01Icon,
   InformationCircleIcon,
   Message01Icon,
+  RefreshIcon,
   StopIcon,
-  Timer02Icon,
-  ViewIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { SessionSummary } from '@shared/agent-host'
-import {
-  backgroundTaskOutputReadable,
-  backgroundTaskStopCapability,
-  type BackgroundTaskView,
-} from '@shared/thread'
+import { isScheduledTask, resolveScheduledFireAt } from '@shared/scheduled-tasks'
+import { backgroundTaskOutputReadable, type BackgroundTaskView } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import {
   useLoadSubagent,
@@ -22,13 +16,18 @@ import {
 } from '@renderer/features/session/subagent/progress'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
+import { fullTime, scheduledTime } from '@renderer/lib/format'
+import { useNow } from '@renderer/lib/use-now'
+import { useBoardStore } from '@renderer/stores/board'
 import { hostOfSession, sessionTitle } from '@renderer/stores/sessions'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { openSession } from '@renderer/stores/view'
 import { askedStep, currentStep, lastLine, subagentWaiting } from './board-model'
 import { Clock, Countdown, Fold } from './row-parts'
+import { translateTaskGuidance, useTaskStopAction } from './scheduled-task-control'
 import { StatusRow } from './status-row'
 import { TaskDetail } from './task-detail'
+import { taskIcon } from './task-icon'
 import { useStopAgent, useStopTask } from './use-stop-task'
 import { useTaskOutput } from './use-task-output'
 
@@ -71,7 +70,7 @@ export const AgentLive = memo(function AgentLive({
   const stopUnsupported = child.origin === 'subagent' && canCancelSubagent === false
 
   return (
-    <div className="kb-item" data-wait={waiting || undefined}>
+    <div className="kb-item" data-board-item={child.id} data-wait={waiting || undefined}>
       <StatusRow
         hitTarget={
           <button
@@ -143,17 +142,11 @@ export const AgentLive = memo(function AgentLive({
   )
 })
 
-function taskIcon(task: BackgroundTaskView) {
-  if (task.schedule?.mode === 'timer') return Timer02Icon
-  if (task.schedule?.mode === 'cron') return Clock01Icon
-  if (task.kind === 'monitor') return ViewIcon
-  return ComputerTerminal01Icon
-}
-
 function taskSubinfo(task: BackgroundTaskView): string | undefined {
   if (task.schedule?.mode === 'timer') return 'timer'
   if (task.schedule?.mode === 'cron') return 'cron'
   if (task.kind === 'monitor') return 'watch'
+  if (task.kind === 'workflow') return 'workflow'
   return undefined
 }
 
@@ -176,7 +169,27 @@ export const TaskLive = memo(function TaskLive({
   const { t } = useTranslation('board')
   const id = useId()
   const [open, setOpen] = useState(false)
-  const capability = backgroundTaskStopCapability(task)
+  // Asked for by the live dock: its details open, which show its output.
+  const focusSeq = useBoardStore((s) =>
+    s.focusRequest?.sessionId === sessionId && s.focusRequest.itemId === task.id
+      ? s.focusRequest.seq
+      : 0,
+  )
+  const [focusedSeq, setFocusedSeq] = useState(0)
+  if (focusSeq > focusedSeq) {
+    setFocusedSeq(focusSeq)
+    setOpen(true)
+  }
+  const now = useNow()
+  const stopAction = useTaskStopAction(sessionId, task)
+  const {
+    mode: stopMode,
+    capability,
+    guidanceShort,
+    guidanceFull,
+    restarting,
+    onRestart,
+  } = stopAction
   const outputReadable = backgroundTaskOutputReadable(task)
   const output = useTaskOutput(sessionId, task.id, {
     enabled: outputReadable,
@@ -187,7 +200,8 @@ export const TaskLive = memo(function TaskLive({
   const command = task.command ?? task.title
   const one = compact && !open
   const schedule = task.schedule
-  const isScheduled = schedule?.mode === 'timer' || schedule?.mode === 'cron'
+  const isScheduled = isScheduledTask(task)
+  const nextFireAt = isScheduled ? resolveScheduledFireAt(schedule, now) : null
   const label = isScheduled
     ? t('status.terminal.scheduled')
     : task.kind === 'monitor'
@@ -196,21 +210,45 @@ export const TaskLive = memo(function TaskLive({
   const tone = isScheduled || task.kind === 'monitor' ? 'info' : 'success'
 
   const renderTrailing = () => {
-    if (capability === 'none') {
+    if (stopMode === 'stop') {
       return (
         <button
           type="button"
-          className="kb-stop-btn kb-stop-btn--unsupported"
-          disabled
-          title={t('actions.cannotStopHint')}
-          onClick={(event) => event.stopPropagation()}
+          className="kb-stop-btn"
+          aria-label={t(isScheduled ? 'actions.cancelTitle' : 'actions.stopTitle', {
+            title: task.title,
+          })}
+          title={
+            capability === 'process_tree'
+              ? t('actions.stopProcessTreeHint')
+              : t(isScheduled ? 'actions.cancelTitle' : 'actions.stopTitle', { title: task.title })
+          }
+          disabled={stopping}
+          onClick={(event) => {
+            event.stopPropagation()
+            stop()
+          }}
         >
-          <PaneIcon icon={InformationCircleIcon} size={10} />
-          <span>{t('actions.cannotStop')}</span>
+          {stopping ? (
+            <TurnDots phase="working" className="kb-stop-dots" />
+          ) : (
+            <PaneIcon icon={StopIcon} size={10} />
+          )}
+          <span>
+            {t(
+              stopping
+                ? isScheduled
+                  ? 'actions.cancelling'
+                  : 'actions.stopping'
+                : isScheduled
+                  ? 'actions.cancel'
+                  : 'actions.stop',
+            )}
+          </span>
         </button>
       )
     }
-    if (capability === 'ask_agent') {
+    if (stopMode === 'ask_agent') {
       return (
         <button
           type="button"
@@ -236,28 +274,45 @@ export const TaskLive = memo(function TaskLive({
         </button>
       )
     }
+    if (stopMode === 'restart') {
+      return (
+        <button
+          type="button"
+          className="kb-stop-btn kb-stop-btn--ask"
+          aria-label={t('actions.restartToStop')}
+          title={t('actions.restartToStopHint')}
+          disabled={restarting}
+          onClick={(event) => {
+            event.stopPropagation()
+            onRestart()
+          }}
+        >
+          {restarting ? (
+            <TurnDots phase="working" className="kb-stop-dots" />
+          ) : (
+            <PaneIcon icon={RefreshIcon} size={10} />
+          )}
+          <span>{t(restarting ? 'actions.restarting' : 'actions.restartToStop')}</span>
+        </button>
+      )
+    }
+    if (stopMode === 'guidance') {
+      return (
+        <span className="kb-stop-hint" title={translateTaskGuidance(t, guidanceFull)}>
+          {translateTaskGuidance(t, guidanceShort)}
+        </span>
+      )
+    }
     return (
       <button
         type="button"
-        className="kb-stop-btn"
-        aria-label={t('actions.stopTitle', { title: task.title })}
-        title={
-          capability === 'process_tree'
-            ? t('actions.stopProcessTreeHint')
-            : t('actions.stopTitle', { title: task.title })
-        }
-        disabled={stopping}
-        onClick={(event) => {
-          event.stopPropagation()
-          stop()
-        }}
+        className="kb-stop-btn kb-stop-btn--unsupported"
+        disabled
+        title={t('actions.cannotStopHint')}
+        onClick={(event) => event.stopPropagation()}
       >
-        {stopping ? (
-          <TurnDots phase="working" className="kb-stop-dots" />
-        ) : (
-          <PaneIcon icon={StopIcon} size={10} />
-        )}
-        <span>{t(stopping ? 'actions.stopping' : 'actions.stop')}</span>
+        <PaneIcon icon={InformationCircleIcon} size={10} />
+        <span>{t('actions.cannotStop')}</span>
       </button>
     )
   }
@@ -267,8 +322,26 @@ export const TaskLive = memo(function TaskLive({
     [open, outputReadable, output.text],
   )
 
+  const metric = isScheduled ? (
+    nextFireAt !== null ? (
+      nextFireAt > now && nextFireAt - now < 60_000 ? (
+        <span title={fullTime(nextFireAt)}>
+          <Countdown until={nextFireAt} />
+        </span>
+      ) : (
+        <span className="kb-clock" title={fullTime(nextFireAt)}>
+          {scheduledTime(nextFireAt, now)}
+        </span>
+      )
+    ) : schedule?.cron ? (
+      <span className="kb-clock">{schedule.cron}</span>
+    ) : undefined
+  ) : (
+    <Clock since={task.startedAt} />
+  )
+
   return (
-    <div className="kb-item" data-open={open || undefined}>
+    <div className="kb-item" data-board-item={task.id} data-open={open || undefined}>
       <StatusRow
         hitTarget={
           <button
@@ -284,13 +357,7 @@ export const TaskLive = memo(function TaskLive({
         iconTone={tone}
         title={task.title}
         subinfo={taskSubinfo(task)}
-        metric={
-          schedule?.mode === 'timer' && schedule.fireAt !== undefined ? (
-            <Countdown until={schedule.fireAt} />
-          ) : (
-            <Clock since={task.startedAt} />
-          )
-        }
+        metric={metric}
         label={label}
         labelTone={tone}
         subtitle={
@@ -314,6 +381,7 @@ export const TaskLive = memo(function TaskLive({
       )}
       <Fold id={id} open={open}>
         <TaskDetail
+          sessionId={sessionId}
           task={task}
           output={outputReadable ? output : null}
           onStop={capability !== 'none' ? stop : undefined}

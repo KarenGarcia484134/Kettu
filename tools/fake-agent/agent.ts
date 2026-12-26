@@ -159,6 +159,17 @@ const SCENARIO_TITLES: Partial<Record<ScenarioName | 'compact', string>> = {
   thinking: 'Think it through',
 }
 
+const EXTRA_OPTIONS = [
+  { id: 'agent', name: 'Agent', category: 'other', choices: ['Default', 'Kiro planner'] },
+  { id: 'reasoning', name: 'Reasoning effort', category: 'extra', choices: ['High', 'Low'] },
+  { id: 'autopilot', name: 'Autopilot', category: 'other', choices: ['On', 'Off'] },
+  { id: 'verbosity', name: 'Verbosity', category: 'extra', choices: ['Normal', 'Low', 'High'] },
+  { id: 'context', name: 'Context window', category: 'extra', choices: ['Default', '1M'] },
+  { id: 'steering', name: 'Steering', category: 'other', choices: ['Workspace files', 'None'] },
+  { id: 'speed', name: 'Speed', category: 'extra', choices: ['Standard', 'Fast'] },
+  { id: 'review', name: 'Review style', category: 'extra', choices: ['Thorough', 'Auto'] },
+]
+
 export function createFakeAgent(options: FakeAgentOptions = {}): AgentApp {
   const env = options.env ?? process.env
   const log = options.log ?? ((line: string) => process.stderr.write(`${line}\n`))
@@ -172,6 +183,9 @@ export function createFakeAgent(options: FakeAgentOptions = {}): AgentApp {
     .filter((id) => id.length > 0 && !MODES.some((m) => m.id === id))
     .map((id) => ({ id, name: id, description: `Extra test mode ${id}` }))
   const modes = [...MODES, ...extraModes]
+  // FAKE_AGENT_OPTIONS=8 offers that many selects beside the mode, model and level.
+  const extraOptions = EXTRA_OPTIONS.slice(0, Number(env.FAKE_AGENT_OPTIONS ?? '') || 0)
+  const extraValues = new Map<string, string>()
   const forkConfig = env.FAKE_AGENT_FORK_CONFIG ?? 'keep'
   const resumeConfig = env.FAKE_AGENT_RESUME_CONFIG ?? 'keep'
   const takesSystemPrompt = env.FAKE_AGENT_SYSTEM_PROMPT === '1'
@@ -364,6 +378,16 @@ export function createFakeAgent(options: FakeAgentOptions = {}): AgentApp {
         currentValue: session.ultracode,
       },
     )
+    for (const { id, name, category, choices } of extraOptions) {
+      list.push({
+        id,
+        name,
+        category,
+        type: 'select',
+        currentValue: extraValues.get(`${session.id} ${id}`) ?? choices[0]!.toLowerCase(),
+        options: choices.map((choice) => ({ value: choice.toLowerCase(), name: choice })),
+      })
+    }
     return levelHidden.has(session.id) ? list.filter((o) => o.id !== 'thought_level') : list
   }
 
@@ -414,6 +438,7 @@ export function createFakeAgent(options: FakeAgentOptions = {}): AgentApp {
       largeHistory: id.startsWith('large-history') ? historyEntries(env) : historySize(id),
       signedOut: false,
       outOfCredit: false,
+      emptyReply: false,
       systemPrompt: null,
       ...DEFAULT_CONFIG,
       moreModels: projectModels(cwd),
@@ -577,6 +602,20 @@ export function createFakeAgent(options: FakeAgentOptions = {}): AgentApp {
     }
     for (const item of session.history) {
       await client.notify(methods.client.session.update, item)
+    }
+  }
+
+  /**
+   * FAKE_AGENT_LOAD_NEWS=1: a loaded session's title and context size, without a time, as
+   * Antigravity sends them both during the load and after it.
+   */
+  const tellLoaded = async (client: AgentContext, session: FakeSession): Promise<void> => {
+    session.usedTokens += 5_000
+    for (const update of [
+      { sessionUpdate: 'session_info_update', title: session.title },
+      { sessionUpdate: 'usage_update', used: session.usedTokens, size: 200_000 },
+    ] satisfies SessionUpdate[]) {
+      await client.notify(methods.client.session.update, { sessionId: session.id, update })
     }
   }
 
@@ -744,6 +783,10 @@ export function createFakeAgent(options: FakeAgentOptions = {}): AgentApp {
       }
       await replay(ctx.client, session)
       announceCommands(ctx.client, session.id)
+      if (env.FAKE_AGENT_LOAD_NEWS === '1') {
+        await tellLoaded(ctx.client, session)
+        setTimeout(() => void tellLoaded(ctx.client, session).catch(() => {}), 0)
+      }
       reopened(session, ctx.params.mcpServers)
       return sessionSetup(session)
     })
@@ -754,6 +797,10 @@ export function createFakeAgent(options: FakeAgentOptions = {}): AgentApp {
         // Like Claude Code, which keeps no history for a session nothing was sent to.
         if (env.FAKE_AGENT_RESUME_UNKNOWN === 'fail') {
           throw RequestError.resourceNotFound(ctx.params.sessionId)
+        }
+        // Like an agent that fails in a folder it does not know and does not say what it lacks.
+        if (env.FAKE_AGENT_RESUME_UNKNOWN === 'refuse') {
+          throw RequestError.internalError(undefined, 'No such project')
         }
         // A real agent resumes a session it already titled, so the next prompt keeps the title.
         session = newSession(ctx.params.sessionId, ctx.params.cwd)
@@ -926,8 +973,16 @@ export function createFakeAgent(options: FakeAgentOptions = {}): AgentApp {
             throw RequestError.invalidParams(undefined, 'Expected a boolean')
           session.ultracode = value
           break
-        default:
-          throw RequestError.invalidParams(undefined, `Unknown option ${ctx.params.configId}`)
+        default: {
+          const option = extraOptions.find((o) => o.id === ctx.params.configId)
+          if (!option) {
+            throw RequestError.invalidParams(undefined, `Unknown option ${ctx.params.configId}`)
+          }
+          if (!option.choices.some((choice) => choice.toLowerCase() === value)) {
+            throw RequestError.invalidParams(undefined, 'Unknown choice')
+          }
+          extraValues.set(`${session.id} ${option.id}`, String(value))
+        }
       }
       return { configOptions: configOptions(session) }
     })

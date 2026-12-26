@@ -1,19 +1,17 @@
 // Unified Remote Desktop management hub:
 // - Active & background keep-alive suspended sessions (with last-frame thumbnail, countdown, instant resume & disconnect)
 // - Paired graphical desktop fleet (filtering out confirmed headless Linux daemons)
-// - This computer host status shortcut card (pointing to Marketplace single-home + quick incoming disconnect)
+// - This computer: whether it may be controlled (set in Settings), and who is connected now
 // - Recent control activity for this window session
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Add01Icon,
   ArrowReloadHorizontalIcon,
   ComputerIcon,
   Cursor02Icon,
   StopCircleIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { REMOTE_DESKTOP_PLUGIN_ID } from '@shared/native-plugins'
 import {
   REMOTE_DESKTOP_IDLE_SUSPEND_MS,
   type RemoteDesktopHostStatus,
@@ -23,9 +21,7 @@ import { Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
 import { Switch } from '@renderer/components/ui/switch'
 import { toast } from '@renderer/components/ui/toast'
-import { nativePluginItemKey } from '@renderer/features/marketplace/native-plugin-hooks'
 import { TurnDots } from '@renderer/features/session/turn-dots'
-import { AddHostDialog } from '@renderer/features/settings/host-add'
 import {
   connectionText,
   mainRelayOrigin,
@@ -33,8 +29,9 @@ import {
   routeName,
 } from '@renderer/features/settings/host-text'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
-import { useCornered } from '@renderer/features/shell/corner'
+import { PageHead } from '@renderer/features/shell/top-bar'
 import { errorMessage } from '@renderer/lib/host'
+import { pageGlide } from '@renderer/lib/row-glide'
 import { isMac, isWeb, isWindows } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
@@ -46,18 +43,23 @@ import {
   useRemoteDesktopSessionsStore,
   type RemoteDesktopSessionSnapshot,
 } from '@renderer/stores/remote-desktop-sessions'
+import { useScreenWindow } from '@renderer/stores/screen-window-list'
+import { showScreenWindow } from '@renderer/stores/screen-windows'
 import { useSettingsStore } from '@renderer/stores/settings'
-import { openMarketplace, openRemoteDesktop } from '@renderer/stores/view'
+import { openRemoteDesktop, openSettingsRow } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
-import { useLocalRemoteDesktopPluginInstalled } from './remote-desktop-availability'
 import {
   refreshRemoteDesktopHostStatus,
   requestRemoteDesktop,
   retainRemoteDesktopStatusSubscription,
   useCachedRemoteDesktopStatuses,
   useRemoteDesktopHostStatus,
+  useUnknownRemoteDesktopHosts,
 } from './remote-desktop-client'
 import './remote-desktop-hub.css'
+import { clearBeat, setBeatInterval } from '@renderer/lib/beat'
+
+const glideRows = pageGlide('.k-rd-hub__row--clickable')
 
 function formatRemaining(expiresAt: number | null, now: number): string {
   if (!expiresAt) return '00:00'
@@ -77,15 +79,14 @@ function formatDuration(startedAt: number, endedAt: number | null, now: number):
 }
 
 export function RemoteDesktopHub() {
-  const { t } = useTranslation('remoteDesktop')
+  const { t } = useTranslation(['remoteDesktop', 'sidebar'])
   const { t: ts } = useTranslation('settings')
-  const cornered = useCornered()
   const otherHosts = useOtherHosts()
   const webHost = useWebHostStore((s) => (isWeb ? s.host : null))
   const cachedStatuses = useCachedRemoteDesktopStatuses()
+  const unknownHosts = useUnknownRemoteDesktopHosts()
   const sessionsByKey = useRemoteDesktopSessionsStore((s) => s.byKey)
   const recentActivity = useRemoteDesktopSessionsStore((s) => s.recentActivity)
-  const localInstalled = useLocalRemoteDesktopPluginInstalled()
   const rdEnabled = useSettingsStore((s) => s.settings.remoteDesktop.enabled)
   const allowRemoteAgentAutomation = useSettingsStore(
     (s) => s.settings.computerUse.allowRemoteAgentAutomation,
@@ -93,13 +94,12 @@ export function RemoteDesktopHub() {
   const updateLocalSettings = useSettingsStore((s) => s.update)
 
   const canShowLocalHost = !isWeb && (isMac || isWindows)
-  const { status: localStatus } = useRemoteDesktopHostStatus(
+  const { status: localStatus, unknown: localUnknown } = useRemoteDesktopHostStatus(
     null,
-    isWeb ? webHost?.connection.state === 'online' : canShowLocalHost && localInstalled,
+    isWeb ? webHost?.connection.state === 'online' : canShowLocalHost,
   )
 
   const [refreshing, setRefreshing] = useState(false)
-  const [addingHost, setAddingHost] = useState(false)
   const [disconnectingLocal, setDisconnectingLocal] = useState(false)
   const spinTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -115,7 +115,7 @@ export function RemoteDesktopHub() {
   const onlineHostKey = onlineHostIds.join(',')
 
   useEffect(() => {
-    if (isWeb || !onlineHostKey) return
+    if (!onlineHostKey) return
     const unsubs: (() => void)[] = []
     for (const hostId of onlineHostKey.split(',')) {
       if (!hostId) continue
@@ -146,8 +146,8 @@ export function RemoteDesktopHub() {
   const [pausedTickNow, setPausedTickNow] = useState(() => Date.now())
   useEffect(() => {
     if (!hasPausedSession) return
-    const timer = setInterval(() => setPausedTickNow(Date.now()), 1_000)
-    return () => clearInterval(timer)
+    const timer = setBeatInterval(() => setPausedTickNow(Date.now()), 1_000)
+    return () => clearBeat(timer)
   }, [hasPausedSession])
   const now = hasPausedSession ? Math.max(pausedTickNow, baseNow) : baseNow
 
@@ -179,12 +179,8 @@ export function RemoteDesktopHub() {
     const tasks: Promise<unknown>[] = []
     if (isWeb) {
       if (webHost?.connection.state === 'online') tasks.push(refreshRemoteDesktopHostStatus(null))
-    } else {
-      if (canShowLocalHost && localInstalled) tasks.push(refreshRemoteDesktopHostStatus(null))
-      for (const hostId of onlineHostIds) {
-        tasks.push(refreshRemoteDesktopHostStatus(hostId))
-      }
-    }
+    } else if (canShowLocalHost) tasks.push(refreshRemoteDesktopHostStatus(null))
+    for (const hostId of onlineHostIds) tasks.push(refreshRemoteDesktopHostStatus(hostId))
     const minSpin = new Promise((resolve) => {
       spinTimerRef.current = setTimeout(resolve, 520)
     })
@@ -203,34 +199,32 @@ export function RemoteDesktopHub() {
     }
   }
 
-  const openLocalPluginHome = (): void => {
-    openMarketplace({
-      item: nativePluginItemKey(REMOTE_DESKTOP_PLUGIN_ID),
-      tab: localInstalled ? 'installed' : 'plugins',
-      hostId: null,
-    })
-  }
+  const openOwnSettings = (): void => openSettingsRow('remote', null, 'remote-desktop')
 
-  const localStatusBadge = !localInstalled
-    ? { label: t('hub.local.notInstalled'), tone: 'neutral' as const }
-    : localStatus && !localStatus.permissionsReady
-      ? { label: t('hub.local.permissionsRequired'), tone: 'warning' as const }
+  const localStatusBadge =
+    localStatus && !localStatus.installed
+      ? { label: t('hub.local.unavailable'), tone: 'neutral' as const }
       : !rdEnabled
         ? { label: t('hub.local.off'), tone: 'neutral' as const }
-        : (localStatus?.viewerCount ?? 0) > 0
-          ? {
-              label: t('hub.local.connectedCount', { count: localStatus!.viewerCount }),
-              tone: 'success' as const,
-            }
-          : { label: t('hub.local.ready'), tone: 'success' as const }
+        : localStatus && !localStatus.permissionsReady
+          ? { label: t('hub.local.permissionsRequired'), tone: 'warning' as const }
+          : localUnknown
+            ? { label: t('sidebar:work.unknown'), tone: 'neutral' as const }
+            : (localStatus?.viewerCount ?? 0) > 0
+              ? {
+                  label: t('hub.local.connectedCount', { count: localStatus!.viewerCount }),
+                  tone: 'success' as const,
+                }
+              : { label: t('hub.local.ready'), tone: 'success' as const }
 
   return (
-    <div className="k-rd-hub">
-      <div className="k-rd-hub__scroll" data-cornered={cornered || undefined}>
+    <div data-kettu-region="remote-desktop" className="k-rd-hub">
+      <PageHead page="remoteDesktop" title={t('title')} />
+      <div className="k-rd-hub__scroll">
         <div className="k-rd-hub__col">
           <header className="k-rd-hub__header">
             <div>
-              <h1 className="k-rd-hub__title">{t('title')}</h1>
+              <h1 className="k-rd-hub__title hidden phone:block">{t('title')}</h1>
               <p className="k-rd-hub__sub">{t('hub.subtitle')}</p>
             </div>
             <div className="k-rd-hub__header-actions">
@@ -246,16 +240,6 @@ export function RemoteDesktopHub() {
               >
                 {t('hub.refresh')}
               </Button>
-              {!isWeb && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  icon={<Icon icon={Add01Icon} size={14} />}
-                  onClick={() => setAddingHost(true)}
-                >
-                  {t('hub.addComputer')}
-                </Button>
-              )}
             </div>
           </header>
 
@@ -284,49 +268,33 @@ export function RemoteDesktopHub() {
               <h2 className="k-rd-hub__sec-title">
                 <span>{t('hub.hosts.title')}</span>
                 <span className="k-rd-hub__sec-count">
-                  {isWeb ? (webHost ? 1 : 0) : desktopHosts.length}
+                  {desktopHosts.length + (webHost ? 1 : 0)}
                 </span>
               </h2>
-              {!isWeb && headlessCount > 0 && (
+              {headlessCount > 0 && (
                 <span className="k-rd-hub__sec-hint">
                   {t('hub.hosts.headlessOmitted', { count: headlessCount })}
                 </span>
               )}
             </div>
 
-            <div className="k-rd-hub__card">
-              {isWeb ? (
-                webHost ? (
-                  <WebHostRow
-                    name={webHost.name}
-                    online={webHost.connection.state === 'online'}
-                    status={localStatus}
-                    session={sessionsByKey[remoteDesktopSessionKey(null)] ?? null}
-                  />
-                ) : (
-                  <div className="k-rd-hub__empty">
-                    <span className="k-rd-hub__empty-icon" aria-hidden>
-                      <Icon icon={ComputerIcon} size={18} />
-                    </span>
-                    <h3>{t('hub.hosts.emptyTitle')}</h3>
-                    <p>{t('hub.hosts.emptyDesc')}</p>
-                  </div>
-                )
-              ) : desktopHosts.length === 0 ? (
+            <div ref={glideRows} className="k-rd-hub__card">
+              {webHost && (
+                <WebHostRow
+                  name={webHost.name}
+                  online={webHost.connection.state === 'online'}
+                  status={localStatus}
+                  unknown={localUnknown}
+                  session={sessionsByKey[remoteDesktopSessionKey(null)] ?? null}
+                />
+              )}
+              {desktopHosts.length === 0 && !webHost ? (
                 <div className="k-rd-hub__empty">
                   <span className="k-rd-hub__empty-icon" aria-hidden>
                     <Icon icon={ComputerIcon} size={18} />
                   </span>
                   <h3>{t('hub.hosts.emptyTitle')}</h3>
                   <p>{t('hub.hosts.emptyDesc')}</p>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    icon={<Icon icon={Add01Icon} size={14} />}
-                    onClick={() => setAddingHost(true)}
-                  >
-                    {t('hub.addComputer')}
-                  </Button>
                 </div>
               ) : (
                 desktopHosts.map((host) => (
@@ -334,6 +302,7 @@ export function RemoteDesktopHub() {
                     key={host.id}
                     host={host}
                     status={cachedStatuses[host.id] ?? null}
+                    unknown={unknownHosts.has(host.id)}
                     session={sessionsByKey[remoteDesktopSessionKey(host.id)] ?? null}
                     now={now}
                     ts={ts}
@@ -350,16 +319,16 @@ export function RemoteDesktopHub() {
                 <h2 className="k-rd-hub__sec-title">{t('hub.local.title')}</h2>
               </div>
 
-              <div className="k-rd-hub__card">
+              <div ref={glideRows} className="k-rd-hub__card">
                 <div
                   role="button"
                   tabIndex={0}
                   className="k-rd-hub__row k-rd-hub__row--clickable"
-                  onClick={openLocalPluginHome}
+                  onClick={openOwnSettings}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault()
-                      openLocalPluginHome()
+                      openOwnSettings()
                     }
                   }}
                 >
@@ -368,7 +337,7 @@ export function RemoteDesktopHub() {
                   </span>
                   <div className="k-rd-hub__row-main">
                     <div className="k-rd-hub__row-title">
-                      <span className="k-rd-hub__row-name">{t('hub.local.pluginRow')}</span>
+                      <span className="k-rd-hub__row-name">{t('hub.local.allow')}</span>
                       <span
                         className={cn(
                           'k-rd-hub__pill',
@@ -379,12 +348,12 @@ export function RemoteDesktopHub() {
                         {localStatusBadge.label}
                       </span>
                     </div>
-                    <div className="k-rd-hub__row-desc">{t('hub.local.pluginDesc')}</div>
+                    <div className="k-rd-hub__row-desc">
+                      {t(isMac ? 'hub.local.allowMac' : 'hub.local.allowOther')}
+                    </div>
                   </div>
                   <div className="k-rd-hub__row-end">
-                    <span className="k-rd-hub__row-link">
-                      {localInstalled ? t('hub.local.manage') : t('hub.local.install')}
-                    </span>
+                    <span className="k-rd-hub__row-link">{t('hub.local.manage')}</span>
                   </div>
                 </div>
 
@@ -485,8 +454,6 @@ export function RemoteDesktopHub() {
           )}
         </div>
       </div>
-
-      {!isWeb && <AddHostDialog open={addingHost} onOpenChange={setAddingHost} />}
     </div>
   )
 }
@@ -592,23 +559,26 @@ function ActiveSessionCard({
 function DesktopHostRow({
   host,
   status,
+  unknown,
   session,
   now,
   ts,
 }: {
   host: OtherHost
   status: RemoteDesktopHostStatus | null
+  unknown: boolean
   session: RemoteDesktopSessionSnapshot | null
   now: number
   ts: ReturnType<typeof useTranslation<'settings'>>['t']
 }) {
-  const { t } = useTranslation('remoteDesktop')
+  const { t } = useTranslation(['remoteDesktop', 'sidebar', 'common'])
   const relayNodes = useHostsStore((s) => s.status?.relayNodes ?? null)
   const away = isAway(host.connection)
   const communityRelayOnly =
     !away && isHostOnCommunityRelay(host, relayNodes, mainRelayOrigin(relayNodes))
   const sessionAlive = session !== null && isRemoteDesktopSessionAlive(session.phase)
   const isPaused = session?.phase === 'paused'
+  const ownWindow = useScreenWindow(host.id)?.taken === true
 
   const ready = Boolean(
     !away && status?.supported && status.installed && status.enabled && status.permissionsReady,
@@ -616,8 +586,9 @@ function DesktopHostRow({
 
   let unavailableHint: string | null = null
   if (away) unavailableHint = connectionText(ts, host, now)
+  else if (unknown) unavailableHint = t('sidebar:work.unknown')
   else if (!status) unavailableHint = t('entry.checking')
-  else if (!status.installed) unavailableHint = t('entry.installLocalHint')
+  else if (!status.installed) unavailableHint = t('entry.updateLocalHint')
   else if (!status.enabled) unavailableHint = t('entry.enableLocalHint')
   else if (!status.permissionsReady) unavailableHint = t('entry.permissionLocalHint')
 
@@ -634,35 +605,44 @@ function DesktopHostRow({
       ? `${metaParts.join(' · ')} · ${t('hub.hosts.p2pHint')}`
       : metaParts.join(' · ')
 
-  const badge = isPaused
-    ? { label: t('hub.state.paused'), tone: 'success' as const }
-    : sessionAlive
-      ? { label: t('hub.state.live'), tone: 'success' as const }
-      : status?.agentOperator
-        ? {
-            label: status.agentOperator.sourceHostName
-              ? t('hub.state.remoteAgentActive', {
-                  host: status.agentOperator.sourceHostName,
-                  agent: status.agentOperator.agentName,
-                })
-              : t('hub.state.agentActive', { agent: status.agentOperator.agentName }),
-            tone: 'attention' as const,
-          }
-        : !away && ready && communityRelayOnly
-          ? { label: t('hub.state.p2pNeeded'), tone: 'warning' as const }
-          : !away && ready
-            ? { label: t('hub.state.ready'), tone: 'neutral' as const }
-            : null
+  const badge = ownWindow
+    ? { label: t('hub.state.ownWindow'), tone: 'success' as const }
+    : isPaused
+      ? { label: t('hub.state.paused'), tone: 'success' as const }
+      : sessionAlive
+        ? { label: t('hub.state.live'), tone: 'success' as const }
+        : status?.agentOperator
+          ? {
+              label: status.agentOperator.sourceHostName
+                ? t('hub.state.remoteAgentActive', {
+                    host: status.agentOperator.sourceHostName,
+                    agent: status.agentOperator.agentName,
+                  })
+                : t('hub.state.agentActive', { agent: status.agentOperator.agentName }),
+              tone: 'attention' as const,
+            }
+          : !away && ready && communityRelayOnly
+            ? { label: t('hub.state.p2pNeeded'), tone: 'warning' as const }
+            : !away && ready
+              ? { label: t('hub.state.ready'), tone: 'neutral' as const }
+              : null
 
-  const actionLabel = isPaused
-    ? t('hub.actions.resume')
-    : sessionAlive
-      ? t('hub.actions.return')
-      : communityRelayOnly
-        ? t('hub.actions.connectP2p')
-        : t('hub.actions.connect')
+  const actionLabel = ownWindow
+    ? t('viewer.ownWindow.show')
+    : isPaused
+      ? t('hub.actions.resume')
+      : sessionAlive
+        ? t('hub.actions.return')
+        : communityRelayOnly
+          ? t('hub.actions.connectP2p')
+          : t('hub.actions.connect')
 
-  const canOpen = ready || sessionAlive
+  const canOpen = ready || sessionAlive || ownWindow
+  const canRetry = unknown && !away && !sessionAlive && !ownWindow
+  const open = (): void => {
+    if (ownWindow) showScreenWindow(host.id)
+    else openRemoteDesktop(host.id, host.name)
+  }
 
   return (
     <div
@@ -672,7 +652,7 @@ function DesktopHostRow({
         away && 'k-rd-hub__row--dimmed',
       )}
       onClick={() => {
-        if (canOpen) openRemoteDesktop(host.id, host.name)
+        if (canOpen) open()
       }}
     >
       <span className="k-rd-hub__tile" aria-hidden>
@@ -701,12 +681,15 @@ function DesktopHostRow({
       <div className="k-rd-hub__row-end" onClick={(e) => e.stopPropagation()}>
         <Button
           size="sm"
-          variant={isPaused || sessionAlive ? 'primary' : 'secondary'}
-          disabled={!canOpen}
+          variant={isPaused || sessionAlive || ownWindow ? 'primary' : 'secondary'}
+          disabled={!canOpen && !canRetry}
           title={!canOpen && unavailableHint ? unavailableHint : undefined}
-          onClick={() => openRemoteDesktop(host.id, host.name)}
+          onClick={() => {
+            if (canRetry) void refreshRemoteDesktopHostStatus(host.id)
+            else open()
+          }}
         >
-          {away ? t('hub.state.offline') : actionLabel}
+          {away ? t('hub.state.offline') : canRetry ? t('common:actions.retry') : actionLabel}
         </Button>
       </div>
     </div>
@@ -717,31 +700,36 @@ function WebHostRow({
   name,
   online,
   status,
+  unknown,
   session,
 }: {
   name: string
   online: boolean
   status: RemoteDesktopHostStatus | null
+  unknown: boolean
   session: RemoteDesktopSessionSnapshot | null
 }) {
-  const { t } = useTranslation('remoteDesktop')
+  const { t } = useTranslation(['remoteDesktop', 'sidebar', 'common'])
   const sessionAlive = session !== null && isRemoteDesktopSessionAlive(session.phase)
   const isPaused = session?.phase === 'paused'
   const ready = Boolean(
     online && status?.supported && status.installed && status.enabled && status.permissionsReady,
   )
   const canOpen = ready || sessionAlive
+  const canRetry = unknown && online && !sessionAlive
   const hint = !online
     ? t('entry.offlineHint')
-    : !status
-      ? t('entry.checking')
-      : !status.installed
-        ? t('entry.installLocalHint')
-        : !status.enabled
-          ? t('entry.enableLocalHint')
-          : !status.permissionsReady
-            ? t('entry.permissionLocalHint')
-            : t('entry.readyDesc', { host: name })
+    : unknown
+      ? t('sidebar:work.unknown')
+      : !status
+        ? t('entry.checking')
+        : !status.installed
+          ? t('entry.updateLocalHint')
+          : !status.enabled
+            ? t('entry.enableLocalHint')
+            : !status.permissionsReady
+              ? t('entry.permissionLocalHint')
+              : t('entry.readyDesc', { host: name })
 
   return (
     <div
@@ -772,14 +760,19 @@ function WebHostRow({
         <Button
           size="sm"
           variant={isPaused || sessionAlive ? 'primary' : 'secondary'}
-          disabled={!canOpen}
-          onClick={() => openRemoteDesktop(null, name)}
+          disabled={!canOpen && !canRetry}
+          onClick={() => {
+            if (canRetry) void refreshRemoteDesktopHostStatus(null)
+            else openRemoteDesktop(null, name)
+          }}
         >
-          {isPaused
-            ? t('hub.actions.resume')
-            : sessionAlive
-              ? t('hub.actions.return')
-              : t('hub.actions.connect')}
+          {canRetry
+            ? t('common:actions.retry')
+            : isPaused
+              ? t('hub.actions.resume')
+              : sessionAlive
+                ? t('hub.actions.return')
+                : t('hub.actions.connect')}
         </Button>
       </div>
     </div>

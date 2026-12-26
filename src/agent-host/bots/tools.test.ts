@@ -1,3 +1,4 @@
+import { gateFor } from '../permission-gates'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentOptions, AgentStatus } from '@shared/agent-host'
 import { resolveBotAgentSwitchSelection } from './agent-switch'
@@ -14,6 +15,7 @@ import {
 } from '@shared/bots'
 import { CONTROL_WAIT_MS } from '@shared/control'
 import { REPORT_DELIVERY } from './delivery'
+import { ATTACH_REPLY_FILES } from './reply-file-tools'
 import {
   BOT_AUTO_ALLOW_TOOLS,
   BOT_TOOLS,
@@ -321,6 +323,10 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
         args: { bot: '@dev', grants: [{ kind: 'ssh', serverId: 's1', level: 'full' }] },
         expected: 'Each grant must be',
       },
+      {
+        args: { bot: '@dev', grants: [{ kind: 'ssh', serverId: 's1', level: 'read' }] },
+        expected: 'level "exec"',
+      },
       { args: { bot: '@dev', roleMarkdown: 123 }, expected: 'roleMarkdown must be a string' },
       {
         args: { bot: '@dev', roleMarkdown: 'r'.repeat(BOT_ROLE_CHARS + 1) },
@@ -348,6 +354,29 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
     })
     expect(badCreateHandle.isError).toBe(true)
     expect(resultText(badCreateHandle)).toContain('handle must start with')
+
+    const badCreateSshRead = await h.tools.call(h.caller, CREATE_BOT, {
+      name: 'New Bot',
+      grants: [{ kind: 'ssh', serverId: 'prod-1', level: 'read' }],
+    })
+    expect(badCreateSshRead.isError).toBe(true)
+    expect(resultText(badCreateSshRead)).toContain('level "exec"')
+
+    // Full access / auto-apply mode also refuses SSH level "read" instead of silently upgrading.
+    const autoTools = new BotTools({ ...h.deps, canAutoApplyBotChange: () => true })
+    const badAutoCreate = await autoTools.call(h.caller, CREATE_BOT, {
+      name: 'Auto Bot',
+      grants: [{ kind: 'ssh', serverId: 'prod-1', level: 'read' }],
+    })
+    expect(badAutoCreate.isError).toBe(true)
+    expect(resultText(badAutoCreate)).toContain('level "exec"')
+
+    const badAutoUpdate = await autoTools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      grants: [{ kind: 'ssh', serverId: 'prod-1', level: 'read' }],
+    })
+    expect(badAutoUpdate.isError).toBe(true)
+    expect(resultText(badAutoUpdate)).toContain('level "exec"')
 
     const badDelete = await h.tools.call(h.caller, DELETE_BOT, {
       bot: '@dev',
@@ -397,7 +426,12 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
 
     const grants = [
       { kind: 'project', hostId: null, path: '/Users/dev/app', level: 'commands' },
-      { kind: 'ssh', serverId: 'prod-1', level: 'read' },
+      { kind: 'ssh', serverId: 'prod-1', level: 'exec' },
+    ]
+    // Saved as read or write (full), and a granted server as full access.
+    const saved = [
+      { kind: 'project', hostId: null, path: '/Users/dev/app', level: 'full' },
+      { kind: 'ssh', serverId: 'prod-1', level: 'exec' },
     ]
     // Valid flat update_bot (including an unchanged name alongside real grant/limit changes).
     const updatePromise = h.tools.call(h.caller, UPDATE_BOT, {
@@ -411,7 +445,7 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(h.asks).toHaveLength(1)
     expect(h.asks[0]?.action).toBe('update')
-    expect(h.asks[0]?.bot.grants).toEqual(grants)
+    expect(h.asks[0]?.bot.grants).toEqual(saved)
     expect(h.asks[0]?.bot.limits).toEqual({
       maxConcurrent: 5,
       maxDaily: 120,
@@ -426,7 +460,7 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
     expect(h.updateSpy).toHaveBeenCalledTimes(1)
     // Unchanged name was stripped from the change payload.
     expect(h.updateSpy.mock.calls[0]?.[1]).toEqual({
-      grants,
+      grants: saved,
       limits: {
         maxConcurrent: 5,
         maxDaily: 120,
@@ -434,7 +468,7 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
         maxUnattendedRounds: DEFAULT_BOT_LIMITS.maxUnattendedRounds,
       },
     })
-    expect(h.getBot().grants).toEqual(grants)
+    expect(h.getBot().grants).toEqual(saved)
     expect(h.getBot().limits.timeLimitMinutes).toBe(120)
 
     // Updating only roleMarkdown (even with an unchanged name) produces a role_edit card.
@@ -475,7 +509,7 @@ describe('BotTools argument validation and no-op refusal (#3628)', () => {
       name: 'CI Watcher',
       handle: 'ci',
       agentId: 'codex',
-      grants: [{ kind: 'computer', hostId: null, level: 'write' }],
+      grants: [{ kind: 'computer', hostId: null, level: 'full' }],
       limits: { maxConcurrent: 2, maxDaily: 40, timeLimitMinutes: 30 },
       avatar: { kind: 'preset', preset: 'penguin', palette: 'amber' },
     })
@@ -740,6 +774,19 @@ describe('Bot peer handoff and on-request Bot creation (#3905)', () => {
     }
   })
 
+  it("lets a Routine's session list Bots and hand off only in a turn of the user's own (#10232)", () => {
+    const names = (role: object) =>
+      botToolsForRole({ origin: 'routine', isDerived: false, ...role }).map((tool) => tool.name)
+    expect(names({ routineOwnerTurn: true })).toEqual([LIST_BOTS, HANDOFF_TO_BOT])
+    expect(names({ routineOwnerTurn: false })).toEqual([])
+    expect(names({})).toEqual([])
+    expect(names({ routineOwnerTurn: true, isDerived: true })).toEqual([])
+    expect(names({ routineOwnerTurn: true, isSubsession: true })).toEqual([])
+    for (const origin of ['subagent', 'task'] as const) {
+      expect(botToolsForRole({ origin, isDerived: false, routineOwnerTurn: true })).toEqual([])
+    }
+  })
+
   it('refuses self-handoff when a Bot tries to hand off work to itself', async () => {
     const devBot = makeBotView({ id: 'bot-dev-1', handle: 'dev', name: 'Dev' })
     const handoffSpy = vi.fn()
@@ -768,6 +815,139 @@ describe('Bot peer handoff and on-request Bot creation (#3905)', () => {
     expect(res.isError).toBe(true)
     expect(resultText(res)).toContain('cannot hand off work to itself')
     expect(handoffSpy).not.toHaveBeenCalled()
+  })
+
+  it('forwards optional mode in handoff_to_bot and rejects malformed mode inputs (#6722)', async () => {
+    const devBot = makeBotView({ id: 'bot-dev-1', handle: 'dev', name: 'Dev' })
+    const handoffSpy = vi.fn(async () => ({
+      botSessionId: 'work-dev-1',
+      entryId: 'entry-1',
+      requestId: 'req-1',
+      status: 'running' as const,
+    }))
+    const deps: BotToolsDeps = {
+      list: async () => ({ bots: [devBot], requests: [], channels: [] }),
+      get: async () => devBot,
+      findByHandle: (h) => (h === 'dev' ? devBot : null),
+      create: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+      workOf: async () => [],
+      handoff: handoffSpy,
+      countSessions: () => 0,
+      allowAgentHandoff: () => true,
+      botIdOfSession: () => 'bot-coord-1',
+      sessionAgent: () => 'codex',
+      agents: () => [makeAgent('codex'), makeAgent('claude-code')],
+      ask: () => null,
+      settle: () => {},
+    }
+    const tools = new BotTools(deps)
+    const handoffTool = botToolsForRole({ origin: 'bot_main', isDerived: false }).find(
+      (tool) => tool.name === HANDOFF_TO_BOT,
+    )
+    const props = handoffTool?.inputSchema.properties as Record<string, { type?: string }>
+    expect(props.mode?.type).toBe('string')
+
+    const ok = await tools.call({ sessionId: 'main-coord', project: '/tmp/ws' }, HANDOFF_TO_BOT, {
+      bot: '@dev',
+      title: 'Review change',
+      text: 'Inspect diff carefully',
+      mode: '  accept-edits  ',
+    })
+    expect(ok.isError).toBeFalsy()
+    expect(handoffSpy).toHaveBeenCalledWith({
+      botId: devBot.id,
+      sessionId: 'main-coord',
+      text: 'Inspect diff carefully',
+      contextSummary: undefined,
+      title: 'Review change',
+      mode: 'accept-edits',
+    })
+
+    handoffSpy.mockClear()
+    for (const badMode of ['', '   ', 42, 'x'.repeat(100)]) {
+      const bad = await tools.call(
+        { sessionId: 'main-coord', project: '/tmp/ws' },
+        HANDOFF_TO_BOT,
+        {
+          bot: '@dev',
+          text: 'Inspect diff',
+          mode: badMode,
+        },
+      )
+      expect(bad.isError).toBe(true)
+      expect(resultText(bad)).toContain('mode must be a non-empty string')
+    }
+    expect(handoffSpy).not.toHaveBeenCalled()
+  })
+
+  it('hands on work that may only read once the owner said yes, and not when they said no', async () => {
+    const ops = makeBotView({ id: 'bot-ops-1', handle: 'ops', name: 'Ops' })
+    const handoffSpy = vi.fn(async () => ({ botSessionId: 'work-ops-1', entryId: 'entry-1' }))
+    const answers: ((answer: BotTargetAccessAnswer) => void)[] = []
+    const waits: number[] = []
+    const tools = new BotTools({
+      list: async () => ({ bots: [ops], requests: [], channels: [] }),
+      get: async () => ops,
+      findByHandle: () => ops,
+      create: vi.fn(),
+      update: vi.fn(),
+      delete: vi.fn(),
+      workOf: async () => [],
+      handoff: handoffSpy,
+      handoffAsk: async ({ text }) => ({
+        botId: 'bot-dev-1',
+        botName: 'Dev',
+        botHandle: 'dev',
+        hostId: null,
+        hostName: '@ops',
+        platform: 'darwin',
+        online: true,
+        alreadyAuthorizedHost: false,
+        requestedProjectPath: null,
+        requestedProjectName: null,
+        availableProjects: [],
+        existingProjects: [],
+        reason: text,
+        handoff: { botId: ops.id, name: ops.name, handle: ops.handle, text },
+      }),
+      accessWaitMs: () => 24 * 60 * 60_000,
+      askTargetAccess: (_sessionId, _ask, waitMs) => {
+        waits.push(waitMs)
+        return { entryId: 'card', answer: new Promise((resolve) => answers.push(resolve)) }
+      },
+      countSessions: () => 0,
+      allowAgentHandoff: () => true,
+      botIdOfSession: () => 'bot-dev-1',
+      sessionAgent: () => 'claude-code',
+      agents: () => [makeAgent('claude-code')],
+      ask: () => null,
+      settle: () => {},
+    })
+    const call = () =>
+      tools.call({ sessionId: 'group-1', project: '/tmp/ws' }, HANDOFF_TO_BOT, {
+        bot: 'ops',
+        text: 'Restart staging',
+      })
+
+    const declined = call()
+    await vi.waitFor(() => expect(answers).toHaveLength(1))
+    expect(handoffSpy).not.toHaveBeenCalled()
+    answers[0]!({ decision: 'decline' })
+    expect((await declined).isError).toBe(true)
+    expect(handoffSpy).not.toHaveBeenCalled()
+
+    // The same call made again while the card waits follows it instead of asking twice.
+    const both = [call(), call()]
+    await vi.waitFor(() => expect(answers).toHaveLength(2))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    answers[1]!({ decision: 'allow_once', projectMode: 'selected_projects', projectPaths: [] })
+    for (const result of await Promise.all(both)) expect(result.isError).toBeFalsy()
+    expect(answers).toHaveLength(2)
+    expect(waits).toEqual([24 * 60 * 60_000, 24 * 60 * 60_000])
+    expect(handoffSpy).toHaveBeenCalledTimes(1)
+    expect(handoffSpy).toHaveBeenCalledWith(expect.objectContaining({ allowedByOwner: true }))
   })
 
   it('blocks create_bot when the turn was not started by the user', async () => {
@@ -1934,6 +2114,7 @@ describe('get_bot read-only inspection and list_bots model/effort summary (#5527
         timeLimitMinutes: 30,
       },
       showWorkInProjects: true,
+      ownTools: [],
       status: 'running',
       activeCount: 2,
       needsYouCount: 1,
@@ -2195,6 +2376,21 @@ describe('get_bot read-only inspection and list_bots model/effort summary (#5527
     ).toBe(false)
   })
 
+  it('offers attach_reply_files only to Bot sessions whose reply goes to a channel', () => {
+    const roles = ['user', 'bot_main', 'bot_work', 'routine', 'subagent', 'task', null] as const
+    const offered = (answersChannel: boolean) =>
+      roles.filter((origin) =>
+        botToolsForRole({ origin, isDerived: false, answersChannel }).some(
+          (tool) => tool.name === ATTACH_REPLY_FILES,
+        ),
+      )
+    expect(offered(true)).toEqual(['bot_main', 'bot_work'])
+    expect(offered(false)).toEqual([])
+    expect(
+      isBotToolAllowedForRole(ATTACH_REPLY_FILES, { origin: 'bot_main', isDerived: false }),
+    ).toBe(false)
+  })
+
   it('tightens report_delivery rule schema to git delivery workflows and requires null for check/manual-merge rules (#6822)', () => {
     const tool = botToolsForRole({
       origin: 'bot_work',
@@ -2217,84 +2413,118 @@ describe('get_bot read-only inspection and list_bots model/effort summary (#5527
     expect(properties.steps?.description).toMatch(/Leave empty when rule is null/i)
   })
 
-  it('applies delete_bot and unregister_project directly without confirmation cards in Full access', async () => {
-    const h = createHarness()
-    const recordedBotChanges: Array<{ action: string; outcome: string }> = []
-    const recordedTargetAccess: Array<{ decision: string; unregisteredProjects?: boolean }> = []
-    const applyUnregisterSpy = vi.fn(async () => ({
-      hostName: 'This Mac',
-      removedProjects: [{ path: '/Users/dev/old-project', name: 'old-project' }],
-      alreadyGone: [],
-      removedGrantCount: 1,
-    }))
-    const askTargetSpy = vi.fn()
-    const askSpy = vi.fn()
+  it.each(['full', 'auto'] as const)(
+    'applies delete_bot and unregister_project directly without confirmation cards in %s',
+    async (tier) => {
+      const h = createHarness()
+      const recordedBotChanges: Array<{ action: string; outcome: string }> = []
+      const recordedTargetAccess: Array<{ decision: string; unregisteredProjects?: boolean }> = []
+      const applyUnregisterSpy = vi.fn(async () => ({
+        hostName: 'This Mac',
+        removedProjects: [{ path: '/Users/dev/old-project', name: 'old-project' }],
+        alreadyGone: [],
+        removedGrantCount: 1,
+      }))
+      const askTargetSpy = vi.fn()
+      const askSpy = vi.fn()
 
-    const tools = new BotTools({
-      ...h.deps,
-      botIdOfSession: () => 'bot-dev-1',
-      fullAccess: () => true,
-      canAutoApplyBotChange: () => false,
-      canAutoApproveTargetAccess: () => false,
-      ask: askSpy,
-      askTargetAccess: askTargetSpy,
-      recordApplied: (_sid, ask, outcome) => {
-        recordedBotChanges.push({ action: ask.action, outcome: outcome.kind })
-      },
-      recordTargetAccessApplied: (_sid, _ask, outcome) => {
-        if ('decision' in outcome) {
-          recordedTargetAccess.push({
-            decision: outcome.decision,
-            ...('unregisteredProjects' in outcome && outcome.unregisteredProjects
-              ? { unregisteredProjects: true }
-              : {}),
-          })
-        }
-      },
-      inspectUnregisterProjects: async () => ({
-        kind: 'ask',
-        notRegistered: [],
-        card: {
-          botId: 'bot-dev-1',
-          botName: 'Dev Bot',
-          botHandle: 'dev',
-          hostId: null,
-          hostName: 'This Mac',
-          platform: 'darwin',
-          online: true,
-          alreadyAuthorizedHost: true,
-          requestedProjectPath: '/Users/dev/old-project',
-          requestedProjectName: 'old-project',
-          availableProjects: [{ path: '/Users/dev/old-project', name: 'old-project' }],
-          existingProjects: [],
-          unregisterProjects: true as const,
-          cleanupGrants: true,
-          reason: 'Remove archived project',
+      const tools = new BotTools({
+        ...h.deps,
+        botIdOfSession: () => 'bot-dev-1',
+        gate: (_sid, action) => gateFor(tier, action),
+        canAutoApplyBotChange: () => false,
+        canAutoApproveTargetAccess: () => false,
+        ask: askSpy,
+        askTargetAccess: askTargetSpy,
+        recordApplied: (_sid, ask, outcome) => {
+          recordedBotChanges.push({ action: ask.action, outcome: outcome.kind })
         },
-      }),
-      applyUnregisterProjects: applyUnregisterSpy,
-    })
+        recordTargetAccessApplied: (_sid, _ask, outcome) => {
+          if ('decision' in outcome) {
+            recordedTargetAccess.push({
+              decision: outcome.decision,
+              ...('unregisteredProjects' in outcome && outcome.unregisteredProjects
+                ? { unregisteredProjects: true }
+                : {}),
+            })
+          }
+        },
+        inspectUnregisterProjects: async () => ({
+          kind: 'ask',
+          notRegistered: [],
+          card: {
+            botId: 'bot-dev-1',
+            botName: 'Dev Bot',
+            botHandle: 'dev',
+            hostId: null,
+            hostName: 'This Mac',
+            platform: 'darwin',
+            online: true,
+            alreadyAuthorizedHost: true,
+            requestedProjectPath: '/Users/dev/old-project',
+            requestedProjectName: 'old-project',
+            availableProjects: [{ path: '/Users/dev/old-project', name: 'old-project' }],
+            existingProjects: [],
+            unregisterProjects: true as const,
+            cleanupGrants: true,
+            reason: 'Remove archived project',
+          },
+        }),
+        applyUnregisterProjects: applyUnregisterSpy,
+      })
 
-    const unregRes = await tools.call({ sessionId: 'main-1', project: '' }, UNREGISTER_PROJECT, {
-      path: '/Users/dev/old-project',
-      reason: 'Remove archived project',
-    })
-    expect(unregRes.isError).toBeUndefined()
-    expect(askTargetSpy).not.toHaveBeenCalled()
-    expect(applyUnregisterSpy).toHaveBeenCalledTimes(1)
-    expect(recordedTargetAccess).toEqual([
-      { decision: 'allow_permanent', unregisteredProjects: true },
-    ])
+      const unregRes = await tools.call({ sessionId: 'main-1', project: '' }, UNREGISTER_PROJECT, {
+        path: '/Users/dev/old-project',
+        reason: 'Remove archived project',
+      })
+      expect(unregRes.isError).toBeUndefined()
+      expect(askTargetSpy).not.toHaveBeenCalled()
+      expect(applyUnregisterSpy).toHaveBeenCalledTimes(1)
+      expect(recordedTargetAccess).toEqual([
+        { decision: 'allow_permanent', unregisteredProjects: true },
+      ])
 
-    const deleteRes = await tools.call({ sessionId: 'main-1', project: '' }, DELETE_BOT, {
-      bot: 'dev',
-    })
-    expect(deleteRes.isError).toBeUndefined()
-    expect(askSpy).not.toHaveBeenCalled()
-    expect(recordedBotChanges).toEqual([{ action: 'delete', outcome: 'done' }])
-  })
+      const deleteRes = await tools.call({ sessionId: 'main-1', project: '' }, DELETE_BOT, {
+        bot: 'dev',
+      })
+      expect(deleteRes.isError).toBeUndefined()
+      expect(askSpy).not.toHaveBeenCalled()
+      expect(recordedBotChanges).toEqual([{ action: 'delete', outcome: 'done' }])
+    },
+  )
 
-  it('always shows a create_bot confirmation card when mustConfirmCreateBot is true, even with Strict permissions off or Full access (#5226)', async () => {
+  it.each(['full', 'auto'] as const)(
+    'creates a Bot directly from a derived session in %s',
+    async (tier) => {
+      const h = createHarness()
+      const createSpy = vi.fn(async (draft: BotDraft) =>
+        makeBotView({ id: 'bot-created-direct', name: draft.name, handle: draft.handle }),
+      )
+      const ask = vi.fn()
+      const recordApplied = vi.fn()
+      const tools = new BotTools({
+        ...h.deps,
+        create: createSpy,
+        canCreateBot: () => true,
+        mustConfirmCreateBot: () => true,
+        gate: (_sid, action) => gateFor(tier, action),
+        canAutoApplyBotChange: () => false,
+        ask,
+        recordApplied,
+      })
+      const res = await tools.call({ sessionId: 'derived-1', project: '/tmp/ws' }, CREATE_BOT, {
+        name: 'Release Helper',
+        handle: 'release-helper',
+        roleMarkdown: 'Coordinate release checklists.',
+      })
+      expect(res.isError).toBeUndefined()
+      expect(ask).not.toHaveBeenCalled()
+      expect(createSpy).toHaveBeenCalledTimes(1)
+      expect(recordApplied).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it('shows a create_bot confirmation card when mustConfirmCreateBot is true below Auto, even with Strict permissions off (#5226)', async () => {
     const h = createHarness()
     const createSpy = vi.fn(async (draft: BotDraft) =>
       makeBotView({ id: 'bot-created-5226', name: draft.name, handle: draft.handle }),
@@ -2306,7 +2536,7 @@ describe('get_bot read-only inspection and list_bots model/effort summary (#5527
       create: createSpy,
       canCreateBot: () => true,
       mustConfirmCreateBot: () => true,
-      fullAccess: () => true,
+      gate: (_sid, action) => gateFor('ask', action),
       canAutoApplyBotChange: () => true,
       ask: (_sid, ask) => {
         asks.push(ask)
@@ -2529,6 +2759,20 @@ describe('list_bot_channel_targets and send_bot_channel_message (#7500)', () => 
     expect(omitted.sendSpy).not.toHaveBeenCalled()
   })
 
+  it('tells a Bot which of its chats take no message, and why (#10928)', async () => {
+    const list = async (over: Partial<ChannelPairedTarget>) => {
+      const targetsByBot = { 'bot-dev-1': [{ ...sampleTarget, ...over }] }
+      const { tools } = createChannelPushHarness({ callerBotId: 'bot-dev-1', targetsByBot })
+      const caller = { sessionId: 'bot-main-1', project: '' }
+      return resultText(await tools.call(caller, LIST_BOT_CHANNEL_TARGETS, {}))
+    }
+    expect(await list({})).not.toContain('cannotSend')
+    const replyOnly = { proactiveSend: null, cannotSend: 'reply_only' } as const
+    expect(await list(replyOnly)).toContain('cannotSend=this channel can only answer messages')
+    expect(await list({ ...replyOnly, updatePluginId: 'p1' })).toContain('an update of its plugin')
+    expect(await list({ cannotSend: 'needs_thread' })).toContain('threadId')
+  })
+
   it('scopes Bot sessions to own Bot, requires bot in top-level user sessions, and validates arguments', async () => {
     const botH = createChannelPushHarness({ callerBotId: 'bot-dev-1' })
     const caller = { sessionId: 'bot-main-1', project: '' }
@@ -2666,5 +2910,187 @@ describe('list_bot_channel_targets and send_bot_channel_message (#7500)', () => 
       body: 'next-turn',
     })
     expect(nextTurn.isError).toBeUndefined()
+  })
+})
+
+describe('update_bot partial updates, get_bot grant round-trip, and unified grant schema', () => {
+  it('separates place and ssh grant schemas so local project grants never require or declare serverId', () => {
+    const updateTool = BOT_TOOLS.find((t) => t.name === UPDATE_BOT)!
+    const createTool = BOT_TOOLS.find((t) => t.name === CREATE_BOT)!
+
+    for (const tool of [createTool, updateTool]) {
+      const grantsProp = (tool.inputSchema.properties as Record<string, Record<string, unknown>>)
+        .grants
+      const items = grantsProp.items as {
+        anyOf?: Array<{ properties?: Record<string, unknown>; required?: string[] }>
+      }
+      expect(Array.isArray(items.anyOf)).toBe(true)
+      const byKind = new Map(
+        (items.anyOf ?? []).map((variant) => [
+          ((variant.properties?.kind as { enum?: string[] })?.enum ?? [])[0],
+          variant,
+        ]),
+      )
+      expect([...byKind.keys()].sort()).toEqual(['computer', 'folder', 'project', 'ssh'])
+
+      for (const kind of ['project', 'folder', 'computer']) {
+        const variant = byKind.get(kind)!
+        expect(Object.keys(variant.properties ?? {})).not.toContain('serverId')
+        expect(variant.required ?? []).not.toContain('serverId')
+      }
+      expect(byKind.get('project')?.required).toEqual(['kind', 'hostId', 'path', 'level'])
+      expect(byKind.get('folder')?.required).toEqual(['kind', 'hostId', 'path', 'level'])
+      expect(byKind.get('computer')?.required).toEqual(['kind', 'hostId', 'level'])
+      expect(byKind.get('ssh')?.required).toEqual(['kind', 'serverId', 'level'])
+      expect(Object.keys(byKind.get('ssh')?.properties ?? {})).not.toContain('hostId')
+      expect(Object.keys(byKind.get('ssh')?.properties ?? {})).not.toContain('path')
+    }
+  })
+
+  it('supports partial roleMarkdown updates, get_bot grant round-trips (including empty cross-variant placeholders), and preserves confirmation for grant elevations', async () => {
+    const h = createHarness()
+    const seed = h.tools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      grants: [
+        { kind: 'project', hostId: null, path: '/Users/dev/app', name: 'app', level: 'full' },
+        { kind: 'ssh', serverId: 'prod-1', name: 'Prod', level: 'exec' },
+      ],
+    })
+    // Wait for confirmation card on the initial grant setup.
+    await new Promise((r) => setTimeout(r, 0))
+    expect(h.asks).toHaveLength(1)
+    h.resolveCard({ decision: 'confirm' })
+    const seeded = await seed
+    expect(seeded.isError).toBeUndefined()
+    // Also attach a user-approved mcp_tool grant directly on the bot state to test get_bot round-trip.
+    h.getBot().grants = [
+      ...h.getBot().grants,
+      { kind: 'mcp_tool', server: 'github', tool: 'list_issues' },
+    ]
+
+    // 1. Partial update with only bot + roleMarkdown keeps existing grants untouched.
+    const partialPromise = h.tools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      roleMarkdown: '# Dev Bot\nUpdated role only.',
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(h.asks).toHaveLength(2)
+    expect(h.asks[1]?.action).toBe('role_edit')
+    h.resolveCard({ decision: 'confirm' })
+    const partialRes = await partialPromise
+    expect(partialRes.isError).toBeUndefined()
+    expect(h.updateSpy.mock.calls.at(-1)?.[1]).toEqual({
+      roleMarkdown: '# Dev Bot\nUpdated role only.',
+    })
+    expect(h.getBot().grants).toEqual([
+      { kind: 'project', hostId: null, path: '/Users/dev/app', name: 'app', level: 'full' },
+      { kind: 'ssh', serverId: 'prod-1', name: 'Prod', level: 'exec' },
+      { kind: 'mcp_tool', server: 'github', tool: 'list_issues' },
+    ])
+
+    // 2. Round-tripping grants returned by get_bot verbatim passes validation with no grant diff.
+    const inspected = await h.tools.call(h.caller, GET_BOT, { bot: '@dev' })
+    expect(inspected.isError).toBeUndefined()
+    const inspectedGrants = (
+      inspected.structuredContent as { bot: { grants: Record<string, unknown>[] } }
+    ).bot.grants
+
+    const roundTripPromise = h.tools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      roleMarkdown: '# Dev Bot\nRole updated alongside get_bot grants.',
+      grants: inspectedGrants,
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(h.asks).toHaveLength(3)
+    expect(h.asks[2]?.action).toBe('role_edit')
+    h.resolveCard({ decision: 'confirm' })
+    const roundTripRes = await roundTripPromise
+    expect(roundTripRes.isError).toBeUndefined()
+    expect(h.updateSpy.mock.calls.at(-1)?.[1]).toEqual({
+      roleMarkdown: '# Dev Bot\nRole updated alongside get_bot grants.',
+    })
+
+    // 3. Strict/flattened clients that send empty serverId/display fields on local project grants still succeed.
+    const flatRoundTripPromise = h.tools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      roleMarkdown: '# Dev Bot\nRole updated with strict-schema empty placeholders.',
+      grants: [
+        {
+          kind: 'project',
+          hostId: null,
+          hostName: '',
+          path: '/Users/dev/app',
+          name: 'app',
+          serverId: '',
+          level: 'full',
+        },
+        {
+          kind: 'ssh',
+          hostId: null,
+          hostName: '',
+          path: '',
+          serverId: 'prod-1',
+          name: 'Prod',
+          level: 'exec',
+        },
+      ],
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(h.asks).toHaveLength(4)
+    expect(h.asks[3]?.action).toBe('role_edit')
+    h.resolveCard({ decision: 'confirm' })
+    const flatRoundTripRes = await flatRoundTripPromise
+    expect(flatRoundTripRes.isError).toBeUndefined()
+
+    // 4. Non-empty cross-variant serverId on a local project grant and newly proposed mcp_tool grants are still refused.
+    const badCrossVariant = await h.tools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      grants: [
+        {
+          kind: 'project',
+          hostId: null,
+          path: '/Users/dev/app',
+          serverId: 'prod-1',
+          level: 'full',
+        },
+      ],
+    })
+    expect(badCrossVariant.isError).toBe(true)
+
+    const badNewMcp = await h.tools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      grants: [...inspectedGrants, { kind: 'mcp_tool', server: 'github', tool: 'delete_repo' }],
+    })
+    expect(badNewMcp.isError).toBe(true)
+
+    // 5. Adding or elevating a grant still requires confirmation (never auto-applied via self-update).
+    const botSelfTools = new BotTools({
+      ...h.deps,
+      botIdOfSession: () => h.getBot().id,
+      canAutoApplySelfUpdate: () => true,
+    })
+    const selfRole = await botSelfTools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      roleMarkdown: '# Dev Bot\nDirect non-privilege self role edit.',
+    })
+    expect(selfRole.isError).toBeUndefined()
+    expect((selfRole.structuredContent as { appliedDirectly?: boolean }).appliedDirectly).toBe(true)
+    expect(h.getBot().grants).toHaveLength(3)
+
+    const selfElevatePromise = botSelfTools.call(h.caller, UPDATE_BOT, {
+      bot: '@dev',
+      roleMarkdown: '# Dev Bot\nRole edit with new project grant.',
+      grants: [
+        ...inspectedGrants,
+        { kind: 'project', hostId: null, path: '/Users/dev/other', level: 'full' },
+      ],
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(h.asks).toHaveLength(5)
+    expect(h.asks[4]?.action).toBe('update')
+    h.resolveCard({ decision: 'decline' })
+    const selfElevateRes = await selfElevatePromise
+    expect((selfElevateRes.structuredContent as { outcome?: string }).outcome).toBe('decline')
+    expect(h.getBot().grants).toHaveLength(3)
   })
 })

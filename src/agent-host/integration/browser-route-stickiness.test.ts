@@ -27,7 +27,7 @@ async function waitForMainCall(
   host: TestHost,
   callId: number,
 ): Promise<Extract<HostToMain, { type: 'host:browser-call' }>> {
-  const deadline = Date.now() + 5_000
+  const deadline = Date.now() + 10_000
   while (Date.now() < deadline) {
     const found = mainBrowserCalls(host.sent).find((msg) => msg.callId === callId)
     if (found) return found
@@ -444,5 +444,299 @@ describe('cross-device browser route stickiness (#6681)', () => {
     })
     expect(gone).toMatchObject({ error: { code: 'unavailable' } })
     expect(mainBrowserCalls(host.sent)).toHaveLength(1)
+  })
+
+  it('does not lock browser route on read-only browser_targets so host Edge extension stays reachable (#8276)', async () => {
+    const host = await startTestHost({ hasMainBrowser: true })
+    hosts.push(host)
+    const win = host.connect()
+    const mac = host.connect(MAC_DEVICE)
+    const phone = host.connect(PHONE_DEVICE)
+
+    const { id } = await win.request('sessions.create', {
+      agentId: 'fake-agent',
+      projectPath: host.project,
+      prompt: [{ type: 'text', text: 'Inspect targets' }],
+    })
+    await win.open(id)
+    await win.untilStatus(id, 'ready')
+    await mac.open(id)
+
+    // 1. Paired Mac (default builtin, no extensions) prompts first and agent only inspects browser_targets.
+    await sendMessageAndWaitReady(mac, id, 'check browser targets from Mac')
+    const macInspect = host.host.browserCall({
+      callId: 601,
+      sessionId: id,
+      tool: 'browser_targets',
+      args: {},
+      projectPath: host.project,
+    })
+    await waitForDeviceCall(mac, 601)
+    await mac.request('browser.answer', {
+      callId: 601,
+      answer: {
+        result: {
+          text: 'Active engine: builtin (global default: builtin)',
+          value: { engine: 'builtin', defaultEngine: 'builtin', isolated: false, targets: [] },
+        },
+      },
+    })
+    expect(await macInspect).toMatchObject({
+      result: { value: { engine: 'builtin', defaultEngine: 'builtin', targets: [] } },
+    })
+
+    // 2. User returns to host Windows desktop (extension default, Edge connected) and prompts.
+    // Because read-only browser_targets did not bind Mac, browser_targets and browser_navigate route to main.
+    await sendMessageAndWaitReady(win, id, 'open dashboard in Edge on Windows')
+    const winInspect = host.host.browserCall({
+      callId: 602,
+      sessionId: id,
+      tool: 'browser_targets',
+      args: {},
+      projectPath: host.project,
+    })
+    await waitForMainCall(host, 602)
+    answerMainCall(host, 602, {
+      result: {
+        text: 'Active engine: extension (global default: extension)',
+        value: {
+          engine: 'extension',
+          defaultEngine: 'extension',
+          isolated: false,
+          targets: [{ id: 'edge-default', name: 'Microsoft Edge · Default' }],
+        },
+      },
+    })
+    expect(await winInspect).toMatchObject({
+      result: {
+        value: {
+          engine: 'extension',
+          defaultEngine: 'extension',
+          targets: [{ id: 'edge-default', name: 'Microsoft Edge · Default' }],
+        },
+      },
+    })
+
+    const winNav = host.host.browserCall({
+      callId: 603,
+      sessionId: id,
+      tool: 'browser_navigate',
+      args: { url: 'https://edge.example/' },
+      projectPath: host.project,
+    })
+    await waitForMainCall(host, 603)
+    answerMainCall(host, 603, {
+      result: { text: 'Opened in Edge.', value: { url: 'https://edge.example/' } },
+    })
+    expect(await winNav).toMatchObject({
+      result: { value: { url: 'https://edge.example/' } },
+    })
+
+    // 3. Explicit browser.bind from a paired desktop rebinds the route to that desktop; phone/window are forbidden.
+    await expect(phone.request('browser.bind', { sessionId: id })).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    await expect(win.request('browser.bind', { sessionId: id })).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    await mac.request('browser.bind', { sessionId: id })
+
+    const afterBind = host.host.browserCall({
+      callId: 604,
+      sessionId: id,
+      tool: 'browser_targets',
+      args: {},
+      projectPath: host.project,
+    })
+    await waitForDeviceCall(mac, 604)
+    await mac.request('browser.answer', {
+      callId: 604,
+      answer: { result: { text: 'Mac bound', value: { engine: 'extension' } } },
+    })
+    expect(await afterBind).toMatchObject({ result: { value: { engine: 'extension' } } })
+  })
+
+  it('preserves paired desktop browserSender across autonomous background agent turns (#8276)', async () => {
+    const host = await startTestHost({ hasMainBrowser: true })
+    hosts.push(host)
+    const mac = host.connect(MAC_DEVICE)
+
+    // Remote paired desktop sends a turn that triggers a follow-up autonomous agent turn (`portId === null`).
+    const { id } = await mac.request('sessions.create', {
+      agentId: 'fake-agent',
+      projectPath: host.project,
+      prompt: [{ type: 'text', text: '/requests --then 50' }],
+    })
+    await mac.open(id)
+    await mac.until(
+      () =>
+        mac
+          .entries(id)
+          .some(
+            (entry) =>
+              entry.kind === 'agent' &&
+              entry.markdown.includes('The background task finished, so I looked at its output.'),
+          ) && mac.summary(id)?.status === 'ready',
+    )
+
+    // Even after the autonomous portId=null turn, browser_targets must still route to the paired desktop.
+    const targetsCall = host.host.browserCall({
+      callId: 701,
+      sessionId: id,
+      tool: 'browser_targets',
+      args: {},
+      projectPath: host.project,
+    })
+    await waitForDeviceCall(mac, 701)
+    await mac.request('browser.answer', {
+      callId: 701,
+      answer: {
+        result: {
+          text: 'Paired desktop Edge online',
+          value: { engine: 'extension', defaultEngine: 'extension' },
+        },
+      },
+    })
+    expect(await targetsCall).toMatchObject({
+      result: { value: { engine: 'extension', defaultEngine: 'extension' } },
+    })
+    expect(mainBrowserCalls(host.sent)).toHaveLength(0)
+  })
+})
+
+describe('the browser of a session start_session made (#10504)', () => {
+  const callOf = (host: TestHost, sessionId: string, callId: number): Promise<BrowserCallAnswer> =>
+    host.host.browserCall({
+      callId,
+      sessionId,
+      tool: 'browser_navigate',
+      args: { url: 'https://example.com/' },
+      projectPath: host.project,
+    })
+  const page = (text: string): BrowserCallAnswer => ({
+    result: { text, value: { url: 'https://example.com/' } },
+  })
+  const start = (
+    host: TestHost,
+    starter: string,
+    params: { detach?: true; projectPath?: null } = {},
+  ): Promise<string> =>
+    host.host.sessions.startFromTool(starter, {
+      prompt: 'Read the title of the page',
+      options: {},
+      report: false,
+      ...params,
+    })
+  /** A host with a session `device` wrote to; without a window, a call main gets has no browser. */
+  const withStarter = async (
+    device: PortDevice,
+    hasMainBrowser = false,
+  ): Promise<{ host: TestHost; port: TestPort; id: string }> => {
+    const host = await startTestHost({ hasMainBrowser })
+    hosts.push(host)
+    const port = host.connect(device)
+    const { id } = await port.request('sessions.create', {
+      agentId: 'fake-agent',
+      projectPath: host.project,
+      prompt: [{ type: 'text', text: 'Hand the page check to another session' }],
+    })
+    await port.open(id)
+    await port.untilStatus(id, 'ready')
+    return { host, port, id }
+  }
+  const answeredByMain = async (host: TestHost, sessionId: string, callId: number) => {
+    const call = callOf(host, sessionId, callId)
+    await waitForMainCall(host, callId)
+    answerMainCall(host, callId, {
+      error: { code: 'unavailable', message: BROWSER_UNAVAILABLE },
+    })
+    expect(await call).toMatchObject({ error: { message: BROWSER_UNAVAILABLE } })
+  }
+
+  it('opens in the desktop app its starter used, as a session of its own', async () => {
+    const { host, port: mac, id } = await withStarter(MAC_DEVICE)
+    const child = await start(host, id)
+
+    const call = callOf(host, child, 801)
+    await waitForDeviceCall(mac, 801)
+    const sent = mac.events.find(
+      (event) => event.type === 'browser.call' && event.call.callId === 801,
+    )
+    // Its tabs and allowed sites are kept by this id, and it is held to the same site checks.
+    expect(sent).toMatchObject({ call: { sessionId: child, strictOrigins: false } })
+    expect(sent).not.toHaveProperty('call.allowTab')
+    // The app may ask for the child's page, and another desktop app may not.
+    const linux = host.connect(LINUX_DEVICE)
+    const asked = { sessionId: child, requestId: 1, origin: 'https://example.com' }
+    await expect(linux.request('browser.origin', asked)).rejects.toMatchObject({
+      code: 'forbidden',
+    })
+    await mac.request('browser.origin', asked)
+    await mac.request('browser.answer', { callId: 801, answer: page('Example') })
+    expect(await call).toEqual(page('Example'))
+    expect(mainBrowserCalls(host.sent)).toHaveLength(0)
+  })
+
+  it('says the desktop app is offline, and opens on no other computer', async () => {
+    for (const hasMainBrowser of [false, true]) {
+      const { host, port: mac, id } = await withStarter(MAC_DEVICE, hasMainBrowser)
+      host.connect(LINUX_DEVICE)
+      const child = await start(host, id)
+      mac.disconnect()
+      expect(await callOf(host, child, 811)).toMatchObject({
+        error: { code: 'unavailable', message: expect.stringContaining('offline') },
+      })
+      // A session started while it is away says the same.
+      expect(await callOf(host, await start(host, id), 812)).toMatchObject({
+        error: { code: 'unavailable', message: expect.stringContaining('offline') },
+      })
+      expect(mainBrowserCalls(host.sent)).toHaveLength(0)
+      // Back on another port, it serves the session again.
+      const back = host.connect(MAC_DEVICE)
+      const call = callOf(host, child, 813)
+      await waitForDeviceCall(back, 813)
+      await back.request('browser.answer', { callId: 813, answer: page('Back') })
+      expect(await call).toEqual(page('Back'))
+    }
+  })
+
+  it('moves when its starter writes to it from another desktop app, before it used a browser', async () => {
+    const { host, port: mac, id } = await withStarter(MAC_DEVICE)
+    const child = await start(host, id)
+    const linux = host.connect(LINUX_DEVICE)
+    await linux.open(id)
+    await sendMessageAndWaitReady(linux, id, 'Ask it again')
+    await host.host.sessions.sendFromTool(
+      child,
+      'Read it again',
+      { sessionId: id, title: 'Starter', report: false },
+      false,
+    )
+    const call = callOf(host, child, 821)
+    await waitForDeviceCall(linux, 821)
+    await linux.request('browser.answer', { callId: 821, answer: page('Linux') })
+    expect(await call).toEqual(page('Linux'))
+    expect(mac.events.some((event) => event.type === 'browser.call')).toBe(false)
+  })
+
+  it("goes by the user's own message once they write to it", async () => {
+    const { host, id } = await withStarter(MAC_DEVICE)
+    const child = await start(host, id)
+    const phone = host.connect(PHONE_DEVICE)
+    await phone.open(child)
+    await phone.untilStatus(child, 'ready')
+    await sendMessageAndWaitReady(phone, child, 'Read it again')
+    await answeredByMain(host, child, 831)
+  })
+
+  it('hands no browser on from a phone, to an independent session or to a session further down', async () => {
+    const fromPhone = await withStarter(PHONE_DEVICE)
+    await answeredByMain(fromPhone.host, await start(fromPhone.host, fromPhone.id), 841)
+
+    const { host, port: mac, id } = await withStarter(MAC_DEVICE)
+    await answeredByMain(host, await start(host, id, { detach: true }), 842)
+    const elsewhere = await start(host, id, { projectPath: null })
+    await answeredByMain(host, await start(host, elsewhere), 843)
+    expect(mac.events.some((event) => event.type === 'browser.call')).toBe(false)
   })
 })

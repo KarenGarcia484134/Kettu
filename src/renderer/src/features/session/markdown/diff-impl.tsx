@@ -1,43 +1,26 @@
-import { memo, useEffect, useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { FileDiff, MultiFileDiff, WorkerPoolContext } from '@pierre/diffs/react'
 import { customCodeLanguageFromFilePath } from '@shared/code-language'
-import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { useDark } from '@renderer/hooks/use-dark'
 import { cn } from '@renderer/lib/utils'
 import { useDiffStyle, type DiffStyle } from '@renderer/stores/diff-style'
 import { useCodeThemes } from './code-themes'
-import { getDiffsPool } from './diff-pool'
+import { useDiffLabels } from './diff-labels'
+import { useDiffsPool } from './diff-pool'
 import type { DiffProps } from './index'
-import { parseStructuredFileDiff } from './structured-diff'
+import { parseStructuredFileDiff, parseUnifiedFileDiff } from './structured-diff'
+import { useWideEnough } from './use-wide-enough'
 
 // Side by side needs room for two columns of code, so a diff narrower than this, as in a thread
 // column of the default width, stays unified whatever was chosen.
 const SPLIT_MIN_WIDTH = 960
 
-/** Whether `box` is wide enough to lay the diff side by side, watched only while `watch`. */
-function useWideEnough(box: HTMLElement | null, watch: boolean): boolean {
-  const [wide, setWide] = useState(false)
-  useEffect(() => {
-    if (!box || !watch) return
-    const sync = () => setWide(box.clientWidth >= SPLIT_MIN_WIDTH)
-    const resizeDefer = createShellResizeDeferrer(box, sync)
-    const observer = new ResizeObserver(() => {
-      if (resizeDefer.defer()) return
-      sync()
-    })
-    observer.observe(box)
-    return () => {
-      resizeDefer.dispose()
-      observer.disconnect()
-    }
-  }, [box, watch])
-  return watch && wide
-}
-
 function DiffImpl({
   path,
+  oldPath,
   oldText,
   newText,
+  patch,
   oldStart,
   newStart,
   atStart,
@@ -53,25 +36,39 @@ function DiffImpl({
   const theme = useCodeThemes()
   const chosen = useDiffStyle((s) => s.style)
   const [box, setBox] = useState<HTMLDivElement | null>(null)
-  const wideEnough = useWideEnough(box, layout !== 'unified' && chosen === 'split')
+  const wideEnough = useWideEnough(box, SPLIT_MIN_WIDTH, layout !== 'unified' && chosen === 'split')
   const diffStyle: DiffStyle = wideEnough ? 'split' : 'unified'
-  // 结构化 Diff 走 <FileDiff> 局部渲染路径，保留真实行号与静态未改动行分隔条；解析异常时安全回退 <MultiFileDiff>。
-  const structuredFileDiff = useMemo(
-    () =>
-      parseStructuredFileDiff({
-        path,
-        oldText,
-        newText,
-        oldStart,
-        newStart,
-        atStart,
-        atEnd,
-        hunks,
-        oldLineCount,
-        newLineCount,
-      }),
-    [path, oldText, newText, oldStart, newStart, atStart, atEnd, hunks, oldLineCount, newLineCount],
-  )
+  // Render unified patches and structured diffs via <FileDiff> to preserve faithful line numbers.
+  const structuredFileDiff = useMemo(() => {
+    if (patch) {
+      return parseUnifiedFileDiff(path, patch, oldPath)
+    }
+    return parseStructuredFileDiff({
+      path,
+      oldText,
+      newText,
+      oldStart,
+      newStart,
+      atStart,
+      atEnd,
+      hunks,
+      oldLineCount,
+      newLineCount,
+    })
+  }, [
+    path,
+    oldPath,
+    patch,
+    oldText,
+    newText,
+    oldStart,
+    newStart,
+    atStart,
+    atEnd,
+    hunks,
+    oldLineCount,
+    newLineCount,
+  ])
   const files = useMemo(() => {
     const lang = customCodeLanguageFromFilePath(path)
     return {
@@ -80,6 +77,7 @@ function DiffImpl({
       newFile: { name: path, contents: newText, ...(lang ? { lang } : {}) },
     }
   }, [path, oldText, newText])
+  const translate = useDiffLabels()
   const options = useMemo(
     () => ({
       theme,
@@ -91,21 +89,24 @@ function DiffImpl({
       lineDiffType: 'word' as const,
       disableFileHeader: true,
       preferredHighlighter: 'shiki-js' as const,
+      onPostRender: translate,
     }),
-    [dark, theme, diffStyle, overflow],
+    [dark, theme, diffStyle, overflow, translate],
   )
-  const pool = useMemo(() => getDiffsPool(), [])
+  const { pool, generation } = useDiffsPool()
   return (
     <WorkerPoolContext.Provider value={pool}>
-      <div ref={setBox}>
+      <div ref={setBox} data-kettu-slot="diff-view">
         {structuredFileDiff ? (
           <FileDiff
+            key={generation}
             fileDiff={structuredFileDiff}
             options={options}
             className={cn('diff', className)}
           />
         ) : (
           <MultiFileDiff
+            key={generation}
             {...(files.oldFile
               ? { oldFile: files.oldFile, newFile: files.newFile }
               : { oldFile: null, newFile: files.newFile })}

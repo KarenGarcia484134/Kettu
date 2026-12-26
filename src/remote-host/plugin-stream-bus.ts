@@ -119,6 +119,8 @@ export interface BindNativeSocketOptions {
   socketPath?: string
   /** 指定 32 字节一次性会话认证令牌（缺省自动随机生成）。 */
   token?: Uint8Array
+  /** Hands every frame to the system at once instead of letting Node queue it, see `writeAtOnce`. */
+  writesAtOnce?: boolean
 }
 
 export interface PluginStreamBusDeps {
@@ -165,6 +167,18 @@ function tier2RouteKey(pluginId: string, channel: string): string {
   return `${pluginId}\0${channel}`
 }
 
+/** Maximum unread Tier 2 messages queued while no `onMessage` listener is attached. */
+export const TIER2_MAX_PENDING_MESSAGES = 256
+
+/** Maximum unread Tier 2 wire bytes queued while no `onMessage` listener is attached (1 MiB). */
+export const TIER2_MAX_PENDING_BYTES = 1024 * 1024
+
+interface PendingTier2Message {
+  message: unknown
+  bytes: number
+  consumeBytes: number
+}
+
 /** 将底层 `MuxStream` 包装为强制执行 `<= 256 KiB` 上限的 Tier 2 轻量消息通道。 */
 function wrapTier2Channel(
   pluginId: string,
@@ -172,7 +186,10 @@ function wrapTier2Channel(
   stream: MuxStream,
 ): Tier2MessageChannel {
   const decoder = new Tier2MessageDecoder()
-  const pendingMessages: unknown[] = []
+  const pendingMessages: PendingTier2Message[] = []
+  let pendingBytes = 0
+  let unconsumedPartialBytes = 0
+  let flushing = false
   const messageListeners = new Set<(message: unknown) => void>()
   const endListeners = new Set<() => void>()
   const closeListeners = new Set<(error?: PortError) => void>()
@@ -180,24 +197,97 @@ function wrapTier2Channel(
   let closed = false
   let closeError: PortError | undefined
 
+  const clearPending = (): void => {
+    pendingMessages.length = 0
+    pendingBytes = 0
+    unconsumedPartialBytes = 0
+  }
+
+  const checkPendingLimits = (): boolean => {
+    if (closed || messageListeners.size > 0) return false
+    if (pendingMessages.length > TIER2_MAX_PENDING_MESSAGES) {
+      clearPending()
+      void stream.cancel({
+        code: 'busy',
+        message: `Tier 2 pending message limit exceeded (${TIER2_MAX_PENDING_MESSAGES} messages)`,
+      })
+      return true
+    }
+    if (pendingBytes + decoder.bufferedBytes > TIER2_MAX_PENDING_BYTES) {
+      clearPending()
+      void stream.cancel({
+        code: 'busy',
+        message: `Tier 2 pending buffer limit exceeded (${TIER2_MAX_PENDING_BYTES} bytes)`,
+      })
+      return true
+    }
+    return false
+  }
+
+  const flushPending = (): void => {
+    if (flushing || closed) return
+    flushing = true
+    try {
+      while (!closed && messageListeners.size > 0 && pendingMessages.length > 0) {
+        const next = pendingMessages.shift()!
+        pendingBytes = Math.max(0, pendingBytes - next.bytes)
+        for (const listener of [...messageListeners]) {
+          if (closed) break
+          if (!messageListeners.has(listener)) continue
+          listener(next.message)
+        }
+        if (!closed && next.consumeBytes > 0) stream.consume(next.consumeBytes)
+      }
+      if (!closed && messageListeners.size > 0 && unconsumedPartialBytes > 0) {
+        const partial = unconsumedPartialBytes
+        unconsumedPartialBytes = 0
+        stream.consume(partial)
+      }
+    } finally {
+      flushing = false
+    }
+    checkPendingLimits()
+  }
+
   stream.onData((chunk) => {
-    stream.consume(chunk.byteLength)
+    if (closed) return
     const decoded = decoder.push(chunk)
     if (!decoded.ok) {
+      clearPending()
       void stream.cancel({ code: 'invalid_params', message: decoded.message })
       return
     }
-    for (const message of decoded.messages) {
-      if (messageListeners.size === 0) {
-        pendingMessages.push(message)
-      } else {
-        for (const listener of [...messageListeners]) listener(message)
-      }
+
+    const totalUnconsumed = unconsumedPartialBytes + chunk.byteLength
+    const remainingBuffered = decoder.bufferedBytes
+    const unconsumedCompleted = Math.max(0, totalUnconsumed - remainingBuffered)
+    unconsumedPartialBytes = Math.min(totalUnconsumed, remainingBuffered)
+
+    let totalDecodedBytes = 0
+    for (const len of decoded.byteLengths) totalDecodedBytes += len
+    let alreadyConsumed = Math.max(0, totalDecodedBytes - unconsumedCompleted)
+
+    for (let i = 0; i < decoded.messages.length; i++) {
+      if (closed) return
+      const bytes = decoded.byteLengths[i]!
+      const skip = Math.min(bytes, alreadyConsumed)
+      alreadyConsumed -= skip
+      pendingMessages.push({
+        message: decoded.messages[i],
+        bytes,
+        consumeBytes: bytes - skip,
+      })
+      pendingBytes += bytes
+      if (checkPendingLimits()) return
     }
+
+    if (checkPendingLimits()) return
+    if (messageListeners.size > 0) flushPending()
   })
 
   stream.onEnd(() => {
     if (decoder.hasTrailingBytes()) {
+      clearPending()
       void stream.cancel({
         code: 'invalid_params',
         message: 'Tier 2 stream ended with truncated message frame',
@@ -212,7 +302,7 @@ function wrapTier2Channel(
   stream.onClose((error) => {
     closed = true
     closeError = error
-    pendingMessages.length = 0
+    clearPending()
     for (const listener of [...closeListeners]) listener(error)
     closeListeners.clear()
     messageListeners.clear()
@@ -233,14 +323,9 @@ function wrapTier2Channel(
       await stream.write(encoded)
     },
     onMessage(listener: (message: unknown) => void): () => void {
+      if (closed || stream.closed) return () => {}
       messageListeners.add(listener)
-      if (pendingMessages.length > 0) {
-        const queued = pendingMessages.splice(0)
-        for (const msg of queued) {
-          if (!messageListeners.has(listener)) break
-          listener(msg)
-        }
-      }
+      flushPending()
       return () => {
         messageListeners.delete(listener)
       }
@@ -293,6 +378,17 @@ interface PendingInboundOpen {
   readonly done: () => void
 }
 
+/**
+ * `socket.write` holds bytes back while the ones before them are still on their way out, until the
+ * event loop turns again. A frame that has to leave while the loop stands still, as it does when
+ * Windows moves a window of this app, goes straight to the system instead, in the same order.
+ */
+function writeAtOnce(socket: Socket, bytes: Buffer): void {
+  socket._write(bytes, 'buffer' as BufferEncoding, (error) => {
+    if (error) socket.destroy(error)
+  })
+}
+
 /** 单个已通过 32 字节一次性令牌认证的 Tier 3 原生插件本地连接会话。 */
 class NativeSocketSession {
   private readonly decoder = new PluginStreamFrameDecoder()
@@ -310,6 +406,7 @@ class NativeSocketSession {
     private readonly openTimeoutMs: number,
     private readonly log: LogFn,
     private readonly onClosed: () => void,
+    private readonly writesAtOnce: boolean,
   ) {
     socket.on('data', (chunk: Buffer) => this.handleChunk(chunk))
     socket.on('close', () => this.close('Native plugin local socket closed'))
@@ -832,7 +929,12 @@ class NativeSocketSession {
     if (this.closed || this.socket.destroyed) return false
     try {
       const encoded = encodeBusFrame(frame)
-      this.socket.write(encoded)
+      if (this.writesAtOnce)
+        writeAtOnce(
+          this.socket,
+          Buffer.from(encoded.buffer, encoded.byteOffset, encoded.byteLength),
+        )
+      else this.socket.write(encoded)
       return true
     } catch {
       return false
@@ -845,6 +947,7 @@ interface NativeSocketEndpoint {
   readonly socketPath: string
   readonly expectedToken: Buffer
   readonly server: Server
+  readonly writesAtOnce: boolean
   readonly unauthSockets: Set<Socket>
   tokenConsumed: boolean
   failedAuthAttempts: number
@@ -1064,6 +1167,7 @@ export class PluginStreamBus {
       socketPath,
       expectedToken,
       server,
+      writesAtOnce: options.writesAtOnce === true,
       unauthSockets: new Set<Socket>(),
       tokenConsumed: false,
       failedAuthAttempts: 0,
@@ -1330,6 +1434,7 @@ export class PluginStreamBus {
         () => {
           if (endpoint.session === session) endpoint.session = null
         },
+        endpoint.writesAtOnce,
       )
       endpoint.session = session
 

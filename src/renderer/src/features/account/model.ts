@@ -1,14 +1,20 @@
 import type { AccountStatus } from '@shared/account'
+import { accountBalances } from '@shared/account-balances'
 import type { AgentAccount, PlanLimit, ProviderBalance } from '@shared/agent-host'
+import type { ExternalQuotaCardRoute, ReconciledExternalCard } from '@shared/external-quotas'
+import { resolveChosenHostFilter, type HostWorkspace } from '@shared/host-workspaces'
 import type { AgentId, ConfigOption, HarnessId } from '@shared/thread'
-import type { UpdateStatus } from '@shared/updates'
+import { isUpdateSkipped, type UpdateStatus } from '@shared/updates'
 import { platformName } from '@shared/platform'
 import {
   formatPlanPoolTitle,
   groupPlanCardModelPools,
+  RING_OF,
+  RING_WINDOWS,
   summarizeAgentPlanLimits,
   windowParts,
   type PlanCardModelGroup,
+  type RingWindow,
   type SecondaryPoolExhaustion,
 } from '@shared/plan-limits'
 import { planName } from '@shared/session-groups'
@@ -16,10 +22,9 @@ import type { UpdateItem } from '@renderer/features/updates/card-model'
 import { limitLevel, orderPlanWindows, type LimitLevel } from '@renderer/lib/plan-limit'
 import type { AccountAgent, CardResets } from '@renderer/lib/plan-readings'
 import { planTier } from '@renderer/lib/plan-tier'
-import { ONLINE_HOSTS, THIS_COMPUTER } from '@renderer/stores/view'
 
 export { joinPlanTier, planTier } from '@renderer/lib/plan-tier'
-export { formatPlanPoolTitle, type PlanCardModelGroup }
+export { formatPlanPoolTitle, type PlanCardModelGroup, type RingWindow }
 
 /** Who the account row and its menu name. */
 export interface Identity {
@@ -45,31 +50,6 @@ export function identityOf(status: AccountStatus | null): Identity {
     initial: name.trim().charAt(0).toUpperCase() || null,
     avatar: account.avatar,
   }
-}
-
-/** The windows a card draws as rings, ordered from shortest to longest. */
-const RING_WINDOWS = [
-  'five_hour',
-  'seven_day',
-  'monthly',
-  'annual',
-  'budget',
-  'usage',
-  'unlimited',
-] as const
-export type RingWindow = (typeof RING_WINDOWS)[number]
-
-/** OpenCode Go's rolling window is its 5-hour one. */
-const RING_OF: Readonly<Record<string, RingWindow>> = {
-  five_hour: 'five_hour',
-  rolling: 'five_hour',
-  seven_day: 'seven_day',
-  weekly: 'seven_day',
-  monthly: 'monthly',
-  annual: 'annual',
-  budget: 'budget',
-  usage: 'usage',
-  unlimited: 'unlimited',
 }
 
 export interface CardWindow {
@@ -119,6 +99,71 @@ export interface PlanCard {
    * because an unidentified card appears alongside another host's card for the same harness.
    */
   hostScoped: boolean
+  /** Set on external quota cards so compact UI renders ProviderMark instead of AgentMark. */
+  externalBrand?: string | null
+  /** External source display title when this card originates from a plugin or HTTP provider. */
+  externalSourceTitle?: string | null
+  /** External quota source key for targeted refreshes on standalone external cards. */
+  externalSourceKey?: string | null
+  /** True when this external card represents a pooled multi-account summary. */
+  externalPooled?: boolean
+  /** Model Provider routes bound to or inherited by this card for provider-route matching. */
+  externalRoutes?: readonly ExternalQuotaCardRoute[]
+}
+
+/** Rebuilds a native `PlanCard` after applying newer limits/balances from a merged external source. */
+export function applyLimitsToPlanCard(
+  card: PlanCard,
+  limits: PlanLimit[],
+  balances: ProviderBalance[],
+  now: number,
+  inheritedRoutes?: readonly ExternalQuotaCardRoute[],
+): PlanCard {
+  const windows = cardWindows(limits, now)
+  const { ringWindows, exhaustedSecondary } = ringSummaryFor(card.harnessId, limits, windows, now)
+  return {
+    ...card,
+    windows,
+    ringWindows,
+    exhaustedSecondary,
+    limits,
+    balances,
+    ...(inheritedRoutes && inheritedRoutes.length > 0 ? { externalRoutes: inheritedRoutes } : {}),
+  }
+}
+
+/** Converts one reconciled external quota card into a compact `PlanCard` for PlanRing & Popover. */
+export function externalPlanCard(entry: ReconciledExternalCard, now: number): PlanCard | null {
+  const { hostId, card } = entry
+  if (card.state === 'error' && card.limits.length === 0 && card.balances.length === 0) return null
+  const windows = cardWindows(card.limits, now)
+  const balances = card.balances
+  if (windows.length === 0 && balances.length === 0) return null
+  const harnessId = (card.brand ?? 'custom') as HarnessId
+  const { ringWindows, exhaustedSecondary } = ringSummaryFor(harnessId, card.limits, windows, now)
+  return {
+    key: `${hostId ?? ''}\0${card.key}`,
+    hostId,
+    hostIds: [hostId],
+    agentId: (card.brand ?? 'custom') as AgentId,
+    harnessId,
+    agentName: card.title,
+    name: card.title,
+    tier: card.tier,
+    windows,
+    ringWindows,
+    exhaustedSecondary,
+    limits: card.limits,
+    balances,
+    account: { kind: 'external', label: card.sourceTitle, email: null },
+    resets: null,
+    hostScoped: false,
+    externalBrand: card.brand,
+    externalSourceTitle: card.sourceTitle,
+    externalSourceKey: card.sourceKey,
+    externalPooled: card.pooled !== null,
+    externalRoutes: entry.inheritedRoutes,
+  }
 }
 
 function cardWindows(limits: readonly PlanLimit[], now: number): CardWindow[] {
@@ -275,7 +320,7 @@ export function planCards(accounts: readonly AccountAgent[], now: number): PlanC
       })
     }
     const windows = cardWindows(limits, now)
-    const balances = agent.balances ?? []
+    const balances = accountBalances(agent)
     if (windows.length === 0 && balances.length === 0) return []
     const { ringWindows, exhaustedSecondary } = ringSummaryFor(
       agent.harnessId,
@@ -292,7 +337,7 @@ export function planCards(accounts: readonly AccountAgent[], now: number): PlanC
         harnessId: agent.harnessId,
         agentName: agent.name,
         name,
-        tier: planTier(agent.account),
+        tier: agent.balance ? null : planTier(agent.account),
         windows,
         ringWindows,
         exhaustedSecondary,
@@ -346,6 +391,9 @@ export function currentCard(
   key: string,
   activeModelValue?: string | null,
 ): PlanCard | null {
+  if (key.includes('\0ext:')) {
+    return cards.find((card) => card.key === key) ?? null
+  }
   const providerPrefix = activeModelValue?.trim().split('/')[0]?.trim() || null
   if (providerPrefix) {
     const providerKey = `${key}:${providerPrefix}`
@@ -374,6 +422,10 @@ export interface RingCardRef {
   hostId: string | null
   agentId: AgentId
   email: string | null
+  /** The vendor's own id for the account, hashed; absent when only the email tells it. */
+  accountId?: string
+  /** True when the kept card originates from an external quota source (matched strictly by key). */
+  external?: boolean
 }
 
 /** Whether a card has at least one ring window or balance to display in the sidebar ring. */
@@ -393,6 +445,8 @@ export function ringCardRef(card: PlanCard): RingCardRef {
     hostId: card.hostId,
     agentId: card.agentId,
     email: normalizedEmail(card.account),
+    ...(card.account?.id ? { accountId: card.account.id } : {}),
+    ...(card.externalSourceTitle ? { external: true } : {}),
   }
 }
 
@@ -418,12 +472,15 @@ export function ringCard(
 
   const keptByKey = currentCard(displayable, kept.key)
   if (keptByKey) return keptByKey
+  if (kept.external) return null
 
   let enriched: PlanCard | null = null
   for (const card of displayable) {
     if (card.agentId !== kept.agentId || !card.hostIds.includes(kept.hostId)) continue
     const email = normalizedEmail(card.account)
     if (kept.email !== null && email !== null && email !== kept.email) continue
+    const accountId = card.account?.id
+    if (kept.accountId && accountId && accountId !== kept.accountId) continue
     if (!enriched || cardRank(card) > cardRank(enriched)) enriched = card
   }
   return enriched
@@ -505,10 +562,13 @@ export function fullWidthCards(cards: readonly PlanCard[]): boolean[] {
   return wide
 }
 
-/** 解析当前生效的主机筛选值：单台主机、本机、`ONLINE_HOSTS`（在线电脑）或 `null`（全部电脑）。 */
-export function chosenHost(filter: string | null, hostIds: readonly string[]): string | null {
-  if (filter === null || filter === THIS_COMPUTER || filter === ONLINE_HOSTS) return filter
-  return hostIds.includes(filter) ? filter : null
+/** Resolves the active host filter choice against known remote hosts and saved workspaces. */
+export function chosenHost(
+  filter: string | null,
+  hostIds: readonly string[],
+  workspaces: readonly HostWorkspace[] = [],
+): string | null {
+  return resolveChosenHostFilter(filter, hostIds, workspaces)
 }
 
 /** "macOS 26.1" or "Windows 11" from the system as a bug report names it. */
@@ -537,12 +597,12 @@ export function settingsAttention({
   if (!dot) return false
   const state = status?.state
   const appDismissed =
-    (state?.kind === 'ready' || state?.kind === 'available') && status?.dismissed === state.version
+    (state?.kind === 'ready' || state?.kind === 'available') &&
+    status?.dismissed === state.version &&
+    !isUpdateSkipped(status, state.version)
   return (
     appDismissed ||
     fleetPending ||
-    items.some(
-      (item) => (item.kind === 'harness' || item.kind === 'browser-extension') && item.skipped,
-    )
+    items.some((item) => item.kind === 'browser-extension' && item.skipped)
   )
 }

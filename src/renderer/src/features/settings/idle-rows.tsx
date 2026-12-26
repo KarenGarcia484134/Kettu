@@ -1,7 +1,7 @@
 // The Idle sessions group's rows: the warning while a Claude Code version is in fallback, and the
 // choice of when idle sessions let their agent go.
 
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import {
@@ -14,7 +14,8 @@ import {
 } from '@shared/idle-release'
 import { DEFAULT_SETTINGS } from '@shared/settings'
 import { useHostScope } from '@renderer/stores/host-scope'
-import { ControlError, Segmented, SettingSelect } from './controls'
+import { readIdleRelease } from '@renderer/stores/idle-release'
+import { ControlError, Segmented, SettingSelect, SettingSwitch } from './controls'
 import { BlockLine, Notice } from './rows'
 import { useApply } from './use-apply'
 
@@ -43,12 +44,12 @@ function duration(t: TFunction<'settings'>, minutes: number): string {
 function autoLine(t: TFunction<'settings'>, { memory, rule }: IdleReleaseState): string | null {
   if (!rule) return null
   if (rule.now) return t('agents.idle.auto.critical')
-  if (rule.limit === 0) return t('agents.idle.auto.noneKept')
   const values = {
     outOfView: duration(t, rule.outOfView),
     inView: duration(t, rule.inView),
     limit: rule.limit,
   }
+  if (rule.limit === 0) return t('agents.idle.auto.noneKept', values)
   if (memory === 'unknown') return t('agents.idle.auto.unknown', values)
   const level = memory === 'tight' ? 'tight' : 'plenty'
   return rule.limit === null
@@ -56,13 +57,38 @@ function autoLine(t: TFunction<'settings'>, { memory, rule }: IdleReleaseState):
     : t(`agents.idle.auto.${level}Limit`, values)
 }
 
-export function IdleRelease({ text, state }: { text: ReactNode; state: IdleReleaseState | null }) {
+/** Whether idle sessions are compacted before their prompt cache expires, and where that works. */
+export function IdleCompact({ text }: { text: ReactNode }) {
   const { t } = useTranslation('settings')
   const { useSettingsStore } = useHostScope()
+  const on = useSettingsStore((s) => s.settings.idleSessions?.compact === true)
+  const [apply, error] = useApply()
+  return (
+    <>
+      <BlockLine text={text}>
+        <ControlError error={error} />
+        <SettingSwitch
+          label={t('agents.idle.compact.name')}
+          checked={on}
+          onChange={(compact) => apply({ idleSessions: { compact } })}
+        />
+      </BlockLine>
+      <p className="k-block-note">{t('agents.idle.compact.support')}</p>
+    </>
+  )
+}
+
+export function IdleRelease({ text, state }: { text: ReactNode; state: IdleReleaseState | null }) {
+  const { t } = useTranslation('settings')
+  const { hostId, useSettingsStore } = useHostScope()
+  // The page's hooks stay mounted while Settings is open; this block mounts each time it is shown.
+  useEffect(() => readIdleRelease(hostId), [hostId])
   const idle = useSettingsStore((s) => s.settings.idleSessions) ?? DEFAULT_SETTINGS.idleSessions
   const [apply, error] = useApply()
   const set = (change: Partial<IdleSessionsSettings>) => apply({ idleSessions: change })
-  const line = idle.release === 'auto' && state ? autoLine(t, state) : null
+  // The host reads its memory on a switch to Auto; until it answers, `state` is the old mode's.
+  const [outdated, setOutdated] = useState<IdleReleaseState | null>(null)
+  const line = idle.release === 'auto' && state && state !== outdated ? autoLine(t, state) : null
   return (
     <>
       <BlockLine text={text}>
@@ -74,7 +100,10 @@ export function IdleRelease({ text, state }: { text: ReactNode; state: IdleRelea
             value: mode,
             label: t(`agents.idle.release.${mode}`),
           }))}
-          onChange={(release) => set({ release })}
+          onChange={(release) => {
+            if (release !== idle.release) setOutdated(state)
+            set({ release })
+          }}
         />
       </BlockLine>
       {line && <p className="k-block-note">{line}</p>}

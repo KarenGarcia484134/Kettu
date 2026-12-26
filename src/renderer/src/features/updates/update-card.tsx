@@ -11,6 +11,7 @@ import {
 import { Progress as ProgressPrimitive } from '@base-ui/react/progress'
 import { ArrowRight01Icon, Cancel01Icon, Clock01Icon, Tick02Icon } from '@hugeicons/core-free-icons'
 import type { AgentId } from '@shared/thread'
+import { skippableVersion } from '@shared/updates'
 import { useTranslation } from 'react-i18next'
 import { CommandLine } from '@renderer/components/command-line'
 import { Button } from '@renderer/components/ui/button'
@@ -38,6 +39,7 @@ import {
   setSettingsDot,
   useUpdatesStore,
 } from '@renderer/stores/updates'
+import { openProxySettings } from '@renderer/features/settings/proxy-action'
 import { openHarnessSettings } from '@renderer/stores/view'
 import type { HarnessFailure } from './agent-updates'
 import { appUpdateText, type AppUpdateNotice } from './app-updates'
@@ -71,6 +73,7 @@ import {
   UpdateNowDialog,
 } from './update-parts'
 import { BetaMiniPill } from './beta-verification-well'
+import { skipVersionOn } from './skip-version'
 import { runAppAction } from './update-actions'
 import { UpdateReview } from './update-review'
 import { Glyph } from '@renderer/features/shell/glyph'
@@ -473,6 +476,7 @@ function AppCard({
 }) {
   const { t } = useTranslation('updates')
   const text = appUpdateText(notice)
+  const canSkip = useUpdatesStore((s) => skippableVersion(s.status) !== null)
   const hit = () => runAppAction(text.action, notice)
   return (
     <CardFrame
@@ -488,9 +492,24 @@ function AppCard({
           text.title
         )
       }
-      note={text.note}
+      note={<span title={text.note}>{text.note}</span>}
       action={<AppAction notice={notice} />}
-      below={updated > 0 && <UpdatedLine text={t('batch.updated', { count: updated })} />}
+      below={
+        (updated > 0 || canSkip) && (
+          <div className="flex items-center gap-2">
+            {updated > 0 && <UpdatedLine text={t('batch.updated', { count: updated })} />}
+            {canSkip && (
+              <button
+                type="button"
+                onClick={() => void skipVersionOn([null])}
+                className="ml-7.5 cursor-pointer rounded-sm border-0 bg-transparent p-0 text-small text-(--shell-muted) transition-colors duration-(--duration-fast) hover:text-(--shell-ink) focus-visible:focus-ring"
+              >
+                {t('version.skip')}
+              </button>
+            )}
+          </div>
+        )
+      }
       hit={hitButton(text.actionLabel, hit)}
       onClose={() => closeItems([{ kind: 'app', notice }])}
     />
@@ -823,7 +842,7 @@ function BatchCard({
         aside={total > 1 && t('batch.of', { done: updated, total })}
         below={
           waiting && (
-            <div className="truncate text-[11px] leading-3.5 text-warning">
+            <div className="truncate text-[calc(11px*var(--ui-scale))] leading-3.5 text-warning">
               {t('batch.waits', { name: waiting.name })}
             </div>
           )
@@ -864,7 +883,11 @@ function WaitingCard({
         }
         icon={<SubjectMark agentId={offer.agentId} state="waiting" />}
         title={label}
-        note={t('harness.waitingNote', { count: item.running })}
+        note={
+          item.running === 1
+            ? t('harness.waitingNoteSingle')
+            : t('harness.waitingNote', { count: item.running })
+        }
         action={
           <CardButton quiet onClick={() => setAsking(true)}>
             {t('harness.now')}
@@ -998,7 +1021,7 @@ function FailedCard({
       note={<span title={failure.error}>{failure.error}</span>}
       action={
         <CardButton primary onClick={retry}>
-          {t('harness.retry')}
+          {failure.network ? i18n.t('settings:agents.task.tryAgain') : t('harness.retry')}
         </CardButton>
       }
       below={
@@ -1012,6 +1035,19 @@ function FailedCard({
             >
               {t('harness.otherWay')}
             </button>
+            {failure.network && (
+              <>
+                {' '}
+                ·{' '}
+                <button
+                  type="button"
+                  onClick={() => openProxySettings(null)}
+                  className="rounded-xs text-secondary underline decoration-border-strong underline-offset-2 outline-none hover:text-primary hover:decoration-current focus-visible:focus-ring"
+                >
+                  {i18n.t('settings:agents.task.proxySettings')}
+                </button>
+              </>
+            )}
           </div>
           {updated > 0 && (
             <div className="mt-1">

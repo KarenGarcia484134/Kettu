@@ -8,6 +8,7 @@ import {
   type FleetHarnessBatchEntry,
   type FleetHarnessRoute,
   type FleetHarnessTarget,
+  type MultiHostHarnessRunControl,
 } from '@shared/fleet-harness-updates'
 import { hostDisplayName } from '@shared/remote/hosts'
 import { harnessOf, type AgentId } from '@shared/thread'
@@ -25,6 +26,7 @@ import { useHostsStore } from '@renderer/stores/hosts'
 import { refreshHostSessions } from '@renderer/stores/archived-sessions'
 import { hostHarnessCounts, hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
 import { useUpdatesStore, type HarnessBatchEntry } from '@renderer/stores/updates'
+import { skipFailed } from './skip-version'
 import { offerRoute, updateOffer, type AgentUpdateRoute } from './agent-updates'
 import { confirmCommands, programCommandsForTargets } from './command-confirm-model'
 
@@ -116,19 +118,33 @@ function syncRemoteUpdated(hostId: string, agentId: AgentId): void {
   }))
 }
 
+function dropPendingTargets(keys: Iterable<string>): void {
+  const keySet = new Set(keys)
+  if (keySet.size === 0) return
+  for (const key of keySet) {
+    retries.delete(key)
+    forcedRuns.delete(key)
+  }
+  setFleetBatch((batch) => batch.filter((entry) => entry.ended !== null || !keySet.has(entry.key)))
+}
+
 async function runRemoteAgentUpdate(
   hostId: string,
   agentId: AgentId,
   route: FleetHarnessRoute,
+  control: MultiHostHarnessRunControl,
 ): Promise<void> {
+  if (!control.isActive()) return
   syncRemoteTaskError(hostId, agentId, null)
   try {
     await hostAt(hostId, route === 'cli' ? 'agents.updateCli' : 'agents.update', { agentId })
+    if (!control.isActive()) return
     const status = agentsOn(useAgentsStore.getState(), hostId).byId[agentId]
     if (status && !status.task && (route === 'cli' ? !status.cli?.update : !status.update)) {
       syncRemoteUpdated(hostId, agentId)
     }
   } catch (error) {
+    if (!control.isActive()) return
     const status = agentsOn(useAgentsStore.getState(), hostId).byId[agentId]
     if (status?.task?.state !== 'failed') {
       syncRemoteTaskError(hostId, agentId, { kind: 'update', message: errorMessage(error) })
@@ -136,7 +152,11 @@ async function runRemoteAgentUpdate(
   }
 }
 
-async function run(target: FleetHarnessTarget): Promise<void> {
+async function runFleetHarnessUpdate(
+  target: FleetHarnessTarget,
+  control: MultiHostHarnessRunControl,
+): Promise<void> {
+  if (!control.isActive()) return
   const { hostId, agentId } = target
   const key = fleetHarnessKey(hostId, agentId)
   const forced = forcedRuns.delete(key)
@@ -154,21 +174,29 @@ async function run(target: FleetHarnessTarget): Promise<void> {
     try {
       await refreshHostSessions(hostId)
     } catch (error) {
+      if (!control.isActive()) return
+      if (!isTargetHostOnline(hostId)) {
+        setFleetBatch((batch) => batch.filter((entry) => entry.key !== key))
+        retries.delete(key)
+        return
+      }
       syncRemoteTaskError(hostId, agentId, { kind: 'update', message: errorMessage(error) })
       settleBatchEntry(hostId, agentId)
       return
     }
+    if (!control.isActive()) return
     if (!isTargetHostOnline(hostId)) {
       setFleetBatch((batch) => batch.filter((entry) => entry.key !== key))
       retries.delete(key)
       return
     }
     if (runningSessions(agentId, hostId).length > 0) {
-      queue.holdWaiting(hostId, agentId)
+      queue.holdWaiting(hostId, agentId, control.runId)
       return
     }
   }
 
+  if (!control.isActive()) return
   const agents = useAgentsStore.getState()
   const status = agentsOn(agents, hostId).byId[agentId]
   const offer = status ? updateOffer(status) : null
@@ -177,12 +205,14 @@ async function run(target: FleetHarnessTarget): Promise<void> {
 
   // Gone by its turn, as when it installed another way meanwhile.
   if (route) {
+    if (!control.isActive()) return
     if (hostId === null) {
       await (route === 'cli' ? agents.updateCli(agentId) : agents.update(agentId))
     } else {
-      await runRemoteAgentUpdate(hostId, agentId, route)
+      await runRemoteAgentUpdate(hostId, agentId, route, control)
     }
   }
+  if (!control.isActive()) return
   settleBatchEntry(hostId, agentId)
 }
 
@@ -218,7 +248,7 @@ function localIdsFromKeys(keys: readonly string[]): AgentId[] {
 }
 
 const queue = new MultiHostHarnessQueue({
-  run,
+  run: runFleetHarnessUpdate,
   // O(1) lookup from the incrementally maintained per-host harness session index.
   busy: (hostId, agentId) => {
     const harness = harnessOf(agentId)
@@ -331,7 +361,7 @@ export function endHarnessBatch(): void {
 
 /** Stops all active/queued/waiting harness updates (for one host if given, else across all hosts). */
 export function stopFleetHarnessBatch(hostId?: string | null): void {
-  const { fleetHarnessWaiting, fleetHarnessInstalling } = useUpdatesStore.getState()
+  const { fleetHarnessInstalling } = useUpdatesStore.getState()
   const agents = useAgentsStore.getState()
   const remoteHosts = useHostsStore.getState().status?.hosts ?? []
   const hosts: CancellableHarnessHostInput[] = [
@@ -351,16 +381,22 @@ export function stopFleetHarnessBatch(hostId?: string | null): void {
     hosts,
     hostId,
   })
-  for (const key of fleetHarnessWaiting) {
-    const parsed = parseFleetHarnessKey(key)
-    if (!parsed) continue
-    if (hostId !== undefined && parsed.hostId !== hostId) continue
-    queue.forget(parsed.hostId, parsed.agentId)
+  const removed = queue.cancel(hostId)
+  for (const key of removed) {
+    retries.delete(key)
+    forcedRuns.delete(key)
   }
-  queue.clear(hostId)
   if (hostId !== undefined) {
+    for (const key of [...retries.keys()]) {
+      if (parseFleetHarnessKey(key)?.hostId === hostId) retries.delete(key)
+    }
+    for (const key of [...forcedRuns]) {
+      if (parseFleetHarnessKey(key)?.hostId === hostId) forcedRuns.delete(key)
+    }
     setFleetBatch((batch) => batch.filter((entry) => entry.hostId !== hostId))
   } else {
+    retries.clear()
+    forcedRuns.clear()
     endFleetHarnessBatch()
   }
   for (const target of targets) {
@@ -414,6 +450,7 @@ export async function updateFleetHarnessNow(
 ): Promise<void> {
   if (!isTargetHostOnline(hostId)) return
   const key = fleetHarnessKey(hostId, agentId)
+  const cancelVersion = queue.cancellationVersion(hostId, agentId)
   await Promise.all(
     runningSessions(agentId, hostId).map((s) =>
       hostAt(hostId, 'sessions.cancel', { sessionId: s.id }).catch((error: unknown) =>
@@ -421,6 +458,9 @@ export async function updateFleetHarnessNow(
       ),
     ),
   )
+  if (!isTargetHostOnline(hostId)) return
+  if (queue.cancellationVersion(hostId, agentId) !== cancelVersion) return
+  if (queue.isInstalling(hostId, agentId)) return
   forcedRuns.add(key)
   queue.request([{ hostId, agentId }], { now: true })
 }
@@ -433,6 +473,7 @@ export async function updateHarnessNow(agentId: AgentId): Promise<void> {
 /** Stops waiting for a harness update on `hostId`, returning it to the offer list. */
 export function forgetFleetHarnessUpdate(hostId: string | null, agentId: AgentId): void {
   const key = fleetHarnessKey(hostId, agentId)
+  retries.delete(key)
   forcedRuns.delete(key)
   queue.forget(hostId, agentId)
   setFleetBatch((batch) => batch.filter((e) => e.key !== key))
@@ -474,7 +515,8 @@ function cancelHostAgentTask(hostId: string | null, agentId: AgentId): Promise<v
 
 /** Stops an installing harness update on `hostId` and drops those queued behind it on that host. */
 export function stopFleetHarnessUpdate(hostId: string | null, agentId: AgentId): void {
-  queue.clear(hostId)
+  const removed = queue.stop(hostId, agentId)
+  dropPendingTargets([fleetHarnessKey(hostId, agentId), ...removed])
   void cancelHostAgentTask(hostId, agentId)
 }
 
@@ -505,6 +547,10 @@ export function skipFailedFleetHarness(hostId: string | null, agentId: AgentId):
 /** Hides the harnesses' updates on their respective hosts until a newer version is released. */
 export function skipFleetHarnessUpdates(targets: readonly FleetHarnessTarget[]): void {
   const keys = new Set(targets.map((t) => fleetHarnessKey(t.hostId, t.agentId)))
+  for (const key of keys) {
+    retries.delete(key)
+    forcedRuns.delete(key)
+  }
   setFleetBatch((batch) => batch.filter((e) => !keys.has(e.key)))
   for (const { hostId, agentId } of targets) {
     queue.forget(hostId, agentId)
@@ -523,9 +569,7 @@ export function skipHarnessUpdates(agentIds: readonly AgentId[]): void {
 /** Offers a skipped update again on `hostId`. */
 export function unskipFleetHarnessUpdate(hostId: string | null, agentId: AgentId): void {
   if (!isTargetHostOnline(hostId)) return
-  void hostAt(hostId, 'agents.unskipUpdate', { agentId }).catch((error: unknown) =>
-    console.warn(`Could not offer the agent update again: ${errorMessage(error)}`),
-  )
+  void hostAt(hostId, 'agents.unskipUpdate', { agentId }).catch(skipFailed)
 }
 
 /** Offers a skipped local update again. */

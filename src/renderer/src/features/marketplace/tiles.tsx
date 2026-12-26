@@ -1,6 +1,6 @@
 // The Marketplace's tiles: an item's, and a plain one for what is no item.
 
-import { useEffect, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, type CSSProperties } from 'react'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { SiteIconImage } from '@renderer/components/site-icon-image'
 import { loadSiteIcons, requestSiteIcon, useSiteIcon } from '@renderer/stores/site-icons'
@@ -21,19 +21,10 @@ function useServerIcon(site: string | null): string | null {
   return site ? (icon ?? null) : null
 }
 
-/** A plain tile with a muted glyph or an agent's mark, for what has no item of its own. */
-export function PlainTile({ children }: { children: ReactNode }) {
-  return (
-    <span aria-hidden className="ui-as-int-logo k-mkt-tile" data-quiet="">
-      {children}
-    </span>
-  )
-}
-
 /**
  * An item's tile: 40 px in a row, 64 px at the top of its page, 20 px in a section's
- * "and N more". `quiet` is for what an agent keeps itself, which Kettu
- * only shows: its glyph on a plain tile.
+ * "and N more". An item with no icon of its own shows its kind's glyph; who made it is said beside
+ * it. `quiet` is for what an agent keeps itself, which Kettu only shows: its glyph on a plain tile.
  */
 export function ItemTile({
   subject,

@@ -5,17 +5,19 @@ import type { HarnessId } from '@shared/agents'
 import {
   backgroundTaskOutputReadable,
   backgroundTaskStopCapability,
+  hasToolDigest,
   type BackgroundTaskSchedule,
   type BackgroundTaskStopCapability,
   type BackgroundTaskView,
   type ThreadState,
   type ToolEntry,
 } from '@shared/thread'
+import { isMcpToolDisplay, parseJsonToolInput } from '@shared/mcp-call'
 import { toolLabel } from '@renderer/features/session/entries/helpers'
 import { ansiRuns, extractCommandContent, exitOf } from '@renderer/features/session/entries/shell'
 import { toolTime } from '@renderer/features/session/tool-times'
 
-export type CommandRunKind = 'monitor' | 'shell' | 'timer' | 'cron' | 'other'
+export type CommandRunKind = 'monitor' | 'shell' | 'workflow' | 'timer' | 'cron' | 'other'
 export type CommandRunStatus = 'running' | 'completed' | 'failed' | 'stopped'
 export type LogLineLevel = 'normal' | 'warn' | 'error'
 
@@ -40,6 +42,8 @@ export interface SessionCommandRun {
   outputReadable: boolean
   /** 从对话流 `ToolEntry` 静态提取的命令输出，用作普通命令输出源或后台任务兜底输出。 */
   entryOutput: string | null
+  /** Set while the call's text is only a digest: `entryOutput` is then not the output. */
+  digestedEntry?: ToolEntry
   summary: string | null
   schedule?: BackgroundTaskSchedule
   /** 是否为无终端输出流的调度任务（timer / cron）。 */
@@ -104,7 +108,13 @@ function extractCommandFromTool(entry: ToolEntry, projectPath: string): string |
   if (label.kind === 'command' && label.target !== null && label.target.trim() !== '') {
     return label.target
   }
-  if (entry.toolKind === 'execute' && entry.rawInput && entry.rawInput.trim() !== '') {
+  if (
+    entry.toolKind === 'execute' &&
+    !isMcpToolDisplay(entry) &&
+    entry.rawInput &&
+    entry.rawInput.trim() !== '' &&
+    parseJsonToolInput(entry.rawInput) === null
+  ) {
     return entry.rawInput.trim()
   }
   return null
@@ -133,6 +143,7 @@ function backgroundKindOf(task: BackgroundTaskView): CommandRunKind {
   if (task.schedule?.mode === 'cron') return 'cron'
   if (task.kind === 'monitor') return 'monitor'
   if (task.kind === 'shell') return 'shell'
+  if (task.kind === 'workflow') return 'workflow'
   return 'other'
 }
 
@@ -272,6 +283,7 @@ export function collectSessionCommandRuns(options: {
       stopCapability: backgroundTaskStopCapability(task),
       outputReadable: backgroundTaskOutputReadable(task),
       entryOutput: linked?.output ?? null,
+      ...(linked && hasToolDigest(linked.entry) ? { digestedEntry: linked.entry } : {}),
       summary: task.summary,
       ...(task.schedule ? { schedule: task.schedule } : {}),
       isSchedule,
@@ -303,6 +315,7 @@ export function collectSessionCommandRuns(options: {
       stopCapability: 'none',
       outputReadable: false,
       entryOutput: item.output,
+      ...(hasToolDigest(item.entry) ? { digestedEntry: item.entry } : {}),
       summary: null,
       isSchedule: false,
       isBackground: false,
@@ -321,4 +334,12 @@ export function collectSessionCommandRuns(options: {
     )
 
   return [...running, ...ended]
+}
+
+/** Whether the run has no output to show at all: a timer, or a workflow, whose agent gives none. */
+export function runWithoutLog(run: SessionCommandRun): boolean {
+  return (
+    run.isSchedule ||
+    (run.kind === 'workflow' && !run.outputReadable && !run.entryOutput && !run.digestedEntry)
+  )
 }

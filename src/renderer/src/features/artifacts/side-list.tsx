@@ -7,7 +7,7 @@ import {
   StackStarIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import type { ArtifactSummary } from '@shared/artifacts'
+import { artifactModifiedAt, type ArtifactSummary } from '@shared/artifacts'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { Button } from '@renderer/components/ui/button'
 import { Checkbox } from '@renderer/components/ui/checkbox'
@@ -26,10 +26,14 @@ import { TurnDots } from '@renderer/features/session/turn-dots'
 import { formatMonthHeading } from '@renderer/features/settings/archived-model'
 import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { Glyph } from '@renderer/features/shell/glyph'
+import { buttonAction, buttonData, type PartButton } from '@renderer/features/theme-components/data'
+import { opensOnPress } from '@renderer/features/theme-components/opens-on-press'
+import { ThemePart } from '@renderer/features/theme-components/theme-part'
 import { artifactHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { isMac } from '@renderer/lib/platform'
 import { shortAgo } from '@renderer/lib/format'
+import { pageGlide } from '@renderer/lib/row-glide'
 import { useNow } from '@renderer/lib/use-now'
 import { endArtifactPick, useArtifactPickStore } from '@renderer/stores/artifact-pick'
 import { artifactListShown, useArtifactsStore } from '@renderer/stores/artifacts'
@@ -48,6 +52,7 @@ import {
 } from '@renderer/stores/view'
 import { useHostName } from '@renderer/stores/window-host'
 import { ArtifactMoreButton } from './artifact-menu'
+import { artifactData } from './artifact-data'
 import { KIND_ICON } from './kinds'
 import { artifactKind, foldForMatch, isUnseen } from './model'
 import {
@@ -59,6 +64,8 @@ import {
   type ListScope,
 } from './side-list-model'
 import './side-list.css'
+
+const glideRows = pageGlide('.k-al-row', '[data-open], [data-drag]')
 
 const NO_WRITTEN: BoardArtifact[] = []
 const NOTHING: ArtifactSummary[] = []
@@ -147,10 +154,12 @@ export default function ArtifactsListPane({
     ? inScope.filter((artifact) => foldForMatch(artifact.title).includes(wanted))
     : inScope
 
-  const dateHeading = (group: DayGroup): string =>
-    group.bucket.kind === 'month'
-      ? formatMonthHeading(group.bucket.year, group.bucket.month, group.bucket.currentYear)
-      : t(`sideList.date.${group.bucket.kind}`)
+  const dateHeading = (group: DayGroup): string | null =>
+    group.bucket === null
+      ? null
+      : group.bucket.kind === 'month'
+        ? formatMonthHeading(group.bucket.year, group.bucket.month, group.bucket.currentYear)
+        : t(`sideList.date.${group.bucket.kind}`)
 
   const sections: Section[] =
     scope === 'session'
@@ -184,11 +193,14 @@ export default function ArtifactsListPane({
               }
             },
           )
-        : dayGroups(matched, now).map((group) => ({
-            key: group.key,
-            heading: <span>{dateHeading(group)}</span>,
-            artifacts: group.artifacts,
-          }))
+        : dayGroups(matched, now).map((group) => {
+            const heading = dateHeading(group)
+            return {
+              key: group.key,
+              heading: heading ? <span>{heading}</span> : null,
+              artifacts: group.artifacts,
+            }
+          })
 
   const draft =
     currentComposerTarget(panel)?.draft ??
@@ -306,7 +318,7 @@ export default function ArtifactsListPane({
           )}
         </label>
       )}
-      <div className="k-al-list" role="list">
+      <div ref={glideRows} className="k-al-list" role="list">
         {loading ? (
           <div className="k-al-loading">
             <Spinner className="size-3.5" />
@@ -441,6 +453,7 @@ function ArtifactRow({
 }) {
   const { t } = useTranslation('artifacts')
   const kind = artifactKind(artifact)
+  const modifiedAt = artifactModifiedAt(artifact)
   const writing = artifact.editing.length > 0
   const unseen = isUnseen(artifact)
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
@@ -454,90 +467,155 @@ function ArtifactRow({
       onPick?.()
     }
   }
+  const checkbox = (
+    <Checkbox
+      checked={picked}
+      disabled={!onPick}
+      tabIndex={-1}
+      aria-label={artifact.title}
+      onClick={(event) => event.stopPropagation()}
+      onCheckedChange={() => onPick?.()}
+    />
+  )
+  const mark = (
+    <span className="k-al-mark" data-kind={kind}>
+      <Glyph icon={KIND_ICON[kind]} size={12} />
+    </span>
+  )
+  const more = (
+    <span onDoubleClick={(event) => event.stopPropagation()}>
+      <ArtifactMoreButton
+        pane
+        target={{
+          id: artifact.id,
+          title: artifact.title,
+          version: artifact.version,
+          latest: true,
+          versions: artifact.version,
+          files: artifact.files,
+          sessionId: artifact.sessionId,
+          kind: artifactKind(artifact),
+          project: artifact.project,
+          scratch: artifact.scratch,
+          deletedAt: artifact.deletedAt,
+          type: artifact.type,
+        }}
+        inSession={inSession}
+        onReference={onReference}
+        onOpen={() => onOpen(true)}
+        onVersionHistory={() => openArtifact(artifact.id, { history: true })}
+      />
+    </span>
+  )
+  const buttons: PartButton[] =
+    picking || dim ? [] : [{ id: 'main', label: t('sideList.openInMain'), run: onOpenMain }]
   return (
-    <div
-      role="listitem"
-      tabIndex={0}
-      className="k-al-row"
-      data-open={open || undefined}
-      data-dim={dim || undefined}
-      data-drag={dragging || undefined}
-      data-picking={picking || undefined}
-      draggable={!!onDragStart && !picking}
-      onDragStart={onDragStart}
-      onDragEnd={onDragEnd}
-      onClick={() => (picking ? onPick?.() : onOpen(false))}
-      onKeyDown={onKeyDown}
-    >
-      {picking && (
-        <Checkbox
-          checked={picked}
-          disabled={!onPick}
-          tabIndex={-1}
-          aria-label={artifact.title}
-          onClick={(event) => event.stopPropagation()}
-          onCheckedChange={() => onPick?.()}
-        />
-      )}
-      <span className="k-al-mark" data-kind={kind}>
-        <Glyph icon={KIND_ICON[kind]} size={12} />
-      </span>
-      <span className="k-al-title">{artifact.title}</span>
-      {writing ? (
-        <span className="k-al-meta k-al-meta--w">
-          <TurnDots phase="working" />
-          {t('sideList.writing')}
-        </span>
-      ) : (
-        <>
-          {unseen && <span className="k-al-unseen" aria-label={t('page.statuses.updated')} />}
-          <span className="k-al-meta">
-            {t('sideList.meta', {
-              version: artifact.version,
-              time: shortAgo(artifact.updatedAt, now),
-            })}
-          </span>
-        </>
-      )}
-      {!picking && !dim && (
-        <span className="k-al-acts" onClick={(event) => event.stopPropagation()}>
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <button
-                  type="button"
-                  className="kp-tool"
-                  aria-label={t('sideList.openInMain')}
-                  onClick={onOpenMain}
-                  onDoubleClick={(event) => event.stopPropagation()}
-                />
-              }
-            >
-              <Glyph icon={SquareArrowExpand01Icon} size={15} />
-            </TooltipTrigger>
-            <TooltipContent>{t('sideList.openInMain')}</TooltipContent>
-          </Tooltip>
-          <span onDoubleClick={(event) => event.stopPropagation()}>
-            <ArtifactMoreButton
-              pane
-              target={{
-                id: artifact.id,
-                title: artifact.title,
-                version: artifact.version,
-                versions: artifact.version,
-                files: artifact.files,
-                sessionId: artifact.sessionId,
-                deletedAt: artifact.deletedAt,
-                type: artifact.type,
-              }}
-              inSession={inSession}
-              onReference={onReference}
-              onOpen={() => onOpen(true)}
-              onVersionHistory={() => openArtifact(artifact.id, { history: true })}
+    <ThemePart
+      id="artifacts.card"
+      draw={() => ({
+        data: artifactData({
+          place: 'panel',
+          title: artifact.title,
+          kind,
+          kindName: t(`page.kinds.${kind}`),
+          version: artifact.version,
+          versionText: t('card.version', { version: artifact.version }),
+          facts: [t('card.version', { version: artifact.version })],
+          time: modifiedAt !== null ? shortAgo(modifiedAt, now) : null,
+          unseen: unseen && !writing,
+          writing,
+          writingText: writing ? t('sideList.writing') : null,
+          open,
+          choosing: picking,
+          chosen: picked,
+          off: dim,
+          buttons: buttons.map(buttonData),
+        }),
+        actionOf: buttonAction(buttons),
+        parts: {
+          check: picking ? checkbox : null,
+          picture: null,
+          icon: mark,
+          agent: null,
+          changes: null,
+          dots: writing ? <TurnDots phase="working" /> : null,
+          menu: picking || dim ? null : more,
+        },
+        root: {
+          render: (
+            <div
+              {...opensOnPress(
+                (event) =>
+                  picking ? onPick?.() : onOpen(event.type === 'keydown' && event.shiftKey),
+                'listitem',
+              )}
+              data-dim={dim || undefined}
+              data-drag={dragging || undefined}
+              draggable={!!onDragStart && !picking}
+              onDragStart={onDragStart}
+              onDragEnd={onDragEnd}
             />
+          ),
+        },
+      })}
+    >
+      <div
+        role="listitem"
+        tabIndex={0}
+        className="k-al-row"
+        data-open={open || undefined}
+        data-dim={dim || undefined}
+        data-drag={dragging || undefined}
+        data-picking={picking || undefined}
+        draggable={!!onDragStart && !picking}
+        onDragStart={onDragStart}
+        onDragEnd={onDragEnd}
+        onClick={() => (picking ? onPick?.() : onOpen(false))}
+        onKeyDown={onKeyDown}
+      >
+        {picking && checkbox}
+        {mark}
+        <span className="k-al-title">{artifact.title}</span>
+        {writing ? (
+          <span className="k-al-meta k-al-meta--w">
+            <TurnDots phase="working" />
+            {t('sideList.writing')}
           </span>
-        </span>
-      )}
-    </div>
+        ) : (
+          <>
+            {unseen && <span className="k-al-unseen" aria-label={t('page.statuses.updated')} />}
+            <span className="k-al-meta">
+              {modifiedAt !== null
+                ? t('sideList.meta', {
+                    version: artifact.version,
+                    time: shortAgo(modifiedAt, now),
+                  })
+                : t('card.version', { version: artifact.version })}
+            </span>
+          </>
+        )}
+        {!picking && !dim && (
+          <span className="k-al-acts" onClick={(event) => event.stopPropagation()}>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    className="kp-tool"
+                    aria-label={t('sideList.openInMain')}
+                    onClick={onOpenMain}
+                    onDoubleClick={(event) => event.stopPropagation()}
+                  />
+                }
+              >
+                <Glyph icon={SquareArrowExpand01Icon} size={15} />
+              </TooltipTrigger>
+              <TooltipContent>{t('sideList.openInMain')}</TooltipContent>
+            </Tooltip>
+            {more}
+          </span>
+        )}
+      </div>
+    </ThemePart>
   )
 }

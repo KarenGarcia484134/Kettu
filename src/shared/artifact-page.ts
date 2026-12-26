@@ -6,6 +6,8 @@ import { ARTIFACT_ENTRY, ARTIFACT_RESERVED } from './artifact-files'
 import { markSources, sourceMark } from './artifact-source'
 import { RUNTIME_VERSION, type RuntimeConfig } from './artifact-runtime/page-messages'
 import { VIEWER_PREFIX } from './artifact-types'
+import { EMBEDDED_DIAGRAMS_PATH } from './diagram-embed'
+import { doctypeEnd } from './leading-markup'
 
 /**
  * One page of a canvas alone: in an old canvas, its group, 0 outside any, and its place in it,
@@ -65,8 +67,12 @@ export function parseServed(pathname: string, params: URLSearchParams): ServedFi
     if (slash < 0 || !VERSION.test(after.slice(0, slash))) return null
     version = Number(after.slice(0, slash))
     rest = after.slice(slash + 1)
-  } else if (rest.startsWith(ARTIFACT_RESERVED) && !rest.startsWith(VIEWER_PREFIX)) {
-    // A typed artifact's viewer files are Kettu's own; no other reserved path names a file.
+  } else if (
+    rest.startsWith(ARTIFACT_RESERVED) &&
+    !rest.startsWith(VIEWER_PREFIX) &&
+    rest !== EMBEDDED_DIAGRAMS_PATH
+  ) {
+    // A typed artifact's viewer files and embedded-diagram snapshots are Kettu's own; no other reserved path names a file.
     return null
   }
   const path = rest === '' || rest.endsWith('/') ? `${rest}${ARTIFACT_ENTRY}` : rest
@@ -114,7 +120,7 @@ export function withRuntime(html: string, config: RuntimeConfig): string {
   const script =
     `<script>(()=>{${runtimeScript};__kettuRuntime.start(${json});` +
     'document.currentScript?.remove()})()</script>'
-  const at = /^(?:\s|<!--[\s\S]*?-->)*<!doctype[^>]*>/i.exec(html)?.[0].length ?? 0
+  const at = doctypeEnd(html)
   return html.slice(0, at) + script + html.slice(at)
 }
 

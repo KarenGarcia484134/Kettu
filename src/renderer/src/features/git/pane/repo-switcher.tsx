@@ -1,12 +1,11 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   Add01Icon,
-  ArrowDown01Icon,
-  Book02Icon,
   Cancel01Icon,
   FolderAddIcon,
   RefreshIcon,
   Search01Icon,
+  UnfoldMoreIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { ProjectDeepScanResult } from '@shared/agent-host'
@@ -19,6 +18,7 @@ import { Glyph } from '@renderer/features/shell/glyph'
 import { attachGlideFill, supportsFineHover, type GlideFillOptions } from '@renderer/lib/glide-fill'
 import { errorMessage } from '@renderer/lib/host'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
+import { useLiveHighlight } from '@renderer/lib/use-live-highlight'
 import { cn } from '@renderer/lib/utils'
 import {
   addProjectRepository,
@@ -104,10 +104,6 @@ export function RepoSwitcher({
   const [pickingFolder, setPickingFolder] = useState(false)
   const [browsingRemote, setBrowsingRemote] = useState(false)
   const [addingPath, setAddingPath] = useState<string | null>(null)
-  const [highlightState, setHighlightState] = useState<{ key: string; index: number }>({
-    key: '',
-    index: 0,
-  })
   const searchRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const attachListRef = useCallback((el: HTMLDivElement | null) => {
@@ -144,19 +140,21 @@ export function RepoSwitcher({
     )
   }, [addableRepos, showSearch, query])
 
-  const highlightKey = `${open ? '1' : '0'}:${query}:${grouped.selectable.length}`
   const defaultIndex = useMemo(() => {
     const selectedIdx = grouped.selectable.findIndex((item) =>
       sameRepoPath(item.root, activeRepoRoot),
     )
     return selectedIdx >= 0 ? selectedIdx : 0
   }, [grouped.selectable, activeRepoRoot])
-  const activeIndex =
-    grouped.selectable.length === 0
-      ? -1
-      : highlightState.key === highlightKey
-        ? Math.min(highlightState.index, grouped.selectable.length - 1)
-        : defaultIndex
+  const {
+    active: activeIndex,
+    highlight,
+    takeLost,
+  } = useLiveHighlight({
+    list: `${open}:${query}`,
+    keys: grouped.selectable.map((item) => item.root),
+    start: defaultIndex,
+  })
 
   // Refresh summaries whenever the popover opens so counts stay accurate.
   useEffect(() => {
@@ -179,10 +177,10 @@ export function RepoSwitcher({
     return (
       <span
         data-repo-static=""
+        data-part="repo"
         title={locationText ? `${current.name} (${locationText})` : current.name}
-        className="inline-flex h-full max-w-38 shrink-0 cursor-default items-center gap-1.25 rounded-l-lg pr-2 pl-2.25 text-control font-medium text-primary select-none"
+        className="kg-head__pick"
       >
-        <Glyph icon={Book02Icon} size={13} className="shrink-0 text-tertiary" />
         <span className="min-w-0 truncate">{current.name}</span>
       </span>
     )
@@ -307,29 +305,30 @@ export function RepoSwitcher({
     if (event.key === 'ArrowDown') {
       event.preventDefault()
       const next = activeIndex < 0 ? 0 : (activeIndex + 1) % count
-      setHighlightState({ key: highlightKey, index: next })
+      highlight(next)
       return
     }
     if (event.key === 'ArrowUp') {
       event.preventDefault()
       const next = activeIndex <= 0 ? count - 1 : activeIndex - 1
-      setHighlightState({ key: highlightKey, index: next })
+      highlight(next)
       return
     }
     if (event.key === 'Home') {
       event.preventDefault()
-      setHighlightState({ key: highlightKey, index: 0 })
+      highlight(0)
       return
     }
     if (event.key === 'End') {
       event.preventDefault()
-      setHighlightState({ key: highlightKey, index: count - 1 })
+      highlight(count - 1)
       return
     }
     if (event.key === 'Enter') {
       const target = grouped.selectable[activeIndex]
       if (target) {
         event.preventDefault()
+        if (takeLost()) return
         selectItem(target)
       }
       return
@@ -349,7 +348,7 @@ export function RepoSwitcher({
         const idx = (start + offset) % count
         if (grouped.selectable[idx]!.name.toLowerCase().startsWith(letter)) {
           event.preventDefault()
-          setHighlightState({ key: highlightKey, index: idx })
+          highlight(idx)
           return
         }
       }
@@ -372,9 +371,7 @@ export function RepoSwitcher({
         highlighted={highlighted}
         showCheck
         onHighlight={() => {
-          if (idx >= 0 && idx !== activeIndex) {
-            setHighlightState({ key: highlightKey, index: idx })
-          }
+          if (idx >= 0) highlight(idx)
         }}
         onSelect={selectItem}
       />
@@ -399,12 +396,9 @@ export function RepoSwitcher({
           aria-label={t('repos.switchRepository')}
           aria-expanded={open}
           aria-haspopup="listbox"
-          className={cn(
-            'inline-flex h-full max-w-38 shrink-0 items-center gap-1.25 rounded-l-lg pr-2 pl-2.25 text-control font-medium text-primary outline-none transition-colors duration-(--duration-fast) hover:bg-selected focus-ring',
-            open && 'bg-selected',
-          )}
+          data-part="repo"
+          className="kg-head__pick"
         >
-          <Glyph icon={Book02Icon} size={13} className="shrink-0 text-tertiary" />
           <span className="min-w-0 truncate">{current.name}</span>
           {summary.hasOtherChanges && (
             <span
@@ -413,7 +407,7 @@ export function RepoSwitcher({
               className="size-1.25 shrink-0 rounded-full bg-limit-warn"
             />
           )}
-          <Glyph icon={ArrowDown01Icon} size={12} className="shrink-0 text-placeholder" />
+          <Glyph icon={UnfoldMoreIcon} size={12} className="shrink-0 text-tertiary" />
         </PopoverTrigger>
         <PopoverContent
           side="bottom"
@@ -421,7 +415,7 @@ export function RepoSwitcher({
           sideOffset={6}
           initialFocus={() => (showSearch ? searchRef.current : listRef.current)}
           onKeyDown={handleKeyDown}
-          className="w-[326px] max-w-[calc(100vw-24px)] gap-0 p-1.25"
+          className="w-[calc(326px*var(--ui-scale))] max-w-[calc(100vw-24px)] gap-0 p-1.25"
         >
           <div className="flex h-6.5 items-center justify-between px-2 text-hint font-semibold text-tertiary">
             <span>{t('repos.heading')}</span>
@@ -574,7 +568,7 @@ export function RepoSwitcher({
                       disabled={addingPath !== null}
                       aria-label={t('repos.addToWorktree', { name: repo.name })}
                       onClick={() => void handleAddRepo(repo.path)}
-                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-control text-secondary transition-colors duration-(--duration-fast) outline-none select-none hover:bg-selected hover:text-primary focus-visible:bg-selected disabled:cursor-not-allowed disabled:opacity-50"
+                      className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-left text-control text-secondary transition-colors duration-(--duration-fast) outline-none select-none hover:text-primary focus-visible:bg-selected disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <span className="grid size-3.5 shrink-0 place-items-center text-tertiary">
                         {busy ? (

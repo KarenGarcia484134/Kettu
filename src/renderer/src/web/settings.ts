@@ -2,9 +2,10 @@
 // connected, followed through its events and written there. The rest is this browser's own and
 // stays in its localStorage, as a window's would stay with that window.
 
+import { isInAppToastDuration } from '@shared/attention-toast'
+import { sanitizeHostWorkspaces } from '@shared/host-workspaces'
 import { isNotificationSoundTiming, normalizeNotificationSounds } from '@shared/notification-sounds'
 import { readProjectSortMode } from '@shared/project-sort'
-import { readSidebarPinsMode } from '@shared/sidebar-pins'
 import {
   HOST_SETTING_KEYS,
   READ_ONLY_HOST_SETTING_KEYS,
@@ -16,20 +17,29 @@ import {
 } from '@shared/remote/host-admin'
 import {
   DEFAULT_SETTINGS,
-  isCodeSize,
   isConversationWidth,
   isEffortStyle,
+  isTerminalFontSize,
   isTokenUnit,
+  isTurnUsageDisplay,
+  migrateCodeSize,
   normalizeAppIcon,
+  normalizeTextSize,
+  normalizeUiSize,
   normalizeTrayIconColor,
   normalizeTrayIconStyle,
   normalizeToolbarSettings,
+  normalizeZoom,
   readSidebarOrder,
+  readSidebarArrangement,
   readSidebarPages,
+  readSidebarStyle,
   readUsageIndicators,
   type SettingsFile,
   type SettingsPatch,
 } from '@shared/settings'
+import { readPluginNoticeChoices } from '@shared/plugin-notice-choices'
+import { readPluginSlotChoices } from '@shared/plugin-slot-key'
 import { readTrayWidgets } from '@shared/tray-widgets'
 import { sanitizeShortcutOverrides, sanitizeToggleWindowShortcut } from '@shared/shortcuts'
 import type { LinkState } from '@shared/remote/link'
@@ -48,7 +58,13 @@ export interface SettingsLink {
 
 type Section = Exclude<
   keyof SettingsFile,
-  'version' | 'agentRegistrationVersion' | 'remoteDirectVersion' | 'startedSessionsLimitsVersion'
+  | 'version'
+  | 'unread'
+  | 'agentRegistrationVersion'
+  | 'remoteDirectVersion'
+  | 'startedSessionsLimitsVersion'
+  | 'usageLogsVersion'
+  | 'projectMoves'
 >
 
 /** The keys this browser keeps, by section: every key the host does not take. */
@@ -56,9 +72,13 @@ const CLIENT_KEYS: Partial<Record<Section, readonly string[]>> = Object.fromEntr
   (Object.keys(DEFAULT_SETTINGS) as (keyof SettingsFile)[]).flatMap((section) => {
     if (
       section === 'version' ||
+      section === 'unread' ||
       section === 'agentRegistrationVersion' ||
       section === 'remoteDirectVersion' ||
-      section === 'startedSessionsLimitsVersion'
+      section === 'startedSessionsLimitsVersion' ||
+      section === 'usageLogsVersion' ||
+      section === 'projectMoves' ||
+      section === 'hostWorkspaces'
     ) {
       return []
     }
@@ -203,16 +223,19 @@ function read(storage: Pick<Storage, 'getItem'> | null): SettingsPatch {
 }
 
 /** What this browser stores: its own keys of each section. */
-function clientPart(settings: SettingsFile): Record<string, Record<string, unknown>> {
-  return Object.fromEntries(
-    Object.entries(CLIENT_KEYS).map(([section, keys]) => {
-      const values = settings[section as Section] as Record<string, unknown>
-      return [
-        section,
-        Object.fromEntries(keys.filter((k) => k in values).map((k) => [k, values[k]])),
-      ]
-    }),
-  )
+function clientPart(settings: SettingsFile): Record<string, unknown> {
+  return {
+    ...Object.fromEntries(
+      Object.entries(CLIENT_KEYS).map(([section, keys]) => {
+        const values = settings[section as Section] as Record<string, unknown>
+        return [
+          section,
+          Object.fromEntries(keys.filter((k) => k in values).map((k) => [k, values[k]])),
+        ]
+      }),
+    ),
+    hostWorkspaces: settings.hostWorkspaces,
+  }
 }
 
 /**
@@ -278,24 +301,49 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
     effortStyle: isEffortStyle(next.appearance.effortStyle)
       ? next.appearance.effortStyle
       : DEFAULT_SETTINGS.appearance.effortStyle,
-    codeSize: isCodeSize(next.appearance.codeSize)
-      ? next.appearance.codeSize
-      : DEFAULT_SETTINGS.appearance.codeSize,
+    uiSize: normalizeUiSize(next.appearance.uiSize) ?? DEFAULT_SETTINGS.appearance.uiSize,
+    textSize:
+      normalizeTextSize(
+        rawAppearance && 'textSize' in rawAppearance
+          ? rawAppearance.textSize
+          : next.appearance.textSize,
+      ) ?? DEFAULT_SETTINGS.appearance.textSize,
+    codeSize:
+      migrateCodeSize(
+        rawAppearance && 'codeSize' in rawAppearance
+          ? rawAppearance.codeSize
+          : next.appearance.codeSize,
+      ) ?? DEFAULT_SETTINGS.appearance.codeSize,
+    zoom:
+      normalizeZoom(
+        rawAppearance && 'zoom' in rawAppearance ? rawAppearance.zoom : next.appearance.zoom,
+      ) ?? DEFAULT_SETTINGS.appearance.zoom,
     conversationWidth: isConversationWidth(next.appearance.conversationWidth)
       ? next.appearance.conversationWidth
       : DEFAULT_SETTINGS.appearance.conversationWidth,
-    sidebarPins: readSidebarPinsMode(next.appearance.sidebarPins),
+    sidebarStyle: readSidebarStyle(next.appearance.sidebarStyle),
+    sidebarArrangement: readSidebarArrangement(next.appearance.sidebarArrangement),
     projectSort: readProjectSortMode(next.appearance.projectSort),
     sidebarOrder: readSidebarOrder(next.appearance.sidebarOrder),
     sidebarHidden: readSidebarPages(next.appearance.sidebarHidden),
+    pluginSlots: readPluginSlotChoices(next.appearance.pluginSlots),
     ...toolbar,
     trayWidgets: readTrayWidgets(next.appearance.trayWidgets),
+  }
+  next.terminal = {
+    ...next.terminal,
+    fontSize: isTerminalFontSize(next.terminal.fontSize)
+      ? next.terminal.fontSize
+      : DEFAULT_SETTINGS.terminal.fontSize,
   }
   next.usage = {
     ...next.usage,
     tokenUnit: isTokenUnit(next.usage.tokenUnit)
       ? next.usage.tokenUnit
       : DEFAULT_SETTINGS.usage.tokenUnit,
+    turnDisplay: isTurnUsageDisplay(next.usage.turnDisplay)
+      ? next.usage.turnDisplay
+      : DEFAULT_SETTINGS.usage.turnDisplay,
     indicators: readUsageIndicators(next.usage.indicators),
   }
   const givenSounds =
@@ -309,6 +357,10 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
     soundTiming: isNotificationSoundTiming(next.notifications.soundTiming)
       ? next.notifications.soundTiming
       : DEFAULT_SETTINGS.notifications.soundTiming,
+    toastDuration: isInAppToastDuration(next.notifications.toastDuration)
+      ? next.notifications.toastDuration
+      : DEFAULT_SETTINGS.notifications.toastDuration,
+    pluginKinds: readPluginNoticeChoices(next.notifications.pluginKinds),
     sounds: normalizeNotificationSounds(
       givenSounds
         ? { ...settings.notifications.sounds, ...givenSounds }
@@ -328,6 +380,12 @@ function merge(settings: SettingsFile, patch: SettingsPatch): SettingsFile {
   next.shortcuts = {
     overrides: sanitizeShortcutOverrides(givenOverrides),
     toggleWindow: sanitizeToggleWindowShortcut(givenToggleWindow),
+    // A browser captures no screen, so these stay as they are.
+    captureArea: settings.shortcuts.captureArea,
+    captureAreaGlobal: settings.shortcuts.captureAreaGlobal,
   }
+  next.hostWorkspaces = sanitizeHostWorkspaces(
+    patch.hostWorkspaces !== undefined ? patch.hostWorkspaces : settings.hostWorkspaces,
+  )
   return next
 }

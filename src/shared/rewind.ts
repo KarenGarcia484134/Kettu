@@ -1,7 +1,8 @@
 // Edit from here: which sent messages an edit can start from, and what an edit from one takes away.
 
 import { harnessOf } from './agents'
-import type { SessionView, ThreadEntry, ThreadState, UserContent } from './thread'
+import type { SessionView, StopReason, ThreadEntry, ThreadState, UserContent } from './thread'
+import { cutText } from './whole-text'
 
 type UserEntry = Extract<ThreadEntry, { kind: 'user' }>
 type Thread = Pick<ThreadState, 'order' | 'byId'>
@@ -34,18 +35,37 @@ function sessionSpanOf(thread: Thread, switchAt: number): SessionSpan {
   return span
 }
 
-/**
- * A message the user sent as a turn of its own: not one steered into a running turn, nor one
- * another session's agent, Kettu or a card's answer wrote.
- */
-export function isOwnPrompt(entry: ThreadEntry | undefined): entry is UserEntry {
+/** A message the user wrote: not one another session's agent, Kettu or a card's answer did. */
+function isOwnMessage(entry: ThreadEntry | undefined): entry is UserEntry {
   return (
     entry?.kind === 'user' &&
-    !entry.steered &&
     entry.from === undefined &&
     entry.approval === undefined &&
     entry.kettu === undefined
   )
+}
+
+/** A message the user sent as a turn of its own, not steered into a running turn. */
+export function isOwnPrompt(entry: ThreadEntry | undefined): entry is UserEntry {
+  return isOwnMessage(entry) && !entry.steered
+}
+
+/**
+ * Where the message that started the turn is, for the user's own message at `at` steered into it;
+ * -1 for any other entry, when that message is not loaded, and for a turn the agent began itself,
+ * as when its background task ended. `gapAt` is the first entry after a gap in the loaded history,
+ * -1 for none.
+ */
+export function steeredTurnStart(thread: Thread, at: number, gapAt = -1): number {
+  const steered = thread.byId[thread.order[at]!]
+  if (!isOwnMessage(steered) || !steered.steered) return -1
+  const from = at >= gapAt ? Math.max(0, gapAt) : 0
+  for (let i = at - 1; i >= from; i--) {
+    const entry = thread.byId[thread.order[i]!]
+    if (entry?.kind === 'user' && !entry.steered) return i
+    if (entry?.kind === 'turn_end') return -1
+  }
+  return -1
 }
 
 /** Where the latest agent switch is in the thread, -1 for none: an edit goes back no further. */
@@ -114,7 +134,7 @@ export function promptLine(content: readonly UserContent[]): string {
       .split('\n')
       .map((part) => part.trim())
       .find((part) => part !== '')
-    if (line) return line.slice(0, 200)
+    if (line) return cutText(line, 200)
   }
   return ''
 }
@@ -157,6 +177,34 @@ export function hasAgentOutput(entries: readonly ThreadEntry[]): boolean {
       entry.kind !== 'notice' &&
       !(entry.kind === 'turn_end' && entry.stopReason === 'cancelled'),
   )
+}
+
+export interface UserEditPlacement {
+  /** Show the persistent inline Edit button beside a cancelled last turn's ending tag. */
+  showCancelledEdit: boolean
+  /** Show the Edit icon button inside the hover action bar next to Copy. */
+  showHoverEdit: boolean
+  /** Keep the hover meta row visible while the edit confirmation popover anchors to its button. */
+  keepHoverRowOpen: boolean
+}
+
+/**
+ * Where a user message renders its edit affordance: a last turn cancelled before any reply shows
+ * the inline Edit button beside its turn-end tag instead of duplicating the hover Edit icon.
+ */
+export function userEditPlacement(params: {
+  editable: boolean
+  lastTurn: boolean
+  stopReason?: StopReason
+  popoverOpen?: boolean
+}): UserEditPlacement {
+  const showCancelledEdit = params.editable && params.lastTurn && params.stopReason === 'cancelled'
+  const showHoverEdit = params.editable && !showCancelledEdit
+  return {
+    showCancelledEdit,
+    showHoverEdit,
+    keepHoverRowOpen: showHoverEdit && Boolean(params.popoverOpen),
+  }
 }
 
 function userContent(entry: ThreadEntry | undefined): readonly UserContent[] {

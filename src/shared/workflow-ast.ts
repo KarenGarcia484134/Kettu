@@ -11,6 +11,7 @@ import {
   YAMLSeq,
   isAlias,
   isMap,
+  isNode,
   isScalar,
   isSeq,
   parseDocument,
@@ -20,11 +21,16 @@ import {
   DEFAULT_SEND_BACK_LIMIT,
   MAX_OUTCOMES,
   MAX_SEND_BACK_LIMIT,
+  MAX_STEP_ALLOWED_PATHS,
   MAX_STEP_INPUT_CHOICES,
+  MAX_TASK_STEPS,
   MAX_TOOLS,
   MAX_WORKFLOW_DURATION_MINUTES,
+  MAX_WORKFLOW_PARALLEL,
   MAX_WORKFLOW_ROUNDS,
   MAX_WORKFLOW_STEPS,
+  STEP_ALLOWED_PATH_CHARS,
+  hasUnsupportedPathPattern,
   STEP_HINT_CHARS,
   STEP_HOST_CHARS,
   STEP_INPUT_CHOICE_CHARS,
@@ -42,6 +48,7 @@ import {
   WORKFLOW_SHORT_NAME_CHARS,
   isBackArrow,
   isLocalHostAlias,
+  isStepPermissionCap,
   stepIndex,
   stepModeOf,
   stepOutputOf,
@@ -50,6 +57,7 @@ import {
   type StepInputConfig,
   type StepMode,
   type StepOutput,
+  type StepPermissionCap,
   type StepTools,
   type TaskEnd,
   type Workflow,
@@ -116,6 +124,8 @@ export interface WorkflowAstStep {
   role: string
   host: string
   project: string
+  permission?: StepPermissionCap
+  allowedPaths?: string[]
   outcomes: WorkflowAstOutcome[]
 }
 
@@ -125,6 +135,7 @@ export interface WorkflowAstMetaPatch {
   description?: string
   when?: string
   sendBackLimit?: number
+  parallel?: number | null
   maxRounds?: number | null
   maxDurationMinutes?: number | null
 }
@@ -136,6 +147,7 @@ export interface WorkflowAstView {
   description: string
   when: string
   sendBackLimit: number
+  parallel: number | null
   maxRounds: number | null
   maxDurationMinutes: number | null
   localesCount: number
@@ -191,18 +203,19 @@ steps:
 `
 }
 
+const PARSE_OPTS = {
+  schema: 'core',
+  uniqueKeys: true,
+  stringKeys: true,
+  prettyErrors: false,
+  logLevel: 'silent',
+} as const
+
 function parseDoc(raw: string): { doc: Document.Parsed | null; error: string | null } {
   if (new TextEncoder().encode(raw).byteLength > WORKFLOW_FILE_BYTES) {
     return { doc: null, error: `File exceeds ${WORKFLOW_FILE_BYTES / 1024} KB limit` }
   }
-  const doc = parseDocument(raw, {
-    schema: 'core',
-    customTags: [],
-    uniqueKeys: true,
-    stringKeys: true,
-    prettyErrors: false,
-    logLevel: 'silent',
-  })
+  const doc = parseDocument(raw, { ...PARSE_OPTS, customTags: [] })
   const issue = doc.errors[0] ?? doc.warnings[0]
   if (issue) {
     return { doc: null, error: issue.message.split('\n')[0] ?? 'Invalid YAML syntax' }
@@ -518,6 +531,10 @@ function buildStepMapV2(step: WorkflowAstStep): YAMLMap {
     if (step.reviewOf.length > 0) setStringList(optMap, 'review_of', step.reviewOf, { flow: true })
     if (step.hint.trim()) setScalar(optMap, 'model_hint', step.hint.trim())
     if (step.role.trim()) setScalar(optMap, 'role', step.role.trim())
+    if (step.permission) setScalar(optMap, 'permission', step.permission)
+    if (step.allowedPaths && step.allowedPaths.length > 0) {
+      setStringList(optMap, 'allowed_paths', step.allowedPaths)
+    }
     if (step.tools.mcp.length > 0 || step.tools.skills.length > 0) {
       const toolsMap = new YAMLMap()
       if (step.tools.mcp.length > 0) setStringList(toolsMap, 'mcp', step.tools.mcp)
@@ -674,13 +691,40 @@ function reachableFrom(workflow: Workflow, startId: string): Set<string> {
   return seen
 }
 
+/** The steps that cannot be reached or cannot end. */
+function pathProblems(workflow: Workflow): WorkflowProblem[] {
+  const problems: WorkflowProblem[] = []
+  const fromStart = reachableFrom(workflow, workflow.steps[0]!.id)
+  workflow.steps.forEach((step, idx) => {
+    if (!fromStart.has(step.id)) {
+      problems.push({ at: `steps[${idx}]`, message: `step "${step.id}" is unreachable` })
+    }
+  })
+  const endSteps = new Set(
+    workflow.steps.filter((s) => s.outcomes.some((o) => o.end !== null)).map((s) => s.id),
+  )
+  if (endSteps.size === 0) {
+    problems.push({ at: 'steps', message: 'workflow has no end (done or dropped)' })
+    return problems
+  }
+  workflow.steps.forEach((step, idx) => {
+    if (![...reachableFrom(workflow, step.id)].some((id) => endSteps.has(id))) {
+      problems.push({ at: `steps[${idx}]`, message: `step "${step.id}" has no path to an end` })
+    }
+  })
+  return problems
+}
+
+const MAX_SHOWN_PROBLEMS = 50
+
 function validateView(
   raw: Record<string, unknown>,
   view: Omit<WorkflowAstView, 'workflow' | 'problems'>,
+  maxProblems: number,
 ): { workflow: Workflow | null; problems: WorkflowProblem[] } {
   const problems: WorkflowProblem[] = []
   const add = (at: string, message: string) => {
-    if (problems.length < 50) problems.push({ at, message })
+    if (problems.length < maxProblems) problems.push({ at, message })
   }
 
   const isV2 = view.format === WORKFLOW_FORMAT_V2
@@ -717,6 +761,18 @@ function validateView(
     isV2 && raw.limits && typeof raw.limits === 'object' && !Array.isArray(raw.limits)
       ? (raw.limits as Record<string, unknown>)
       : null
+  const rawParallel =
+    isV2 && rawLimits && Object.hasOwn(rawLimits, 'parallel') ? rawLimits.parallel : undefined
+  if (rawParallel !== undefined && rawParallel !== null) {
+    if (
+      typeof rawParallel !== 'number' ||
+      !Number.isInteger(rawParallel) ||
+      rawParallel < 1 ||
+      rawParallel > MAX_WORKFLOW_PARALLEL
+    ) {
+      add('limits.parallel', `must be between 1 and ${MAX_WORKFLOW_PARALLEL}`)
+    }
+  }
   const rawMaxRounds = isV2
     ? rawLimits && Object.hasOwn(rawLimits, 'max_rounds')
       ? rawLimits.max_rounds
@@ -780,6 +836,42 @@ function validateView(
       }
     }
     if (isV2 && rawStepObj) {
+      const rawOpts =
+        rawStepObj.options &&
+        typeof rawStepObj.options === 'object' &&
+        !Array.isArray(rawStepObj.options)
+          ? (rawStepObj.options as Record<string, unknown>)
+          : null
+      if (rawOpts?.permission !== undefined) {
+        if (typeof rawOpts.permission !== 'string' || !isStepPermissionCap(rawOpts.permission)) {
+          add(`${at}.options.permission`, 'must be read-only, ask, accept-edits, or auto')
+        }
+      }
+      if (rawOpts?.allowed_paths !== undefined) {
+        if (!Array.isArray(rawOpts.allowed_paths)) {
+          add(`${at}.options.allowed_paths`, 'must be a list of relative paths')
+        } else if (rawOpts.allowed_paths.length > MAX_STEP_ALLOWED_PATHS) {
+          add(
+            `${at}.options.allowed_paths`,
+            `cannot list more than ${MAX_STEP_ALLOWED_PATHS} paths`,
+          )
+        } else {
+          rawOpts.allowed_paths.forEach((entry, pi) => {
+            if (
+              typeof entry !== 'string' ||
+              !entry.trim() ||
+              entry.length > STEP_ALLOWED_PATH_CHARS
+            ) {
+              add(`${at}.options.allowed_paths[${pi}]`, 'invalid relative path')
+            } else if (hasUnsupportedPathPattern(entry.trim())) {
+              add(
+                `${at}.options.allowed_paths[${pi}]`,
+                'only the wildcards *, ** and ? are supported',
+              )
+            }
+          })
+        }
+      }
       if (
         rawStepObj.mode !== undefined &&
         (typeof rawStepObj.mode !== 'string' ||
@@ -885,6 +977,12 @@ function validateView(
       if (step.host.trim() || step.project.trim()) {
         add(isV2 ? `${at}.options.host` : `${at}.host`, 'manual step cannot set remote host')
       }
+      if (step.permission) {
+        add(`${at}.options.permission`, 'manual step cannot set permission')
+      }
+      if (step.allowedPaths && step.allowedPaths.length > 0) {
+        add(`${at}.options.allowed_paths`, 'manual step cannot set allowed_paths')
+      }
     } else if (step.project.trim() && (!step.host.trim() || isLocalHostAlias(step.host))) {
       add(isV2 ? `${at}.options.project` : `${at}.project`, 'project requires a remote host')
     }
@@ -977,6 +1075,7 @@ function validateView(
           ...(view.when ? { when: view.when } : {}),
           locales: readPlainLocales(raw.locales),
           sendBackLimit: view.sendBackLimit,
+          ...(view.parallel !== null ? { parallel: view.parallel } : {}),
           ...(view.maxRounds !== null ? { maxRounds: view.maxRounds } : {}),
           ...(view.maxDurationMinutes !== null
             ? { maxDurationMinutes: view.maxDurationMinutes }
@@ -1014,21 +1113,7 @@ function validateView(
     })
 
     if (problems.length === 0) {
-      const fromStart = reachableFrom(workflow, workflow.steps[0]!.id)
-      workflow.steps.forEach((step, idx) => {
-        if (!fromStart.has(step.id)) add(`steps[${idx}]`, `step "${step.id}" is unreachable`)
-      })
-      const endSteps = new Set(
-        workflow.steps.filter((s) => s.outcomes.some((o) => o.end !== null)).map((s) => s.id),
-      )
-      if (endSteps.size === 0) {
-        add('steps', 'workflow has no end (done or dropped)')
-      } else {
-        workflow.steps.forEach((step, idx) => {
-          const canEnd = [...reachableFrom(workflow, step.id)].some((id) => endSteps.has(id))
-          if (!canEnd) add(`steps[${idx}]`, `step "${step.id}" has no path to an end`)
-        })
-      }
+      for (const problem of pathProblems(workflow)) add(problem.at, problem.message)
     }
   }
 
@@ -1036,7 +1121,10 @@ function validateView(
 }
 
 /** Parses raw YAML into a structured AST view + safe DAG workflow + real-time graph validation. */
-export function inspectWorkflowYaml(raw: string): WorkflowAstInspection {
+export function inspectWorkflowYaml(
+  raw: string,
+  maxProblems = MAX_SHOWN_PROBLEMS,
+): WorkflowAstInspection {
   const { doc, error } = parseDoc(raw)
   if (!doc || error) {
     return { view: null, syntaxError: error ?? 'Invalid YAML' }
@@ -1071,6 +1159,14 @@ export function inspectWorkflowYaml(raw: string): WorkflowAstInspection {
     typeof rawSendBack === 'number' && Number.isInteger(rawSendBack)
       ? rawSendBack
       : DEFAULT_SEND_BACK_LIMIT
+  const rawParallelVal = isV2 ? rawLimits?.parallel : undefined
+  const parallel =
+    typeof rawParallelVal === 'number' &&
+    Number.isInteger(rawParallelVal) &&
+    rawParallelVal >= 1 &&
+    rawParallelVal <= MAX_WORKFLOW_PARALLEL
+      ? rawParallelVal
+      : null
   const rawMaxRoundsVal = isV2 ? rawLimits?.max_rounds : plain.max_rounds
   const maxRounds =
     typeof rawMaxRoundsVal === 'number' &&
@@ -1150,6 +1246,12 @@ export function inspectWorkflowYaml(raw: string): WorkflowAstInspection {
         role: typeof opts.role === 'string' ? opts.role : '',
         host: typeof opts.host === 'string' && !isLocalHostAlias(opts.host) ? opts.host : '',
         project: typeof opts.project === 'string' ? opts.project : '',
+        ...(typeof opts.permission === 'string' && isStepPermissionCap(opts.permission)
+          ? { permission: opts.permission }
+          : {}),
+        ...(Array.isArray(opts.allowed_paths) && opts.allowed_paths.length > 0
+          ? { allowedPaths: readStringArray(opts.allowed_paths) }
+          : {}),
         outcomes,
       }
     }
@@ -1215,13 +1317,14 @@ export function inspectWorkflowYaml(raw: string): WorkflowAstInspection {
     description: typeof plain.description === 'string' ? plain.description : '',
     when: typeof plain.when === 'string' ? plain.when : '',
     sendBackLimit,
+    parallel,
     maxRounds,
     maxDurationMinutes,
     localesCount: localesObj ? Object.keys(localesObj).length : 0,
     hasComments,
     steps,
   }
-  const { workflow, problems } = validateView(plain, baseView)
+  const { workflow, problems } = validateView(plain, baseView, maxProblems)
   return {
     view: {
       ...baseView,
@@ -1257,6 +1360,7 @@ export function patchWorkflowMeta(raw: string, patch: WorkflowAstMetaPatch): str
   if (v2) {
     if (
       patch.sendBackLimit !== undefined ||
+      patch.parallel !== undefined ||
       patch.maxRounds !== undefined ||
       patch.maxDurationMinutes !== undefined
     ) {
@@ -1265,6 +1369,17 @@ export function patchWorkflowMeta(raw: string, patch: WorkflowAstMetaPatch): str
         const clamped = Math.max(1, Math.min(MAX_SEND_BACK_LIMIT, Math.trunc(patch.sendBackLimit)))
         if (clamped === DEFAULT_SEND_BACK_LIMIT) deleteKey(limitsMap, 'send_back')
         else setScalar(limitsMap, 'send_back', clamped)
+      }
+      if (patch.parallel !== undefined) {
+        if (patch.parallel === null || !Number.isFinite(patch.parallel) || patch.parallel < 1) {
+          deleteKey(limitsMap, 'parallel')
+        } else {
+          const clamped = Math.max(1, Math.min(MAX_WORKFLOW_PARALLEL, Math.trunc(patch.parallel)))
+          // Write `limits.parallel` only when it differs from the default (3) so most workflows
+          // stay readable on older versions of Kettu.
+          if (clamped === MAX_TASK_STEPS) deleteKey(limitsMap, 'parallel')
+          else setScalar(limitsMap, 'parallel', clamped)
+        }
       }
       if (patch.maxRounds !== undefined) {
         if (patch.maxRounds === null || !Number.isFinite(patch.maxRounds) || patch.maxRounds < 1) {
@@ -2113,9 +2228,10 @@ function removeReviewOfTarget(stepMap: YAMLMap, targetId: string): void {
 }
 
 /**
- * 交换相邻步骤的位置，同时保留所有注释、locales 及字段（同时支持 format: 1 与 format: 2）。
+ * Swaps a step with its neighbor, keeping comments, locales and fields. The result may break an
+ * arrow, so everything outside goes through `planWorkflowStepMove`.
  */
-export function moveWorkflowStep(raw: string, stepId: string, dir: -1 | 1): string {
+function swapWorkflowStep(raw: string, stepId: string, dir: -1 | 1): string {
   const { doc } = parseDoc(raw)
   if (!doc || !isMap(doc.contents)) return raw
   const root = doc.contents
@@ -2207,6 +2323,136 @@ export function moveWorkflowStep(raw: string, stepId: string, dir: -1 | 1): stri
   const [moved] = found.seq.items.splice(found.index, 1)
   found.seq.items.splice(nextIndex, 0, moved!)
   return doc.toString(STRINGIFY_OPTS)
+}
+
+/**
+ * Why a step cannot move: `parallel` when the named step would end up after one of the parallel
+ * steps it starts, `links` when the move breaks the routing in another way.
+ */
+export type StepMoveBlock = { reason: 'parallel'; stepName: string } | { reason: 'links' }
+
+export interface StepMovePlan {
+  /** The moved workflow, or the text as given when the step stays where it is. */
+  yaml: string
+  block: StepMoveBlock | null
+}
+
+/** Every problem of a draft, with those `validateView` only looks for once all others are gone. */
+function allProblems({ view }: WorkflowAstInspection): WorkflowProblem[] {
+  if (!view) return []
+  const paths = view.workflow ? pathProblems(view.workflow) : []
+  const listed = new Set(view.problems.map((p) => `${p.at}\n${p.message}`))
+  return [...view.problems, ...paths.filter((p) => !listed.has(`${p.at}\n${p.message}`))]
+}
+
+/**
+ * Works out a step's move and allows it only when it adds no problem. Problems the draft already
+ * has do not count, so an unfinished workflow can still be reordered.
+ */
+export function planWorkflowStepMove(raw: string, stepId: string, dir: -1 | 1): StepMovePlan {
+  const yaml = swapWorkflowStep(raw, stepId, dir)
+  if (yaml === raw) return { yaml, block: null }
+  const before = inspectWorkflowYaml(raw, Infinity)
+  const after = inspectWorkflowYaml(yaml, Infinity)
+  if (!before.view || !after.view) return { yaml: raw, block: { reason: 'links' } }
+
+  // `stepMapById` moves the first step with the id, and so does this.
+  const from = before.view.steps.findIndex((s) => s.id === stepId)
+  // A problem keeps its identity through the swap: its step goes by its old position, and the
+  // indexes inside the step are dropped, since rerouting can remove a branch before it.
+  const keyOf = ({ at, message }: WorkflowProblem, moved: boolean): string => {
+    const match = /^steps\[(\d+)\](.*)$/.exec(at)
+    if (!match) return `${at}\n${message}`
+    const index = Number(match[1])
+    const old = !moved ? index : index === from ? from + dir : index === from + dir ? from : index
+    return `${old}${match[2]!.replace(/\[\d+\]/g, '[]')}\n${message}`
+  }
+  const known = new Map<string, number>()
+  for (const problem of allProblems(before)) {
+    const key = keyOf(problem, false)
+    known.set(key, (known.get(key) ?? 0) + 1)
+  }
+  const added = allProblems(after).filter((problem) => {
+    // Order alone decides which of two equal ids is reported, and a move changes no id.
+    if (/^steps\[\d+\]\.id$/.test(problem.at)) return false
+    const key = keyOf(problem, true)
+    const left = known.get(key) ?? 0
+    known.set(key, left - 1)
+    return left <= 0
+  })
+  if (added.length === 0) return { yaml, block: null }
+
+  const { steps } = after.view
+  for (const { at } of added) {
+    const index = Number(/^steps\[(\d+)\]/.exec(at)?.[1] ?? -1)
+    const step = steps[index]
+    const splitsBack = step?.outcomes.some(
+      (o) => o.to.length > 1 && o.to.some((id) => steps.findIndex((s) => s.id === id) <= index),
+    )
+    if (step && splitsBack) {
+      return { yaml: raw, block: { reason: 'parallel', stepName: step.name.trim() || step.id } }
+    }
+  }
+  return { yaml: raw, block: { reason: 'links' } }
+}
+
+/** Moves a step one place up or down, or returns the text as given when that is not allowed. */
+export function moveWorkflowStep(raw: string, stepId: string, dir: -1 | 1): string {
+  return planWorkflowStepMove(raw, stepId, dir).yaml
+}
+
+function startOf(node: unknown): number | null {
+  return isNode(node) ? (node.range?.[0] ?? null) : null
+}
+
+/** The pair a problem's field names, wherever the file's format keeps it. */
+function problemPair(map: YAMLMap, key: string): Pair | undefined {
+  const own = pairOf(map, key)
+  if (own) return own
+  if (key === 'outcomes') return pairOf(map, 'branches') ?? pairOf(map, 'next')
+  if (key === 'label') return pairOf(map, 'name')
+  // Checks of the flow name `review_of` and `tools` without the `options` of format 2.
+  const options = pairOf(map, 'options')?.value
+  return isMap(options) ? pairOf(options, key) : undefined
+}
+
+/**
+ * Where in the text a problem is, as an offset: the field its path names, or the step it belongs
+ * to when the field is not there. Null when nothing in the text matches or it does not parse.
+ */
+export function locateWorkflowProblem(raw: string, at: string): number | null {
+  if (raw.length > WORKFLOW_FILE_BYTES) return null
+  const doc = parseDocument(raw, { ...PARSE_OPTS, customTags: [] })
+  const issue = doc.errors[0] ?? doc.warnings[0]
+  if (issue) return at === '' || at === 'yaml' ? issue.pos[0] : null
+
+  const path = [...at.matchAll(/\[(\d+)\]|([^.[\]]+)/g)].map((m) =>
+    m[1] !== undefined ? Number(m[1]) : m[2]!,
+  )
+  const inStep = path[0] === 'steps' && typeof path[1] === 'number'
+  let node: unknown = doc.contents
+  let found: number | null = null
+  for (const [depth, part] of path.entries()) {
+    let next: number | null = null
+    if (typeof part === 'number') {
+      const item: unknown = isSeq(node) ? node.items[part] : undefined
+      next = startOf(item)
+      node = item
+    } else if (isMap(node)) {
+      const pair = problemPair(node, part)
+      next = startOf(pair?.key)
+      node = pair?.value
+      // `next` holds the targets themselves, so a path into `outcomes` ends here.
+      if (part === 'outcomes' && isScalar(pair?.key) && pair.key.value === 'next') return next
+    }
+    if (next === null) {
+      if (!inStep || depth < 2) return found
+      const step: unknown = getStepsSeq(doc.contents as YAMLMap)?.items[path[1] as number]
+      return startOf(step)
+    }
+    found = next
+  }
+  return found
 }
 
 /** 生成与现有出口不重名的分支名称。 */
@@ -2328,9 +2574,16 @@ export function upgradeWorkflowYamlToV2(raw: string): string {
   if (view.shortName.trim()) setScalar(nextRoot, 'short_name', view.shortName.trim())
   if (view.description.trim()) setScalar(nextRoot, 'description', view.description)
   if (view.when.trim()) setScalar(nextRoot, 'when', view.when)
+  for (const key of ['category', 'tags']) {
+    const kept = pairOf(root, key)
+    if (kept) nextRoot.items.push(kept)
+  }
   const limitsMap = new YAMLMap()
   if (view.sendBackLimit !== DEFAULT_SEND_BACK_LIMIT) {
     setScalar(limitsMap, 'send_back', view.sendBackLimit)
+  }
+  if (view.parallel !== null && view.parallel !== MAX_TASK_STEPS) {
+    setScalar(limitsMap, 'parallel', view.parallel)
   }
   if (view.maxRounds !== null) setScalar(limitsMap, 'max_rounds', view.maxRounds)
   if (view.maxDurationMinutes !== null) setScalar(limitsMap, 'max_minutes', view.maxDurationMinutes)
@@ -2358,9 +2611,18 @@ export function serializeWorkflowToYamlV2(workflow: Workflow): string {
   if (workflow.shortName?.trim()) setScalar(nextRoot, 'short_name', workflow.shortName.trim())
   if (workflow.description.trim()) setScalar(nextRoot, 'description', workflow.description)
   if (workflow.when?.trim()) setScalar(nextRoot, 'when', workflow.when)
+  if (workflow.category) setScalar(nextRoot, 'category', workflow.category)
+  if (workflow.tags && workflow.tags.length > 0) {
+    const tags = new YAMLSeq()
+    for (const tag of workflow.tags) tags.items.push(new Scalar(tag))
+    nextRoot.items.push(new Pair(new Scalar('tags'), tags))
+  }
   const limitsMap = new YAMLMap()
   if (workflow.sendBackLimit !== DEFAULT_SEND_BACK_LIMIT) {
     setScalar(limitsMap, 'send_back', workflow.sendBackLimit)
+  }
+  if (workflow.parallel !== undefined && workflow.parallel !== MAX_TASK_STEPS) {
+    setScalar(limitsMap, 'parallel', workflow.parallel)
   }
   if (workflow.maxRounds !== undefined && workflow.maxRounds !== null) {
     setScalar(limitsMap, 'max_rounds', workflow.maxRounds)
@@ -2392,6 +2654,10 @@ export function serializeWorkflowToYamlV2(workflow: Workflow): string {
         role: step.role ?? '',
         host: step.host ?? '',
         project: step.project ?? '',
+        ...(step.permission ? { permission: step.permission } : {}),
+        ...(step.allowedPaths && step.allowedPaths.length > 0
+          ? { allowedPaths: [...step.allowedPaths] }
+          : {}),
         outcomes: step.outcomes.map((o) => ({
           name: o.name,
           to: [...o.to],

@@ -3,7 +3,7 @@
 
 /** Where a session's requests are read from. */
 export type RequestsSource =
-  'claude' | 'codex' | 'opencode' | 'cline' | 'antigravity' | 'pi' | 'acp'
+  'claude' | 'codex' | 'opencode' | 'cline' | 'antigravity' | 'pi' | 'omp' | 'acp'
 
 /** How many requests a page holds, counted back from where it starts. */
 export const REQUESTS_PAGE = 50
@@ -79,6 +79,11 @@ export interface ModelRequest {
   records: number
   /** Reads those records with `sessions.modelRequestRaw`. */
   raw: string
+  /**
+   * How many of its first messages are no longer kept. What it sent, received and did is then only
+   * what came after them; its times are whole, and tokens it would be short of are null.
+   */
+  dropped?: number
 }
 
 export interface RequestTurn {
@@ -125,6 +130,13 @@ export interface ModelRequestsPage {
   turns: RequestTurn[]
   /** Reads the turns before these; null at the start of the session. */
   before: string | null
+  /**
+   * Set by a source whose every answer is all it holds, so it replaces what was read before.
+   * Without it, as from an older host, a page is one part and is merged into the others.
+   */
+  whole?: true
+  /** Set by such a source once it let go of whole turns, so these are only the latest. */
+  latest?: true
 }
 
 /** What the whole session file holds beyond its pages. */
@@ -147,6 +159,47 @@ export interface ModelRequestRaw {
   folded: boolean
 }
 
+export type RequestRawFullAction = 'show' | 'loading' | 'retry' | null
+
+export type RequestRawView =
+  | { kind: 'error'; error: string }
+  | { kind: 'loading' }
+  | {
+      kind: 'preview'
+      value: ModelRequestRaw
+      fullAction: RequestRawFullAction
+      fullError: string | null
+    }
+
+/**
+ * Resolves how the raw JSON block renders from loaded state: initial read failures replace the
+ * block when no preview exists, whereas full-text expansion failures preserve the existing preview
+ * alongside an in-place retry action.
+ */
+export function resolveRequestRawView(state: {
+  value: ModelRequestRaw | null
+  error: string | null
+  fullError: string | null
+  loadingFull: boolean
+}): RequestRawView {
+  if (!state.value) {
+    return state.error !== null ? { kind: 'error', error: state.error } : { kind: 'loading' }
+  }
+  const fullAction: RequestRawFullAction = !state.value.folded
+    ? null
+    : state.loadingFull
+      ? 'loading'
+      : state.fullError !== null
+        ? 'retry'
+        : 'show'
+  return {
+    kind: 'preview',
+    value: state.value,
+    fullAction,
+    fullError: state.value.folded ? state.fullError : null,
+  }
+}
+
 /** The main thread's latest request as the stream reported it. */
 export interface LastRequest {
   /** When it went out. */
@@ -160,7 +213,9 @@ export interface LastRequest {
 }
 
 /** The share of all input that was read from the cache. */
-export function cacheHitShare(tokens: RequestTokens): number | null {
+export function cacheHitShare(
+  tokens: Pick<RequestTokens, 'input' | 'cacheRead' | 'cacheWrite'>,
+): number | null {
   if (tokens.cacheRead === null) return null
   const all = (tokens.input ?? 0) + tokens.cacheRead + (tokens.cacheWrite ?? 0)
   return all > 0 ? tokens.cacheRead / all : null
@@ -170,6 +225,26 @@ export function cacheHitShare(tokens: RequestTokens): number | null {
 export function inputTotal(tokens: RequestTokens): number | null {
   if (tokens.input === null && tokens.cacheRead === null && tokens.cacheWrite === null) return null
   return (tokens.input ?? 0) + (tokens.cacheRead ?? 0) + (tokens.cacheWrite ?? 0)
+}
+
+export type RequestsSummaryMetric =
+  { kind: 'reasoning'; tokens: number | null } | { kind: 'cost'; costUsd: number | null }
+
+/**
+ * Selects the 5th summary metric in the Requests pane totals bar.
+ * Codex always shows reasoning tokens; other sources prefer reported API cost and fall back to
+ * reasoning tokens (e.g. Antigravity) when cost is unavailable.
+ */
+export function requestsSummaryMetric(input: {
+  source: RequestsSource
+  costUsd: number | null
+  tokens: RequestTokens | null
+}): RequestsSummaryMetric {
+  const reasoning = input.tokens?.reasoning ?? null
+  if (input.source === 'codex' || (input.costUsd === null && reasoning !== null)) {
+    return { kind: 'reasoning', tokens: reasoning }
+  }
+  return { kind: 'cost', costUsd: input.costUsd }
 }
 
 /** A copy of a record with every string over `limit` characters replaced by a folded stand-in. */

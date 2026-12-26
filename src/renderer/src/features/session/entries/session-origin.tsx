@@ -16,11 +16,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
-import {
-  botChatOfSession,
-  botRequestChatSession,
-  type BotAvatar as BotAvatarSpec,
-} from '@shared/bots'
+import { botRequestChatSession, type BotAvatar as BotAvatarSpec } from '@shared/bots'
 import type {
   FromBot,
   FromKettuEvent,
@@ -38,17 +34,18 @@ import {
 import { Marker, MarkerContent, MarkerIcon } from '@renderer/components/ui/marker'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { BrandIcon } from '@renderer/components/brand'
-import { findBotWorkRequest } from '@renderer/lib/bot-ui-state'
 import { rawBotId } from '@renderer/lib/host'
 import { useClock } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { openBotChat } from '@renderer/features/bots/open-bot-chat'
+import { useBotChatOfSession, useBotWorkRequest } from '@renderer/stores/bot-pages'
 import { useBotsStore } from '@renderer/stores/bots'
 import { useResolvedHostLabel } from '@renderer/stores/hosts'
 import { hostOfSession, sessionTitle, useSessionsStore } from '@renderer/stores/sessions'
 import { openSession } from '@renderer/stores/view'
 import { PANEL } from './helpers'
+import { FromPluginCard } from './plugin-marks'
 import { openSessionReport, sessionReportDisplay, useSender } from './session-report'
 import { TurnEndTag } from './turn-end-tag'
 import './bot-cards.css'
@@ -75,6 +72,13 @@ export function FromSessionCard({
       <FromBotCard from={from} bot={from.bot} sessionId={sessionId}>
         {children}
       </FromBotCard>
+    )
+  }
+  if (from.plugin !== undefined && sessionId !== undefined) {
+    return (
+      <FromPluginCard pluginId={from.plugin} title={from.title} sessionId={sessionId}>
+        {children}
+      </FromPluginCard>
     )
   }
   const title = sender?.title ?? from.title
@@ -146,11 +150,8 @@ export function FromBotCard({
     }),
   )
   const explicitChatSessionId = from?.sessionId?.trim() || null
-  const inferredChatSessionId = useBotsStore((s) => {
-    if (explicitChatSessionId || !workSession || !known) return null
-    const request = findBotWorkRequest(s.requestsById, workSession)
-    return request ? botRequestChatSession(known, request) : null
-  })
+  const request = useBotWorkRequest(explicitChatSessionId ? null : workSession)
+  const inferredChatSessionId = known && request ? botRequestChatSession(known, request) : null
   const chatSessionId = explicitChatSessionId ?? inferredChatSessionId ?? null
   const sender = useSender(chatSessionId ?? '')
   const senderRawTitle = useSessionsStore((s) => {
@@ -174,7 +175,7 @@ export function FromBotCard({
   const name = known?.name ?? bot.name
   const avatar: BotAvatarSpec = known?.avatar ??
     bot.avatar ?? { kind: 'monogram', text: [...(name.trim() || 'B')][0]!, palette: 'slate' }
-  const chat = known && chatSessionId ? botChatOfSession(known, chatSessionId) : null
+  const chat = useBotChatOfSession(known, chatSessionId)
   const rawChatTitle = chat
     ? chat.title?.trim() || senderRawTitle || from?.title?.trim() || null
     : senderRawTitle || from?.title?.trim() || null
@@ -335,14 +336,12 @@ export function KettuResumeDivider({
       <Marker variant="separator" className="text-xs">
         <CollapsibleTrigger
           disabled={!expandable}
-          className="group/compaction inline-flex h-7 max-w-full flex-none items-center gap-1.5 rounded-full px-2.5 outline-none transition-colors duration-(--duration-fast) disabled:cursor-default enabled:pr-2 enabled:hover:bg-hover enabled:hover:text-foreground enabled:focus-visible:bg-hover enabled:focus-visible:text-foreground"
+          className="group/compaction inline-flex h-7 min-w-0 flex-initial items-center gap-1.5 rounded-full px-2.5 outline-none transition-colors duration-(--duration-fast) disabled:cursor-default enabled:pr-2 enabled:hover:bg-hover enabled:hover:text-foreground enabled:focus-visible:bg-hover enabled:focus-visible:text-foreground"
         >
           <MarkerIcon className="grid size-3.5 place-items-center">
             <BrandIcon size={14} />
           </MarkerIcon>
-          <MarkerContent className="truncate group-data-[variant=separator]/marker:flex-initial">
-            {label}
-          </MarkerContent>
+          <MarkerContent className="truncate">{label}</MarkerContent>
           {expandable && (
             <HugeiconsIcon
               icon={ArrowRight01Icon}
@@ -359,7 +358,7 @@ export function KettuResumeDivider({
             className="ks-compaction-summary mx-px mt-1.5 mb-px rounded-xl bg-card px-3.5 py-2.5 text-muted-foreground shadow-card"
             data-selectable=""
           >
-            <div className="mb-1 text-[10px] leading-4 font-medium tracking-[0.5px] uppercase">
+            <div className="mb-1 text-[calc(10px*var(--ui-scale))] leading-4 font-medium tracking-[0.5px] uppercase">
               {t('kettuEvent.resumeDivider.sentToAgent')}
             </div>
             <div className="markdown-muted whitespace-pre-wrap">{promptText}</div>
@@ -385,7 +384,9 @@ export function KettuEventLine({
   className?: string
 }) {
   const { t } = useTranslation('session')
-  const sender = useSender(event.kind === 'work_asks' ? from.sessionId : '')
+  const sender = useSender(
+    event.kind === 'work_asks' || event.kind === 'work_stall' ? from.sessionId : '',
+  )
   if (event.kind === 'resumed') {
     return (
       <div className={cn('ks-botevent', className)} data-selectable="">
@@ -459,18 +460,23 @@ export function KettuEventLine({
   }
   const title = sender?.title ?? from.title
   const displayTitle = from.hostName ? `${from.hostName} · ${title}` : title
+  const label = event.kind === 'work_asks' ? event.label : ''
   const icon =
-    event.ask === 'plan'
-      ? Task01Icon
-      : event.ask === 'question' || event.ask === 'elicitation'
-        ? HelpCircleIcon
-        : SquareLock02Icon
+    event.kind === 'work_stall'
+      ? AlertCircleIcon
+      : event.ask === 'plan'
+        ? Task01Icon
+        : event.ask === 'question' || event.ask === 'elicitation'
+          ? HelpCircleIcon
+          : SquareLock02Icon
   const sentence =
-    event.ask === 'plan'
-      ? t('kettuEvent.workAsks.plan')
-      : event.label
-        ? t(`kettuEvent.workAsks.${event.ask}`, { label: event.label })
-        : t(`kettuEvent.workAsks.${event.ask}Bare`)
+    event.kind === 'work_stall'
+      ? t('kettuEvent.workStall', { count: event.minutes })
+      : event.ask === 'plan'
+        ? t('kettuEvent.workAsks.plan')
+        : event.label
+          ? t(`kettuEvent.workAsks.${event.ask}`, { label: event.label })
+          : t(`kettuEvent.workAsks.${event.ask}Bare`)
   return (
     <div className={cn('ks-botevent', className)} data-selectable="">
       <HugeiconsIcon icon={icon} strokeWidth={1.9} aria-hidden className="size-3.5" />
@@ -487,7 +493,7 @@ export function KettuEventLine({
       ) : (
         <b className="max-w-[60%] shrink-0 truncate">{displayTitle}</b>
       )}
-      <span className="min-w-0 truncate" title={event.label || undefined}>
+      <span className="min-w-0 truncate" title={label || undefined}>
         {sentence}
       </span>
     </div>

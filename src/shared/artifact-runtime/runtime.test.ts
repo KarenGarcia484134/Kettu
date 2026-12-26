@@ -249,12 +249,12 @@ describe('artifact runtime select-pick behavior', () => {
     })
     flushRaf()
 
-    // Clicking the parent element's body (away from the 20x20 pins at top-right) opens its latest open thread.
+    // Clicking the parent element's body (away from the 22x22 pins at top-right) opens its latest open thread.
     postDrive({ v: RUNTIME_VERSION, kind: 'select-pick', x: 110, y: 200 })
     expect(sent.at(-1)).toMatchObject({ kind: 'select', selection: null, pin: 2 })
 
-    // Clicking pin #1's exact corner box (stacked at right-10 = 290, top-10 = 90) still opens pin #1 specifically.
-    postDrive({ v: RUNTIME_VERSION, kind: 'select-pick', x: 295, y: 95 })
+    // Clicking pin #1's exact corner box (right-3 = 297, top-20 = 80) still opens pin #1 specifically.
+    postDrive({ v: RUNTIME_VERSION, kind: 'select-pick', x: 305, y: 90 })
     expect(sent.at(-1)).toMatchObject({ kind: 'select', selection: null, pin: 1 })
 
     // Clicking a distinct child element reports a selection so the user can create a new thread on that child.
@@ -695,6 +695,43 @@ describe('artifact runtime select-pick behavior', () => {
     })
 
     nowSpy.mockRestore()
+  })
+
+  it('passes the mode keys on from an editable element only where the page takes no typing', () => {
+    const at = { left: 0, top: 0, right: 10, bottom: 10, width: 10, height: 10 }
+    const child = makeFakeElement('p', 'm:25', '', at)
+    const { sent, postDrive, listeners } = mountRuntime({
+      parent: child,
+      child,
+      hitAt: () => null,
+    })
+    const channel = 'channel-0001'
+    postDrive({ v: RUNTIME_VERSION, kind: 'select-keys', on: true, modes: true, channel })
+    /** The keys passed on when `key` is pressed in an element inside ones that match `inside`. */
+    const passed = (key: string, inside: string[]) => {
+      const was = sent.length
+      const target = {
+        closest: (selector: string) =>
+          selector.split(', ').some((part) => inside.some((each) => part.startsWith(each))) || null,
+      }
+      const code = key.length === 1 ? `Key${key.toUpperCase()}` : key
+      const taken = { preventDefault: vi.fn(), stopImmediatePropagation: vi.fn() }
+      const event = { key, code, isTrusted: true, target, ...taken }
+      for (const fn of listeners.get('keydown') ?? []) fn(event)
+      const keys = sent.slice(was).map((message) => message.key)
+      // What the element would type is not typed as well once the window has it.
+      const typing = inside.length > 0 && keys.length > 0 ? 1 : 0
+      expect(taken.preventDefault).toHaveBeenCalledTimes(typing)
+      expect(taken.stopImmediatePropagation).toHaveBeenCalledTimes(typing)
+      return keys
+    }
+    const marked = '[data-kettu-mode-keys]'
+    expect(passed('v', [])).toEqual(['v'])
+    expect(passed('v', ['[contenteditable]'])).toEqual([])
+    expect(passed('v', ['[contenteditable]', marked])).toEqual(['v'])
+    expect(passed('e', ['[contenteditable]', marked])).toEqual(['e'])
+    expect(passed('ArrowLeft', ['[contenteditable]', marked])).toEqual([])
+    expect(passed('e', ['input', marked])).toEqual([])
   })
 
   it('keeps in-place text edits across preview-reset cycles and ends typing on blur', () => {
@@ -1324,5 +1361,270 @@ describe('artifact runtime content.write keepalive behavior', () => {
     expect(fallbackResult).toEqual({ version: 2 })
     expect(calls.at(-2)?.init.keepalive).toBe(true)
     expect(calls.at(-1)?.init.keepalive).toBeUndefined()
+  })
+})
+
+describe('artifact runtime scroll tracking and restoration', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  function mountScrollRuntime(options?: {
+    path?: string
+    hash?: string
+    readyState?: DocumentReadyState
+    maxScrollY?: number
+  }) {
+    vi.useFakeTimers()
+    const path = options?.path ?? 'index.html'
+    let maxScrollY = options?.maxScrollY ?? 3000
+    const winListeners = new Map<string, Set<(event: unknown) => void>>()
+    const docListeners = new Map<string, Set<(event: unknown) => void>>()
+    const resizeCallbacks: Array<() => void> = []
+    const fetchCalls: Array<{ init: RequestInit; body: Record<string, unknown> }> = []
+    const parentWindow = { postMessage: () => {} }
+
+    const fakeWindow: {
+      origin: string
+      innerWidth: number
+      innerHeight: number
+      scrollX: number
+      scrollY: number
+      fetch: ReturnType<typeof vi.fn>
+      parent: typeof parentWindow
+      addEventListener: (type: string, fn: (event: unknown) => void) => void
+      removeEventListener: (type: string, fn: (event: unknown) => void) => void
+      scrollTo: ReturnType<typeof vi.fn>
+      scrollBy: ReturnType<typeof vi.fn>
+      sessionStorage: { getItem: () => null; setItem: () => void; removeItem: () => void }
+    } = {
+      origin: 'kettu-artifact://0123456789abcdef0123456789',
+      innerWidth: 800,
+      innerHeight: 600,
+      scrollX: 0,
+      scrollY: 0,
+      fetch: vi.fn(async (_url: string, init: RequestInit) => {
+        fetchCalls.push({ init, body: JSON.parse(String(init.body)) as Record<string, unknown> })
+        return { json: async () => ({ v: 1, id: 'k', ok: true, value: null }) }
+      }),
+      parent: parentWindow,
+      addEventListener: (type, fn) => {
+        let set = winListeners.get(type)
+        if (!set) {
+          set = new Set()
+          winListeners.set(type, set)
+        }
+        set.add(fn)
+      },
+      removeEventListener: (type, fn) => {
+        winListeners.get(type)?.delete(fn)
+      },
+      scrollTo: vi.fn((opts: { left?: number; top?: number }) => {
+        fakeWindow.scrollX = Math.max(0, Number(opts.left) || 0)
+        fakeWindow.scrollY = Math.max(0, Math.min(maxScrollY, Number(opts.top) || 0))
+      }),
+      scrollBy: vi.fn((opts: { left?: number; top?: number }) => {
+        fakeWindow.scrollX = Math.max(0, fakeWindow.scrollX + (Number(opts.left) || 0))
+        fakeWindow.scrollY = Math.max(
+          0,
+          Math.min(maxScrollY, fakeWindow.scrollY + (Number(opts.top) || 0)),
+        )
+      }),
+      sessionStorage: {
+        getItem: () => null,
+        setItem: () => {},
+        removeItem: () => {},
+      },
+    }
+
+    const fakeDocument = {
+      readyState: options?.readyState ?? 'complete',
+      documentElement: { append: () => {} },
+      body: { append: () => {} },
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        let set = docListeners.get(type)
+        if (!set) {
+          set = new Set()
+          docListeners.set(type, set)
+        }
+        set.add(fn)
+      },
+      removeEventListener: (type: string, fn: (event: unknown) => void) => {
+        docListeners.get(type)?.delete(fn)
+      },
+      querySelector: () => null,
+    }
+
+    class FakeResizeObserver {
+      private readonly cb: () => void
+      constructor(cb: () => void) {
+        this.cb = cb
+        resizeCallbacks.push(cb)
+      }
+      observe() {}
+      disconnect() {
+        const idx = resizeCallbacks.indexOf(this.cb)
+        if (idx >= 0) resizeCallbacks.splice(idx, 1)
+      }
+    }
+
+    const fakeLocation = {
+      href: `kettu-artifact://0123456789abcdef0123456789/_kettu/v/1/${path}${options?.hash ?? ''}`,
+      origin: 'kettu-artifact://0123456789abcdef0123456789',
+      pathname: `/_kettu/v/1/${path}`,
+      hash: options?.hash ?? '',
+    }
+
+    vi.stubGlobal('window', fakeWindow)
+    vi.stubGlobal('document', fakeDocument)
+    vi.stubGlobal('location', fakeLocation)
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver)
+    vi.stubGlobal('ErrorEvent', class {})
+
+    start({
+      v: RUNTIME_VERSION,
+      transport: 'fetch',
+      path,
+      mark: 'm',
+    })
+
+    const sendDrive = (data: Record<string, unknown>) => {
+      for (const fn of [...(winListeners.get('message') ?? [])]) {
+        fn({ source: parentWindow, data, ports: [] })
+      }
+    }
+    const emitWindow = (type: string) => {
+      for (const fn of [...(winListeners.get(type) ?? [])]) fn({})
+    }
+
+    return {
+      fakeWindow,
+      fakeLocation,
+      fetchCalls,
+      sendDrive,
+      emitWindow,
+      setMaxScrollY(next: number) {
+        maxScrollY = next
+      },
+      triggerResize() {
+        for (const cb of [...resizeCallbacks]) cb()
+      },
+    }
+  }
+
+  it('tracks throttled scroll reports and flushes final offset with keepalive on pagehide', () => {
+    const env = mountScrollRuntime({ path: 'guide.html' })
+    env.sendDrive({
+      v: RUNTIME_VERSION,
+      kind: 'select-scroll-track',
+      on: true,
+      channel: 'chan-scroll-1',
+    })
+
+    // First scroll reports immediately on the leading edge.
+    env.fakeWindow.scrollY = 420
+    env.emitWindow('scroll')
+    expect(env.fetchCalls).toHaveLength(1)
+    expect(env.fetchCalls[0]!.body).toMatchObject({
+      kind: 'select',
+      channel: 'chan-scroll-1',
+      scroll: { path: 'guide.html', x: 0, y: 420 },
+    })
+
+    // Subsequent rapid scroll within throttle window is deferred until timer or scrollend/pagehide.
+    env.fakeWindow.scrollY = 950
+    env.emitWindow('scroll')
+    expect(env.fetchCalls).toHaveLength(1)
+
+    // Pagehide flushes the latest position immediately with keepalive enabled.
+    env.emitWindow('pagehide')
+    expect(env.fetchCalls).toHaveLength(2)
+    expect(env.fetchCalls[1]!.init.keepalive).toBe(true)
+    expect(env.fetchCalls[1]!.body).toMatchObject({
+      scroll: { path: 'guide.html', x: 0, y: 950 },
+    })
+  })
+
+  it('restores scroll across async layout growth, ignores mismatched paths/hashes, and cancels on user input', () => {
+    const env = mountScrollRuntime({ path: 'index.html', maxScrollY: 300 })
+    env.sendDrive({
+      v: RUNTIME_VERSION,
+      kind: 'select-scroll-track',
+      on: true,
+      channel: 'chan-scroll-2',
+    })
+
+    // Mismatched path is ignored.
+    env.sendDrive({
+      v: RUNTIME_VERSION,
+      kind: 'select-scroll-restore',
+      path: 'other.html',
+      x: 0,
+      y: 1200,
+      seq: 1,
+    })
+    expect(env.fakeWindow.scrollTo).not.toHaveBeenCalled()
+
+    // Matching path initially clamps to available height (300) and does not report clamped 300 on pagehide.
+    env.sendDrive({
+      v: RUNTIME_VERSION,
+      kind: 'select-scroll-restore',
+      path: 'index.html',
+      x: 10,
+      y: 1200,
+      seq: 2,
+    })
+    expect(env.fakeWindow.scrollY).toBe(300)
+    env.emitWindow('pagehide')
+    expect(env.fetchCalls).toHaveLength(0)
+
+    // Once async content expands the page, ResizeObserver finishes restoring to exact 1200.
+    env.setMaxScrollY(2400)
+    env.triggerResize()
+    expect(env.fakeWindow.scrollX).toBe(10)
+    expect(env.fakeWindow.scrollY).toBe(1200)
+
+    // Duplicate seq does not re-scroll after the user moves elsewhere.
+    env.fakeWindow.scrollY = 400
+    env.sendDrive({
+      v: RUNTIME_VERSION,
+      kind: 'select-scroll-restore',
+      path: 'index.html',
+      x: 10,
+      y: 1200,
+      seq: 2,
+    })
+    expect(env.fakeWindow.scrollY).toBe(400)
+
+    // User wheel input cancels an in-progress clamped restore so layout growth never yanks back.
+    env.setMaxScrollY(500)
+    env.sendDrive({
+      v: RUNTIME_VERSION,
+      kind: 'select-scroll-restore',
+      path: 'index.html',
+      x: 0,
+      y: 1500,
+      seq: 3,
+    })
+    expect(env.fakeWindow.scrollY).toBe(500)
+    env.emitWindow('wheel')
+    env.fakeWindow.scrollY = 120
+    env.setMaxScrollY(2400)
+    env.triggerResize()
+    expect(env.fakeWindow.scrollY).toBe(120)
+
+    // Explicit URL hash anchor prevents overriding browser anchor navigation.
+    env.fakeLocation.hash = '#section-4'
+    env.sendDrive({
+      v: RUNTIME_VERSION,
+      kind: 'select-scroll-restore',
+      path: 'index.html',
+      x: 0,
+      y: 1800,
+      seq: 4,
+    })
+    expect(env.fakeWindow.scrollY).toBe(120)
   })
 })

@@ -1,11 +1,13 @@
 // Read-only `kettu-theme` protocol: serves only the chosen theme's (and active mix themes')
-// validated package assets to the app's own page, with strict path and symlink checks.
+// validated package assets, and other installed themes' declared preview images, to the app's own
+// page, with strict path and symlink checks.
 
 import { open, realpath } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import type { CustomScheme, Session, WebFrameMain } from 'electron'
 import { parseRange } from '@shared/media'
 import { parseThemeAssetUrl, THEME_SCHEME } from '@shared/theme-protocol'
+import type { RendererPage } from './renderer'
 import { refuseRequests } from './request-filter'
 
 /** Stream- and CORS-enabled so video backgrounds and @font-face rules load cleanly. */
@@ -17,6 +19,8 @@ export const themeScheme: CustomScheme = {
 export interface ThemeAssetSource {
   /** Installed theme ids currently permitted to serve assets (empty in safe mode). */
   allowedThemeIds(): ReadonlySet<string>
+  /** Whether an installed theme's manifest names the asset as a preview (never in safe mode). */
+  isPreviewAsset(themeId: string, assetPath: string): boolean
   /** Resolves a validated package asset to its real on-disk file path, or null. */
   resolveAssetPath(themeId: string, assetPath: string): Promise<string | null>
 }
@@ -47,7 +51,12 @@ export async function respondThemeAsset(
   }
   const parsed = parseThemeAssetUrl(request.url)
   if (!parsed) return emptyResponse(404)
-  if (!source.allowedThemeIds().has(parsed.themeId)) return emptyResponse(404)
+  if (
+    !source.allowedThemeIds().has(parsed.themeId) &&
+    !source.isPreviewAsset(parsed.themeId, parsed.assetPath)
+  ) {
+    return emptyResponse(404)
+  }
 
   const resolvedPath = await source.resolveAssetPath(parsed.themeId, parsed.assetPath)
   if (!resolvedPath) return emptyResponse(404)
@@ -89,6 +98,10 @@ export async function respondThemeAsset(
     return emptyResponse(404)
   }
 }
+
+/** The window's page and the menu bar panel's, whose parts a theme can draw. */
+export const drawsThemes = (page: RendererPage | null): boolean =>
+  page === 'index' || page === 'tray'
 
 /** Only the app's main frame may load theme assets; iframes and external pages are blocked. */
 export function mayRequestThemeAsset(

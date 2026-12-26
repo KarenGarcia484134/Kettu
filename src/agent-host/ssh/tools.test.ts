@@ -9,12 +9,16 @@ import {
 import { SshExecAbortedError } from './client-pool'
 import {
   SSH_EXEC,
+  SSH_FORWARD_PORT,
+  SSH_LIST_PORTS,
   SSH_LIST_SERVERS,
+  SSH_READ_FILE,
   SSH_REQUEST_ACCESS,
   SSH_TOOLS,
   SshTools,
   type SshAccessAnswer,
   type SshExecAnswer,
+  type SshToolsDeps,
 } from './tools'
 
 const STANDARD_SERVER: ManagedSshServer = {
@@ -50,7 +54,7 @@ const VAULT: SshVaultSnapshot = {
   plainTextSecrets: false,
 }
 
-function createHarness(options: { waitMs?: number } = {}) {
+function createHarness(options: { waitMs?: number; deps?: Partial<SshToolsDeps> } = {}) {
   let execResolve: ((answer: SshExecAnswer) => void) | null = null
   let accessResolve: ((answer: SshAccessAnswer) => void) | null = null
   const execAsks: string[] = []
@@ -66,7 +70,7 @@ function createHarness(options: { waitMs?: number } = {}) {
     hostName: () => 'Test Host',
     vault: () => VAULT,
     secrets: () => ({ byId: {}, plainText: false }),
-    sessionMode: () => ({ mode: 'auto', unattended: false, agentName: 'agy' }),
+    sessionMode: () => ({ mode: 'auto', tier: 'ask', unattended: false, agentName: 'agy' }),
     askAccess: () => {
       const entryId = `access-${accessAsks.length + 1}`
       accessAsks.push(entryId)
@@ -105,6 +109,7 @@ function createHarness(options: { waitMs?: number } = {}) {
       told.push({ sessionId, text })
     },
     waitMs: options.waitMs ?? 50,
+    ...options.deps,
   })
 
   const execSpy = vi.spyOn(tools.pool, 'exec').mockResolvedValue({
@@ -792,6 +797,330 @@ describe('SshTools approval wait and late-answer contract', () => {
   })
 })
 
+describe('SshTools after the master switch goes off', () => {
+  it('voids cards asked before it: a late approval runs nothing and grants nothing', async () => {
+    const h = createHarness()
+    const caller = { sessionId: 's-off' } as never
+    h.tools.leases.grant({
+      sessionId: 's-off',
+      agentName: 'agy',
+      servers: [PROD_SERVER],
+      level: 'exec',
+      durationMinutes: 15,
+      approvedByDevice: 'Mac',
+    })
+    const run = h.tools.call(
+      SSH_EXEC,
+      { servers: ['prod-web-01'], command: 'sudo systemctl restart nginx' },
+      caller,
+    )
+    const access = h.tools.call(
+      SSH_REQUEST_ACCESS,
+      { servers: ['stage-web-01'], level: 'exec', reason: 'Look at the logs' },
+      caller,
+    )
+    await vi.waitFor(() => {
+      expect(h.execAsks).toHaveLength(1)
+      expect(h.accessAsks).toHaveLength(1)
+    })
+
+    h.tools.disconnectAll()
+    h.answerExec({ decision: 'run', canary: false })
+    h.answerAccess({ decision: 'allow', durationMinutes: 15 })
+
+    await Promise.all([run, access])
+    await vi.waitFor(() => {
+      expect(h.execUpdates.at(-1)?.changes).toMatchObject({ outcome: { kind: 'ended' } })
+      expect(h.accessSettlements.at(-1)?.outcome).toEqual({ kind: 'ended' })
+    })
+    expect(h.execSpy).not.toHaveBeenCalled()
+    expect(h.tools.leases.listActive()).toEqual([])
+  })
+
+  const AUTO = { mode: 'auto', tier: 'auto', unattended: false, agentName: 'agy' } as const
+  const ASK = { mode: 'ask', tier: 'ask', unattended: false, agentName: 'agy' } as const
+
+  it.each([
+    ['ssh_request_access in Auto', AUTO, SSH_REQUEST_ACCESS],
+    ['ssh_request_access in Ask', ASK, SSH_REQUEST_ACCESS],
+    ['ssh_read_file in Auto', AUTO, SSH_READ_FILE],
+    ['ssh_exec in Auto', AUTO, SSH_EXEC],
+    ['ssh_exec needing a card in Auto', AUTO, SSH_EXEC, 'prod-web-01'],
+    ['ssh_list_ports in Auto', AUTO, SSH_LIST_PORTS],
+    ['ssh_forward_port in Auto', AUTO, SSH_FORWARD_PORT],
+    ['a Bot asking in Auto', AUTO, SSH_REQUEST_ACCESS, 'stage-web-01', true],
+    ['a Bot asking in Ask', ASK, SSH_REQUEST_ACCESS, 'stage-web-01', true],
+  ])(
+    'stops %s when it goes off during the host trust check',
+    async (_label, info, tool, alias = 'stage-web-01', bot = false) => {
+      const grantBotAccess = vi.fn(() => Promise.resolve())
+      const askBotAccess = vi.fn(() => null)
+      const recordExecDirect = vi.fn(() => 'direct-1')
+      const h = createHarness({
+        deps: {
+          sessionMode: () => info,
+          recordExecDirect,
+          ...(bot
+            ? {
+                botGrants: () => ({ botName: 'Ops', canExec: true, servers: [] }),
+                grantBotAccess,
+                askBotAccess,
+              }
+            : {}),
+        },
+      })
+      const readSpy = vi.spyOn(h.tools.pool, 'readFile').mockRejectedValue(new Error('reached'))
+      const forwardSpy = vi
+        .spyOn(h.tools.portForwards, 'start')
+        .mockRejectedValue(new Error('reached'))
+      let trust!: (trusted: boolean) => void
+      const trustSpy = vi.spyOn(h.tools.pool, 'isServerHostTrusted').mockReturnValue(
+        new Promise((resolve) => {
+          trust = resolve
+        }),
+      )
+      const call = h.tools.call(
+        tool,
+        {
+          server: alias,
+          servers: [alias],
+          level: 'read',
+          reason: 'Look at the logs',
+          path: '/var/log/syslog',
+          command: 'uptime',
+          remotePort: 3000,
+        },
+        { sessionId: 's-race' } as never,
+      )
+      expect(trustSpy).toHaveBeenCalledTimes(1)
+
+      h.tools.disconnectAll()
+      trust(true)
+
+      const result = await call
+      expect(result.isError).toBe(true)
+      expect((result.content[0] as { text: string }).text).toContain('currently disabled')
+      expect(h.leaseSnapshots).toEqual([])
+      expect(h.execAsks).toEqual([])
+      expect(h.accessAsks).toEqual([])
+      expect(h.audits).toEqual([])
+      for (const spy of [
+        h.execSpy,
+        readSpy,
+        forwardSpy,
+        recordExecDirect,
+        grantBotAccess,
+        askBotAccess,
+      ]) {
+        expect(spy).not.toHaveBeenCalled()
+      }
+    },
+  )
+})
+
+describe('SshTools exec leases in Auto', () => {
+  const caller = { sessionId: 's-auto' } as never
+  const deps: Partial<SshToolsDeps> = {
+    sessionMode: () => ({ mode: 'auto', tier: 'auto', unattended: false, agentName: 'agy' }),
+  }
+
+  it.each([
+    ['production', 'prod-web-01', 'uptime'],
+    ['high-risk', 'stage-web-01', 'rm -rf /var/lib/app'],
+  ])('grants no lease for a %s command that waits for a card', async (_label, alias, command) => {
+    for (const answer of [
+      { decision: 'deny' },
+      { decision: 'expired' },
+      { decision: 'run', canary: false },
+    ] as SshExecAnswer[]) {
+      const h = createHarness({ waitMs: 5_000, deps })
+      const call = h.tools.call(SSH_EXEC, { servers: [alias], command }, caller)
+      await vi.waitFor(() => expect(h.execAsks).toHaveLength(1))
+      expect(h.tools.leases.listActive()).toEqual([])
+      h.answerExec(answer)
+      await call
+      expect(h.execSpy).toHaveBeenCalledTimes(answer.decision === 'run' ? 1 : 0)
+      expect(h.leaseSnapshots).toEqual([])
+      h.tools.disconnectAll()
+    }
+  })
+
+  it('grants no lease when the session cannot show the card', async () => {
+    const h = createHarness({ deps: { ...deps, askExec: () => null } })
+    const result = await h.tools.call(
+      SSH_EXEC,
+      { servers: ['prod-web-01'], command: 'uptime' },
+      caller,
+    )
+    expect(result.isError).toBe(true)
+    expect(h.leaseSnapshots).toEqual([])
+  })
+
+  it('still runs an ordinary command without a card and grants its lease', async () => {
+    const h = createHarness({ deps })
+    const result = await h.tools.call(
+      SSH_EXEC,
+      { servers: ['stage-web-01'], command: 'uptime' },
+      caller,
+    )
+    expect(result.isError).toBeUndefined()
+    expect(h.execAsks).toEqual([])
+    expect(h.execSpy).toHaveBeenCalledTimes(1)
+    expect(h.tools.leases.hasAccess('s-auto', [STANDARD_SERVER.id], 'exec')).toBe(true)
+    h.tools.disconnectAll()
+  })
+})
+
+describe('SshTools production servers below Full access (#8807)', () => {
+  const caller = { sessionId: 's-prod' } as never
+  type Info = ReturnType<SshToolsDeps['sessionMode']>
+  const AUTO: Info = { mode: 'auto', tier: 'auto', unattended: false, agentName: 'agy' }
+  const FULL: Info = { mode: 'full_access', tier: 'full', unattended: false, agentName: 'agy' }
+  const READS = [
+    [SSH_READ_FILE, { path: '/var/log/syslog' }],
+    [SSH_LIST_PORTS, {}],
+    [SSH_FORWARD_PORT, { remotePort: 3000 }],
+  ] as const
+
+  function start(info: Info, deps: Partial<SshToolsDeps> = {}) {
+    const state = { info }
+    const h = createHarness({ waitMs: 5_000, deps: { sessionMode: () => state.info, ...deps } })
+    vi.spyOn(h.tools.pool, 'isServerHostTrusted').mockResolvedValue(true)
+    const reached = vi.fn()
+    const reach = () => {
+      reached()
+      return Promise.reject(new Error('reached'))
+    }
+    vi.spyOn(h.tools.pool, 'readFile').mockImplementation(reach)
+    vi.spyOn(h.tools.portForwards, 'start').mockImplementation(reach)
+    h.execSpy.mockImplementation(reach)
+    const ask = (alias: string) =>
+      h.tools.call(
+        SSH_REQUEST_ACCESS,
+        { servers: [alias], level: 'read', reason: 'Look at the logs' },
+        caller,
+      )
+    return { ...h, state, reached, ask }
+  }
+
+  it.each(READS)(
+    'opens no production server with %s before the user confirms',
+    async (tool, args) => {
+      const h = start(AUTO)
+      const result = await h.tools.call(tool, { server: 'prod-web-01', ...args }, caller)
+      expect((result.content[0] as { text: string }).text).toContain('ssh_request_access')
+      expect(h.reached).not.toHaveBeenCalled()
+      expect(h.tools.leases.listActive()).toEqual([])
+
+      await h.tools.call(tool, { server: 'stage-web-01', ...args }, caller)
+      expect(h.reached).toHaveBeenCalledTimes(1)
+      h.tools.disconnectAll()
+    },
+  )
+
+  it('asks for access once and then reads within the lease', async () => {
+    const h = start(AUTO)
+    const asked = h.ask('prod-web-01')
+    await vi.waitFor(() => expect(h.accessAsks).toHaveLength(1))
+    h.answerAccess({ decision: 'allow', durationMinutes: 30 })
+    await asked
+    for (const [tool, args] of READS) {
+      await h.tools.call(tool, { server: 'prod-web-01', ...args }, caller)
+    }
+    expect(h.reached).toHaveBeenCalledTimes(READS.length)
+    expect(h.accessAsks).toHaveLength(1)
+    await h.ask('stage-web-01')
+    expect(h.accessAsks).toHaveLength(1)
+    h.tools.disconnectAll()
+  })
+
+  it('does not take access Full access gave itself for an answer of the user', async () => {
+    const h = start(FULL)
+    const read = () =>
+      h.tools.call(SSH_READ_FILE, { server: 'prod-web-01', path: '/etc/hosts' }, caller)
+    await read()
+    expect(h.reached).toHaveBeenCalledTimes(1)
+    expect(h.accessAsks).toEqual([])
+    h.state.info = { ...FULL, tier: 'auto', outside: true }
+    await read()
+    expect(h.reached).toHaveBeenCalledTimes(1)
+    h.state.info = FULL
+    await read()
+    expect(h.reached).toHaveBeenCalledTimes(2)
+    h.tools.disconnectAll()
+  })
+
+  it('asks for a Bot without a grant, except in Full access or for other servers', async () => {
+    const grantBotAccess = vi.fn(() => Promise.resolve())
+    const askBotAccess = vi.fn(() => ({
+      entryId: 'bot-ask',
+      answer: Promise.resolve({ decision: 'deny' } as const),
+    }))
+    const h = start(AUTO, {
+      botGrants: () => ({ botName: 'Ops', canExec: true, servers: [] }),
+      grantBotAccess,
+      askBotAccess: askBotAccess as never,
+    })
+    await h.ask('prod-web-01')
+    expect(askBotAccess).toHaveBeenCalledTimes(1)
+    expect(grantBotAccess).not.toHaveBeenCalled()
+    await h.ask('stage-web-01')
+    h.state.info = FULL
+    await h.ask('prod-web-01')
+    expect(askBotAccess).toHaveBeenCalledTimes(1)
+    expect(grantBotAccess).toHaveBeenCalledTimes(2)
+    h.tools.disconnectAll()
+  })
+
+  it('tells whose turn asked for a Bot, also when the card is answered in a later one', async () => {
+    const grantBotAccess = vi.fn<NonNullable<SshToolsDeps['grantBotAccess']>>(async () => {})
+    let answer!: (value: unknown) => void
+    const h = start(FULL, {
+      botGrants: () => ({ botName: 'Ops', canExec: true, servers: [] }),
+      grantBotAccess,
+      askBotAccess: (() => ({
+        entryId: 'bot-ask',
+        answer: new Promise((resolve) => {
+          answer = resolve
+        }),
+      })) as never,
+    })
+    const given = () => grantBotAccess.mock.calls.map(([, grant]) => grant.outside)
+    await h.ask('prod-web-01')
+    expect(given()).toEqual([false])
+    h.state.info = { ...FULL, tier: 'auto', outside: true }
+    const waiting = h.ask('prod-web-01')
+    await vi.waitFor(() => expect(answer).toBeDefined())
+    h.state.info = FULL
+    answer({ decision: 'allow_once', level: 'exec' })
+    await waiting
+    expect(given()).toEqual([false, true])
+    h.tools.disconnectAll()
+  })
+
+  it("shows a card for a Bot's risky commands only when someone else set off the turn", async () => {
+    const h = start(FULL, {
+      botGrants: () => ({
+        botName: 'Ops',
+        canExec: true,
+        servers: [{ serverId: PROD_SERVER.id, level: 'exec' }],
+      }),
+    })
+    const run = () =>
+      h.tools.call(SSH_EXEC, { servers: ['prod-web-01'], command: 'uptime' }, caller)
+    await run()
+    expect(h.execAsks).toEqual([])
+    expect(h.reached).toHaveBeenCalledTimes(1)
+    h.state.info = { ...FULL, tier: 'auto', outside: true }
+    const waiting = run()
+    await vi.waitFor(() => expect(h.execAsks).toHaveLength(1))
+    h.answerExec({ decision: 'deny' })
+    await waiting
+    expect(h.reached).toHaveBeenCalledTimes(1)
+    h.tools.disconnectAll()
+  })
+})
+
 describe('SshTools content text output for content-only MCP clients (#6543)', () => {
   afterEach(() => {
     vi.useRealTimers()
@@ -820,7 +1149,7 @@ describe('SshTools content text output for content-only MCP clients (#6543)', ()
       hostName: () => 'Test Host',
       vault: () => customVault,
       secrets: () => ({ byId: {}, plainText: false }),
-      sessionMode: () => ({ mode: 'auto', unattended: false, agentName: 'agy' }),
+      sessionMode: () => ({ mode: 'auto', tier: 'ask', unattended: false, agentName: 'agy' }),
       askAccess: () => null,
       settleAccess: () => {},
       askExec: () => null,
@@ -1041,6 +1370,89 @@ describe('SshTools content text output for content-only MCP clients (#6543)', ()
     expect(h.audits.filter((a) => a.action === 'revoke')).toHaveLength(3)
     expect(h.tools.revokeLeasesFromUi(buildSshRevokeLeaseParams())).toBe(0)
 
+    h.tools.disconnectAll()
+  })
+})
+
+describe('SshTools server names', () => {
+  const caller = { sessionId: 's-names' } as never
+  const NAMED = { ...STANDARD_SERVER, name: 'caf\u00E9' }
+  const text = (result: { content: unknown[] }) => (result.content[0] as { text: string }).text
+
+  it('puts the name and the address of a server on its approval cards', async () => {
+    const askExec = vi.fn<SshToolsDeps['askExec']>(() => null)
+    const askBotAccess = vi.fn<NonNullable<SshToolsDeps['askBotAccess']>>(() => null)
+    const vault = () => ({ ...VAULT, servers: [NAMED, PROD_SERVER] })
+    const h = createHarness({ deps: { vault, askExec } })
+    h.tools.leases.grant({
+      ...{ sessionId: 's-names', agentName: 'agy', servers: [NAMED, PROD_SERVER] },
+      ...{ level: 'exec', durationMinutes: 15, approvedByDevice: 'Test Host' },
+    })
+    await h.tools.call(
+      SSH_EXEC,
+      { servers: ['cafe\u0301', 'prod-web-01'], command: 'reboot' },
+      caller,
+    )
+    const [first, second] = askExec.mock.calls[0]![1].targets
+    expect(first).toMatchObject({ name: 'caf\u00E9', endpoint: 'ops@10.0.0.11:22' })
+    expect(second).toMatchObject({ alias: 'prod-web-01', endpoint: 'ops@10.0.0.10:22' })
+    expect(second).not.toHaveProperty('name')
+
+    const bot = createHarness({
+      deps: {
+        ...{ vault, askBotAccess, grantBotAccess: async () => {} },
+        botGrants: () => ({ botName: 'Ops', canExec: true, servers: [] }),
+      },
+    })
+    const ask = { servers: ['caf\u00E9'], level: 'exec', reason: 'check' }
+    await bot.tools.call(SSH_REQUEST_ACCESS, ask, caller)
+    expect(askBotAccess.mock.calls[0]![1]).toMatchObject({
+      ...{ name: 'caf\u00E9', alias: 'stage-web-01', endpoint: 'ops@10.0.0.11:22' },
+    })
+    h.tools.disconnectAll()
+    bot.tools.disconnectAll()
+  })
+
+  it('names every server a name could mean and touches none', async () => {
+    const vault = () => ({ ...VAULT, servers: [NAMED, { ...PROD_SERVER, name: 'caf\u00E9' }] })
+    let granted: string[] | null = null
+    const h = createHarness({
+      deps: {
+        vault,
+        sessionMode: () => ({
+          ...{ mode: 'full_access', tier: 'full', unattended: false, agentName: 'agy' },
+        }),
+        botGrants: () =>
+          granted && {
+            ...{ botName: 'Ops', canExec: true },
+            servers: granted.map((serverId) => ({ serverId, level: 'exec' as const })),
+          },
+      },
+    })
+    const read = vi.spyOn(h.tools.pool, 'readFile')
+    const run = () => h.tools.call(SSH_EXEC, { servers: ['cafe\u0301'], command: 'uptime' }, caller)
+    const calls = [
+      await run(),
+      await h.tools.call(SSH_READ_FILE, { server: 'caf\u00E9', path: '/etc/hosts' }, caller),
+      await h.tools.call(SSH_REQUEST_ACCESS, { servers: ['caf\u00E9'], reason: 'x' }, caller),
+    ]
+    granted = []
+    calls.push(
+      await h.tools.call(SSH_REQUEST_ACCESS, { servers: ['caf\u00E9'], reason: 'x' }, caller),
+    )
+    for (const result of calls) {
+      expect(result.isError).toBe(true)
+      for (const part of ['ambiguous', 'stage-web-01', 'std-1', 'prod-web-01', 'prod-1']) {
+        expect(text(result)).toContain(part)
+      }
+    }
+    expect(h.execSpy).not.toHaveBeenCalled()
+    expect(read).not.toHaveBeenCalled()
+
+    // A Bot hears nothing of a server it has no grant for, so its own one is clear.
+    granted = [NAMED.id]
+    expect((await run()).isError).toBeUndefined()
+    expect(h.execSpy.mock.calls.map(([call]) => call.server.id)).toEqual([NAMED.id])
     h.tools.disconnectAll()
   })
 })

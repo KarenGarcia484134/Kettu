@@ -5,10 +5,15 @@
 
 import type { CallToolResult, Tool } from '@modelcontextprotocol/sdk/types.js'
 import type { AgentId } from '@shared/agents'
+import { isExternalStarter } from '@shared/external-mcp'
+import type { PluginAsked } from '@shared/plugin-asked'
 import { PluginRequestError } from '@shared/plugin-host'
 import { pluginToolName, toolTrigger, type PluginToolSchema } from '@shared/plugins'
+import type { RoutineHold } from '@shared/routines'
 import type { InstalledTool } from '../plugins/service'
 import type { LogFn } from '../storage'
+import { whileAsked } from './asked'
+import { PluginSessionCalls } from './session-calls'
 
 /** The most of a tool's answer an agent is given, cut at its end. */
 export const TOOL_RESULT_CHARS = 100_000
@@ -18,6 +23,8 @@ export interface PluginToolsDeps {
   installed(): InstalledTool[]
   /** The agent a session runs; null for one Kettu does not know. */
   agentOf?(sessionId: string): AgentId | null
+  /** How far the session's turn may go; null for the owner's own. Throws for one that is gone. */
+  holdOf?(sessionId: string): RoutineHold | null
   client: {
     activate(pluginId: string, trigger: string): Promise<void>
     call(pluginId: string, name: string, args: unknown[]): Promise<unknown>
@@ -116,6 +123,9 @@ function answerText(answer: unknown): string {
 }
 
 export class PluginTools {
+  /** The sessions whose agents a plugin's tools work for now. */
+  readonly sessionCalls = new PluginSessionCalls()
+
   constructor(private readonly deps: PluginToolsDeps) {}
 
   /** The tools by their names on the service. A name two plugins would share goes to the first. */
@@ -186,8 +196,17 @@ export class PluginTools {
     const checked = checkToolArguments(tool.inputSchema, input)
     if ('error' in checked) return failed(checked.error)
     try {
+      // An external MCP client is no session the plugin could work for.
+      const session = isExternalStarter(sessionId) ? null : sessionId
+      // Read before anything is awaited, since the session may be in another turn by then.
+      const hold = session === null ? null : (this.deps.holdOf?.(session) ?? null)
+      const asked: PluginAsked[] = session !== null && hold ? [{ session, hold }] : []
       await this.deps.client.activate(tool.pluginId, toolTrigger(tool.name))
-      const answer = await this.deps.client.call(tool.pluginId, tool.name, [checked.value])
+      const answer = await this.sessionCalls.during(tool.pluginId, session, () =>
+        whileAsked(asked, () =>
+          this.deps.client.call(tool.pluginId, tool.name, [checked.value, { session }]),
+        ),
+      )
       return { content: [{ type: 'text', text: answerText(answer) }] }
     } catch (error) {
       const reason = reasonOf(error)

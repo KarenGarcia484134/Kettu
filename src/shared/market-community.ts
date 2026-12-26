@@ -3,8 +3,12 @@
 // with ids of `kettu:` and the listing's id; workflows go into the workflow library, which records the
 // listing and version.
 
-import type { MarketAvatarPackSummary } from './avatar-packs'
+import type { AvatarPackState, MarketAvatarPackSummary } from './avatar-packs'
+import type { MarketCardSummary } from './market-cards'
+import { listingField, localeField, pickLocalized, textInLanguage } from './listing-locale'
 import type { CatalogServer } from './marketplace'
+import type { MarketAuthor, MarketPublisherCard, MarketTipSum } from './market-people'
+import type { ListedNative } from './plugin-native'
 import type { Workflow } from './workflow'
 import {
   LISTING_ID,
@@ -81,58 +85,46 @@ function matchesTargetScript(text: string, shortLocale: string): boolean {
   return false
 }
 
-/** 安全读取纯对象映射中的语言条目，避免命中原型链属性并兼容大小写差异。 */
-function ownLocaleText(
-  locales: Record<string, MarketLocaleText> | undefined,
-  key: string | undefined,
-): MarketLocaleText | undefined {
-  if (!locales || !key) return undefined
-  if (Object.hasOwn(locales, key)) return locales[key]
-  const lower = key.toLowerCase()
-  for (const [candidate, value] of Object.entries(locales)) {
-    if (candidate.toLowerCase() === lower) return value
-  }
-  return undefined
-}
+const MATCH_SOURCE = { exact: 'exact', region: 'prefix', english: 'en' } as const
 
 /**
- * 按「精确 locale -> 语言前缀 -> 默认英文（en）」顺序解析社区条目的本地化字段，
- * 跳过空字符串或仅含空白的值，并返回命中的层级。
+ * Resolves one localized field of a community listing in the shared listing fallback order
+ * (exact language, another region of it, English), skipping blank values; the caller falls back
+ * to the listing's own text.
  */
 function pickCommunityLocaleField(
   locales: Record<string, MarketLocaleText> | undefined,
   locale: string,
-  field: keyof MarketLocaleText,
+  field: 'title' | 'description' | 'about',
 ): { text: string; source: Exclude<CommunityLocaleMatch, 'raw'> } | null {
-  const { normalized, short, isEnglish } = normalizeLocale(locale)
-  const candidates: Array<{ key: string; source: Exclude<CommunityLocaleMatch, 'raw'> }> = []
-  if (normalized) candidates.push({ key: normalized, source: 'exact' })
-  if (short && short !== normalized) candidates.push({ key: short, source: 'prefix' })
-  if (!isEnglish) candidates.push({ key: 'en', source: 'en' })
-  for (const { key, source } of candidates) {
-    const value = ownLocaleText(locales, key)?.[field]?.trim()
-    if (value) return { text: value, source }
+  const texts: Record<string, string> = {}
+  for (const [language, entry] of Object.entries(locales ?? {})) {
+    // The service names a language's name `name`, and older ones `title` only.
+    const value = field === 'title' ? (entry?.name ?? entry?.title) : entry?.[field]
+    if (typeof value === 'string') texts[language] = value
   }
-  return null
+  const picked = pickLocalized(texts, locale)
+  if (!picked || picked.match === 'original') return null
+  return { text: picked.value.trim(), source: MATCH_SOURCE[picked.match] }
 }
 
-/** 返回社区条目在指定语言下的展示名称（精确 locale -> 语言前缀 -> 默认英文 -> 原始 name）。 */
+/**
+ * A community listing's name in `locale`, in the listing fallback order (that language, another
+ * region of it, English, the original); the original answers its own language first.
+ */
 export function communityName(
-  item: Pick<CommunityItem, 'name' | 'locales'>,
+  item: Pick<CommunityItem, 'name' | 'locales'> & { language?: string | null },
   locale: string,
 ): string {
-  return pickCommunityLocaleField(item.locales, locale, 'title')?.text ?? item.name
+  return listingField(item, 'name', locale)?.value ?? item.name
 }
 
-/** 返回社区条目在指定语言下的展示简介（精确 locale -> 语言前缀 -> 默认英文 -> 原始 description；无则返回 null）。 */
+/** A community listing's one line in `locale`, in the same order as its name; null without one. */
 export function communityDescription(
-  item: Pick<CommunityItem, 'description' | 'locales'>,
+  item: Pick<CommunityItem, 'description' | 'locales'> & { language?: string | null },
   locale: string,
 ): string | null {
-  return (
-    pickCommunityLocaleField(item.locales, locale, 'description')?.text ??
-    (item.description.trim() || null)
-  )
+  return listingField(item, 'description', locale)?.value || null
 }
 
 /**
@@ -171,44 +163,107 @@ export function communityAbout(
   return resolveCommunityAbout(item, locale)?.text ?? null
 }
 
+/** Whether any language has text of its own; example requests alone do not count. */
+export function hasCommunityLocaleText(
+  locales: Record<string, MarketLocaleText> | undefined,
+): boolean {
+  return Object.values(locales ?? {}).some(
+    (entry) => entry.name || entry.title || entry.description || entry.about || entry.readme,
+  )
+}
+
 /**
- * 将本地补充的多语言文本（如已安装工作流/插件包自带的 locales）合入社区条目的 locales，
- * 仅补齐缺失或空白字段，不覆盖云端已返回的本地化 title / description / about。
+ * Adds the text an item's own files give by language to its listing's. The author's words come
+ * first: the listing's own text the author wrote stays, the files' text replaces a machine
+ * translation of the same language or one of unknown origin, and fills a language without any.
  */
 export function mergeCommunityLocales<T extends { locales?: Record<string, MarketLocaleText> }>(
   item: T,
   extra: Record<string, MarketLocaleText> | undefined,
 ): T {
-  if (!extra) return item
-  const entries = Object.entries(extra)
-  if (entries.length === 0) return item
+  if (!extra || Object.keys(extra).length === 0) return item
   const merged: Record<string, MarketLocaleText> = { ...(item.locales ?? {}) }
+  const names = localeField(extra, 'name')
+  const lines = localeField(extra, 'description')
   let changed = false
-  for (const [lang, incoming] of entries) {
-    const existingKey = Object.keys(merged).find(
-      (candidate) => candidate.toLowerCase() === lang.toLowerCase(),
-    )
-    const targetKey = existingKey ?? lang
-    const existing = merged[targetKey]
-    const title = existing?.title?.trim() ? existing.title : incoming.title?.trim() || undefined
-    const description = existing?.description?.trim()
-      ? existing.description
-      : incoming.description?.trim() || undefined
-    const about = existing?.about?.trim() ? existing.about : incoming.about?.trim() || undefined
-    if (
-      title !== existing?.title ||
-      description !== existing?.description ||
-      about !== existing?.about
-    ) {
-      merged[targetKey] = {
-        ...(title !== undefined ? { title } : {}),
-        ...(description !== undefined ? { description } : {}),
-        ...(about !== undefined ? { about } : {}),
-      }
-      changed = true
+  const put = (key: string, name?: string, description?: string, about?: string) => {
+    const existing = merged[key]
+    const authored = existing?.origin === 'author'
+    const heldName = (existing?.name ?? existing?.title)?.trim()
+    const next: MarketLocaleText = { ...existing }
+    if (name && name !== heldName && !(authored && heldName)) {
+      delete next.name
+      next.title = name
     }
+    if (description && !(authored && existing?.description?.trim())) next.description = description
+    if (about && !existing?.about?.trim()) next.about = about
+    if (
+      next.title === existing?.title &&
+      next.description === existing?.description &&
+      next.about === existing?.about
+    ) {
+      return
+    }
+    // The mark speaks for a whole entry, so it goes once none of the translation is left.
+    if (name && description && !next.about && !next.readme) {
+      delete next.origin
+      delete next.reviewed
+    }
+    merged[key] = next
+    changed = true
+  }
+  for (const [lang, incoming] of Object.entries(extra)) {
+    const key =
+      Object.keys(merged).find((candidate) => candidate.toLowerCase() === lang.toLowerCase()) ??
+      lang
+    put(key, names[lang], lines[lang], incoming.about?.trim())
+  }
+  // Files that say `zh` also speak for a translation the service filed under `zh-CN`.
+  for (const [key, entry] of Object.entries(item.locales ?? {})) {
+    if (entry.origin !== 'machine') continue
+    put(key, textInLanguage(names, key), textInLanguage(lines, key))
   }
   return changed ? { ...item, locales: merged } : item
+}
+
+/** Whether some of a listing's text is not known to be the author's, so its files may say better. */
+export function lacksAuthorText(locales: Record<string, MarketLocaleText> | undefined): boolean {
+  const written = Object.values(locales ?? {}).filter((entry) => hasCommunityLocaleText({ entry }))
+  return written.length === 0 || written.some((entry) => entry.origin !== 'author')
+}
+
+/** An item's name and one line as shown. */
+export interface ItemText {
+  name: string
+  description: string | null
+}
+
+/** The name and one line an installed item's own files give, with their translations. */
+export interface ItemFilesText {
+  name: string
+  description?: string | null
+  locales?: Record<string, MarketLocaleText>
+}
+
+/**
+ * An item's name and one line in `locale`, wherever it is shown: the author's own text in that
+ * language, then the listing's machine translation, then English, then the original. Without a
+ * known listing the item's own files answer alone.
+ */
+export function itemText(
+  listing: Pick<CommunityItem, 'name' | 'description' | 'locales' | 'language'> | null,
+  files: ItemFilesText | null,
+  locale: string,
+): ItemText {
+  const own = files
+    ? { name: files.name, description: files.description ?? '', locales: files.locales }
+    : null
+  const shown = listing ? mergeCommunityLocales(listing, files?.locales) : own
+  if (!shown) return { name: '', description: null }
+  return {
+    name: communityName(shown, locale),
+    description: communityDescription(shown, locale) ?? (own?.description.trim() || null),
+  }
 }
 
 /** 将工作流 locales 映射转为 MarketLocaleText 映射。 */
@@ -266,6 +321,8 @@ export interface CommunityItem {
   tags?: string[]
   /** 多语言标题与简介映射（云端可选返回）。 */
   locales?: Record<string, MarketLocaleText>
+  /** The BCP 47 tag of the language `name` and `description` are written in, when known. */
+  language?: string | null
   /** 运行时分层等级（云端可选返回）。 */
   runtimeTier?: MarketRuntimeTier
   visibility: ListingVisibility
@@ -274,12 +331,18 @@ export interface CommunityItem {
   version: string | null
   /** Null for an Only me listing, whose installs are not counted for anyone to see. */
   installs: number | null
+  /** Who published it, with their name and picture; absent from an older service. */
+  publisher?: MarketPublisherCard
+  /** The points it was given; absent from an older service. */
+  tips?: MarketTipSum
   updatedAt: string
   /** A workflow's step names in order and those that wait for the user, as its publisher's check listed them. */
   steps?: string[]
   waits?: string[]
   /** What a plugin's version holds, as its publisher's check listed it; only for a plugin. */
   adds?: PublishAdds[]
+  /** The programs of its own a plugin brings, with the build each came from. */
+  native?: ListedNative
   /** A plugin's icon as a data URL, the host's checked copy of the one its version stores. */
   icon?: string | null
   /** Summary for theme listings so cards draw without downloading the package. */
@@ -288,6 +351,10 @@ export interface CommunityItem {
   themeImage?: string | null
   /** Summary for Bot avatar pack listings. */
   avatarPack?: MarketAvatarPackSummary
+  /** Checked preview data URLs for `avatarPack.sample` avatars, keyed by avatar id then state. */
+  avatarPackPreviews?: Record<string, Partial<Record<AvatarPackState, string>>>
+  /** When an agent uses a card, and what its columns hold. */
+  card?: MarketCardSummary
 }
 
 export interface CommunityDirectory {
@@ -297,8 +364,12 @@ export interface CommunityDirectory {
   items: CommunityItem[]
   /** The cursor of the next page; null on the last. */
   next: string | null
+  /** Total public listings matching the active query; null or absent on older hosts/services. */
+  total?: number | null
   /** The account's own Only me listings, which only its own hosts see. */
   yours: CommunityItem[]
+  /** Publishers whose name or handle starts with the words searched for, at most three. */
+  authors?: MarketAuthor[]
   /** Why the directory, or the account's own listings, could not be read. */
   error: string | null
 }
@@ -316,10 +387,21 @@ export type CommunityListing =
       icon?: string | null
       /** A theme's preview image as a data URL, checked by the host. */
       themeImage?: string | null
+      /** Checked preview data URLs for `avatarPack.sample` avatars, keyed by avatar id then state. */
+      avatarPackPreviews?: Record<string, Partial<Record<AvatarPackState, string>>>
+      /** The listing's screenshots as data URLs, checked by the host, in order. */
+      screenshots?: string[]
     }
   | { state: 'taken-down' }
   // Deleted, never there, or another account's Only me listing.
   | { state: 'gone' }
+
+/** The Kettu a listing needs when the one here is too old for it, and the one here. */
+export interface CommunityNeeds {
+  /** Null when the one here will do. */
+  kettu: string | null
+  current: string
+}
 
 /**
  * A workflow listing's flow as its current version's `workflow.yaml` reads, for its page before it
@@ -338,7 +420,7 @@ export type CommunityStanding =
 export interface CommunityInstalled {
   /** Always empty: clients from before Kettu stopped installing harness plugins require the field. */
   plugins: never[]
-  /** By listing id, for every skill, workflow and MCP server installed from the Kettu Marketplace. */
+  /** By listing id, for every skill, workflow, MCP server and card installed from the Marketplace. */
   standings: Record<string, CommunityStanding>
 }
 

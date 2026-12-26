@@ -1,7 +1,5 @@
 import {
-  lazy,
   memo,
-  Suspense,
   useEffect,
   useMemo,
   useRef,
@@ -23,7 +21,10 @@ import {
 } from '@hugeicons/core-free-icons'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
+import { lazyPart } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import type { ArtifactSummary, ArtifactWritingPlace, ThumbnailPart } from '@shared/artifacts'
+import { shownAccess } from '@shared/sharing'
 import type { AgentId } from '@shared/thread'
 import { Icon, MenuList, Popover } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
@@ -40,9 +41,13 @@ import { restoreArtifact, type ArtifactStanding } from '@renderer/stores/artifac
 import { useWritingPlace } from '@renderer/stores/artifact-writing'
 import { useChanges } from '@renderer/features/session/entries/artifact-changes'
 import { TurnDots } from '@renderer/features/session/turn-dots'
+import { buttonAction, buttonData } from '@renderer/features/theme-components/data'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
 import { artifactSharing, useArtifactShares, usePartThumbnails } from './artifact-host'
 import { ArtifactMenuItems } from './artifact-menu'
-import { DarkDocument, TileThumb, type OpenAt } from './artifact-tile'
+import { artifactData } from './artifact-data'
+import { ArtifactRoot, ThemedArtifact } from './artifact-part'
+import { DarkDocument, DiagramThumb, TileThumb, type OpenAt } from './artifact-tile'
 import { useMetaFit } from './meta-fit'
 import { useOutline } from './card-contents'
 import { changeNames } from './change-words'
@@ -55,7 +60,9 @@ import { useInView } from './use-in-view'
 import { useWaitingReplies } from './waiting-replies'
 import './artifact-card.css'
 
-const ShareButton = lazy(() => import('./share-popover').then((m) => ({ default: m.ShareButton })))
+const ShareButton = lazyPart(() =>
+  import('./share-popover').then((m) => ({ default: m.ShareButton })),
+)
 
 /**
  * How a card is drawn: the Artifacts page's tile; in the thread, across the column, by the write it
@@ -68,6 +75,9 @@ export type CardForm = 'tile' | 'created' | 'updated' | 'deleted'
 type Access = 'code' | 'public'
 
 const FAILED: Thumbnail = { state: 'failed' }
+
+/** A press that chooses a card: with which keys held. */
+export type SelectEvent = Pick<MouseEvent, 'metaKey' | 'ctrlKey' | 'shiftKey' | 'preventDefault'>
 
 /**
  * One artifact, the same on the Artifacts page and in the thread: its title, then a line of its
@@ -117,7 +127,7 @@ export const ArtifactCard = memo(function ArtifactCard({
   agentHost: string | null
   /** What the line says before the time while the artifact is there, part by part. */
   what: readonly string[]
-  /** When it was written, or opened here; the line ends with it. */
+  /** When the artifact's content was last modified; the line ends with it. */
   at: number | null
   /** Another host's name, after the time; never this computer's. */
   host?: string | null
@@ -140,18 +150,19 @@ export const ArtifactCard = memo(function ArtifactCard({
   selection?: {
     active: boolean
     selected: boolean
-    onToggle: (event: MouseEvent<HTMLButtonElement>) => void
+    onToggle: (event: SelectEvent) => void
   }
 }) {
   const { t } = useTranslation('artifacts')
   const card = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const more = useRef<HTMLButtonElement>(null)
-  const inView = useInView(card)
+  const themed = useThemeComponent('artifacts.card')
+  const inView = useInView(card, themed)
   const [contextPos, setContextPos] = useState<{ x: number; y: number } | null>(null)
   const [tipOpen, setTipOpen] = useState(false)
   const tipTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Mounted once Share... is chosen and kept, so its question about unpublishing outlives the panel.
+  // Mounted once Share... is chosen and kept, so a change under way outlives the closed panel.
   const [sharing, setSharing] = useState<boolean | null>(null)
   const kind = summary ? artifactKind(summary) : null
   const live = standing === 'live'
@@ -179,19 +190,31 @@ export const ArtifactCard = memo(function ArtifactCard({
   const seenFrom = unseen && seen != null ? seen : null
   const changes = useChanges(id, seenFrom, summary?.version ?? null, seenFrom !== null && inView)
   const outlined =
-    kind === 'slides' ? 'slides' : kind === 'canvas' && summary?.canvas ? 'canvas' : null
+    kind === 'slides' || kind === 'diagram'
+      ? kind
+      : kind === 'canvas' && summary?.canvas
+        ? 'canvas'
+        : null
   const outline = useOutline(id, summary?.version ?? 0, tile ? outlined : null, inView)
   const dark = useDark()
   // A document follows the theme as its sheet does; the version's own picture is the light one.
   const preview = <Preview thumbnail={thumbnail} kind={kind} title={title} />
   // A section's part is already in the theme.
   const picture =
-    parts &&
-    dark &&
-    kind === 'document' &&
-    still !== null &&
-    standing !== 'erased' &&
-    !(ownShown && part && 'section' in part) ? (
+    kind === 'diagram' && still !== null && standing !== 'erased' ? (
+      <DiagramThumb
+        id={id}
+        version={still}
+        page={part && 'page' in part ? part.page : null}
+        inView={inView}
+        fallback={preview}
+      />
+    ) : parts &&
+      dark &&
+      kind === 'document' &&
+      still !== null &&
+      standing !== 'erased' &&
+      !(ownShown && part && 'section' in part) ? (
       <DarkDocument id={id} version={still} inView={inView} fallback={preview} />
     ) : (
       preview
@@ -215,9 +238,13 @@ export const ArtifactCard = memo(function ArtifactCard({
     id,
     title,
     version: summary?.version ?? 0,
+    latest: true,
     versions: summary?.version ?? 0,
     files: summary?.files ?? 0,
     sessionId: summary?.sessionId ?? '',
+    kind: summary ? artifactKind(summary) : 'web',
+    project: summary?.project ?? '',
+    scratch: summary?.scratch ?? false,
     deletedAt: summary?.deletedAt ?? null,
     type: summary?.type ?? null,
   }
@@ -295,6 +322,20 @@ export const ArtifactCard = memo(function ArtifactCard({
     </span>
   )
 
+  const tilePicture = tile && (
+    <TileThumb
+      id={id}
+      version={summary.version}
+      kind={kind}
+      outline={outline}
+      changes={changes}
+      parts={parts}
+      inView={inView}
+      whole={preview}
+      opensAtRef={opensAt}
+      flipEnabled={!selecting}
+    />
+  )
   const panel =
     form === 'deleted' ? (
       <span className="k-art__panel">
@@ -314,20 +355,7 @@ export const ArtifactCard = memo(function ArtifactCard({
     ) : tile ? (
       <span className="k-art__panel">
         <Glow />
-        <span className="k-art__page">
-          <TileThumb
-            id={id}
-            version={summary.version}
-            kind={kind}
-            outline={outline}
-            changes={changes}
-            parts={parts}
-            inView={inView}
-            whole={preview}
-            opensAtRef={opensAt}
-            flipEnabled={!selecting}
-          />
-        </span>
+        <span className="k-art__page">{tilePicture}</span>
       </span>
     ) : (
       <span className="k-art__panel">
@@ -336,61 +364,60 @@ export const ArtifactCard = memo(function ArtifactCard({
       </span>
     )
 
+  const press = (event: SelectEvent) => {
+    hideTip()
+    if (selection && (selecting || isMod(event) || event.shiftKey)) {
+      event.preventDefault()
+      selection.onToggle(event)
+      return
+    }
+    onOpen(opensAt.current ?? undefined)
+  }
+  // What the element that opens the card does beside a press, whoever draws it.
+  const gestures = {
+    'data-artifact-card': form === 'tile' ? id : undefined,
+    'aria-pressed': selecting ? isSelected : pressed,
+    onContextMenu: hasMenu
+      ? (event: MouseEvent) => {
+          event.preventDefault()
+          hideTip()
+          setContextPos({ x: event.clientX, y: event.clientY })
+        }
+      : undefined,
+    onPointerEnter: tip
+      ? (event: PointerEvent<HTMLElement>) => {
+          if (event.pointerType === 'touch') return
+          scheduleTip()
+        }
+      : undefined,
+    onPointerLeave: tip ? hideTip : undefined,
+    onPointerDown: tip ? hideTip : undefined,
+    onFocus: tip
+      ? (event: FocusEvent<HTMLElement>) => {
+          if (event.currentTarget.matches(':focus-visible')) scheduleTip()
+        }
+      : undefined,
+    onBlur: tip ? hideTip : undefined,
+  }
+  // The context menu key opens the More menu, the card's menu for the keyboard.
+  const onMenuKey = (event: KeyboardEvent): boolean => {
+    if (selecting || (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')))
+      return false
+    event.preventDefault()
+    hideTip()
+    more.current?.click()
+    return true
+  }
+
   const button = (
     <button
       ref={buttonRef}
       type="button"
-      data-artifact-card={form === 'tile' ? id : undefined}
       tabIndex={page && !page.tabbable ? -1 : undefined}
       disabled={!opens}
-      aria-pressed={selecting ? isSelected : pressed}
-      onClick={(event) => {
-        hideTip()
-        if (selection && (selecting || isMod(event) || event.shiftKey)) {
-          event.preventDefault()
-          selection.onToggle(event)
-          return
-        }
-        onOpen(opensAt.current ?? undefined)
-      }}
-      onContextMenu={
-        hasMenu
-          ? (event) => {
-              event.preventDefault()
-              hideTip()
-              setContextPos({ x: event.clientX, y: event.clientY })
-            }
-          : undefined
-      }
-      onPointerEnter={
-        tip
-          ? (event: PointerEvent<HTMLButtonElement>) => {
-              if (event.pointerType === 'touch') return
-              scheduleTip()
-            }
-          : undefined
-      }
-      onPointerLeave={tip ? hideTip : undefined}
-      onPointerDown={tip ? hideTip : undefined}
-      onFocus={
-        tip
-          ? (event: FocusEvent<HTMLButtonElement>) => {
-              if (event.currentTarget.matches(':focus-visible')) scheduleTip()
-            }
-          : undefined
-      }
-      onBlur={tip ? hideTip : undefined}
-      onKeyDown={(event) => {
-        // The context menu key opens the More menu, the card's menu for the keyboard.
-        if (
-          !selecting &&
-          (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))
-        ) {
-          event.preventDefault()
-          hideTip()
-          more.current?.click()
-        }
-      }}
+      {...gestures}
+      onClick={press}
+      onKeyDown={onMenuKey}
       className="k-art__open"
     >
       <span className="k-art__head">
@@ -495,9 +522,53 @@ export const ArtifactCard = memo(function ArtifactCard({
     </button>
   )
 
-  return (
+  const tooltip = tip && tipOpen && !held && (
+    <CardTooltip anchor={themed ? card : buttonRef} tip={tip} onClose={() => setTipOpen(false)} />
+  )
+  const contextMenu = held && contextPos && (
+    <CardContextMenu
+      pos={contextPos}
+      target={target}
+      menu={menu}
+      canShare={live && summary !== null}
+      onShare={() => setSharing(true)}
+      onClose={() => setContextPos(null)}
+    />
+  )
+  const share = sharing !== null && summary && (
+    <span className="k-art__share">
+      <PartBoundary>
+        <ShareButton
+          id={id}
+          shown={summary.version}
+          head={summary.version}
+          canvas={target.kind === 'canvas'}
+          latest
+          open={sharing}
+          onOpenChange={setSharing}
+        />
+      </PartBoundary>
+    </span>
+  )
+  const moreMenu = (
+    <CardMoreMenu
+      buttonRef={more}
+      title={title}
+      target={target}
+      menu={menu}
+      canShare={live && summary !== null}
+      onShare={() => setSharing(true)}
+    />
+  )
+  const restore = () =>
+    void restoreArtifact(id).catch((error: unknown) =>
+      toast(errorMessage(error), undefined, { tone: 'warning' }),
+    )
+
+  const drawn = (
     <div
       ref={card}
+      data-kettu-slot="artifact-card"
       className="k-art"
       data-kind={kind ?? undefined}
       data-form={form}
@@ -508,19 +579,8 @@ export const ArtifactCard = memo(function ArtifactCard({
       data-selected={isSelected || undefined}
     >
       {button}
-      {tip && tipOpen && !held && (
-        <CardTooltip anchor={buttonRef} tip={tip} onClose={() => setTipOpen(false)} />
-      )}
-      {held && contextPos && (
-        <CardContextMenu
-          pos={contextPos}
-          target={target}
-          menu={menu}
-          canShare={live && summary !== null}
-          onShare={() => setSharing(true)}
-          onClose={() => setContextPos(null)}
-        />
-      )}
+      {tooltip}
+      {contextMenu}
       {changed && live && <span className="k-art__changed">{changed}</span>}
       {standing === 'deleted' && !selecting && (
         <span className="k-art__restore">
@@ -528,11 +588,7 @@ export const ArtifactCard = memo(function ArtifactCard({
             variant="secondary"
             size="sm"
             icon={<Icon icon={RotateLeft01Icon} size={13} />}
-            onClick={() =>
-              void restoreArtifact(id).catch((error: unknown) =>
-                toast(errorMessage(error), undefined, { tone: 'warning' }),
-              )
-            }
+            onClick={restore}
           >
             {t('menu.restore')}
           </Button>
@@ -540,32 +596,116 @@ export const ArtifactCard = memo(function ArtifactCard({
       )}
       {hasMenu && (
         // 位于标题右侧、卡片按钮之外，保持卡片自身的 Tab 焦点序独立；仅点击展开时才计算菜单项与挂载浮层。
-        <span className="k-art__more">
-          <CardMoreMenu
-            buttonRef={more}
-            title={title}
-            target={target}
-            menu={menu}
-            canShare={live && summary !== null}
-            onShare={() => setSharing(true)}
-          />
-        </span>
+        <span className="k-art__more">{moreMenu}</span>
       )}
-      {sharing !== null && summary && (
-        <span className="k-art__share">
-          <Suspense fallback={null}>
-            <ShareButton
-              id={id}
-              title={title}
-              shown={summary.version}
-              head={summary.version}
-              open={sharing}
-              onOpenChange={setSharing}
-            />
-          </Suspense>
-        </span>
-      )}
+      {share}
     </div>
+  )
+  if (!themed) return drawn
+
+  const shared = access && (tile || live) ? access : null
+  const versionText =
+    tile && seenFrom !== null && summary.version - seenFrom >= 2
+      ? t('card.versions', { from: seenFrom, to: summary.version })
+      : tile
+        ? t('card.version', { version: summary.version })
+        : null
+  const count =
+    outline &&
+    t(outline.kind === 'slides' ? 'card.slides' : 'card.pages', {
+      count: outline.kind === 'slides' ? outline.slides : outline.pages.length,
+    })
+  const buttons =
+    standing === 'deleted' && !selecting
+      ? [{ id: 'restore', label: t('menu.restore'), run: restore }]
+      : []
+  return (
+    <>
+      <ThemedArtifact
+        of={themed}
+        fallback={drawn}
+        timeAt={(now) => {
+          if (standing === 'deleted' && summary?.deletedAt != null) {
+            const left = { count: daysLeft(summary.deletedAt, now) }
+            return deletion
+              ? `${t('card.daysToRestore', left)} · ${longAgo(summary.deletedAt, now)}`
+              : t('card.daysLeft', left)
+          }
+          if (deletion) return restored ? t('card.restored') : null
+          return live && !writing && at !== null ? longAgo(at, now) : null
+        }}
+        data={artifactData({
+          place: form === 'tile' ? 'page' : 'thread',
+          title,
+          kind,
+          kindName,
+          version: summary?.version,
+          versionText,
+          did: form === 'tile' ? '' : form,
+          facts: tile
+            ? [kindName, count, versionText].filter((word): word is string => !!word)
+            : [...words],
+          count,
+          host: tile || live ? host : null,
+          agent,
+          note: live ? note : null,
+          state: standing,
+          shared,
+          sharedText: shared && t(`card.access.${shared}`),
+          replies: replies ?? 0,
+          unseen,
+          writing,
+          writingText: writing ? [t('card.writing'), place].filter(Boolean).join(' · ') : null,
+          open: pressed === true,
+          choosing: selecting,
+          chosen: isSelected,
+          off: !opens,
+          buttons: buttons.map(buttonData),
+        })}
+        actionOf={buttonAction(buttons)}
+        parts={{
+          check: selecting ? (
+            <span aria-hidden className="k-art__chk" data-state={isSelected ? 'on' : 'off'}>
+              {isSelected && <Icon icon={Tick02Icon} size={11} />}
+            </span>
+          ) : null,
+          picture:
+            form === 'deleted' ? null : (
+              <span className="k-art__page">{tile ? tilePicture : picture}</span>
+            ),
+          icon: (size) => (kind ? <Icon icon={KIND_ICON[kind]} size={size ?? 11} /> : null),
+          agent: (size) =>
+            agent ? <AgentMark agent={agent} size={size ?? 12} hostId={agentHost} /> : null,
+          changes: live ? changed : null,
+          dots: writing ? <TurnDots phase="working" /> : null,
+          menu: hasMenu ? (
+            <>
+              {moreMenu}
+              {share}
+            </>
+          ) : null,
+        }}
+        root={{
+          render: (
+            <ArtifactRoot
+              ref={card}
+              data-kettu-slot="artifact-card"
+              className="k-art"
+              data-kind={kind ?? undefined}
+              data-gone={live ? undefined : standing}
+              {...gestures}
+              tabIndex={!opens || (page && !page.tabbable) ? -1 : 0}
+              aria-label={title}
+              press={press}
+              off={!opens}
+              onMenuKey={onMenuKey}
+            />
+          ),
+        }}
+      />
+      {tooltip}
+      {contextMenu}
+    </>
   )
 })
 
@@ -588,7 +728,7 @@ function CardTooltip({
   tip,
   onClose,
 }: {
-  anchor: RefObject<HTMLButtonElement | null>
+  anchor: RefObject<HTMLElement | null>
   tip: ReactNode | (() => ReactNode)
   onClose: () => void
 }) {
@@ -751,14 +891,18 @@ function CardMorePopover({
 /** 产物公开发布状态标识：单次循环扫描避免在 Zustand selector 中分配临时数组。 */
 function useAccess(id: string): Access | null {
   return artifactSharing(id).useSharingStore((s) => {
+    // A first publish without an answer may have made a page that others can open.
+    const sent = s.status?.unanswered?.find((entry) => entry.id === id && !entry.unmatched)
+    if (sent) return sent.access === 'private' ? null : sent.access
     const pages = s.status?.published
     if (!pages || pages.length === 0) return null
     let hasCode = false
     for (let i = 0; i < pages.length; i++) {
       const page = pages[i]!
       if (page.id !== id) continue
-      if (page.access === 'public') return 'public'
-      if (page.access === 'code') hasCode = true
+      const access = shownAccess(page)
+      if (access === 'public') return 'public'
+      if (access === 'code') hasCode = true
     }
     return hasCode ? 'code' : null
   })

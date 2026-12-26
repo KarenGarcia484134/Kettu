@@ -13,6 +13,7 @@ import type {
   SessionSummary,
 } from '@shared/agent-host'
 import { pendingRequests, type PendingRequest } from '@shared/pending-requests'
+import { PLACED_EVENTS, PLACED_METHODS } from '@shared/plugin-placed'
 import { userWaitingCount } from '@shared/session-groups'
 import type { AgentId } from '@shared/thread'
 import type { TaskSummary } from '@shared/workflow'
@@ -32,6 +33,8 @@ export const ISLAND_HOST_METHODS = [
   'permissions.respond',
   'browser.answerOrigin',
   'computer.answerApp',
+  // The lines of plugins the user put on the island, of this computer's host alone.
+  ...PLACED_METHODS,
 ] as const satisfies readonly HostMethod[]
 
 export type IslandHostMethod = (typeof ISLAND_HOST_METHODS)[number]
@@ -47,6 +50,7 @@ export const ISLAND_HOST_EVENTS = [
   'task.removed',
   'bot.changed',
   'bot.removed',
+  ...PLACED_EVENTS,
 ] as const satisfies readonly HostEvent['type'][]
 
 const ISLAND_HOST_EVENT_SET: ReadonlySet<string> = new Set(ISLAND_HOST_EVENTS)
@@ -81,6 +85,9 @@ export interface HostFeedDeps {
   warn(message: string): void
 }
 
+/** What the task itself asks the user, as no request of a session tells it. */
+const OWN_NEEDS: ReadonlySet<string> = new Set(['review', 'person', 'question'])
+
 /** What the island keeps of a task, or null for one it cannot read, as from an older host. */
 function taskState(value: unknown): IslandTaskState | null {
   if (typeof value !== 'object' || value === null) return null
@@ -97,7 +104,7 @@ function taskState(value: unknown): IslandTaskState | null {
       task.needsYou === true &&
       task.status === 'running' &&
       !task.archivedAt &&
-      (kinds === null || kinds.some((kind) => kind === 'review' || kind === 'person')),
+      (kinds === null || kinds.some((kind) => OWN_NEEDS.has(kind))),
     steps: steps.map(({ id, name, state, sessionId }) => ({
       id,
       name,
@@ -276,19 +283,21 @@ export class HostFeed {
         if (followSessions) this.follow(summary)
         return true
       }
-      case 'session.removed':
-        this.sessions.delete(event.sessionId)
-        this.requests.delete(event.sessionId)
+      case 'session.removed': {
+        const hadSession = this.sessions.delete(event.sessionId)
+        const hadRequests = this.requests.delete(event.sessionId)
         this.readAt.delete(event.sessionId)
         this.reading.delete(event.sessionId)
-        return true
+        return hadSession || hadRequests
+      }
       case 'agent.status':
         this.agents.set(event.status.id, event.status)
         return true
-      case 'agent.removed':
-        this.agents.delete(event.agentId)
-        this.options.delete(event.agentId)
-        return true
+      case 'agent.removed': {
+        const hadAgent = this.agents.delete(event.agentId)
+        const hadOptions = this.options.delete(event.agentId)
+        return hadAgent || hadOptions
+      }
       case 'agent.options':
         this.options.set(event.options.agentId, event.options)
         return true

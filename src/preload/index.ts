@@ -5,21 +5,13 @@ import type { AppCommand, KettuApi, QuitRequest } from '@shared/ipc'
 import { isLocale, type Locale } from '@shared/locale'
 import { TERMINAL_METHODS, type TerminalEvent, type TerminalsApi } from '@shared/terminal-host'
 import { DEVICE_METHODS, type DeviceEvent } from '@shared/device-host'
-import {
-  REMOTE_DESKTOP_METHODS,
-  type RemoteDesktopBinaryViewerHandle,
-  type RemoteDesktopBinaryViewerOpenParams,
-  type RemoteDesktopEvent,
-  type RemoteDesktopViewerError,
-  type RemoteDesktopViewerInbound,
-  type RemoteDesktopViewerOutbound,
-  type RemoteDesktopViewerToHostControl,
-} from '@shared/remote-desktop'
+import { REMOTE_DESKTOP_METHODS, type RemoteDesktopEvent } from '@shared/remote-desktop'
 import { hostRequestLimit } from '@shared/host-request-limits'
 import { filePaths } from './attachments'
 import { HostsClient } from './hosts-client'
 import { hostTransport, invoke, send, subscribe } from './ipc'
 import { PortClient, type ClientPort } from './port-client'
+import { openRemoteDesktopBinaryViewer, ownClipboard } from './rd-viewer'
 
 const agents = new PortClient<HostEvent>({
   label: 'agent host',
@@ -75,131 +67,6 @@ const remoteDesktop = new PortClient<RemoteDesktopEvent>({
   lazy: true,
 })
 
-let nextRdViewerSessionId = 1
-const pendingRdViewerSessions = new Map<
-  number,
-  {
-    closed: boolean
-    attach: (port: ClientPort) => void
-    fail: (error: RemoteDesktopViewerError) => void
-  }
->()
-
-ipcRenderer.on('remote-desktop:viewer-port', (event, sessionId: number) => {
-  const [port] = event.ports as unknown as ClientPort[]
-  const entry = pendingRdViewerSessions.get(sessionId)
-  pendingRdViewerSessions.delete(sessionId)
-  if (!port) {
-    if (entry && !entry.closed) {
-      entry.fail({ code: 'unavailable', message: 'Remote host service is not running' })
-    }
-    return
-  }
-  if (!entry || entry.closed) {
-    port.close()
-    return
-  }
-  entry.attach(port)
-})
-
-function openRemoteDesktopBinaryViewer(
-  hostId: string | null,
-  params?: RemoteDesktopBinaryViewerOpenParams,
-): RemoteDesktopBinaryViewerHandle {
-  const sessionId = nextRdViewerSessionId++
-  const listeners = new Set<(message: RemoteDesktopViewerInbound) => void>()
-  const queuedInbound: RemoteDesktopViewerInbound[] = []
-  const queuedOutbound: RemoteDesktopViewerToHostControl[] = []
-  let port: ClientPort | null = null
-  let closed = false
-
-  const deliver = (message: RemoteDesktopViewerInbound): void => {
-    if (closed) return
-    if (listeners.size === 0) {
-      if (queuedInbound.length < 256) queuedInbound.push(message)
-      return
-    }
-    for (const listener of [...listeners]) listener(message)
-  }
-
-  const entry = {
-    closed: false,
-    attach: (nextPort: ClientPort): void => {
-      if (closed) {
-        nextPort.close()
-        return
-      }
-      port = nextPort
-      nextPort.onmessage = (ev: { data: unknown }) => {
-        if (closed || !ev.data || typeof ev.data !== 'object') return
-        deliver(ev.data as RemoteDesktopViewerInbound)
-      }
-      nextPort.start()
-      for (const msg of queuedOutbound.splice(0)) {
-        if (closed) break
-        nextPort.postMessage({
-          type: 'control',
-          message: msg,
-        } satisfies RemoteDesktopViewerOutbound)
-      }
-    },
-    fail: (error: RemoteDesktopViewerError): void => {
-      if (closed) return
-      deliver({ type: 'error', error })
-    },
-  }
-
-  if (typeof hostId !== 'string' || hostId.length === 0) {
-    queueMicrotask(() => {
-      deliver({ type: 'fallback-rpc', routeKind: 'local' })
-    })
-  } else {
-    pendingRdViewerSessions.set(sessionId, entry)
-    send('remote-desktop:open-viewer', sessionId, hostId, params)
-  }
-
-  return {
-    send(message) {
-      if (closed) return
-      if (port) {
-        port.postMessage({ type: 'control', message } satisfies RemoteDesktopViewerOutbound)
-      } else if (queuedOutbound.length < 128) {
-        queuedOutbound.push(message)
-      }
-    },
-    onMessage(listener) {
-      listeners.add(listener)
-      if (queuedInbound.length > 0) {
-        for (const msg of queuedInbound.splice(0)) {
-          if (closed || !listeners.has(listener)) break
-          listener(msg)
-        }
-      }
-      return () => {
-        listeners.delete(listener)
-      }
-    },
-    close() {
-      if (closed) return
-      closed = true
-      entry.closed = true
-      pendingRdViewerSessions.delete(sessionId)
-      listeners.clear()
-      queuedInbound.length = 0
-      queuedOutbound.length = 0
-      if (port) {
-        try {
-          port.postMessage({ type: 'close' } satisfies RemoteDesktopViewerOutbound)
-        } catch {
-          // Ignore close send errors.
-        }
-        port.close()
-        port = null
-      }
-    },
-  }
-}
-
 // Without a listener, main falls back to a native dialog instead of waiting forever.
 const quitListeners = new Set<(request: QuitRequest) => void>()
 ipcRenderer.on('app:confirm-quit', (_, request: QuitRequest) => {
@@ -208,6 +75,7 @@ ipcRenderer.on('app:confirm-quit', (_, request: QuitRequest) => {
     return
   }
   for (const listener of quitListeners) listener(request)
+  send('app:confirm-quit-shown', request.id)
 })
 
 // A command can arrive before the page subscribes, for example from a notification that
@@ -267,6 +135,7 @@ const onSshVaultChanged = subscribe('ssh-vault:changed')
 const onRemoteChanged = subscribe('remote:changed')
 const onRemoteUserForwardsChanged = subscribe('remote:user-forwards-changed')
 const onRemoteInboxChanged = subscribe('remote:inbox-changed')
+const onRemoteInboxAsks = subscribe('remote:inbox-asks')
 const onRemoteTransferEvent = subscribe('remote:transfer-event')
 const onConfigSyncChanged = subscribe('config-sync:changed')
 const onIslandChanged = subscribe('island:changed')
@@ -309,11 +178,13 @@ const api: KettuApi = {
   systemLocale: systemLocale(),
   app: {
     getInfo: () => invoke('app:get-info'),
+    userAtWindow: () => invoke('app:user-at-window'),
     defaultBrowser: () => invoke('app:default-browser'),
     dockIconStatus: () => invoke('app:dock-icon-status'),
     bundleIconStatus: () => invoke('app:bundle-icon-status'),
     captureRect: (rect) => invoke('app:capture-rect', rect),
     respondQuit: (id, answer) => invoke('app:respond-quit', id, answer),
+    restart: () => invoke('app:restart'),
     onConfirmQuit: (listener) => {
       quitListeners.add(listener)
       return () => {
@@ -350,6 +221,7 @@ const api: KettuApi = {
     setUnsavedGuards: (names) => send('app:set-unsaved-guards', names),
     setPageVisibility: (hidden) => send('app:page-visibility', Boolean(hidden)),
     syncColorMode: (mode) => send('window:color-mode', mode),
+    reportContent: (main, side) => send('window:content', main, side),
     closeWindow: () => send('app:close-window'),
     reloadWindow: () => send('app:reload-window'),
     quitByShortcut: () => send('app:quit-shortcut'),
@@ -377,6 +249,7 @@ const api: KettuApi = {
   },
   genui: {
     openFrame: (html) => invoke('genui:open-frame', html),
+    openPluginFrame: (html) => invoke('genui:open-plugin-frame', html),
     closeFrame: (url) => invoke('genui:close-frame', url),
   },
   remote: {
@@ -398,9 +271,11 @@ const api: KettuApi = {
     onOffer: onRemoteOffer,
     renameDevice: (id, name) => invoke('remote:rename-device', id, name),
     removeDevice: (id) => invoke('remote:remove-device', id),
+    disconnectDevice: (id) => invoke('remote:disconnect-device', id),
     activity: (id) => invoke('remote:activity', id),
     reset: () => invoke('remote:reset'),
     retryDirect: () => invoke('remote:retry-direct'),
+    listenChoices: () => invoke('remote:listen-choices'),
     retryRelay: () => invoke('remote:retry-relay'),
     measureRelays: () => invoke('remote:measure-relays'),
     useOwnRelay: (input) => invoke('remote:use-own-relay', input),
@@ -414,6 +289,8 @@ const api: KettuApi = {
     inboxStatus: () => invoke('remote:inbox-status'),
     chooseInboxDir: () => invoke('remote:inbox-choose-dir'),
     openInboxDir: () => invoke('remote:inbox-open-dir'),
+    pendingInboxAsks: () => invoke('remote:inbox-asks-pending'),
+    answerInboxAsk: (askId, receive) => invoke('remote:inbox-answer', askId, receive),
     listHostPorts: () => invoke('remote:list-host-ports'),
     downloadFile: (input) => invoke('remote:download-file', input),
     downloadArchive: (input) => invoke('remote:download-archive', input),
@@ -426,6 +303,7 @@ const api: KettuApi = {
     onChanged: onRemoteChanged,
     onUserForwardsChanged: onRemoteUserForwardsChanged,
     onInboxChanged: onRemoteInboxChanged,
+    onInboxAsks: onRemoteInboxAsks,
     onTransferEvent: onRemoteTransferEvent,
     onPairing: onRemotePairing,
   },
@@ -472,11 +350,14 @@ const api: KettuApi = {
     setAddresses: (id, addresses) => invoke('hosts:set-addresses', id, addresses),
     setRelayRoute: (id, route) => invoke('hosts:set-relay-route', id, route),
     remove: (id) => invoke('hosts:remove', id),
+    disconnect: (id) => invoke('hosts:disconnect', id),
     retry: () => invoke('hosts:retry'),
     measureRelays: () => invoke('hosts:measure-relays'),
     updateSsh: (id) => invoke('hosts:update-ssh', id),
     changeSsh: (id, address) => invoke('hosts:change-ssh', id, address),
     reconnect: (id) => invoke('hosts:reconnect', id),
+    setSshStartup: (id, startup) => invoke('hosts:set-ssh-startup', id, startup),
+    setSshIdleTimeout: (id, minutes) => invoke('hosts:set-ssh-idle-timeout', id, minutes),
     uninstall: (id, data) => invoke('hosts:uninstall', id, data),
     wslDistros: () => invoke('hosts:wsl-distros'),
     addWsl: (distro, startup) => invoke('hosts:add-wsl', distro, startup ?? 'on_launch'),
@@ -503,14 +384,17 @@ const api: KettuApi = {
     refresh: () => invoke('sharing:refresh'),
     connect: (token, accountId) => invoke('sharing:connect', token, accountId),
     remove: () => invoke('sharing:remove'),
-    publish: (id, version, target, access) =>
-      invoke('sharing:publish', id, version, target, access),
+    publish: (id, version, target, access, code) =>
+      invoke('sharing:publish', id, version, target, access, code ?? null),
     update: (id, version) => invoke('sharing:update', id, version),
-    setAccess: (id, access) => invoke('sharing:set-access', id, access),
+    setAccess: (id, access, code) => invoke('sharing:set-access', id, access, code ?? null),
+    setCode: (id, code) => invoke('sharing:set-code', id, code),
     newCode: (id) => invoke('sharing:new-code', id),
     openLink: (id) => invoke('sharing:open-link', id),
     visitors: (id) => invoke('sharing:visitors', id),
     unpublish: (id) => invoke('sharing:unpublish', id),
+    openPage: (ref) => invoke('sharing:open-page', ref),
+    stopPage: (ref) => invoke('sharing:stop-page', ref),
     setAuto: (enabled) => invoke('sharing:set-auto', enabled),
     onChanged: onSharingChanged,
   },
@@ -550,12 +434,16 @@ const api: KettuApi = {
     removeAgent: (agentId, trash) => invoke('settings:remove-agent', agentId, trash),
   },
   shortcuts: {
-    globalStatus: () => invoke('shortcuts:global-status'),
-    retryGlobal: () => invoke('shortcuts:retry-global'),
+    globalStatus: (id) => invoke('shortcuts:global-status', id),
+    retryGlobal: (id) => invoke('shortcuts:retry-global', id),
     onGlobalStatusChanged: onGlobalShortcutStatusChanged,
   },
+  areaCapture: {
+    start: () => invoke('area-capture:start'),
+    take: () => invoke('area-capture:take'),
+  },
   themes: {
-    get: () => invoke('themes:get'),
+    get: (options) => (options?.force ? invoke('themes:refresh') : invoke('themes:get')),
     install: () => invoke('themes:install'),
     installFolder: () => invoke('themes:install-folder'),
     replace: (token) => invoke('themes:replace', token),
@@ -565,6 +453,7 @@ const api: KettuApi = {
     installMarketplace: (listingId, options) =>
       invoke('themes:install-marketplace', listingId, options ?? {}),
     readCss: (id) => invoke('themes:read-css', id),
+    readComponents: (id) => invoke('themes:read-components', id),
     readTweakCss: (id) => invoke('themes:read-tweak-css', id),
     readCodeTheme: (id, asset) => invoke('themes:read-code-theme', id, asset),
     setTweak: (id, input) => invoke('themes:set-tweak', id, input),
@@ -591,14 +480,22 @@ const api: KettuApi = {
     chooseScratchRoot: (defaultPath = null) => invoke('dialog:choose-scratch-root', defaultPath),
     chooseRepository: (defaultPath = null) => invoke('dialog:choose-repository', defaultPath),
     chooseAgentBinary: (harnessId) => invoke('dialog:choose-agent-binary', harnessId),
+    useFoundBinary: (harnessId, path) => invoke('agents:use-found-binary', harnessId, path),
     chooseAgentFolder: () => invoke('dialog:choose-agent-folder'),
     chooseMcpbFile: () => invoke('dialog:choose-mcpb-file'),
     chooseExtensionFile: () => invoke('dialog:choose-extension-file'),
+    // Only a drop yields a File with a path, so a page names none itself.
+    droppedPath: (file) => filePaths([file], pathOf)[0] || null,
     choosePublishZip: () => invoke('dialog:choose-publish-zip'),
+    choosePath: (kind, current = null) => invoke('dialog:choose-path', kind, current),
+    chooseMigrationFolder: (defaultPath = null) =>
+      invoke('dialog:choose-migration-folder', defaultPath),
+    chooseMigrationPackage: (mode = 'auto') => invoke('dialog:choose-migration-package', mode),
     chooseShell: () => invoke('dialog:choose-shell'),
     exportConversation: (title, markdown) => invoke('dialog:export-conversation', title, markdown),
     exportUsage: (name, format, content) => invoke('dialog:export-usage', name, format, content),
     exportBot: (name, zip) => invoke('dialog:export-bot', name, zip),
+    exportFile: (name, content) => invoke('dialog:export-file', name, content),
     saveBotFile: (botId, path) => invoke('dialog:save-bot-file', botId, path),
   },
   debug: {
@@ -620,6 +517,13 @@ const api: KettuApi = {
     crashNotice: () => invoke('report:crash-notice'),
     dismissCrashNotice: () => invoke('report:dismiss-crash-notice'),
   },
+  graphics: {
+    get: () => invoke('graphics:get'),
+    setAcceleration: (on) => invoke('graphics:set-acceleration', on),
+    dismissNotice: () => invoke('graphics:dismiss-notice'),
+    restart: () => invoke('graphics:restart'),
+    reportLoad: (load) => send('window:load', load),
+  },
   diagnostics: {
     clearVerbose: () => invoke('diagnostics:clear-verbose'),
     recordActions: (actions) => send('diagnostics:actions', actions),
@@ -631,6 +535,7 @@ const api: KettuApi = {
   shell: {
     showDataFolder: () => invoke('shell:show-data-folder'),
     showItem: (path, withinRoot) => invoke('shell:show-item', path, withinRoot),
+    locateItem: (path) => invoke('shell:locate-item', path),
     openFile: (path, withinRoot) => invoke('shell:open-file', path, withinRoot),
   },
   editors: {
@@ -657,9 +562,10 @@ const api: KettuApi = {
   },
   nativePlugins: {
     list: () => invoke('native-plugins:list'),
-    install: (id) => invoke('native-plugins:install', id),
+    install: (id, acceptRecall) => invoke('native-plugins:install', id, acceptRecall ?? null),
     uninstall: (id) => invoke('native-plugins:uninstall', id),
-    setEnabled: (id, enabled) => invoke('native-plugins:set-enabled', id, enabled),
+    setEnabled: (id, enabled, acceptRecall) =>
+      invoke('native-plugins:set-enabled', id, enabled, acceptRecall ?? null),
     restart: (id) => invoke('native-plugins:restart', id),
     checkUpdates: (id) => invoke('native-plugins:check-updates', id ?? null),
     update: (id) => invoke('native-plugins:update', id),
@@ -671,9 +577,12 @@ const api: KettuApi = {
     status: () => invoke('computer:status'),
     requestPermission: (kind) => invoke('computer:request-permission', kind),
     appIcon: (path) => invoke('computer:app-icon', path),
+    pickApp: () => invoke('computer:pick-app'),
   },
   fileAccess: {
     status: () => invoke('file-access:status'),
+    startRecovery: (error) => invoke('file-access:start-recovery', error),
+    restart: () => invoke('file-access:restart'),
     openSettings: () => invoke('file-access:open-settings'),
     startAppDrag: () => invoke('file-access:start-app-drag'),
   },
@@ -682,10 +591,13 @@ const api: KettuApi = {
     hide: (id) => invoke('browser:hide', id),
     close: (id) => invoke('browser:close', id),
     newTab: (id) => invoke('browser:new-tab', id),
+    openTab: (id, url) => invoke('browser:open-tab', id, url),
+    restoreTab: (id, url) => invoke('browser:restore-tab', id, url),
     selectTab: (id, tab) => invoke('browser:select-tab', id, tab),
     closeTab: (id, tab) => invoke('browser:close-tab', id, tab),
     revokeTab: (id, tab) => invoke('browser:revoke-tab', id, tab),
     setBounds: (id, bounds) => invoke('browser:bounds', id, bounds),
+    setResizing: (resizing) => invoke('browser:resizing', resizing),
     navigate: (id, url) => invoke('browser:navigate', id, url),
     openLink: (id, url) => invoke('browser:open-link', id, url),
     back: (id) => invoke('browser:back', id),
@@ -714,6 +626,10 @@ const api: KettuApi = {
     answerAsk: (id, outcome) => invoke('browser:answer-ask', id, outcome),
     answerOrigin: (id, requestId, decision) =>
       invoke('browser:answer-origin', id, requestId, decision),
+    answerDialog: (id, dialogId, accept, promptText = null) =>
+      invoke('browser:answer-dialog', id, dialogId, accept, promptText),
+    acceptCertError: (id, certErrorId) => invoke('browser:accept-cert-error', id, certErrorId),
+    revokeCertException: (id, origin) => invoke('browser:revoke-cert-exception', id, origin),
     allowedSites: () => invoke('browser:allowed-sites'),
     removeAllowedSite: (projectPath, origin) =>
       invoke('browser:remove-allowed-site', projectPath, origin),
@@ -791,6 +707,7 @@ const api: KettuApi = {
     restartWhenIdle: () => invoke('update:restart-when-idle'),
     cancelRestartWhenIdle: () => invoke('update:cancel-restart-when-idle'),
     dismiss: () => invoke('update:dismiss'),
+    skip: (version) => invoke('update:skip', version),
     releaseNotes: (version, options) => invoke('update:release-notes', version, options),
     releaseNotesRange: (version, options) => invoke('update:release-notes-range', version, options),
     releaseNotesHighlight: (version, options) =>
@@ -815,6 +732,8 @@ const api: KettuApi = {
     create: (input) => requestHost('providers.create', input),
     update: (providerId, patch) => requestHost('providers.update', { providerId, patch }),
     setKey: (providerId, apiKey) => requestHost('providers.setKey', { providerId, apiKey }),
+    confirmKey: (providerId, endpoints) =>
+      requestHost('providers.confirmKey', { providerId, endpoints }),
     clearKey: (providerId) => requestHost('providers.clearKey', { providerId }),
     remove: (providerId) => requestHost('providers.remove', { providerId }),
     test: (input) => requestHost('providers.test', input),
@@ -869,7 +788,25 @@ const api: KettuApi = {
     onEvent: (listener) => remoteDesktop.onEvent(listener),
     onConnection: (listener) => remoteDesktop.onConnection(listener),
     openBinaryViewer: (hostId, params) => openRemoteDesktopBinaryViewer(hostId, params),
+    clipboard: ownClipboard,
   } as KettuApi['remoteDesktop'],
+  screenWindows: {
+    list: () => invoke('screen-windows:list'),
+    onChanged: subscribe('screen-windows:changed'),
+    open: (handover) => send('screen-window:open', handover),
+    focus: (hostId) => send('screen-window:focus', hostId),
+    askBack: (hostId) => send('screen-window:ask-back', hostId),
+    close: (hostId) => send('screen-window:close', hostId),
+  },
+  caret: { usualBlink: () => invoke('caret:usual-blink') },
+  unreadFiles: {
+    list: () => invoke('unread-files:list'),
+    retry: () => invoke('unread-files:retry'),
+    onChanged: subscribe('unread-files:changed'),
+  },
+  gitMenu: {
+    setState: (state) => send('app:set-git-menu', state),
+  },
 }
 
 contextBridge.exposeInMainWorld('kettu', api)

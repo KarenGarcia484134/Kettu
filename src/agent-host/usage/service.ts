@@ -5,7 +5,10 @@
 import { harnessOf } from '@shared/agents'
 import type { AgentId } from '@shared/thread'
 import type { ScanProgress } from '@shared/usage'
+import { startWalFolding, type WalFoldingOptions } from '../wal'
 import { UsageDb } from './db'
+import { FailedReads } from './failed-reads'
+import { releasePeerLogs } from './log-owners'
 import type { LogReader, ScanContext } from './model'
 import type { ScanRequest, ScanResult, UsageReply, UsageRequest } from './protocol'
 
@@ -16,6 +19,8 @@ export const NOTICE_MS = 200
  * the worker 100-200 ms on a year of logs, so more often would slow the scan it reports on.
  */
 export const CHANGE_MS = 1000
+/** How many sessions are settled at a time, so queries are answered in between. */
+const SETTLE_SESSIONS = 40
 
 export interface ScanOutcome {
   results: ScanResult[]
@@ -61,12 +66,16 @@ function throttle(run: () => void, ms: number): { call(): void; flush(): void } 
   }
 }
 
+/** How many messages of the readers are remembered. */
+const MOST_SAID = 2_000
+
 export function startUsageService(
   file: string,
   readers: readonly LogReader[],
   reply: (message: UsageReply) => void,
   now?: () => number,
   reclaimOptions?: UsageReclaimOptions,
+  walFolding?: WalFoldingOptions,
 ): (request: UsageRequest) => void {
   const log = (level: 'info' | 'warn' | 'error', message: string): void =>
     reply({ type: 'log', level, message })
@@ -83,6 +92,15 @@ export function startUsageService(
   let progress: ScanProgress | null = null
   const progressed = throttle(() => reply({ type: 'progress', progress }), NOTICE_MS)
   let scanning: AbortController | null = null
+  // What reading the logs said, so that the scans after it do not say it again.
+  const said = new Set<string>()
+  const logOnce: typeof log = (level, message) => {
+    if (said.has(message)) return
+    if (said.size >= MOST_SAID) said.clear()
+    said.add(message)
+    log(level, message)
+  }
+  const failedPeerLogs = new FailedReads()
   // Scans run one after another; a request during one waits for it.
   let queue: Promise<unknown> = Promise.resolve()
   const readerCache = new Map<AgentId, LogReader>(readers.map((reader) => [reader.agentId, reader]))
@@ -125,6 +143,10 @@ export function startUsageService(
   }
 
   if (db?.open) scheduleReclaim(reclaimStartDelayMs)
+  const opened = db
+  const stopWalFolding = opened?.open
+    ? startWalFolding({ 'usage database': (minBytes) => opened.foldWal(minBytes) }, log, walFolding)
+    : null
 
   function resolveReader(agentId: AgentId): LogReader | null {
     const cached = readerCache.get(agentId)
@@ -136,6 +158,26 @@ export function startUsageService(
     return derived
   }
 
+  /** Fills in what the logs just read leave out; stops early when `signal` aborts. */
+  async function settle(
+    store: UsageDb,
+    agents: readonly AgentId[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    try {
+      for (const agentId of agents) if (store.settleHidden(agentId) > 0) changed.call()
+      for (;;) {
+        if (closed || signal?.aborted) return
+        const { changed: rows, more } = store.settle(SETTLE_SESSIONS)
+        if (rows > 0) changed.call()
+        if (!more) return
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+    } catch (error) {
+      log('warn', `Working out what the logs leave out failed: ${(error as Error).message}`)
+    }
+  }
+
   async function scan(store: UsageDb, request: ScanRequest): Promise<ScanOutcome> {
     const controller = new AbortController()
     scanning = controller
@@ -144,11 +186,29 @@ export function startUsageService(
     const results: ScanResult[] = []
     let cancelled = false
     try {
+      try {
+        const released = await releasePeerLogs(
+          store,
+          request,
+          resolveReader,
+          {
+            signal: controller.signal,
+            log: logOnce,
+          },
+          failedPeerLogs,
+        )
+        if (released > 0) changed.call()
+      } catch (error) {
+        if (controller.signal.aborted) return { results, cancelled: true }
+        log('warn', `Checking who owns shared logs failed: ${(error as Error).message}`)
+      }
       const ignoreCursors = new Set(request.ignoreCursors ?? [])
       for (const agentId of request.agents) {
         const reader = resolveReader(agentId)
         if (!reader) continue
         const extraPaths = request.extraPaths?.[agentId]
+        const excludePaths = request.excludePaths?.[agentId]
+        const peerPaths = request.peerPaths?.[agentId]
         const ignoreCursor = ignoreCursors.has(agentId)
         const context: ScanContext = {
           env: request.envs[agentId] ?? {},
@@ -156,9 +216,11 @@ export function startUsageService(
           platform: request.platform,
           signal: controller.signal,
           ...(extraPaths && extraPaths.length > 0 ? { extraPaths } : {}),
+          ...(excludePaths && excludePaths.length > 0 ? { excludePaths } : {}),
+          ...(peerPaths && peerPaths.length > 0 ? { peerPaths } : {}),
           cursor: (id) => (ignoreCursor ? null : store.cursor(id)),
-          commit: (rows, cursor) => {
-            if (store.write(rows, cursor) > 0) changed.call()
+          commit: (rows, cursor, totals) => {
+            if (store.write(rows, cursor, totals) > 0) changed.call()
           },
           plan: (files, bytes) => {
             progress!.files += files
@@ -170,7 +232,7 @@ export function startUsageService(
             progress!.doneBytes += bytes
             progressed.call()
           },
-          log: (level, message) => log(level, `${agentId}: ${message}`),
+          log: (level, message) => logOnce(level, `${agentId}: ${message}`),
         }
         try {
           results.push({ agentId, found: await reader.scan(context), error: null })
@@ -180,10 +242,11 @@ export function startUsageService(
             break
           }
           const message = (error as Error)?.message ?? String(error)
-          log('warn', `Reading ${agentId}'s logs failed: ${message}`)
+          logOnce('warn', `Reading ${agentId}'s logs failed: ${message}`)
           results.push({ agentId, found: null, error: message })
         }
       }
+      await settle(store, request.agents, controller.signal)
     } finally {
       scanning = null
       progress = null
@@ -226,6 +289,7 @@ export function startUsageService(
             ? () => scan(store, request)
             : async () => {
                 store.removeLogs(request.agentId, request.includeAdded)
+                said.clear()
                 // Reset cached reader state (such as Codex deferred rollouts) before re-import.
                 const base = readers.find((reader) => reader.agentId === harnessOf(request.agentId))
                 if (request.agentId !== base?.agentId) readerCache.delete(request.agentId)
@@ -265,6 +329,9 @@ export function startUsageService(
       case 'projects':
         answer(() => store.projects())
         return
+      case 'buckets':
+        answer(() => store.buckets(request.query))
+        return
       case 'totals':
         answer(() => store.totals(request.from, request.to, request.sources))
         return
@@ -286,6 +353,7 @@ export function startUsageService(
       case 'clearRecord':
         answer(() => {
           store.clearRecord()
+          queue = queue.then(() => settle(store, []))
           changed.call()
           scheduleReclaim(reclaimSliceRestMs)
           return null
@@ -293,6 +361,7 @@ export function startUsageService(
         return
       case 'close':
         closed = true
+        stopWalFolding?.()
         if (reclaimTimer) {
           clearTimeout(reclaimTimer)
           reclaimTimer = null

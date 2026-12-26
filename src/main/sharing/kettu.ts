@@ -23,6 +23,13 @@ export interface KettuPage extends KettuAccess {
   id: string
   url: string
   bytes: number
+  /** When it was first published, by the service's clock; null from one that does not say. */
+  createdAt: number | null
+  /**
+   * The id its first publish carried, null for a page published without one; absent from a service
+   * that does not know such ids.
+   */
+  publishId?: string | null
 }
 
 /** The account's pages and its cloud storage, in bytes. */
@@ -31,6 +38,19 @@ export interface KettuPages {
   used: number
   limit: number
 }
+
+/** Network errors from before a request leaves this computer, as Chromium and Node.js name them. */
+const NOT_SENT =
+  /ERR_(?:INTERNET_DISCONNECTED|NAME_NOT_RESOLVED|CONNECTION_REFUSED|ADDRESS_UNREACHABLE|PROXY_CONNECTION_FAILED)|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|EHOSTUNREACH/
+
+/** Whether a failed fetch may still have reached the service. */
+function mayHaveArrived(error: unknown): boolean {
+  const { message, cause } = error as Error
+  return !NOT_SENT.test(`${message} ${String((cause as { code?: unknown } | undefined)?.code)}`)
+}
+
+/** How long a listing may take that settles a change without an answer. */
+export const SETTLE_TIMEOUT_MS = 15_000
 
 /** The service refused the access token: refreshing it may help, once. */
 export class KettuUnauthorized extends SharingError {
@@ -42,6 +62,7 @@ export class KettuUnauthorized extends SharingError {
 
 /** The service's error codes that have a failure of their own. */
 const FAILURES: Partial<Record<string, SharingFailure>> = {
+  invalid_code: 'invalid_code',
   storage_full: 'storage_full',
   page_too_large: 'page_too_large',
   taken_down: 'taken_down',
@@ -58,6 +79,11 @@ function record(value: unknown): Record<string, unknown> | null {
 
 const isSize = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+
+function timeOf(value: unknown): number | null {
+  const time = typeof value === 'string' ? Date.parse(value) : NaN
+  return Number.isFinite(time) ? time : null
+}
 
 /**
  * The level a page answer names; a service from before levels names none, and its pages are
@@ -81,6 +107,8 @@ export interface KettuShareDeps {
   base: string
   token: string
   fetch: Fetch
+  /** Sends what makes something new, which must never be sent again by itself; else `fetch`. */
+  create?: Fetch
 }
 
 export class KettuShare implements SharingProvider {
@@ -90,21 +118,32 @@ export class KettuShare implements SharingProvider {
     files: readonly PageFile[],
     _headers: Record<string, string>,
     access: ShareAccess,
+    code?: string,
+    publishId?: string,
   ): Promise<Published> {
-    const body = await this.request(`?access=${access}`, { method: 'POST', body: form(files) })
+    const body = await this.request(`?access=${access}`, {
+      method: 'POST',
+      body: form(files),
+      create: true,
+      headers: {
+        ...(code !== undefined ? { 'x-share-code': code } : {}),
+        // A service that knows it answers a repeated request with the page there is.
+        ...(publishId !== undefined ? { 'idempotency-key': publishId } : {}),
+      },
+    })
     const id = body?.id
     const url = pageUrl(body?.url)
     if (typeof id !== 'string' || !KETTU_PAGE.test(id) || url === null) {
       throw unexpected('the page it published')
     }
-    const { access: given, code } = accessOf(body)
-    return { url, ref: id, access: given, code }
+    const { access: given, code: givenCode } = accessOf(body)
+    return { url, ref: id, access: given, code: givenCode }
   }
 
-  /** Changes who can open the page, or draws it a new access code; what the service says now. */
+  /** Changes who can open the page, sets a custom code, or draws a new random code. */
   async setAccess(
     ref: string,
-    change: { access?: ShareAccess; newCode?: true },
+    change: { access?: ShareAccess; code?: string; newCode?: true },
   ): Promise<KettuAccess> {
     const body = await this.request(`/${page(ref)}`, {
       method: 'PATCH',
@@ -160,8 +199,8 @@ export class KettuShare implements SharingProvider {
   }
 
   /** Every page of the account, with the address the service gives it now, and the storage. */
-  async list(): Promise<KettuPages> {
-    const body = await this.request('', { method: 'GET' })
+  async list(timeout?: number): Promise<KettuPages> {
+    const body = await this.request('', { method: 'GET', timeout })
     const usage = record(body?.usage)
     if (!Array.isArray(body?.pages) || !usage || !isSize(usage.bytes) || !isSize(usage.limit)) {
       throw unexpected('its pages')
@@ -177,6 +216,10 @@ export class KettuShare implements SharingProvider {
         id: entry.id,
         url,
         bytes: isSize(entry.bytes) ? entry.bytes : 0,
+        createdAt: timeOf(entry.createdAt),
+        ...(typeof entry.publishId === 'string' || entry.publishId === null
+          ? { publishId: entry.publishId }
+          : {}),
         ...accessOf(entry),
       })
     }
@@ -186,25 +229,36 @@ export class KettuShare implements SharingProvider {
   /** The answer's JSON, null for an empty one; any error as a `SharingError`. */
   private async request(
     path: string,
-    { json = false, ...init }: RequestInit & { json?: boolean },
+    {
+      json = false,
+      timeout = TIMEOUT_MS,
+      create = false,
+      ...init
+    }: RequestInit & { json?: boolean; timeout?: number; create?: boolean },
   ): Promise<Record<string, unknown> | null> {
     let response: Response
     const headers: Record<string, string> = {
+      ...(init.headers as Record<string, string> | undefined),
       accept: 'application/json',
       authorization: `Bearer ${this.deps.token}`,
     }
     if (json) headers['content-type'] = 'application/json'
+    const send = (create ? this.deps.create : undefined) ?? this.deps.fetch
     try {
-      response = await this.deps.fetch(`${this.deps.base}/api/v1/shares${path}`, {
+      response = await send(`${this.deps.base}/api/v1/shares${path}`, {
         ...init,
         headers,
         redirect: 'error',
-        signal: AbortSignal.timeout(TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeout),
       })
     } catch (error) {
-      throw new SharingError('network', `Could not reach Kettu: ${(error as Error).message}`)
+      throw lost(error, mayHaveArrived(error))
     }
-    const text = await response.text().catch(() => '')
+    const text = await response.text().catch((error: unknown) => {
+      // Without its body an accepted request says nothing about the page's level.
+      if (response.ok) throw lost(error, true)
+      return ''
+    })
     let body: Record<string, unknown> | null
     try {
       body = text ? record(JSON.parse(text)) : null
@@ -222,7 +276,12 @@ export class KettuShare implements SharingProvider {
     }
     const failure =
       (code ? FAILURES[code] : undefined) ?? (response.status === 404 ? 'not_found' : 'failed')
-    throw new SharingError(failure, said ?? `Kettu answered ${response.status}`, said)
+    throw new SharingError(
+      failure,
+      said ?? `Kettu answered ${response.status}`,
+      said,
+      response.status >= 500,
+    )
   }
 }
 
@@ -240,6 +299,20 @@ function page(ref: string): string {
   return ref
 }
 
+function lost(error: unknown, uncertain: boolean): SharingError {
+  return new SharingError(
+    'network',
+    `Could not reach Kettu: ${(error as Error).message}`,
+    null,
+    uncertain,
+  )
+}
+
 function unexpected(what: string): SharingError {
-  return new SharingError('failed', `The sharing service answered ${what} in a form not understood`)
+  return new SharingError(
+    'failed',
+    `The sharing service answered ${what} in a form not understood`,
+    null,
+    true,
+  )
 }

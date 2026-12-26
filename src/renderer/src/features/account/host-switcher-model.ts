@@ -1,5 +1,11 @@
 // 侧边栏顶部 HostSwitcher 的展示模式、连接态指标、单机/多机状态与菜单结构纯逻辑。
 
+import {
+  findHostWorkspace,
+  resolveWorkspaceMemberNames,
+  workspaceFilterOf,
+  type HostWorkspace,
+} from '@shared/host-workspaces'
 import type { Platform } from '@shared/platform'
 import { isHostOnline, type HostConnection } from '@shared/remote/hosts'
 import type { WebHost } from '@renderer/stores/web-host'
@@ -48,8 +54,12 @@ export interface DesktopSwitcherState<T extends DesktopSwitcherHostSummary> {
    * - 多机模式按 `chosenHost(filter, hostIds)` 解析（可为 `null`、`ONLINE_HOSTS`、`THIS_COMPUTER` 或远端 ID）。
    */
   value: string | null
-  /** 当前选中的远端主机；单机模式、选本机、选全部电脑或选在线电脑时为 null。 */
+  /** 当前选中的远端主机；单机模式、选本机、选工作区、选全部电脑或选在线电脑时为 null。 */
   selectedRemote: T | null
+  /** Active saved workspace when a workspace filter is selected and has paired members. */
+  selectedWorkspace: HostWorkspace | null
+  /** Display names of the active workspace's paired members (for button tooltip). */
+  workspaceMemberNames: string[]
   /** 按钮是否处于“全部电脑”汇总态（仅多机且 `value === null`）。 */
   isAllSelected: boolean
   /** 按钮是否处于“在线电脑”动态筛选态（仅多机且 `value === ONLINE_HOSTS`）。 */
@@ -82,6 +92,25 @@ export type DesktopHostMenuEntry<T extends DesktopSwitcherHostSummary> =
       indicator: HostConnectionIndicator
     }
   | {
+      kind: 'workspaces-heading'
+      divider: true
+    }
+  | {
+      kind: 'workspace'
+      workspace: HostWorkspace
+      memberNames: string[]
+      checked: boolean
+      disabled: boolean
+    }
+  | {
+      kind: 'manage-workspaces'
+      divider: false
+    }
+  | {
+      kind: 'new-workspace'
+      divider: true
+    }
+  | {
       kind: 'all'
       checked: boolean
       totalHosts: number
@@ -109,7 +138,7 @@ const ONLINE_FILTER_INDICATOR: HostConnectionIndicator = {
 /**
  * 解析侧边栏顶部 HostSwitcher 的展示模式：
  * - 直连 / 自托管中继 Web 端（`isWeb && !isHosted`）：隐藏，避免与底栏主机名重复；
- * - 托管 Web 端（`isWeb && isHosted`）：常驻只读主机标识（主机名 + OS 图标 + 连接态）；
+ * - 只有一台电脑的托管 Web 端：只读主机标识（主机名 + OS 图标 + 连接态）；多台时由底部电脑栏切换；
  * - 单机桌面端（`!isWeb && otherHostCount === 0`）：常驻轻量单机切换器；
  * - 多机桌面端（`!isWeb && otherHostCount > 0`）：完整多机切换器。
  */
@@ -122,7 +151,7 @@ export function resolveHostSwitcherMode({
   isHosted: boolean
   otherHostCount: number
 }): HostSwitcherMode {
-  if (isWeb) return isHosted ? 'hosted-readonly' : 'hidden'
+  if (isWeb) return isHosted && otherHostCount === 0 ? 'hosted-readonly' : 'hidden'
   return otherHostCount > 0 ? 'desktop-multi' : 'desktop-single'
 }
 
@@ -167,6 +196,7 @@ export function resolveHostedHostBadge({
 export function resolveDesktopSwitcherState<T extends DesktopSwitcherHostSummary>({
   hosts,
   filter,
+  workspaces = [],
   selfName,
   localPlatform,
   allHostsLabel,
@@ -174,6 +204,7 @@ export function resolveDesktopSwitcherState<T extends DesktopSwitcherHostSummary
 }: {
   hosts: readonly T[]
   filter: string | null
+  workspaces?: readonly HostWorkspace[]
   selfName: string
   localPlatform: Platform
   allHostsLabel: string
@@ -188,6 +219,8 @@ export function resolveDesktopSwitcherState<T extends DesktopSwitcherHostSummary
       isMultiHost: false,
       value: THIS_COMPUTER,
       selectedRemote: null,
+      selectedWorkspace: null,
+      workspaceMemberNames: [],
       isAllSelected: false,
       isOnlineSelected: false,
       onlineHostCount,
@@ -200,24 +233,33 @@ export function resolveDesktopSwitcherState<T extends DesktopSwitcherHostSummary
   const value = chosenHost(
     filter,
     hosts.map((host) => host.id),
+    workspaces,
   )
+  const selectedWorkspace = findHostWorkspace(workspaces, value)
+  const workspaceMemberNames = selectedWorkspace
+    ? resolveWorkspaceMemberNames(selectedWorkspace, selfName, hosts)
+    : []
   const selectedRemote = hosts.find((host) => host.id === value) ?? null
   const isAllSelected = value === null
   const isOnlineSelected = value === ONLINE_HOSTS
-  const isAggregate = isAllSelected || isOnlineSelected
+  const isAggregate = isAllSelected || isOnlineSelected || selectedWorkspace !== null
   return {
     isMultiHost: true,
     value,
     selectedRemote,
+    selectedWorkspace,
+    workspaceMemberNames,
     isAllSelected,
     isOnlineSelected,
     onlineHostCount,
     onlineHostNames,
-    name: isAllSelected
-      ? allHostsLabel
-      : isOnlineSelected
-        ? onlineHostsLabel(onlineHostCount)
-        : (selectedRemote?.name ?? selfName),
+    name: selectedWorkspace
+      ? selectedWorkspace.name
+      : isAllSelected
+        ? allHostsLabel
+        : isOnlineSelected
+          ? onlineHostsLabel(onlineHostCount)
+          : (selectedRemote?.name ?? selfName),
     platform: isAggregate ? null : (selectedRemote?.platform ?? localPlatform),
     indicator: isOnlineSelected
       ? ONLINE_FILTER_INDICATOR
@@ -227,13 +269,17 @@ export function resolveDesktopSwitcherState<T extends DesktopSwitcherHostSummary
   }
 }
 
-/** 构建桌面端 HostSwitcher 展开菜单结构：单机仅保留本机与添加入口，多机展示全部电脑、在线电脑与快捷键。 */
+/** Builds the desktop HostSwitcher menu structure with hosts, workspaces, aggregate views, and Add host. */
 export function buildDesktopHostMenuPlan<T extends DesktopSwitcherHostSummary>({
   hosts,
   value,
+  workspaces = [],
+  selfName = '',
 }: {
   hosts: readonly T[]
   value: string | null
+  workspaces?: readonly HostWorkspace[]
+  selfName?: string
 }): DesktopHostMenuEntry<T>[] {
   const isMultiHost = hosts.length > 0
   if (!isMultiHost) {
@@ -244,6 +290,23 @@ export function buildDesktopHostMenuPlan<T extends DesktopSwitcherHostSummary>({
   }
   const onlineHosts = 1 + hosts.filter((host) => isHostOnline(host.connection)).length
   const totalHosts = hosts.length + 1
+  const workspaceEntries: DesktopHostMenuEntry<T>[] =
+    workspaces.length > 0
+      ? [
+          { kind: 'workspaces-heading', divider: true },
+          ...workspaces.map((workspace): DesktopHostMenuEntry<T> => {
+            const memberNames = resolveWorkspaceMemberNames(workspace, selfName, hosts)
+            return {
+              kind: 'workspace',
+              workspace,
+              memberNames,
+              checked: value === workspaceFilterOf(workspace.id),
+              disabled: memberNames.length === 0,
+            }
+          }),
+          { kind: 'manage-workspaces', divider: false },
+        ]
+      : [{ kind: 'new-workspace', divider: true }]
   return [
     {
       kind: 'self',
@@ -263,6 +326,7 @@ export function buildDesktopHostMenuPlan<T extends DesktopSwitcherHostSummary>({
         indicator,
       }
     }),
+    ...workspaceEntries,
     {
       kind: 'all',
       checked: value === null,

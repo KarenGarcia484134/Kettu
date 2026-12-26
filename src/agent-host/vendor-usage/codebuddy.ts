@@ -5,15 +5,18 @@
 // https://github.com/farion1231/cc-switch/blob/8cb37ad/src-tauri/src/services/codebuddy_account/quota.rs
 // Copyright (c) 2025 Jason Young. MIT License.
 
+import { createHash } from 'node:crypto'
 import { lstat } from 'node:fs/promises'
 import type { PlanLimit } from '@shared/agent-host'
 import { codebuddyCredentialFile, codebuddyLogoutMarkerFile } from '../codebuddy/credentials'
 import { currentLocale, t } from '../i18n'
 import { amountLimit, balance, number, object, time, type VendorUsage } from './common'
 import {
-  askVendor,
+  askWithLiveToken,
   parseSignIn,
   readSignInFile,
+  SignInMissingError,
+  tokenExpired,
   UsageReadError,
   variable,
   type SignInPlace,
@@ -80,6 +83,7 @@ const PAID_PACKAGE_SET = new Set<string>(PAID_PACKAGE_CODES)
 
 export interface CodebuddyCredentials {
   accessToken: string
+  refreshToken: string | null
   uid: string
   domain: string | null
   enterpriseId: string | null
@@ -185,6 +189,7 @@ export function parseCodebuddyCredentials(value: unknown): CodebuddyCredentialPa
     kind: 'ok',
     credentials: {
       accessToken,
+      refreshToken: nonEmptyString(auth.refreshToken),
       uid,
       domain: nonEmptyString(auth.domain),
       enterpriseId: nonEmptyString(account.enterpriseId),
@@ -192,6 +197,41 @@ export function parseCodebuddyCredentials(value: unknown): CodebuddyCredentialPa
       refreshExpiresAt,
     },
   }
+}
+
+/**
+ * `AgentAccount.id` of a sign-in: a hash, so the user id itself goes nowhere. The site and the
+ * enterprise are part of it, since each has users and credits of its own.
+ */
+function accountIdOf(creds: CodebuddyCredentials, origin: string): string {
+  return createHash('sha256')
+    .update(['codebuddy', origin, creds.enterpriseId ?? '', creds.uid].join('\0'))
+    .digest('hex')
+}
+
+/** `AgentAccount.id` of the CLI's local sign-in; null when it keeps none that can be read. */
+export async function readCodebuddyAccountId(place: SignInPlace): Promise<string | null> {
+  if (usesKeyOrMemory(place)) return null
+  try {
+    const file = codebuddyCredentialFile(place.env, place.home, place.platform)
+    if (await logoutMarkerExists(codebuddyLogoutMarkerFile(file))) return null
+    const text = await readSignInFile(file)
+    const parsed = text === null ? null : parseCodebuddyCredentials(parseSignIn(text))
+    if (parsed?.kind !== 'ok') return null
+    const origin = resolveCodebuddyOrigin(parsed.credentials.domain)
+    return origin ? accountIdOf(parsed.credentials, origin) : null
+  } catch {
+    return null
+  }
+}
+
+/** Whether the CLI signs in with a key or keeps its sign-in in memory, so the file is not its. */
+function usesKeyOrMemory(place: SignInPlace): boolean {
+  return (
+    variable(place, 'CODEBUDDY_CREDENTIALS_IN_MEMORY') === '1' ||
+    variable(place, 'CODEBUDDY_API_KEY') !== undefined ||
+    variable(place, 'CODEBUDDY_AUTH_TOKEN') !== undefined
+  )
 }
 
 /**
@@ -508,23 +548,19 @@ function requestHeaders(creds: CodebuddyCredentials): Record<string, string> {
  * Never refreshes tokens, logs credentials, or sends tokens outside allowlisted domains.
  */
 export async function readCodebuddyUsage(place: SignInPlace): Promise<VendorUsage> {
-  if (
-    variable(place, 'CODEBUDDY_CREDENTIALS_IN_MEMORY') === '1' ||
-    variable(place, 'CODEBUDDY_API_KEY') ||
-    variable(place, 'CODEBUDDY_AUTH_TOKEN')
-  ) {
+  if (usesKeyOrMemory(place)) {
     throw new UsageReadError(t('usageRead.noApiKeyUsage', { vendor: VENDOR }))
   }
 
   const authFile = codebuddyCredentialFile(place.env, place.home, place.platform)
   const markerFile = codebuddyLogoutMarkerFile(authFile)
   if (await logoutMarkerExists(markerFile)) {
-    throw new UsageReadError(t('usageRead.notSignedIn', { vendor: VENDOR }))
+    throw new SignInMissingError(VENDOR)
   }
 
   const rawText = await readSignInFile(authFile)
   if (rawText === null) {
-    throw new UsageReadError(t('usageRead.notSignedIn', { vendor: VENDOR }))
+    throw new SignInMissingError(VENDOR)
   }
 
   const parsedCreds = parseCodebuddyCredentials(parseSignIn(rawText))
@@ -536,11 +572,11 @@ export async function readCodebuddyUsage(place: SignInPlace): Promise<VendorUsag
   }
 
   const creds = parsedCreds.credentials
-  if (
-    (creds.refreshExpiresAt !== null && creds.refreshExpiresAt <= place.now) ||
-    (creds.accessExpiresAt !== null && creds.accessExpiresAt <= place.now)
-  ) {
-    throw new UsageReadError(t('usageRead.signInExpired', { vendor: VENDOR }))
+  if (creds.refreshExpiresAt !== null && creds.refreshExpiresAt <= place.now) {
+    throw tokenExpired(VENDOR, null)
+  }
+  if (creds.accessExpiresAt !== null && creds.accessExpiresAt <= place.now) {
+    throw tokenExpired(VENDOR, creds.refreshToken)
   }
 
   const origin = resolveCodebuddyOrigin(creds.domain)
@@ -548,9 +584,10 @@ export async function readCodebuddyUsage(place: SignInPlace): Promise<VendorUsag
     throw new UsageReadError(t('usageRead.otherServer', { vendor: VENDOR }))
   }
 
+  const accountId = accountIdOf(creds, origin)
   const headers = requestHeaders(creds)
   const post = (route: string, body: Record<string, unknown>) =>
-    askVendor(
+    askWithLiveToken(
       {
         vendor: VENDOR,
         origins: [origin],
@@ -572,7 +609,7 @@ export async function readCodebuddyUsage(place: SignInPlace): Promise<VendorUsag
     if (parsed.kind === 'empty') {
       throw new UsageReadError(t('usageRead.noPlanUsage', { vendor: VENDOR }))
     }
-    return parsed.usage
+    return { ...parsed.usage, accountId }
   }
 
   const reply = await post(PERSONAL_SUMMARY_PATH, {})
@@ -596,5 +633,5 @@ export async function readCodebuddyUsage(place: SignInPlace): Promise<VendorUsag
     }
   }
 
-  return buildCodebuddyPersonalUsage(parsed.summary, expiries, place.now)
+  return { ...buildCodebuddyPersonalUsage(parsed.summary, expiries, place.now), accountId }
 }

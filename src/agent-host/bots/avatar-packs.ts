@@ -3,7 +3,7 @@
 // square PNG/WebP or sanitized SVG) before anything is written to disk.
 
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   AVATAR_PACK_MANIFEST,
@@ -19,7 +19,11 @@ import {
   type AvatarPackSource,
   type AvatarPackState,
   type InstalledAvatarPack,
+  type PackAvatarAssetPayload,
+  type PackAvatarBundle,
 } from '@shared/avatar-packs'
+import { collectAvatarRigAssets, type AvatarRig } from '@shared/avatar-rig'
+import { recoverFolders, removeFolder, replaceFolder } from '../replace-folder'
 
 const SOURCE_META_FILE = '.kettu-source.json'
 const STAGING_PREFIX = '.staging-'
@@ -45,6 +49,8 @@ export interface ReadPackAvatarResult {
   packId: string
   avatar: AvatarPackAvatar
   files: Partial<Record<AvatarPackState, { mime: AvatarPackImageMime; bytes: Uint8Array }>>
+  rig?: AvatarRig
+  rigAssetFiles?: Record<string, { mime: AvatarPackImageMime; bytes: Uint8Array }>
 }
 
 async function readFolderFiles(rootDir: string): Promise<AvatarPackFileEntry[]> {
@@ -103,6 +109,7 @@ export class AvatarPackStore {
 
   /** Lists all valid installed avatar packs along with preloaded `idle` preview data URLs. */
   async list(): Promise<InstalledAvatarPack[]> {
+    await recoverFolders(this.rootDir)
     let entries: string[]
     try {
       entries = await readdir(this.rootDir)
@@ -179,8 +186,7 @@ export class AvatarPackStore {
       }
       const meta: StoredSourceMeta = { source, installedAt: now }
       await writeFile(path.join(stagingDir, SOURCE_META_FILE), `${JSON.stringify(meta, null, 2)}\n`)
-      await rm(targetDir, { recursive: true, force: true })
-      await rename(stagingDir, targetDir)
+      await replaceFolder(stagingDir, targetDir)
     } catch (error) {
       await rm(stagingDir, { recursive: true, force: true }).catch(() => {})
       throw error
@@ -215,8 +221,7 @@ export class AvatarPackStore {
 
   /** Removes an installed pack directory without touching any Bot's copied avatar files. */
   async remove(packId: string): Promise<void> {
-    const dir = this.packDir(packId)
-    await rm(dir, { recursive: true, force: true })
+    await removeFolder(this.packDir(packId))
   }
 
   /** Reads a single image asset from an installed pack as a data URL. */
@@ -242,6 +247,7 @@ export class AvatarPackStore {
     avatarId: string,
   ): Promise<ReadPackAvatarResult | null> {
     const dir = this.packDir(packId)
+    await recoverFolders(this.rootDir)
     const pack = await this.readInstalledPack(packId, dir).catch(() => null)
     if (!pack) return null
     const avatar = pack.avatars.find((a) => a.id === avatarId)
@@ -262,7 +268,62 @@ export class AvatarPackStore {
       files[st] = { mime, bytes }
     }
     if (!files.idle) return null
-    return { packId: pack.id, avatar, files }
+    let rigAssetFiles: Record<string, { mime: AvatarPackImageMime; bytes: Uint8Array }> | undefined
+    if (avatar.rig) {
+      const refs = collectAvatarRigAssets(avatar.rig)
+      if (refs.length > 0) {
+        rigAssetFiles = {}
+        for (const rel of refs) {
+          const norm = normalizeAvatarAssetPath(rel)
+          if (!norm) continue
+          const ext = path.extname(norm).toLowerCase()
+          const mime = MIME_BY_EXT[ext]
+          if (!mime) continue
+          const bytes = new Uint8Array(await readFile(path.join(dir, norm)))
+          rigAssetFiles[norm] = { mime, bytes }
+        }
+      }
+    }
+    return {
+      packId: pack.id,
+      avatar,
+      files,
+      ...(avatar.rig ? { rig: avatar.rig } : {}),
+      ...(rigAssetFiles ? { rigAssetFiles } : {}),
+    }
+  }
+
+  /** Reads a character from an installed pack as a self-contained base64 wire bundle. */
+  async readAvatarBundle(packId: string, avatarId: string): Promise<PackAvatarBundle | null> {
+    const loaded = await this.readAvatarStateFiles(packId, avatarId)
+    if (!loaded || !loaded.files.idle) return null
+    const encode = (entry: {
+      mime: AvatarPackImageMime
+      bytes: Uint8Array
+    }): PackAvatarAssetPayload => ({
+      mime: entry.mime,
+      dataBase64: Buffer.from(entry.bytes).toString('base64'),
+    })
+    const files: PackAvatarBundle['files'] = { idle: encode(loaded.files.idle) }
+    for (const st of AVATAR_PACK_STATES) {
+      if (st === 'idle') continue
+      const entry = loaded.files[st]
+      if (entry) files[st] = encode(entry)
+    }
+    let rigAssetFiles: Record<string, PackAvatarAssetPayload> | undefined
+    if (loaded.rigAssetFiles && Object.keys(loaded.rigAssetFiles).length > 0) {
+      rigAssetFiles = {}
+      for (const [rel, entry] of Object.entries(loaded.rigAssetFiles)) {
+        rigAssetFiles[rel] = encode(entry)
+      }
+    }
+    return {
+      mode: loaded.avatar.mode,
+      ...(loaded.avatar.defaultPalette ? { defaultPalette: loaded.avatar.defaultPalette } : {}),
+      files,
+      ...(loaded.rig ? { rig: loaded.rig } : {}),
+      ...(rigAssetFiles ? { rigAssetFiles } : {}),
+    }
   }
 
   private async readInstalledPack(

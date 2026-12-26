@@ -5,6 +5,7 @@
 import { mkdir, rename } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { MAX_PINNED_MODELS } from '@shared/agent-host'
 import { logFolder } from '@shared/log/process-log'
 import { ARTIFACT_RECORDS, type HostUpdatesUnavailableReason } from '@shared/remote/host-admin'
 import { AGENTS_FOLDER, KETTU_HOME_FOLDER } from '@shared/storage'
@@ -98,6 +99,8 @@ export interface DaemonAdminOptions {
   themes?: ThemeStore
   /** 可选：本 daemon 托管的 E2EE 配置云同步服务，供已配对客户端远程管理。 */
   sync?: HostAdminDeps['sync']
+  /** Optional callback invoked once the daemon's `AgentFolders` instance is initialized. */
+  onAgentFolders?: (folders: AgentFolders) => void
   /** Checks the owner's own relay and switches to it once it passed. */
   useOwnRelay: AdminRemote['useOwnRelay']
   addOwnRelay?: AdminRemote['addOwnRelay']
@@ -135,6 +138,7 @@ export async function startDaemonAdmin({
   submitReport,
   attachAccount,
   diagnostics,
+  onAgentFolders,
   storage = null,
   updates = null,
   runningWork,
@@ -198,6 +202,7 @@ export async function startDaemonAdmin({
     path.join(home, KETTU_HOME_FOLDER, AGENTS_FOLDER),
     (folder) => setAside(folder, removed),
   )
+  onAgentFolders?.(agentFolders)
   await agentFolders.moveCreatedAgents(path.join(dataPath, 'agent-config'))
   admin = new HostAdmin({
     settings,
@@ -268,7 +273,12 @@ export async function startDaemonAdmin({
         thumbnails: false,
         partThumbnails: false,
         pinnedModels: true,
+        refreshOptions: true,
+        maxPinnedModels: MAX_PINNED_MODELS,
+        sessionImportV2: true,
+        migration: true,
         drives: true,
+        places: true,
         mkdir: true,
         folderAttachments: true,
         fileAttachments: true,

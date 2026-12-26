@@ -4,7 +4,13 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { MarketServer } from '@shared/marketplace'
 import type { Logger } from './log'
-import { MarketKeys, MarketKeysError, marketKeysFile, type MarketKeysPush } from './market-keys'
+import {
+  MarketKeys,
+  MarketKeysError,
+  marketKeysFile,
+  UNINSTALL_HOLD_MS,
+  type MarketKeysPush,
+} from './market-keys'
 import type { IdentityCipher } from './remote-identity'
 
 const TOKEN = 'ghp_0123456789abcdefSECRET'
@@ -96,28 +102,35 @@ const silent: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error:
 let dir: string
 let servers: MarketServer[]
 let pushed: MarketKeysPush[]
+let loaded: MarketKeys[]
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'kettu-market-keys-'))
   servers = [github, notes, linear]
   pushed = []
+  loaded = []
 })
 
 afterEach(async () => {
+  // Loading drops the keys of servers that are gone, which writes the file in the background.
+  await Promise.all(loaded.map((keys) => keys.flush()))
   await rm(dir, { recursive: true, force: true })
 })
 
-function load(
-  options: { cipher?: IdentityCipher; plainTextAllowed?: boolean } = {},
+async function load(
+  options: { cipher?: IdentityCipher; plainTextAllowed?: boolean; now?: () => number } = {},
 ): Promise<MarketKeys> {
-  return MarketKeys.load({
+  const keys = await MarketKeys.load({
     file: marketKeysFile(dir),
     cipher: options.cipher ?? cipher(),
     plainTextAllowed: options.plainTextAllowed ?? false,
     servers: () => servers,
     changed: (contents) => pushed.push(contents),
     log: silent,
+    ...(options.now ? { now: options.now } : {}),
   })
+  loaded.push(keys)
+  return keys
 }
 
 const fileText = (): Promise<string> => readFile(marketKeysFile(dir), 'utf8')
@@ -355,6 +368,58 @@ describe('OAuth sign-ins in the key store', () => {
     expect(keys.contentsForHost()).toEqual(empty)
     expect(pushed.at(-1)).toEqual(empty)
     await expect(stat(marketKeysFile(dir))).rejects.toThrow()
+  })
+
+  it('holds the keys and sign-in of an uninstalled server in memory, for Undo to bring back', async () => {
+    const keys = await load()
+    await keys.set({ serverId: github.id, values: { Authorization: TOKEN } })
+    await keys.setOAuth(linear.id, SIGN_IN)
+    servers = [notes]
+    keys.prune()
+    await keys.flush()
+    expect(keys.contentsForHost()).toEqual(empty)
+    await expect(stat(marketKeysFile(dir))).rejects.toThrow()
+    servers = [github, notes, linear]
+    keys.prune()
+    await keys.flush()
+    expect(keys.contentsForHost()).toEqual({
+      values: { [github.id]: { Authorization: TOKEN } },
+      oauth: { [linear.id]: SIGN_IN },
+      agentEnv: {},
+      pluginSecrets: {},
+    })
+  })
+
+  it('gives held keys to no other server under the same id, nor once the hold ends', async () => {
+    let now = 1_000
+    const keys = await load({ now: () => now })
+    await keys.setOAuth(linear.id, SIGN_IN)
+    servers = [github, notes]
+    keys.prune()
+    await keys.flush()
+    const spec = linear.spec as Extract<MarketServer['spec'], { type: 'http' }>
+    servers = [
+      github,
+      notes,
+      { ...linear, spec: { ...spec, url: 'https://elsewhere.example/mcp' } },
+    ]
+    keys.prune()
+    await keys.flush()
+    expect(keys.contentsForHost().oauth).toEqual({})
+
+    await keys.setOAuth(linear.id, null)
+    servers = [github, notes, linear]
+    keys.prune()
+    await keys.flush()
+    await keys.setOAuth(linear.id, SIGN_IN)
+    servers = [github, notes]
+    keys.prune()
+    await keys.flush()
+    now += UNINSTALL_HOLD_MS
+    servers = [github, notes, linear]
+    keys.prune()
+    await keys.flush()
+    expect(keys.contentsForHost().oauth).toEqual({})
   })
 
   it('drops the sign-in of a server that no longer signs in with OAuth', async () => {
@@ -1013,6 +1078,39 @@ describe('model provider API keys', () => {
     await reloaded.setProviderKey('deepseek', null)
     expect(reloaded.contentsForHost().providerKeys).toBeUndefined()
     expect((await load()).contentsForHost().providerKeys).toBeUndefined()
+  })
+
+  it('keeps the addresses a key was entered for, and those a sync brings with one (#9003)', async () => {
+    const keys = await load()
+    const addresses = (): unknown => keys.contentsForHost().providerKeyAddresses
+    await keys.setProviderKey('own', 'sk-own-7f3a', [
+      'https://b.example.com',
+      'https://a.example.com',
+    ])
+    await keys.setProviderKey('unknown', 'sk-unknown-7f3a')
+    const own = ['https://a.example.com', 'https://b.example.com']
+    expect((await load()).contentsForHost().providerKeyAddresses).toEqual({ own, unknown: [] })
+
+    await keys.applySyncSecrets({
+      providerKeys: { own: 'sk-own-7f3a', unknown: 'sk-unknown-7f3a', earlier: 'sk-earlier-7f3a' },
+    })
+    expect(addresses()).toEqual({ own, unknown: [], earlier: [] })
+
+    // The same key confirmed elsewhere adds to its addresses; another key starts over.
+    await keys.applySyncSecrets({
+      providerKeys: { own: 'sk-own-7f3a', unknown: 'sk-other-7f3a' },
+      providerKeyAddresses: {
+        own: ['https://c.example.com'],
+        unknown: ['https://d.example.com'],
+      },
+    })
+    expect(addresses()).toEqual({
+      own: [...own, 'https://c.example.com'],
+      unknown: ['https://d.example.com'],
+      earlier: [],
+    })
+    await keys.applySyncSecrets({ providerKeys: { own: 'sk-new-7f3a', unknown: null } })
+    expect(addresses()).toEqual({ own: [], earlier: [] })
   })
 
   it('stores provider keys in an owner-only file when plainTextAllowed (daemon) and refuses when encryption is required', async () => {

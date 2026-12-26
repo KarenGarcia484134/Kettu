@@ -4,9 +4,10 @@
 
 import type { Platform } from '@shared/platform'
 import type { PathCompletion } from '@shared/remote/host-admin'
+import { stripOuterQuotes } from '@shared/windows-shell'
 
-/** A folder, as for a project or an agent's configuration, or a program the host can run. */
-export type HostPathKind = 'folder' | 'program'
+/** A folder, as for a project or an agent's configuration, a program the host can run, or a file. */
+export type HostPathKind = 'folder' | 'program' | 'file'
 
 export interface PathEntry {
   name: string
@@ -31,6 +32,19 @@ export function isCompletable(typed: string, platform: Platform): boolean {
   if (typed.startsWith('~')) return true
   if (platform !== 'win32') return typed.startsWith('/')
   return /^[A-Za-z]:[\\/]/.test(typed) || typed.startsWith('\\\\')
+}
+
+/**
+ * The folder a typed or pasted text names on the host, without the spaces and quotes around it, or
+ * null when it is neither a full path of the host's system nor one from its home folder's `~`.
+ */
+export function typedFolder(text: string, platform: Platform): string | null {
+  const path = stripOuterQuotes(text)
+  const full =
+    platform === 'win32'
+      ? /^(?:~(?:[\\/]|$)|[A-Za-z]:(?:[\\/]|$)|[\\/]{2}[^\\/])/
+      : /^(?:~(?:\/|$)|\/)/
+  return full.test(path) ? path : null
 }
 
 /**
@@ -78,8 +92,8 @@ export function joinPath(folder: string, name: string, platform: Platform): stri
 }
 
 /**
- * The entries to show for what was typed: folders to go into, and for a program the files the
- * host may run, folders first. Names starting with a dot show once the typed part does.
+ * The entries to show for what was typed: folders to go into, and for a program or a file the
+ * files the host may run or all of them, folders first. Names starting with a dot show once the typed part does.
  */
 export function pathEntries(
   typed: string,
@@ -90,7 +104,10 @@ export function pathEntries(
   const dotted = lastPart(typed, platform).startsWith('.')
   return completion.entries
     .filter((entry) => dotted || !entry.name.startsWith('.'))
-    .filter((entry) => entry.kind === 'folder' || (kind === 'program' && entry.executable))
+    .filter(
+      (entry) =>
+        entry.kind === 'folder' || kind === 'file' || (kind === 'program' && entry.executable),
+    )
     .sort((a, b) =>
       a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'folder' ? -1 : 1,
     )
@@ -111,10 +128,11 @@ export function chosenPath(typed: string, completion: PathCompletion, platform: 
   return last === '' ? completion.folder : joinPath(completion.folder, last, platform)
 }
 
-/** Whether the typed path is one the picker takes: a folder, or a file the host may run. */
+/** Whether the typed path is one the picker takes: a folder, a file, or one the host may run. */
 export function canChoose(kind: HostPathKind, exact: PathCompletion['exact']): boolean {
   if (!exact) return false
-  return kind === 'folder' ? exact.kind === 'folder' : exact.kind === 'file' && exact.executable
+  if (kind !== 'program') return exact.kind === kind
+  return exact.kind === 'file' && exact.executable
 }
 
 /**

@@ -6,7 +6,7 @@ import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { vendorSpawnSpec } from './common'
-import { readQoderCliStatus, readQoderStatus, readQoderUsage } from './qoder'
+import { parseQoderUsage, readQoderCliStatus, readQoderStatus, readQoderUsage } from './qoder'
 
 const NOW = Date.UTC(2026, 11, 20, 0, 0, 0)
 const dirs: string[] = []
@@ -104,8 +104,11 @@ function attachLegacyRpcUsageServer(child: FakeStdioChild, usageResponse: unknow
   })
 }
 
+const CMD_EXE = process.env.comspec ?? 'cmd.exe'
+const cmdArgs = (line: string): string[] => ['/e:on', '/v:off', '/d', '/s', '/c', `"${line}"`]
+
 describe('vendorSpawnSpec', () => {
-  it('quotes Windows .cmd and .bat wrappers into a single shell command line', () => {
+  it('runs Windows .cmd and .bat wrappers through cmd.exe as one quoted command line', () => {
     expect(
       vendorSpawnSpec(
         'C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\qodercli.cmd',
@@ -113,15 +116,15 @@ describe('vendorSpawnSpec', () => {
         'win32',
       ),
     ).toEqual({
-      file: '"C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\qodercli.cmd" status -o json',
-      args: [],
-      shell: true,
+      file: CMD_EXE,
+      args: cmdArgs('"C:\\Users\\Alice Smith\\AppData\\Roaming\\npm\\qodercli.cmd" status -o json'),
+      windowsVerbatimArguments: true,
     })
 
     expect(vendorSpawnSpec('C:\\Tools\\QODERCLICN.BAT', ['--sdk'], 'win32')).toEqual({
-      file: 'C:\\Tools\\QODERCLICN.BAT --sdk',
-      args: [],
-      shell: true,
+      file: CMD_EXE,
+      args: cmdArgs('"C:\\Tools\\QODERCLICN.BAT" --sdk'),
+      windowsVerbatimArguments: true,
     })
   })
 
@@ -129,13 +132,13 @@ describe('vendorSpawnSpec', () => {
     expect(vendorSpawnSpec('C:\\Users\\alice\\bin\\qodercli.exe', ['--sdk'], 'win32')).toEqual({
       file: 'C:\\Users\\alice\\bin\\qodercli.exe',
       args: ['--sdk'],
-      shell: false,
+      windowsVerbatimArguments: false,
     })
 
     expect(vendorSpawnSpec('/usr/local/bin/qodercli.cmd', ['--sdk'], 'darwin')).toEqual({
       file: '/usr/local/bin/qodercli.cmd',
       args: ['--sdk'],
-      shell: false,
+      windowsVerbatimArguments: false,
     })
   })
 })
@@ -179,10 +182,9 @@ describe('Qoder vendor usage Windows shim spawning and error handling', () => {
       balances: [],
     })
     expect(calls).toHaveLength(1)
-    const expectedPrefix = shim.includes(' ') ? `"${shim}"` : shim
-    expect(calls[0]?.command).toBe(`${expectedPrefix} --sdk`)
-    expect(calls[0]?.args).toEqual([])
-    expect(calls[0]?.options.shell).toBe(true)
+    expect(calls[0]?.command).toBe(CMD_EXE)
+    expect(calls[0]?.args).toEqual(cmdArgs(`"${shim}" --sdk`))
+    expect(calls[0]?.options.windowsVerbatimArguments).toBe(true)
     expect(calls[0]?.options.windowsHide).toBe(true)
     expect(children[0]?.killed).toBe(true)
   })
@@ -225,9 +227,9 @@ describe('Qoder vendor usage Windows shim spawning and error handling', () => {
     expect(usage?.limits[0]?.amount).toEqual({ used: 50, total: 500, unit: 'credits' })
     expect(calls).toHaveLength(2)
     for (const call of calls) {
-      expect(call.command).toBe(`"${shim}" --sdk`)
-      expect(call.args).toEqual([])
-      expect(call.options.shell).toBe(true)
+      expect(call.command).toBe(CMD_EXE)
+      expect(call.args).toEqual(cmdArgs(`"${shim}" --sdk`))
+      expect(call.options.windowsVerbatimArguments).toBe(true)
       expect(call.options.windowsHide).toBe(true)
     }
   })
@@ -263,9 +265,9 @@ describe('Qoder vendor usage Windows shim spawning and error handling', () => {
       username: null,
     })
     expect(calls).toHaveLength(1)
-    expect(calls[0]?.command).toBe(`"${shim}" status -o json`)
-    expect(calls[0]?.args).toEqual([])
-    expect(calls[0]?.options.shell).toBe(true)
+    expect(calls[0]?.command).toBe(CMD_EXE)
+    expect(calls[0]?.args).toEqual(cmdArgs(`"${shim}" status -o json`))
+    expect(calls[0]?.options.windowsVerbatimArguments).toBe(true)
     expect(calls[0]?.options.windowsHide).toBe(true)
   })
 
@@ -420,5 +422,308 @@ describe('Qoder vendor usage Windows shim spawning and error handling', () => {
       signedOut: false,
       quotaError: null,
     })
+  })
+})
+
+describe('parseQoderUsage resource packs, reset timestamps, and fallback semantics (#5793)', () => {
+  it('upgrades addOnQuota to resource_pack PlanLimit, reads expiresAt, marks monthly extraUsage, and exposes active dedicatedResourcePackages in balances', () => {
+    const expiresAt = Date.UTC(2026, 11, 22, 0, 0, 0)
+    const dedicatedExpiresAt = Date.UTC(2026, 11, 17, 23, 58, 59)
+    const parsed = parseQoderUsage(
+      {
+        usage: {
+          userType: 'personal_professional',
+          totalUsagePercentage: 66,
+          expiresAt,
+          isQuotaExceeded: false,
+          usageType: 'credits',
+          userQuota: {
+            total: 2000,
+            used: 2000,
+            remaining: 0,
+            percentage: 100,
+            unit: 'credits',
+          },
+          addOnQuota: {
+            total: 2400,
+            used: 1497,
+            remaining: 903,
+            percentage: 62,
+            unit: 'credits',
+          },
+          dedicatedResourcePackages: [
+            {
+              id: 'pkg-active',
+              name: 'act-20261201-362',
+              total: 1000,
+              used: 69,
+              remaining: 931,
+              percentage: 7,
+              unit: 'credits',
+              expiresAt: dedicatedExpiresAt,
+              available: true,
+              status: 'QUOTA_DETAIL_STATUS_ACTIVE',
+              displayLabels: [
+                {
+                  dimension: 'title',
+                  value: 'qbot model series',
+                  valueI18n: {
+                    'en-US': 'Qoder Bot Exclusive Credits',
+                    'zh-CN': 'Qoder Bot 专属积分',
+                  },
+                },
+                {
+                  dimension: 'description',
+                  value: 'qbot model series description',
+                },
+              ],
+            },
+            {
+              id: 'pkg-inactive',
+              name: 'act-inactive',
+              total: 500,
+              used: 0,
+              remaining: 500,
+              available: false,
+            },
+            {
+              id: 'pkg-empty',
+              name: 'act-empty',
+              total: 0,
+              used: 0,
+              remaining: 0,
+              available: true,
+            },
+          ],
+        },
+      },
+      NOW,
+    )
+
+    expect(parsed).toEqual({
+      tier: 'Personal Professional',
+      limits: [
+        {
+          window: 'monthly',
+          label: 'Monthly',
+          usedPercent: 100,
+          resetsAt: expiresAt,
+          state: 'reached',
+          extraUsage: true,
+          observedAt: NOW,
+          amount: { used: 2000, total: 2000, unit: 'credits' },
+        },
+        {
+          window: 'resource_pack',
+          label: 'Resource pack',
+          usedPercent: (1497 / 2400) * 100,
+          resetsAt: null,
+          state: 'ok',
+          observedAt: NOW,
+          amount: { used: 1497, total: 2400, unit: 'credits' },
+        },
+      ],
+      balances: [
+        {
+          label: 'Qoder Bot Exclusive Credits',
+          amount: 931,
+          currency: 'credits',
+          expiresAt: dedicatedExpiresAt,
+        },
+      ],
+    })
+  })
+
+  it('derives resource_pack total from used + remaining when total is omitted, and falls back to balances only for remaining-only addOnQuota', () => {
+    const derived = parseQoderUsage(
+      {
+        usage: {
+          userQuota: { total: 1000, used: 400, remaining: 600, unit: 'credits' },
+          addOnQuota: { used: 300, remaining: 700, unit: 'credits' },
+        },
+      },
+      NOW,
+    )
+    expect(derived?.limits).toEqual([
+      expect.objectContaining({
+        window: 'monthly',
+        usedPercent: 40,
+        state: 'ok',
+      }),
+      expect.objectContaining({
+        window: 'resource_pack',
+        usedPercent: 30,
+        state: 'ok',
+        amount: { used: 300, total: 1000, unit: 'credits' },
+      }),
+    ])
+    expect(derived?.balances).toEqual([])
+
+    const remainingOnly = parseQoderUsage(
+      {
+        usage: {
+          isQuotaExceeded: false,
+          userQuota: { total: 2000, used: 2000, remaining: 0, unit: 'credits' },
+          addOnQuota: { remaining: 903 },
+        },
+      },
+      NOW,
+    )
+    expect(remainingOnly?.limits).toEqual([
+      expect.objectContaining({
+        window: 'monthly',
+        state: 'reached',
+        extraUsage: true,
+      }),
+    ])
+    expect(remainingOnly?.balances).toEqual([
+      { label: 'Add-on credits', amount: 903, currency: 'credits' },
+    ])
+
+    const emptyPack = parseQoderUsage(
+      {
+        usage: {
+          userQuota: { total: 2000, used: 200, remaining: 1800, unit: 'credits' },
+          addOnQuota: { total: 0, used: 0, remaining: 0, unit: 'credits' },
+        },
+      },
+      NOW,
+    )
+    expect(emptyPack?.limits.map((l) => l.window)).toEqual(['monthly'])
+    expect(emptyPack?.balances).toEqual([])
+  })
+
+  it('handles expiresAt in seconds or milliseconds and ignores <= 0 placeholders', () => {
+    const secReset = 1_797_868_800
+    const fromSeconds = parseQoderUsage(
+      {
+        usage: {
+          expiresAt: secReset,
+          userQuota: { total: 100, used: 10, resetAt: 0 },
+        },
+      },
+      NOW,
+    )
+    expect(fromSeconds?.limits[0]?.resetsAt).toBe(secReset * 1000)
+
+    const zeroPlaceholder = parseQoderUsage(
+      {
+        usage: {
+          expiresAt: 0,
+          userQuota: { total: 100, used: 10, expires_at: -1 },
+        },
+      },
+      NOW,
+    )
+    expect(zeroPlaceholder?.limits[0]?.resetsAt).toBeNull()
+  })
+
+  it('does not set extraUsage when isQuotaExceeded is true, when packs are exhausted, or when only dedicatedResourcePackages remain', () => {
+    const exceeded = parseQoderUsage(
+      {
+        usage: {
+          isQuotaExceeded: true,
+          userQuota: { total: 2000, used: 2000, remaining: 0 },
+          addOnQuota: { total: 2400, used: 1497, remaining: 903 },
+        },
+      },
+      NOW,
+    )
+    expect(exceeded?.limits[0]?.extraUsage).toBeUndefined()
+
+    const bothExhausted = parseQoderUsage(
+      {
+        usage: {
+          isQuotaExceeded: false,
+          userQuota: { total: 2000, used: 2000, remaining: 0 },
+          addOnQuota: { total: 2400, used: 2400, remaining: 0 },
+        },
+      },
+      NOW,
+    )
+    expect(bothExhausted?.limits[0]?.extraUsage).toBeUndefined()
+    expect(bothExhausted?.limits[1]).toMatchObject({
+      window: 'resource_pack',
+      usedPercent: 100,
+      state: 'reached',
+    })
+
+    const dedicatedOnly = parseQoderUsage(
+      {
+        usage: {
+          isQuotaExceeded: false,
+          userQuota: { total: 2000, used: 2000, remaining: 0 },
+          dedicatedResourcePackages: [
+            {
+              id: 'bot-1',
+              name: 'qbot',
+              total: 1000,
+              used: 69,
+              remaining: 931,
+              available: true,
+              displayLabels: [{ dimension: 'title', value: 'Qoder Bot Exclusive' }],
+            },
+          ],
+        },
+      },
+      NOW,
+    )
+    expect(dedicatedOnly?.limits[0]?.extraUsage).toBeUndefined()
+    expect(dedicatedOnly?.balances).toEqual([
+      { label: 'Qoder Bot Exclusive', amount: 931, currency: 'credits' },
+    ])
+  })
+
+  it('parses orgResourcePackage when available !== false and grants monthly extraUsage fallback', () => {
+    const withOrg = parseQoderUsage(
+      {
+        usage: {
+          isQuotaExceeded: false,
+          userQuota: { total: 2000, used: 2000, remaining: 0, unit: 'credits' },
+          orgResourcePackage: {
+            cap: 5000,
+            used: 1250,
+            remaining: 3750,
+            available: true,
+            unit: 'credits',
+          },
+        },
+      },
+      NOW,
+    )
+    expect(withOrg?.limits).toEqual([
+      expect.objectContaining({
+        window: 'monthly',
+        state: 'reached',
+        extraUsage: true,
+      }),
+      expect.objectContaining({
+        window: 'org_resource_pack',
+        label: 'Org resource pack',
+        usedPercent: 25,
+        state: 'ok',
+        amount: { used: 1250, total: 5000, unit: 'credits' },
+      }),
+    ])
+    expect(withOrg?.balances).toEqual([])
+
+    const unavailableOrg = parseQoderUsage(
+      {
+        usage: {
+          isQuotaExceeded: false,
+          userQuota: { total: 2000, used: 2000, remaining: 0, unit: 'credits' },
+          orgResourcePackage: {
+            cap: 5000,
+            used: 0,
+            remaining: 5000,
+            available: false,
+            unit: 'credits',
+          },
+        },
+      },
+      NOW,
+    )
+    expect(unavailableOrg?.limits.map((l) => l.window)).toEqual(['monthly'])
+    expect(unavailableOrg?.limits[0]?.extraUsage).toBeUndefined()
   })
 })

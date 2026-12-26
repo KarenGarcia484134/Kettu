@@ -1,6 +1,5 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import {
-  ArrowRight01Icon,
   Clock01Icon,
   GithubIcon,
   InformationCircleIcon,
@@ -11,17 +10,24 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { AppInfo } from '@shared/ipc'
+import { bugIssueUrl, FEATURE_ISSUE_URL } from '@shared/report'
 import type { SettingsFile } from '@shared/settings'
-import { deriveAboutUpdatesSummary, type UpdateStatus } from '@shared/updates'
+import {
+  isSameReleaseVersion,
+  shownSkippedVersion,
+  skippableVersion,
+  type UpdateStatus,
+} from '@shared/updates'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { BrandIcon } from '@renderer/components/brand'
 import { useRefresh } from '@renderer/components/refresh'
+import { Bar } from '@renderer/components/ui/bar'
 import { mediumAgo } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
-import { useHostContext, useHostHas } from '@renderer/lib/host-features'
+import { useHostContext } from '@renderer/lib/host-features'
 import { isWeb, webMode, webVersion } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
-import { useFleetCombinedView } from '@renderer/stores/fleet-updates'
+import { useAgentsStore } from '@renderer/stores/agents'
 import { useSettingsStore } from '@renderer/stores/settings'
 import {
   checkForUpdates,
@@ -31,14 +37,13 @@ import {
   useUpdatesStore,
   type ReleaseNotesContext,
 } from '@renderer/stores/updates'
-import { openSettings } from '@renderer/stores/view'
 import { useWebHostStore } from '@renderer/stores/web-host'
 import { AboutStarButton } from '@renderer/features/github-star/star-prompts'
+import { skipVersionOn, stopSkippingOn } from '@renderer/features/updates/skip-version'
 import {
   BetaChannelPill,
   BetaVerificationWell,
 } from '@renderer/features/updates/beta-verification-well'
-import { AboutCrossHostBanner } from '@renderer/features/updates/fleet-update-card'
 import { toast } from '@renderer/components/ui/toast'
 import { refreshWebCache } from '@renderer/web/cache-refresh'
 import {
@@ -46,6 +51,7 @@ import {
   CopyAction,
   LinkButton,
   LoadingDots,
+  Pill,
   Segmented,
   SetButton,
   SettingSelect,
@@ -58,7 +64,6 @@ import { useCloudOffHere } from './use-cloud-off-here'
 import { useGitHubOnly } from './use-github-only'
 
 const SOURCE_URL = 'https://github.com/KettuAI/Kettu'
-const NEW_ISSUE_URL = `${SOURCE_URL}/issues/new/choose`
 const CONTACT_EMAIL = 'hello@kettu.sh'
 const X_URL = 'https://x.com/KettuAI'
 // The group's QR code expires weekly, so it lives on the website, replaced there without a release.
@@ -142,7 +147,6 @@ export function RefreshWebCache() {
 
 export function UpdateRow({
   status,
-  hideCrossHost = false,
   hideCheck = false,
   showBeta = false,
 }: {
@@ -151,7 +155,7 @@ export function UpdateRow({
   hideCheck?: boolean
   showBeta?: boolean
 }) {
-  const { t } = useTranslation('settings')
+  const { t } = useTranslation(['settings', 'updates'])
   const justChecked = useUpdatesStore((s) => s.justChecked)
   const isLocalBeta = useIsLocalBetaBuild()
   const now = useNow()
@@ -190,6 +194,14 @@ export function UpdateRow({
       {t('about.updates.whatsNew')}
     </SetButton>
   )
+  const skipped = shownSkippedVersion(status)
+  const skipping = skipped ? (
+    <SetButton onClick={() => void stopSkippingOn(null)}>
+      {t('about.updates.stopSkipping')}
+    </SetButton>
+  ) : skippableVersion(status) ? (
+    <SetButton onClick={() => void skipVersionOn([null])}>{t('about.updates.skip')}</SetButton>
+  ) : null
   // While a check runs the button stays, busy, so the row does not change shape. It stays beside
   // an update already found or downloaded too, since a newer release replaces it.
   const check = hideCheck ? null : (
@@ -212,7 +224,7 @@ export function UpdateRow({
       if (justChecked || state.checkedAt) {
         title = (
           <>
-            {justChecked && (
+            {justChecked && !status.discardedInstallsOnQuit && (
               <span className="k-ok">
                 <Icon icon={Tick02Icon} size={14} />
               </span>
@@ -224,8 +236,10 @@ export function UpdateRow({
           detail = t('about.updates.checkedAgo', { ago: mediumAgo(state.checkedAt, now) })
         }
       } else title = t('about.updates.notChecked')
+      if (skipped) detail = t('about.updates.skippedVersion', { version: skipped })
       action = (
         <>
+          {skipping}
           {whatsNew(status.current, 'about', null)}
           {check}
         </>
@@ -239,16 +253,11 @@ export function UpdateRow({
       title = t('about.updates.downloading', { version: state.version })
       detail = (
         <span className="k-meter">
-          <span
-            role="progressbar"
-            aria-label={t('about.updates.downloadProgress')}
-            aria-valuenow={Math.round(state.percent)}
-            aria-valuemin={0}
-            aria-valuemax={100}
+          <Bar
             className="k-meter__bar k-meter__bar--long"
-          >
-            <span style={{ width: `${state.percent}%` }} />
-          </span>
+            value={state.percent}
+            label={t('about.updates.downloadProgress')}
+          />
           <span className="k-num">{Math.round(state.percent)}%</span>
         </span>
       )
@@ -261,27 +270,32 @@ export function UpdateRow({
       const confirming = status.phase === 'awaiting_confirmation'
       const restarting = status.phase === 'restarting'
       title = t('about.updates.ready', { version: state.version })
-      detail = hostConfirming
-        ? t('about.updates.awaitingHostConfirmation')
-        : restarting
-          ? t('about.updates.restarting')
-          : confirming
-            ? t('about.updates.awaitingConfirmation')
-            : waiting === null
-              ? t('about.updates.readyDetail')
-              : waiting > 0
-                ? t('about.updates.readyWaiting', { count: waiting })
-                : t('about.updates.readyWaitingSoon')
+      detail = skipped
+        ? status.skippedInstallsOnQuit
+          ? t('about.updates.skippedInstalls')
+          : t('about.updates.skippedNote')
+        : hostConfirming
+          ? t('about.updates.awaitingHostConfirmation')
+          : restarting
+            ? t('about.updates.restarting')
+            : confirming
+              ? t('about.updates.awaitingConfirmation')
+              : waiting === null
+                ? t('about.updates.readyDetail')
+                : waiting > 0
+                  ? t('about.updates.readyWaiting', { count: waiting })
+                  : t('about.updates.readyWaitingSoon')
       action = (
         <>
           {check}
           {whatsNew(
             state.version,
-            'pending',
-            status.current !== state.version ? status.current : null,
+            isSameReleaseVersion(status.current, state.version) ? 'about' : 'pending',
+            isSameReleaseVersion(status.current, state.version) ? null : status.current,
           )}
+          {skipping}
           <SetButton
-            variant="primary"
+            variant={skipped ? undefined : 'primary'}
             disabled={hostConfirming || restarting}
             onClick={restartToUpdate}
           >
@@ -293,18 +307,30 @@ export function UpdateRow({
     }
     case 'available':
       title = t('about.updates.available', { version: state.version })
-      if (state.mode === 'install' && status.readOnly) detail = t('about.updates.movesFirst')
+      if (state.mode === 'install' && status.readOnly)
+        detail = status.offSystemVolume
+          ? t('about.updates.movesFirstDisk')
+          : t('about.updates.movesFirst')
       if (state.mode === 'link') detail = t('about.updates.downloadDetail')
+      if (skipped) detail = t('about.updates.skippedNote')
       action = (
         <>
           {check}
           {whatsNew(
             state.version,
-            'about',
-            status.current !== state.version ? status.current : null,
+            isSameReleaseVersion(status.current, state.version) ? 'about' : 'available',
+            isSameReleaseVersion(status.current, state.version) ? null : status.current,
           )}
-          <SetButton variant="primary" onClick={() => run(window.kettu.updates.download)}>
-            {state.mode === 'link' ? t('about.updates.download') : t('about.updates.update')}
+          {skipping}
+          <SetButton
+            variant={skipped ? undefined : 'primary'}
+            onClick={() => run(window.kettu.updates.download)}
+          >
+            {state.mode === 'link'
+              ? t('about.updates.download')
+              : skipped
+                ? t('updates:version.updateAnyway')
+                : t('about.updates.update')}
           </SetButton>
         </>
       )
@@ -357,119 +383,18 @@ export function UpdateRow({
         <ControlError error={error} />
         {action && <span className="ui-sg-control">{action}</span>}
       </div>
+      {status.discardedInstallsOnQuit && (
+        <div className="k-beta-inline-note" role="status">
+          <Icon icon={InformationCircleIcon} size={13} />
+          <span>
+            {t('about.updates.discardedInstalls', {
+              version: status.discardedInstallsOnQuit,
+            })}
+          </span>
+        </div>
+      )}
       {showBeta && <BetaVerificationWell />}
-      {!isWeb && !hideCrossHost && <AboutCrossHostBanner />}
     </>
-  )
-}
-
-/** Compact summary line in Settings › About linking cleanly to the dedicated Settings › Updates page. */
-export function AboutUpdatesSummaryRow({ status }: { status?: UpdateStatus | null }) {
-  const { t } = useTranslation('settings')
-  const storeStatus = useUpdatesStore((s) => (status === undefined ? s.status : null))
-  const justChecked = useUpdatesStore((s) => s.justChecked)
-  const resolvedStatus = status === undefined ? storeStatus : status
-  const current = resolvedStatus?.current ?? null
-  const updatable = useHostHas('updates')
-  const onHost = useHostContext()
-  const githubOnly = useGitHubOnly()
-  const now = useNow()
-  const fleet = useFleetCombinedView()
-  const summary = deriveAboutUpdatesSummary({
-    isWeb,
-    status: resolvedStatus,
-    justChecked,
-    updatable,
-    githubOnly,
-    fleetAttentionCount: !isWeb ? fleet.combined.totalAttention : 0,
-    fleetAvailableCount: !isWeb ? fleet.combined.totalTriggerable : 0,
-    fleetLastCheckedAt: !isWeb ? fleet.lastCheckedAt : null,
-  })
-
-  let title: string
-  switch (summary.kind) {
-    case 'attention':
-      title = t('about.updates.summaryAttention', { count: summary.count })
-      break
-    case 'available':
-      title = t('about.updates.summaryAvailable', { count: summary.count })
-      break
-    case 'none':
-      title = t('about.updates.none', onHost)
-      break
-    case 'notChecked':
-      title = t('about.updates.notChecked')
-      break
-    case 'checking':
-      title = t('about.updates.checking')
-      break
-    case 'downloading':
-      title = t('about.updates.downloading', { version: summary.version })
-      break
-    case 'moving':
-      title = t('about.updates.moving')
-      break
-    case 'moveFailed':
-      title = t('about.updates.moveFailed')
-      break
-    case 'githubUnreachable':
-      title = t('about.updates.githubUnreachable')
-      break
-    case 'failed':
-      title = t('about.updates.failed')
-      break
-    case 'offDevelopment':
-      title = t('about.updates.offDevelopment')
-      break
-    case 'offPackageManager':
-      title = t('about.updates.offPackageManager')
-      break
-    case 'upToDate':
-      title = t('about.updates.upToDate')
-      break
-  }
-
-  const detailParts = [
-    current ? t('about.updates.summaryVersion', { version: current }) : null,
-    summary.checkedAt !== null
-      ? t('about.updates.checkedAgo', { ago: mediumAgo(summary.checkedAt, now) })
-      : null,
-  ].filter(Boolean)
-  const detail = detailParts.length > 0 ? detailParts.join(' · ') : null
-
-  return (
-    <div className="k-line">
-      <span className="ui-sg-label">
-        <b className="k-row-title">
-          {summary.showDot && <span className="k-dot" data-tone="warn" aria-hidden="true" />}
-          {title}
-        </b>
-        {detail && <small className="k-num">{detail}</small>}
-      </span>
-      <span className="ui-sg-control">
-        {current && (
-          <SetButton
-            onClick={() =>
-              openReleaseNotes({
-                version: current,
-                fromVersion: null,
-                context: 'about',
-                overDialog: true,
-              })
-            }
-          >
-            {t('about.updates.whatsNew')}
-          </SetButton>
-        )}
-        <SetButton
-          variant={summary.highlight ? 'primary' : 'secondary'}
-          iconRight={<Icon icon={ArrowRight01Icon} size={13} />}
-          onClick={() => openSettings('updates')}
-        >
-          {t('about.updates.viewUpdates')}
-        </SetButton>
-      </span>
-    </div>
   )
 }
 
@@ -490,9 +415,9 @@ export function NoUpdates() {
 type ChannelChoice = SettingsFile['updates']['channel']
 
 /**
- * Machine-local release channel switcher (`Stable` / `Beta`) at the top of Update preferences.
- * Includes a quiet deferred-settlement contribution callout outside Local mode, and a non-downgrade
- * note when returning from an active Beta build to Stable.
+ * Machine-local update mode (`Stable`, one check a day, or `Early access`, every version as it is
+ * out) at the top of Update preferences. Includes a quiet deferred-settlement contribution callout
+ * outside Local mode, and a non-downgrade note when returning from an active Beta build to Stable.
  */
 export function ReleaseChannelRow() {
   const { t } = useTranslation('settings')
@@ -504,6 +429,7 @@ export function ReleaseChannelRow() {
   const cloudOff = useCloudOffHere()
   const [apply, error] = useApply()
   const [switchedBackVersion, setSwitchedBackVersion] = useState<string | null>(null)
+  const pendingStableWarnRef = useRef(false)
 
   const runningActiveBeta = beta?.status?.isActiveBeta === true
   const currentVersion = beta?.status?.version || updateStatus?.current || beta?.version || ''
@@ -517,8 +443,18 @@ export function ReleaseChannelRow() {
   const showNonDowngradeNote =
     channel === 'stable' && (runningActiveBeta || switchedBackVersion !== null) && currentVersion
 
+  const discardedInstalls = updateStatus?.discardedInstallsOnQuit
+  useEffect(() => {
+    if (!pendingStableWarnRef.current || channel !== 'stable' || !discardedInstalls) return
+    pendingStableWarnRef.current = false
+    toast(t('about.updates.discardedInstalls', { version: discardedInstalls }), undefined, {
+      tone: 'warning',
+    })
+  }, [channel, discardedInstalls, t])
+
   const handleChange = (next: ChannelChoice): void => {
     const leavingBeta = channel === 'beta' && next === 'stable' && runningActiveBeta
+    pendingStableWarnRef.current = channel === 'beta' && next === 'stable'
     if (leavingBeta && currentVersion) {
       setSwitchedBackVersion(currentVersion)
     } else if (next === 'beta') {
@@ -542,9 +478,7 @@ export function ReleaseChannelRow() {
             <b className="k-row-title">
               <span>{t('about.channel.name')}</span>
               {!cloudOff && (
-                <span className="ui-ss-badge k-beta-points-pill">
-                  {t('about.channel.pointsTag')}
-                </span>
+                <Pill className="k-beta-points-pill">{t('about.channel.pointsTag')}</Pill>
               )}
             </b>
             <small>{t('about.channel.description')}</small>
@@ -660,6 +594,31 @@ export function DownloadSource() {
  * unchanged-permission sandbox plugins, skills, and themes) with rollback preserved.
  * Desktop native plugins and permission expansions always wait for explicit confirmation.
  */
+/** Whether Kettu looks for the agents' newer versions by itself; a check by hand works either way. */
+export function CheckAgentUpdates() {
+  const { t } = useTranslation('settings')
+  const checked = useSettingsStore((s) => s.settings.updates.checkAgents !== false)
+  const [apply, error] = useApply()
+  return (
+    <>
+      <ControlError error={error} />
+      <SettingSwitch
+        label={t('harnesses.checkUpdates.name')}
+        checked={checked}
+        onChange={(next) => {
+          // Off hides what the last check found, which would then read as all up to date.
+          if (!useAgentsStore.getState().updateCheck.running) {
+            useAgentsStore.setState({
+              updateCheck: { running: false, finishedAt: null, error: null },
+            })
+          }
+          apply({ updates: { checkAgents: next } })
+        }}
+      />
+    </>
+  )
+}
+
 export function AutoUpdateSafeExtensions() {
   const { t } = useTranslation('settings')
   const checked = useSettingsStore((s) => s.settings.updates.autoUpdateSafeExtensions !== false)
@@ -676,12 +635,20 @@ export function AutoUpdateSafeExtensions() {
   )
 }
 
-export function NewIssue() {
+export function NewIssue({ info }: { info: AppInfo | null }) {
   const { t } = useTranslation('settings')
   return (
-    <LinkButton href={NEW_ISSUE_URL} icon={<Icon icon={GithubIcon} size={14} />}>
-      {t('about.issues.open')}
-    </LinkButton>
+    <span className="flex flex-wrap gap-2">
+      <LinkButton
+        href={bugIssueUrl(info, isWeb ? webVersion : undefined)}
+        icon={<Icon icon={GithubIcon} size={14} />}
+      >
+        {t('about.issues.reportBug')}
+      </LinkButton>
+      <LinkButton href={FEATURE_ISSUE_URL} icon={<Icon icon={GithubIcon} size={14} />}>
+        {t('about.issues.suggestFeature')}
+      </LinkButton>
+    </span>
   )
 }
 

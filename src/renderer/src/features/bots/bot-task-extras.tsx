@@ -5,6 +5,7 @@ import { aggregateBotNeedsYou } from '@shared/bot-needs-you'
 import { collectBotWorkflowTasks } from '@shared/bot-sidebar-state'
 import { botChats, botRequestChatSession, type BotRequest, type BotView } from '@shared/bots'
 import { useNow } from '@renderer/lib/use-now'
+import { botIdOfSession } from '@renderer/stores/bot-pages'
 import { requestsOfBot, useBotsStore } from '@renderer/stores/bots'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
@@ -37,7 +38,9 @@ export interface BotTaskExtra {
 
 /** 收集由该 Bot 的对话或工作会话发起、当前仍在运行的工作流任务。 */
 export function useBotRunningWorkflowTasks(bot: BotView, requests: readonly BotRequest[]) {
-  return useTasksStore(useShallow((s) => collectBotWorkflowTasks(bot, requests, s.summaries)))
+  return useTasksStore(
+    useShallow((s) => collectBotWorkflowTasks(bot, requests, s.summaries, botIdOfSession)),
+  )
 }
 
 /** Subscribes to waiting SessionSummary entries for open non-archived chats of `bot`. */
@@ -140,6 +143,7 @@ export interface BotColumnCounts {
   waitingMemory: number
   totalWaiting: number
   working: number
+  scheduled: number
 }
 
 /** Shared waiting/working counts for the Bot's column header, switcher, and collapsed top bar. */
@@ -149,6 +153,21 @@ export function useBotColumnCounts(bot: BotView): BotColumnCounts {
   const channels = useBotChannels(bot.id)
   const chatSummaries = useBotOpenChatSummaries(bot)
   const tasks = useBotRunningWorkflowTasks(bot, requests)
+  const scheduled = useSessionsStore((s) => {
+    let total = 0
+    const seen = new Set<string>()
+    for (const chat of botChats(bot)) {
+      if (chat.archived || !chat.sessionId || seen.has(chat.sessionId)) continue
+      seen.add(chat.sessionId)
+      const summary = s.byId[chat.sessionId]
+      if (summary && summary.archivedAt === null) total += summary.stillRunning?.scheduled ?? 0
+    }
+    if (bot.mainSessionId && !seen.has(bot.mainSessionId)) {
+      const summary = s.byId[bot.mainSessionId]
+      if (summary && summary.archivedAt === null) total += summary.stillRunning?.scheduled ?? 0
+    }
+    return total
+  })
   const now = useNow()
   return useMemo(() => {
     const lists = botTaskLists(requests, now)
@@ -172,6 +191,7 @@ export function useBotColumnCounts(bot: BotView): BotColumnCounts {
       waitingMemory: proposals,
       totalWaiting: waitingTasks + proposals,
       working,
+      scheduled,
     }
-  }, [bot, channels, chatSummaries, now, proposals, requests, tasks])
+  }, [bot, channels, chatSummaries, now, proposals, requests, scheduled, tasks])
 }

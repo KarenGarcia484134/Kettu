@@ -3,7 +3,14 @@
 // and determines whether switching to another agent is available from the card.
 
 import type { LastTurn, PlanLimit, SessionSummary } from './agent-host'
-import { limitsForModel, modelOptionForValue, resetTimeText } from './plan-limits'
+import {
+  compareReachedLimits,
+  isResourcePackLimit,
+  limitsForModel,
+  limitsHoldingModel,
+  modelOptionForValue,
+  resetTimeText,
+} from './plan-limits'
 import type {
   AgentId,
   ConfigOption,
@@ -54,6 +61,11 @@ export interface SessionLimitNoticeInput {
 }
 
 export interface ResolvedLimitReachedNotice {
+  /**
+   * `stopped` when the limit stopped the last turn, or `other_models` when the plan's quota is used
+   * up but does not count the session's model, which goes on working.
+   */
+  kind: 'stopped' | 'other_models'
   /** Whether the notice came from a live quota reading or the last failed turn fallback. */
   source: 'live' | 'last_turn'
   /** Window identifier (e.g. `five_hour`, `seven_day`, `seven_day_opus`). */
@@ -99,6 +111,50 @@ export type SwitchAgentAvailability =
   | { available: true; alternativeCount: number }
   | { available: false; reason: SwitchAgentBlockedReason; alternativeCount: 0 }
 
+/** Resolved display state for the error-card auto-continue status line (`LimitContinueLine`). */
+export type LimitContinueDisplayState =
+  | { kind: 'planned'; continuesAt: number }
+  | {
+      kind: 'cold_cache'
+      phase: 'waiting' | 'reset' | 'unknown'
+      resetsAt: number | null
+      contextTokens: number | null
+    }
+  | { kind: 'off' }
+
+/**
+ * Resolves what the failed-turn card's auto-continue status line should display for `lastTurn`.
+ * Surfaces an upfront cold-cache pause warning (automatically transitioning to the post-reset
+ * state once `now >= resetsAt`) instead of falsely showing a scheduled continuation.
+ */
+export function resolveLimitContinueDisplay(
+  lastTurn:
+    Pick<LastTurn, 'reason' | 'continuesAt' | 'continuePaused' | 'limit'> | null | undefined,
+  now: number,
+  fallbackContextTokens?: number | null,
+): LimitContinueDisplayState | null {
+  if (lastTurn?.reason !== 'limit') return null
+  if (typeof lastTurn.continuesAt === 'number' && Number.isFinite(lastTurn.continuesAt)) {
+    return { kind: 'planned', continuesAt: lastTurn.continuesAt }
+  }
+  if (lastTurn.continuePaused?.reason === 'cold_cache') {
+    const rawResetsAt = lastTurn.limit?.resetsAt
+    const resetsAt =
+      typeof rawResetsAt === 'number' && Number.isFinite(rawResetsAt) ? rawResetsAt : null
+    const phase = resetsAt === null ? 'unknown' : now >= resetsAt ? 'reset' : 'waiting'
+    const rawTokens = lastTurn.continuePaused.contextTokens ?? fallbackContextTokens
+    const contextTokens =
+      typeof rawTokens === 'number' && Number.isFinite(rawTokens) && rawTokens > 0
+        ? Math.round(rawTokens)
+        : null
+    return { kind: 'cold_cache', phase, resetsAt, contextTokens }
+  }
+  if (lastTurn.continuesAt === null) {
+    return { kind: 'off' }
+  }
+  return null
+}
+
 function validFutureTime(at: number | null | undefined, now: number): number | null {
   return typeof at === 'number' && Number.isFinite(at) && at > now ? at : null
 }
@@ -132,9 +188,10 @@ function isActiveReachedLimit(limit: PlanLimit, now: number): boolean {
 
 /**
  * Resolves the reached plan-limit notice to display at the end of a session thread.
- * Prefers live plan-limit readings matching the session's active model (picking the reached window
- * that resets last), and falls back to `lastTurn` when the latest turn failed with `reason: 'limit'`
- * and no fresher live reading has cleared or covered that window.
+ * Only a last turn that ended with `reason: 'limit'` counts as stopped: a used-up window the turn
+ * finished under says nothing. The window comes from the live readings matching the session's active
+ * model (the reached one that resets last), else from `lastTurn` when no fresher live reading has
+ * cleared or covered that window. A used-up plan that does not count the model is told as such.
  */
 export function resolveLimitReachedNotice(
   input: SessionLimitNoticeInput,
@@ -160,31 +217,56 @@ export function resolveLimitReachedNotice(
   const configModel = input.config?.find((o) => o.category === 'model' && o.type === 'select')
   const model = configModel ?? modelOptionForValue(undefined, input.summaryModel)
   const liveLimits = input.limits ?? []
-  const modelLiveLimits = limitsForModel(liveLimits, model)
+  const modelLiveLimits = limitsHoldingModel(liveLimits, model)
+  const account = firstNonEmpty(input.accountLabel, input.agentName)
 
-  const resetsOrder = (limit: PlanLimit): number => limit.resetsAt ?? Infinity
+  const uncounted = limitsForModel(liveLimits, model)
+    .filter((limit) => !modelLiveLimits.includes(limit) && isActiveReachedLimit(limit, input.now))
+    .sort(compareReachedLimits)[0]
+  const otherModels: ResolvedLimitReachedNotice | null = uncounted
+    ? {
+        kind: 'other_models',
+        source: 'live',
+        window: uncounted.window,
+        label: uncounted.label,
+        account,
+        resetsAt: validFutureTime(uncounted.resetsAt, input.now),
+        continuesAt: null,
+      }
+    : null
+  const lastTurn = input.lastTurn
+  if (lastTurn?.reason !== 'limit') return otherModels
+
+  const anyHasCapacity = modelLiveLimits.some(
+    (limit) =>
+      !limit.extraUsage &&
+      (limit.resetsAt === null ||
+        (Number.isFinite(limit.resetsAt) && limit.resetsAt > input.now)) &&
+      limit.state !== 'reached' &&
+      (limit.usedPercent === null || Math.round(limit.usedPercent) < 100),
+  )
   const liveReached = modelLiveLimits
-    .filter((limit) => isActiveReachedLimit(limit, input.now))
-    .sort((a, b) => resetsOrder(b) - resetsOrder(a))[0]
+    .filter(
+      (limit) =>
+        isActiveReachedLimit(limit, input.now) && (!isResourcePackLimit(limit) || !anyHasCapacity),
+    )
+    .sort(compareReachedLimits)[0]
 
-  const continuesAt =
-    input.lastTurn?.reason === 'limit'
-      ? validFutureTime(input.lastTurn.continuesAt, input.now)
-      : null
+  const continuesAt = validFutureTime(lastTurn.continuesAt, input.now)
 
   if (liveReached) {
     return {
+      kind: 'stopped',
       source: 'live',
       window: liveReached.window,
       label: liveReached.label,
-      account: firstNonEmpty(input.accountLabel, input.agentName),
+      account,
       resetsAt: validFutureTime(liveReached.resetsAt, input.now),
       continuesAt,
     }
   }
 
-  const lastTurn = input.lastTurn
-  if (lastTurn?.reason !== 'limit' || !lastTurn.limit) return null
+  if (!lastTurn.limit) return otherModels
 
   const turnLimit = lastTurn.limit
   if (
@@ -202,7 +284,7 @@ export function resolveLimitReachedNotice(
     state: 'reached',
     observedAt: lastTurn.endedAt,
   }
-  if (limitsForModel([synthetic], model).length === 0) return null
+  if (limitsHoldingModel([synthetic], model).length === 0) return otherModels
 
   const coveredByExtraUsage = liveLimits.some(
     (limit) =>
@@ -220,6 +302,7 @@ export function resolveLimitReachedNotice(
   if (latestObservedAt !== null && latestObservedAt > lastTurn.endedAt) return null
 
   return {
+    kind: 'stopped',
     source: 'last_turn',
     window: turnLimit.window,
     label: turnLimit.label,

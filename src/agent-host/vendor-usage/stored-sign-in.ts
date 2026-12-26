@@ -6,7 +6,7 @@ import { readFile } from 'node:fs/promises'
 import type { Platform } from '@shared/platform'
 import { getEnv, type Env } from '../find-command'
 import { t } from '../i18n'
-import { proxyFetch } from '../proxy-fetch'
+import { fetchThrough } from '../network'
 import { versionAtLeast } from '../versions'
 import { readBody, type VendorUsage } from './common'
 
@@ -41,6 +41,46 @@ export class UsageReadError extends Error {
     readonly status?: number,
   ) {
     super(message)
+  }
+}
+
+/**
+ * The harness holds no sign-in on this computer, nor another credential it would run with. A
+ * reader throws it only then: never for a sign-in it cannot read, or one its vendor refuses.
+ */
+export class SignInMissingError extends UsageReadError {
+  constructor(vendor: string) {
+    super(t('usageRead.notSignedIn', { vendor }))
+  }
+}
+
+/**
+ * Only the harness's short-lived token ran out: its next run renews it with the refresh token it
+ * holds. Kettu never does, since a renewal replaces that token and could sign the harness out.
+ */
+export class RenewalDueError extends UsageReadError {
+  constructor(vendor: string) {
+    super(t('usageRead.signInExpired', { vendor }))
+  }
+}
+
+/** Why a token past its time cannot be used: due for renewal, or without one, signed out. */
+export function tokenExpired(vendor: string, refreshToken: unknown): UsageReadError {
+  return typeof refreshToken === 'string' && refreshToken.trim()
+    ? new RenewalDueError(vendor)
+    : new UsageReadError(t('usageRead.signInExpired', { vendor }))
+}
+
+/** Asks with a token still in its time, so a vendor that answers 401 wants a new sign-in. */
+export async function askWithLiveToken(
+  request: VendorRequest,
+  place: SignInPlace,
+): Promise<unknown> {
+  try {
+    return await askVendor(request, place)
+  } catch (error) {
+    if (!(error instanceof UsageReadError) || error.status !== 401) throw error
+    throw new UsageReadError(t('usageRead.signInExpired', { vendor: request.vendor }), 401)
   }
 }
 
@@ -106,7 +146,7 @@ export async function askVendor(request: VendorRequest, place: SignInPlace): Pro
   const timer = setTimeout(() => controller.abort(), request.timeoutMs ?? TIMEOUT_MS)
   let response: Response
   try {
-    const fetcher = place.fetch ?? proxyFetch(() => place.env, place.platform)
+    const fetcher = place.fetch ?? fetchThrough(() => place.env, place.platform)
     response = await fetcher(url.href, {
       method: request.method ?? 'GET',
       headers: { accept: 'application/json', ...request.headers },

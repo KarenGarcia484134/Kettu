@@ -45,6 +45,7 @@ type OwnKindEntry = Extract<
       | 'bot_delivery'
       | 'task_delivery'
       | 'plugin_denial'
+      | 'plugin_approval'
       | 'remote_delegation'
       | 'takeover'
       | 'genui'
@@ -208,6 +209,7 @@ function isOwn(entry: ThreadEntry): entry is OwnEntry {
     case 'bot_delivery':
     case 'task_delivery':
     case 'plugin_denial':
+    case 'plugin_approval':
     case 'remote_delegation':
     case 'session_started':
     case 'git':
@@ -226,6 +228,10 @@ function isOwn(entry: ThreadEntry): entry is OwnEntry {
   }
 }
 
+/** A line that says what set off the round below it, which means nothing anywhere else. */
+const opensRound = (entry: OwnEntry): boolean =>
+  entry.kind === 'notice' && entry.backgroundEnded === true
+
 /**
  * A thread's entries the host added and keeps while a replay rebuilds it, artifact entries,
  * started sessions, git events, turn ends and its own notices: each goes back after the entry it
@@ -235,13 +241,17 @@ function isOwn(entry: ThreadEntry): entry is OwnEntry {
 export class ReplayKeeper {
   private kept: { entry: OwnEntry; turn: number }[] = []
   private users = 0
+  /** The entries something kept goes right after. */
+  private readonly anchors = new Set<string>()
 
   constructor(thread: ThreadState) {
     let turn = 0
     for (const id of thread.order) {
       const entry = thread.byId[id]
-      if (entry && isOwn(entry)) this.kept.push({ entry, turn })
-      else if (entry?.kind === 'user') turn++
+      if (entry && isOwn(entry)) {
+        this.kept.push({ entry, turn })
+        if ('after' in entry && typeof entry.after === 'string') this.anchors.add(entry.after)
+      } else if (entry?.kind === 'user') turn++
     }
   }
 
@@ -253,18 +263,18 @@ export class ReplayKeeper {
   before(entry: ThreadEntry): OwnEntry[] {
     if (entry.kind !== 'user') return []
     const ended = this.users++
-    return this.take((k) => k.turn <= ended)
+    return this.take((k) => k.turn <= ended).filter((entry) => !opensRound(entry))
   }
 
   /** The kept entries that go in right after this entry of the replay. */
   after(entry: ThreadEntry): OwnEntry[] {
-    if (isOwn(entry)) return []
+    if (isOwn(entry) || !this.anchors.has(entry.id)) return []
     return this.take((k) => 'after' in k.entry && k.entry.after === entry.id)
   }
 
   /** What the replay never came back to, for its end. */
   rest(): OwnEntry[] {
-    return this.take(() => true)
+    return this.take(() => true).filter((entry) => !opensRound(entry))
   }
 
   private take(test: (kept: { entry: OwnEntry; turn: number }) => boolean): OwnEntry[] {

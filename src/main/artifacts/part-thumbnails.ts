@@ -10,6 +10,7 @@ import { isHtmlPath } from '@shared/artifact-files'
 import { parseWorkbook } from '@shared/artifact-sheet'
 import { parseDeck } from '@shared/artifact-slides'
 import { CONTENT_ENTRIES } from '@shared/artifact-types'
+import { parseDiagram } from '@shared/diagram/format'
 import { THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH, type ThumbnailPart } from '@shared/artifacts'
 import { CANVAS_FILE, parseCanvasDoc } from '@shared/canvas-doc'
 import type { ArtifactContentFile, ArtifactContentResult } from '@shared/host-control'
@@ -29,13 +30,15 @@ export interface ViewerPart {
   sheet?: number
   /** A document's section by its slug, drawn from its heading down. */
   section?: string
+  /** A diagram's page by its id. */
+  page?: string
 }
 
 /**
- * Raised when captures change how they draw, such as with scrollbars hidden, so images kept on disk
- * under a content's hash alone are drawn again.
+ * Raised when captures change how they draw, such as with scrollbars hidden or at another width, so
+ * images kept on disk under a content's hash alone are drawn again.
  */
-export const CAPTURE_LOOK = 2
+export const CAPTURE_LOOK = 3
 
 /** How a content file of this computer is named: its hash. */
 const CONTENT_FILE = /^([0-9a-f]{64})\.html$/
@@ -71,6 +74,7 @@ export async function partPlan(
   part: ThumbnailPart,
   appVersion: string,
   ready?: (paths: readonly string[]) => Promise<void>,
+  embeddedDigest = '',
 ): Promise<PartPlan | null> {
   const byPath = new Map(found.files.map((file) => [file.path, file]))
   const ensureFiles = async (files: readonly ArtifactContentFile[]): Promise<void> => {
@@ -166,6 +170,7 @@ export async function partPlan(
         part.section,
         markdown.slice(section.from),
         ...(await sharedKeys(shared)),
+        ...(embeddedDigest ? [embeddedDigest] : []),
         type.format,
         part.theme,
         appVersion,
@@ -177,7 +182,14 @@ export async function partPlan(
     return {
       kind: 'viewer',
       viewer: { theme: part.theme },
-      name: digest(['document', found.key, type.format, part.theme, appVersion]),
+      name: digest([
+        'document',
+        found.key,
+        ...(embeddedDigest ? [embeddedDigest] : []),
+        type.format,
+        part.theme,
+        appVersion,
+      ]),
     }
   }
   if ('sheet' in part) {
@@ -189,6 +201,19 @@ export async function partPlan(
       kind: 'viewer',
       viewer: { sheet: part.sheet },
       name: digest(['sheet', found.key, type.format, part.sheet, appVersion]),
+    }
+  }
+  if ('page' in part) {
+    if (type.name !== 'diagram') return null
+    const json = await text(CONTENT_ENTRIES.diagram)
+    const parsed = json === null ? null : parseDiagram(json)
+    const page =
+      parsed && 'diagram' in parsed && parsed.diagram.pages.find((p) => p.id === part.page)
+    if (!page) return null
+    return {
+      kind: 'viewer',
+      viewer: { page: part.page },
+      name: digest(['diagram', JSON.stringify(page), type.format, appVersion]),
     }
   }
   if (type.name !== 'slides') return null
@@ -221,6 +246,7 @@ export async function partPlan(
       deck.theme ?? '',
       deck.aspect ?? '',
       ...pictures,
+      ...(embeddedDigest ? [embeddedDigest] : []),
       type.format,
       appVersion,
     ]),

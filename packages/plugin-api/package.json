@@ -1,8 +1,67 @@
 {
-  "name": "kettu-plugin-api",
-  "version": "1.0.0",
-  "private": true,
-  "description": "Types for the scripts of Kettu plugins, API version 1",
-  "types": "index.d.ts",
-  "license": "MIT"
+  "name": "@kettuai/plugin-api",
+  "version": "1.1.0",
+  "description": "TypeScript definitions and zero-dependency sandbox testing harness for Kettu plugins (API v1)",
+  "license": "MIT",
+  "type": "module",
+  "types": "./index.d.ts",
+  "bin": {
+    "create-kettu-plugin": "./create.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts"
+    },
+    "./testing": {
+      "types": "./testing.d.ts",
+      "import": "./testing.mjs"
+    },
+    "./capabilities.json": "./capabilities.json",
+    "./kettu-tools.json": "./kettu-tools.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.d.ts",
+    "capabilities.json",
+    "kettu-tools.json",
+    "files.d.ts",
+    "checks.mjs",
+    "testing.mjs",
+    "testing-background.mjs",
+    "testing-computer.mjs",
+    "testing-sessions.mjs",
+    "testing-tools.mjs",
+    "testing.d.ts",
+    "create.mjs",
+    "template",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/KettuAI/Kettu.git",
+    "directory": "packages/plugin-api"
+  },
+  "homepage": "https://www.kettu.sh/docs/plugins/writing/",
+  "bugs": {
+    "url": "https://github.com/KettuAI/Kettu/issues"
+  },
+  "keywords": [
+    "kettu",
+    "plugin",
+    "plugin-api",
+    "types",
+    "testing",
+    "sandbox"
+  ],
+  "scripts": {
+    "test": "node --test testing.test.mjs"
+  }
 }

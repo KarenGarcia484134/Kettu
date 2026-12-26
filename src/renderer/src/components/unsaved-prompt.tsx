@@ -60,7 +60,7 @@ export function UnsavedPrompt({
         if (!next && !saving) onAnswer('cancel')
       }}
     >
-      <AlertDialogContent className="sm:max-w-[380px]">
+      <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>{t('unsaved.title', { name })}</AlertDialogTitle>
           <AlertDialogDescription>{t('unsaved.description')}</AlertDialogDescription>
@@ -77,7 +77,7 @@ export function UnsavedPrompt({
         <AlertDialogFooter>
           <Button
             variant="outline"
-            size="dialog"
+            size="md"
             className="sm:mr-auto"
             disabled={saving}
             onClick={() => onAnswer('discard')}
@@ -155,6 +155,7 @@ export function UnsavedGuardHost() {
     <UnsavedPrompt
       open={pending !== null}
       name={pending?.name ?? ''}
+      saveDisabled={pending?.saveDisabled ?? false}
       validationError={pending?.validationError ?? null}
       saving={pending?.saving ?? false}
       onAnswer={(choice) => void answerUnsavedGuard(choice)}

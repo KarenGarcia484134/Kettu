@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import type WebSocket from 'ws'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { redactLogText } from '@shared/log/process-log'
 import { createRedactor, REDACTED } from '@shared/log/redact'
 import {
   PLUGIN_LOG_BUFFER_LIMIT,
@@ -14,27 +15,24 @@ import {
   type AgentToPluginHost,
   type PluginHostToAgent,
 } from '@shared/plugin-host'
-import { PLUGIN_HOOK_EVENTS, PLUGIN_PERMISSIONS } from '@shared/plugins'
-import { PLUGIN_BOT_CHANNEL_EVENTS, PLUGIN_WS_EVENTS } from '@shared/plugin-bot-channels'
-import { PLUGIN_REMOTE_MESSAGE_EVENT } from '@shared/plugin-remote'
-import {
-  PLUGIN_SYNC_EVENTS,
-  PLUGIN_SYNC_LIMITS,
-  pluginSyncBackendId,
-  syncBackendTrigger,
-} from '@shared/plugin-sync'
-import { PLUGIN_MEMORY_EVENTS } from '@shared/plugin-memory'
-import { PLUGIN_REF_EVENTS } from '@shared/plugin-refs'
-import { PLUGIN_CHANNEL_EVENT } from '@shared/plugin-channels'
-import { PLUGIN_VIEW_EVENTS } from '@shared/plugin-views'
+import { PLUGIN_EVENT_PERMISSIONS } from '@shared/plugin-events'
+import type { PluginClickContract } from '@shared/plugin-slot-content'
+import type { PluginViewDecl } from '@shared/plugin-views'
+import { PLUGIN_PERMISSIONS } from '@shared/plugins'
+import { PLUGIN_SYNC_LIMITS, pluginSyncBackendId, syncBackendTrigger } from '@shared/plugin-sync'
 import type { PortChannel } from '@shared/port-channel'
 import { loadEngine, type Engine } from '../../plugin-host/engine'
+import { createPluginDomains, type PluginHostParts } from '../host/plugin-domains'
+import { PluginInterface } from '../host/plugin-interface'
+import { uiDomain } from './domains/ui'
+import { ViewRefreshes } from './view-refreshes'
+import { PluginViews } from './views'
 import { readPackage, readPackageFolder } from '../plugins/package'
 import { createPluginService, type PluginService } from '../../plugin-host/start'
 import type { PluginApiCall } from './call'
 import { PluginHostClient } from './client'
 import { PluginFiles } from './files'
-import { PLUGIN_EVENTS, RANDOM_BYTES_MAX, createPluginApi, type PluginApiDeps } from './functions'
+import { RANDOM_BYTES_MAX, createPluginApi, type PluginApiDeps } from './functions'
 import { InstalledScripts } from './installed'
 import {
   FETCH_REQUEST_BYTES,
@@ -42,6 +40,7 @@ import {
   createCustomHttpTransport,
   type HttpTransport,
 } from './network'
+import { PluginSessionInfos } from './session-info'
 import { PluginStorage } from './storage'
 import { PluginSyncBackendDispatcher } from './sync-backend'
 import { PluginWebSockets } from './ws'
@@ -258,6 +257,7 @@ describe('the plugin host over its port', () => {
       { type: 'call', requestId: 9005, pluginId: {}, name: 'ping', args: [] },
       { type: 'event', requestId: 9006, pluginId: 'ok', name: 5 },
       { type: 'launch', requestId: 9007 },
+      { type: 'deactivate', requestId: 9008, pluginId: 'ok', forget: 'yes' },
     ]
     for (const message of bad) end.raw(message)
     end.raw({ type: 'call', requestId: 'x', pluginId: 'ok', name: 'ping', args: [] })
@@ -338,6 +338,144 @@ describe('the plugin host over its port', () => {
       crashes: 0,
       reason: null,
     })
+  })
+
+  it('clears crash-disabled state on update, rollback, and reinstall, but not on same-version re-registration', async () => {
+    const scriptsMap = new Map<string, string>([
+      ['/steady.js', `let calls = 0; exports.next = () => ++calls`],
+      ['/wild-bad.js', `exports.run = () => { for (;;) {} }`],
+      ['/wild-v2.js', `exports.run = () => 'v2-ok'`],
+      ['/wild-v1-rollback.js', `exports.run = () => 'v1-rollback-ok'`],
+      ['/wild-v3.js', `exports.run = () => 'v3-reinstall-ok'`],
+    ])
+    const service = createPluginService({
+      engine,
+      readScript: async (scriptPath) => scriptsMap.get(scriptPath)!,
+      log: () => {},
+      limits: { callMs: 100, answerMs: 1000 },
+    })
+    const client = new PluginHostClient({
+      want: () => {},
+      functions: {},
+      log: () => {},
+      timings: { startMs: 1000, idleStopMs: 5000, crashWindowMs: 5000 },
+    })
+    const [agentEnd, hostEnd] = pair()
+    service.connect(hostEnd)
+    const starting = client.start()
+    client.attach(agentEnd)
+    await starting
+
+    const installed = new InstalledScripts(client, (_id, error) => {
+      throw error
+    })
+    const steady = {
+      id: 'steady',
+      scriptPath: '/steady.js',
+      activation: ['command:run'],
+      revision: 'steady-1',
+      permissions: [],
+    }
+    const wildV1 = {
+      id: 'wild',
+      scriptPath: '/wild-bad.js',
+      activation: ['command:run'],
+      revision: 'rev-1',
+      permissions: [],
+    }
+    await installed.sync([steady, wildV1])
+    await client.activate('steady', 'command:run')
+
+    const tripBreaker = async () => {
+      for (let crash = 0; crash < 3; crash++) {
+        await client.activate('wild', 'command:run')
+        expect(await code(client.call('wild', 'run', []))).toBe('crashed')
+      }
+      expect(client.status().find((plugin) => plugin.id === 'wild')?.state).toBe('disabled')
+    }
+
+    await tripBreaker()
+
+    // Re-syncing the same revision or directly re-registering the same version keeps it disabled.
+    await installed.sync([steady, wildV1])
+    expect(await code(client.activate('wild', 'command:run'))).toBe('disabled')
+    client.register({ id: 'wild', scriptPath: '/wild-bad.js', activation: ['command:run'] })
+    expect(await code(client.activate('wild', 'command:run'))).toBe('disabled')
+
+    // Updating to a new revision clears the circuit breaker without manual enable().
+    const wildV2 = {
+      id: 'wild',
+      scriptPath: '/wild-v2.js',
+      activation: ['command:run'],
+      revision: 'rev-2',
+      permissions: [],
+    }
+    await installed.sync([steady, wildV2])
+    await client.activate('wild', 'command:run')
+    expect(await client.call('wild', 'run', [])).toBe('v2-ok')
+    expect(client.status().find((plugin) => plugin.id === 'wild')).toMatchObject({
+      state: 'active',
+      crashes: 0,
+      reason: null,
+    })
+
+    // Trip again on a bad v2.1, then roll back to rev-1: rollback clears the circuit breaker.
+    await installed.sync([
+      steady,
+      {
+        id: 'wild',
+        scriptPath: '/wild-bad.js',
+        activation: ['command:run'],
+        revision: 'rev-2.1',
+        permissions: [],
+      },
+    ])
+    await tripBreaker()
+    await installed.sync([
+      steady,
+      {
+        id: 'wild',
+        scriptPath: '/wild-v1-rollback.js',
+        activation: ['command:run'],
+        revision: 'rev-1',
+        permissions: [],
+      },
+    ])
+    await client.activate('wild', 'command:run')
+    expect(await client.call('wild', 'run', [])).toBe('v1-rollback-ok')
+
+    // Trip again, then uninstall: plugin-host must drop the entry so status updates stay clean,
+    // and reinstalling later activates without manual enable().
+    await installed.sync([
+      steady,
+      {
+        id: 'wild',
+        scriptPath: '/wild-bad.js',
+        activation: ['command:run'],
+        revision: 'rev-2.2',
+        permissions: [],
+      },
+    ])
+    await tripBreaker()
+    await installed.sync([steady])
+    expect(client.status().find((plugin) => plugin.id === 'wild')).toBeUndefined()
+    expect(await client.call('steady', 'next', [])).toBe(1)
+
+    await installed.sync([
+      steady,
+      {
+        id: 'wild',
+        scriptPath: '/wild-v3.js',
+        activation: ['command:run'],
+        revision: 'rev-3',
+        permissions: [],
+      },
+    ])
+    await client.activate('wild', 'command:run')
+    expect(await client.call('wild', 'run', [])).toBe('v3-reinstall-ok')
+
+    service.stop()
+    client.stop()
   })
 
   it('fails what waits when it stops', async () => {
@@ -630,14 +768,23 @@ function apiDeps() {
   const sessions = {
     list: vi.fn(() => []),
     turns: vi.fn(async () => ({ turns: [], total: 0 })),
-    info: vi.fn(() => null),
-    summary: vi.fn(),
+    get: vi.fn(() => null),
+    infos: new PluginSessionInfos({
+      refs: {
+        of: async (folders) => folders.map(() => ({ projectKey: null, projectName: null })),
+      },
+      mode: () => null,
+    }),
+    projectFolders: vi.fn(async () => []),
     startedBy: vi.fn(() => []),
     agents: vi.fn(() => []),
     defaultAgent: vi.fn(() => null),
     project: vi.fn(),
     start: vi.fn(async () => 'new'),
     send: vi.fn(async () => ({ delivered: 'sent' as const })),
+    fork: vi.fn(async () => 'fork'),
+    limits: () => ({ atOnce: null, perDay: null }),
+    widestMode: () => 'default' as const,
     now: () => 0,
   }
   const transport = vi.fn<HttpTransport>(async () => ({
@@ -672,11 +819,18 @@ describe('the plugin API', () => {
     for (const [name, call] of Object.entries(api)) {
       if (call.permission === null) continue
       gated++
-      const needs = call.permission === 'network' ? 'network:<domain>' : call.permission
+      // A call that takes any of several names them all.
+      const needs =
+        call.permission === 'network'
+          ? '"network:<domain>"'
+          : [call.permission]
+              .flat()
+              .map((permission) => `"${permission}"`)
+              .join(' or ')
       expect(
         await client.call('bare', 'call', [name, 'https://api.example.com/', {}]),
         name,
-      ).toEqual({ error: expect.stringContaining(`"${needs}"`) })
+      ).toEqual({ error: expect.stringContaining(needs) })
     }
     expect(gated).toBeGreaterThan(0)
     expect(transport).not.toHaveBeenCalled()
@@ -689,13 +843,16 @@ describe('the plugin API', () => {
     const { deps } = apiDeps()
     const api = createPluginApi(deps)
     const { client, add } = setup(api)
-    for (const permission of PLUGIN_PERMISSIONS) {
-      add(`only-${permission}`, RELAY, ['command:run'], [permission])
-      await client.activate(`only-${permission}`, 'command:run')
+    const network = ['network.custom', 'network:*']
+    for (const [index, permission] of PLUGIN_PERMISSIONS.entries()) {
+      const id = `only-${index}`
+      add(id, RELAY, ['command:run'], [permission])
+      await client.activate(id, 'command:run')
       for (const [name, call] of Object.entries(api)) {
-        if (call.permission === null || call.permission === permission) continue
-        if (permission === 'network.custom' && call.permission === 'network') continue
-        const answer = (await client.call(`only-${permission}`, 'call', [name, {}])) as {
+        if (call.permission === null) continue
+        if ([call.permission].flat().includes(permission)) continue
+        if (network.includes(permission) && call.permission === 'network') continue
+        const answer = (await client.call(id, 'call', [name, {}])) as {
           error?: string
         }
         expect(answer.error, `${permission} for ${name}`).toContain('needs the permission')
@@ -704,7 +861,9 @@ describe('the plugin API', () => {
     // Every call asks for a permission a plugin can declare.
     for (const call of Object.values(api)) {
       if (call.permission === null || call.permission === 'network') continue
-      expect(PLUGIN_PERMISSIONS as readonly string[]).toContain(call.permission)
+      for (const permission of [call.permission].flat()) {
+        expect(PLUGIN_PERMISSIONS as readonly string[]).toContain(permission)
+      }
     }
   })
 
@@ -830,7 +989,8 @@ describe('the plugin API', () => {
   })
 
   it('only adds calls within a version', () => {
-    // The calls version 1 shipped with; one that goes missing or changes its permission breaks plugins.
+    // The calls version 1 shipped with; one that goes missing or no longer takes its permission
+    // breaks plugins.
     const shipped: Record<string, string | null> = {
       'api.version': null,
       'app.locale': null,
@@ -850,7 +1010,7 @@ describe('the plugin API', () => {
     }
     const api = createPluginApi(apiDeps().deps)
     for (const [name, permission] of Object.entries(shipped)) {
-      expect(api[name]?.permission, name).toBe(permission)
+      expect([api[name]?.permission].flat(), name).toContain(permission)
     }
     expect(api['crypto.sha256']?.permission).toBeNull()
     expect(api['crypto.hmacSha256']?.permission).toBeNull()
@@ -868,9 +1028,26 @@ describe('the sample plugin and the published types', () => {
       'sessions.summary',
       'prompt.attach',
       'requests.check',
+      'system.notify',
       'network:hooks.example.com',
     ])
-    expect(pkg.contents.events).toEqual(['session.beforeSend', 'session.permissionRequested'])
+    expect(pkg.contents.events).toEqual([
+      'session.beforeSend',
+      'session.permissionRequested',
+      'session.needsUser',
+    ])
+    expect(pkg.contents.slots).toMatchObject([
+      { slot: 'sidebar.page', id: 'digest', view: 'digest', icon: { viewBox: '0 0 24 24' } },
+      { slot: 'message.action', id: 'count-words', icon: 'chart' },
+      { slot: 'artifact.action', id: 'post-artifact' },
+      { slot: 'browser.action', id: 'post-page' },
+      { slot: 'composer.action', id: 'insert-digest' },
+      { slot: 'statusbar.item', id: 'waiting', view: 'states' },
+      { slot: 'search.source', id: 'find-state' },
+      { slot: 'export.format', id: 'outline', when: { of: ['conversation'] } },
+      { slot: 'notice.kind', id: 'post-failed' },
+    ])
+    expect(pkg.contents.warnings).toEqual([])
     expect(pkg.contents.mentions).toMatchObject([{ id: 'states' }])
     expect(pkg.contents.links).toMatchObject([
       { id: 'state', patterns: ['https://hooks.example.com/digest/{state}'] },
@@ -886,7 +1063,13 @@ describe('the sample plugin and the published types', () => {
       { id: 'b', status: 'running', origin: 'user', archivedAt: null },
       { id: 'c', status: 'ready', origin: 'user', archivedAt: null },
     ] as never)
-    const { client, add } = setup(createPluginApi(deps))
+    const changed = vi.fn()
+    const parts = {
+      plugins: { views: () => [{ id: 'digest' }] },
+      pluginViews: { refreshes: { changed } },
+    }
+    const domains = uiDomain(() => parts as never).calls
+    const { client, add } = setup(createPluginApi({ ...deps, domains }))
     add('sample', source, ['command:run'], ['sessions.summary', 'network:hooks.example.com'])
     await client.activate('sample', 'command:run')
     expect(await client.call('sample', 'digest', [])).toEqual({ running: 2, ready: 1 })
@@ -895,6 +1078,7 @@ describe('the sample plugin and the published types', () => {
     const sent = transport.mock.calls[0]![0]
     expect(sent.url.href).toBe('https://hooks.example.com/digest')
     expect(sent).toMatchObject({ method: 'POST', body: '{"running":2,"ready":1}' })
+    expect(changed).toHaveBeenCalledWith('sample', 'digest', undefined)
 
     add('narrow', source, ['command:run'], ['sessions.summary'])
     await client.activate('narrow', 'command:run')
@@ -974,27 +1158,232 @@ describe('the sample plugin and the published types', () => {
     ])
   })
 
+  /** The sample as a window reaches it, with more of a script after its own. */
+  const shown = async (more: string, permissions: string[] = []) => {
+    const pkg = readPackage(await readPackageFolder(path.join(folder, 'sample')), '0.0.0')
+    const own = await readFile(path.join(folder, 'sample/sh.kettu/main.js'), 'utf8')
+    const sent: { ports: readonly string[]; event: unknown }[] = []
+    const broadcast = vi.fn()
+    const session = { id: 's1', title: 'Plan', projectPath: '/work', status: 'ready' }
+    const parts = {
+      hub: {
+        isUserPort: (id: string) => id === 'window',
+        has: () => true,
+        interactivePorts: () => ['window', 'phone'],
+        send: (ports: readonly string[], event: unknown) => sent.push({ ports, event }),
+        broadcast,
+      },
+      plugins: {
+        titleOf: () => 'Digest',
+        slots: () => pkg.contents.slots,
+        views: () => pkg.contents.views,
+        permissionsOf: () => [],
+      },
+      artifacts: { get: async () => null },
+      sessions: { pluginSessions: { get: (id: string) => (id === 's1' ? session : null) } },
+      settings: { locale: 'en' },
+      log: () => {},
+    } as unknown as PluginHostParts
+    const hold: { ui?: PluginInterface } = {}
+    const { deps, sessions } = apiDeps()
+    const domains = createPluginDomains(() => ({ ...parts, ...hold.ui!.shown }))
+    const { client, add } = setup(createPluginApi({ ...deps, domains: domains.calls }))
+    const ui = new PluginInterface(
+      () => parts,
+      new PluginViews({
+        client,
+        views: () => pkg.contents.views,
+        actions: () => [],
+        locale: () => 'en',
+        log: () => {},
+        note: () => {},
+        context: async () => null,
+        subjects: { of: async () => null },
+        images: {} as never,
+        page: async () => '',
+        refreshes: {} as never,
+      }),
+    )
+    hold.ui = ui
+    const wakes = pkg.contents.slots!.map(({ id }) => `slot:${id}`)
+    add('sample', `${own}\n${more}`, wakes, permissions)
+    return { ui, client, sessions, sent, broadcast }
+  }
+
+  it('answers a click on its entry with only what was clicked, and may then take the user on', async () => {
+    const { ui, client, sent, broadcast } = await shown(`
+      const told = []
+      exports.told = () => told
+      exports.jump = () => kettu.call('ui.focusSession', 's1').then(() => 'went', (e) => e.message)
+      kettu.on('slot.run', async (asked) => {
+        told.push(asked)
+        await kettu.call('ui.setBadge', 'digest', told.length)
+        if (asked.text === 'go') await kettu.call('ui.focusSession', 's1')
+      })`)
+    const click = (text: string, port = 'window') =>
+      ui.run(
+        {
+          pluginId: 'sample',
+          entryId: 'count-words',
+          subject: { kind: 'text', text },
+          sessionId: 's1',
+        },
+        port,
+      )
+
+    expect(await click('three plain words')).toEqual({ ok: true, notice: '3 words' })
+    expect(await client.call('sample', 'told', [])).toEqual([
+      { slot: 'message.action', id: 'count-words', locale: 'en', text: 'three plain words' },
+    ])
+    expect(broadcast).toHaveBeenCalledWith({
+      type: 'plugins.badges',
+      badges: { sample: { digest: 1 } },
+    })
+    expect(sent).toEqual([])
+
+    await click('go')
+    expect(sent).toEqual([
+      {
+        ports: ['window'],
+        event: {
+          type: 'plugins.ui',
+          pluginId: 'sample',
+          title: 'Digest',
+          request: { kind: 'session', sessionId: 's1' },
+        },
+      },
+    ])
+    // That click is used up, and one a program sent never counts.
+    expect(await client.call('sample', 'jump', [])).toContain('answer to a user')
+    await click('one', 'program')
+    expect(await client.call('sample', 'jump', [])).toContain('answer to a user')
+    await click('one')
+    expect(await client.call('sample', 'jump', [])).toBe('went')
+    expect(sent).toHaveLength(2)
+  })
+
+  it('shows the line it set, lists its results and makes a file of a long text, part by part', async () => {
+    const { ui, client, sessions, broadcast } = await shown(
+      `exports.count = () => kettu.call('sessions.list', {}).then(({ sessions }) =>
+        kettu.call('ui.setItem', 'waiting', { text: 'Now', value: String(sessions.length) }))`,
+      ['sessions.summary'],
+    )
+    const waiting = { status: 'awaiting_permission', origin: 'user', archivedAt: null }
+    sessions.list.mockReturnValue([{ id: 'a', ...waiting }] as never)
+    const ask = <M extends keyof PluginClickContract>(
+      method: M,
+      params: PluginClickContract[M]['params'],
+    ) => ui.handlers[method](params as never, { portId: 'window' } as never)
+    const line = { pluginId: 'sample', entryId: 'waiting' }
+    expect(await ask('plugins.slotItems', line)).toEqual({
+      ok: true,
+      items: [{ text: 'Waiting', value: '1', tone: 'warning' }],
+    })
+    sessions.list.mockReturnValue(['a', 'b'].map((id) => ({ id, ...waiting })) as never)
+    await client.call('sample', 'count', [])
+    const items = [{ text: 'Now', value: '2' }]
+    expect(await ask('plugins.slotItems', line)).toEqual({ ok: true, items })
+    await vi.waitFor(() =>
+      expect(broadcast).toHaveBeenLastCalledWith({
+        type: 'plugins.items',
+        ...line,
+        sessionId: null,
+        shows: { items },
+      }),
+    )
+
+    const found = { pluginId: 'sample', entryId: 'find-state', query: 'await' }
+    expect(await ask('plugins.slotSearch', found)).toMatchObject({
+      ok: true,
+      rows: [{ id: 'awaiting_permission', subtitle: '2 sessions', open: { view: 'state' } }],
+    })
+    const text = `# One\n${`${'words '.repeat(20)}\n`.repeat(4_000)}## Two\n`
+    const made = await ask('plugins.slotExport', {
+      pluginId: 'sample',
+      entryId: 'outline',
+      of: 'conversation',
+      title: 'Plan',
+      text,
+    })
+    expect(made).toEqual({
+      ok: true,
+      name: 'Plan.md',
+      content: [{ text: '# One\n' }, { text: '## Two\n' }],
+    })
+  })
+
+  it('gives a page of blocks and has it read again once it changed, through the hooks', async () => {
+    const source = await readFile(path.join(folder, 'sample/sh.kettu/main.js'), 'utf8')
+    const manifest = JSON.parse(
+      await readFile(path.join(folder, 'sample/plugin.json'), 'utf8'),
+    ) as {
+      extensions: { 'sh.kettu': { views: PluginViewDecl[] } }
+    }
+    const decls = manifest.extensions['sh.kettu'].views
+    const { deps, sessions } = apiDeps()
+    sessions.list.mockReturnValue([
+      { id: 'a', status: 'running', origin: 'user', archivedAt: null },
+    ] as never)
+    const send = vi.fn()
+    const refreshes = new ViewRefreshes({ open: () => true, send })
+    const parts = { plugins: { views: () => decls }, pluginViews: { refreshes } }
+    const domains = uiDomain(() => parts as never).calls
+    const { client, add } = setup(createPluginApi({ ...deps, domains }))
+    add('sample', source, ['view:digest'], ['sessions.summary', 'network:hooks.example.com'])
+    const note = vi.fn()
+    const views = new PluginViews({
+      client,
+      views: () => decls,
+      actions: () => [],
+      locale: () => 'en',
+      log: () => {},
+      note,
+      context: async () => null,
+      subjects: { of: async () => null },
+      images: { fill: async () => {} } as never,
+      page: async () => '',
+      refreshes,
+    })
+    const window = { portId: 'window', drawsPages: true, drawsFrames: true }
+    const read = () => views.data('sample', 'digest', {}, {}, window)
+    expect(await read()).toMatchObject({
+      ok: true,
+      view: {
+        kind: 'page',
+        blocks: [
+          { type: 'stats', items: [{ value: 1 }, { value: 'Never' }] },
+          { type: 'table', rows: [{ id: 'running', cells: { state: 'running', count: 1 } }] },
+          { type: 'buttons' },
+        ],
+      },
+    })
+    expect(note).not.toHaveBeenCalled()
+
+    expect(await views.act('sample', 'digest', {}, { action: 'post' })).toEqual({
+      ok: true,
+      notice: 'Posted, the webhook answered 200',
+    })
+    expect(send).toHaveBeenCalledWith(['window'], {
+      type: 'plugins.viewChanged',
+      pluginId: 'sample',
+      views: [{ view: 'digest' }],
+    })
+    expect(JSON.stringify(await read())).toContain('"label":"Last posted","value":17')
+    refreshes.dispose()
+  })
+
   it('lists the calls and events the host answers, no more and no fewer', async () => {
     const types = await readFile(path.join(folder, 'index.d.ts'), 'utf8')
     const names = (block: string): string[] => {
       const body = types.split(`export interface ${block} {`)[1]!.split('\n}\n')[0]!
       return [...body.matchAll(/^ {2}'([A-Za-z0-9.]+)': /gm)].map((match) => match[1]!)
     }
-    expect(names('KettuCalls').sort()).toEqual(Object.keys(createPluginApi(apiDeps().deps)).sort())
-    expect(names('KettuEvents').sort()).toEqual(
-      [
-        ...PLUGIN_EVENTS,
-        ...PLUGIN_VIEW_EVENTS,
-        ...PLUGIN_REF_EVENTS,
-        PLUGIN_CHANNEL_EVENT,
-        ...Object.values(PLUGIN_BOT_CHANNEL_EVENTS),
-        ...Object.values(PLUGIN_WS_EVENTS),
-        PLUGIN_REMOTE_MESSAGE_EVENT,
-        ...Object.values(PLUGIN_SYNC_EVENTS),
-        ...Object.values(PLUGIN_MEMORY_EVENTS),
-        ...Object.keys(PLUGIN_HOOK_EVENTS),
-      ].sort(),
-    )
+    const domains = createPluginDomains(() => {
+      throw new Error('No call runs here')
+    }).calls
+    const api = createPluginApi({ ...apiDeps().deps, domains })
+    expect(names('KettuCalls').sort()).toEqual(Object.keys(api).sort())
+    expect(names('KettuEvents').sort()).toEqual(Object.keys(PLUGIN_EVENT_PERMISSIONS).sort())
   })
 })
 
@@ -1061,6 +1450,37 @@ describe('plugin runtime log ring buffer and secret redaction', () => {
     expect(joined).not.toContain('/Users/alice')
     expect(joined).toContain(REDACTED)
     expect(joined).toContain('~/work')
+  })
+
+  it('masks in the plugin host’s own log the secrets a script was given', async () => {
+    const key = 'entered-by-the-user-0123'
+    const secret = 'Zq3v'.repeat(8)
+    const { client, add, logs } = setup({
+      'settings.secret': { permission: null, run: () => key },
+      'network.listen': {
+        permission: null,
+        run: () => ({
+          handle: 'h1',
+          name: 'Hook',
+          port: 4100,
+          url: `http://127.0.0.1:4100/${secret}`,
+        }),
+      },
+    })
+    add(
+      'talker',
+      `exports.talk = async () => {
+        console.log('key', await kettu.call('settings.secret', 'key'))
+        const { url } = await kettu.call('network.listen', { name: 'Hook' })
+        console.log('listening on ' + url)
+      }`,
+    )
+    await client.activate('talker', 'command:run')
+    await client.call('talker', 'talk', [])
+    const written = redactLogText(logs.join('\n'))
+    expect(written).toContain(`key ${REDACTED}`)
+    expect(written).toContain(`listening on http://127.0.0.1:4100/${REDACTED}`)
+    expect(written).not.toContain(key)
   })
 
   it('records crash and circuit breaker disable events and retains them across host idle stop', async () => {
@@ -1242,6 +1662,77 @@ describe('plugin runtime log ring buffer and secret redaction', () => {
     } finally {
       client.stop()
       await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
+  it('clears host load-failure backoff on plugin update (unregister/register) and enable()', async () => {
+    let source = `throw new Error('broken v1')`
+    let reads = 0
+    const clock = { now: 1_000_000 }
+    const service = createPluginService({
+      engine,
+      readScript: async (scriptPath) => {
+        if (scriptPath === '/steady.js') return `exports.ok = () => 'steady'`
+        reads++
+        return source
+      },
+      log: () => {},
+      now: () => clock.now,
+      limits: { callMs: 100, answerMs: 1000 },
+    })
+    const client = new PluginHostClient({
+      want: () => {},
+      functions: {},
+      log: () => {},
+      timings: { startMs: 1000, idleStopMs: 5000, crashWindowMs: 5000 },
+    })
+    const [agentEnd, hostEnd] = pair()
+    service.connect(hostEnd)
+    const starting = client.start()
+    client.attach(agentEnd)
+    await starting
+
+    try {
+      const installed = new InstalledScripts(client, (_id, error) => {
+        throw error
+      })
+      const steady = {
+        id: 'steady',
+        scriptPath: '/steady.js',
+        activation: ['command:run'],
+        revision: 'steady-1',
+        permissions: [],
+      }
+      const targetV1 = {
+        id: 'target',
+        scriptPath: '/target.js',
+        activation: ['command:run'],
+        revision: 'v1',
+        permissions: [],
+      }
+      await installed.sync([steady, targetV1])
+      await client.activate('steady', 'command:run')
+
+      await expect(client.activate('target', 'command:run')).rejects.toThrow('broken v1')
+      expect(reads).toBe(1)
+      // Still inside 5s backoff: rejected without re-reading script.
+      await expect(client.activate('target', 'command:run')).rejects.toThrow('broken v1')
+      expect(reads).toBe(1)
+
+      // enable() clears load-failure backoff immediately.
+      await client.enable('target')
+      await expect(client.activate('target', 'command:run')).rejects.toThrow('broken v1')
+      expect(reads).toBe(2)
+
+      // Updating the plugin (same scriptPath, new revision) unregisters and clears backoff immediately.
+      source = `exports.ok = () => 'fixed v2'`
+      await installed.sync([steady, { ...targetV1, revision: 'v2' }])
+      await client.activate('target', 'command:run')
+      expect(reads).toBe(3)
+      expect(await client.call('target', 'ok', [])).toBe('fixed v2')
+    } finally {
+      client.stop()
+      service.stop()
     }
   })
 })

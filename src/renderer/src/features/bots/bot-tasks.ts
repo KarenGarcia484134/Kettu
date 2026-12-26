@@ -1,5 +1,6 @@
 // What a Bot's Tasks view lists, worked out from its stored requests.
 
+import type { TFunction } from 'i18next'
 import {
   botDeliveryMerged,
   botDeliveryPr,
@@ -9,11 +10,25 @@ import {
   type BotDeliveryStuck,
 } from '@shared/bot-delivery'
 import {
+  isBotRequestCompletedToday,
+  isBotRequestNotDone,
+  localStartOfDay,
+  type BotNotDoneItem,
+} from '@shared/bot-today-tasks'
+import {
+  matchesBotWorkRecordQuery,
+  resolveBotRequestSource as resolveSharedBotRequestSource,
+  type BotRequestSourceLookup,
+  type BotRequestSourceTranslator,
+  type ResolvedBotRequestSource,
+} from '@shared/bot-work-source'
+import {
   BOT_APPROVAL_EXPIRE_MS,
   BOT_APPROVAL_RELEASE_MS,
   BOT_TERMINAL_STATUSES,
   compareBotQueue,
   groupBotAttempts,
+  isBotRequestWaitingLimit,
   type BotChat,
   type BotRequest,
 } from '@shared/bots'
@@ -124,12 +139,12 @@ function ended(request: BotRequest): boolean {
 }
 
 /**
- * Whether a request can be dismissed from the live Tasks panel without affecting running work or
- * delivered changes waiting on the user's decision.
+ * Whether a request can be dismissed from the live Tasks panel without affecting running work,
+ * delivered tasks listed under Today, or delivered changes waiting on the user's decision.
  */
 export function canArchiveBotRequest(request: BotRequest): boolean {
   if (request.archivedAt !== null) return false
-  if (request.status === 'delivered' && botDeliveryWaits(request.delivery)) return false
+  if (request.status === 'delivered') return false
   return ended(request)
 }
 
@@ -179,6 +194,23 @@ export function botNotDoneBuckets(
     .slice(0, maxBuckets)
 }
 
+/** Counts mixed not-done items (requests and failed handoffs) per category, top buckets first. */
+export function botNotDoneItemBuckets(
+  items: readonly BotNotDoneItem[],
+  maxBuckets = 3,
+): { category: BotNotDoneCategory; count: number }[] {
+  const counts = new Map<BotNotDoneCategory, number>()
+  for (const item of items) {
+    const category: BotNotDoneCategory =
+      item.kind === 'request' ? botNotDoneCategory(item.request) : 'failed'
+    counts.set(category, (counts.get(category) ?? 0) + 1)
+  }
+  return [...counts.entries()]
+    .map(([category, count]) => ({ category, count }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, maxBuckets)
+}
+
 /** Collapses a raw error string into a single compact line suitable for list rows. */
 export function botErrorOneLine(error: string | null | undefined): string | null {
   if (!error) return null
@@ -188,11 +220,12 @@ export function botErrorOneLine(error: string | null | undefined): string | null
 
 /**
  * Sorts a Bot's requests into the Tasks view's groups. Only each task's latest attempt counts;
- * archived requests stay out of the live groups.
+ * archived requests stay out of active and not-done groups while completed tasks of today stay in
+ * `today`.
  */
 export function botTaskLists(requests: readonly BotRequest[], now: number): BotTaskLists {
   const { rows } = groupBotAttempts(requests)
-  const today = startOfDay(now)
+  const today = localStartOfDay(now)
   const weekStart = now - BOT_DONE_DAYS * DAY_MS
   const lists: BotTaskLists = {
     you: [],
@@ -205,6 +238,10 @@ export function botTaskLists(requests: readonly BotRequest[], now: number): BotT
   }
   for (const request of rows) {
     if (ended(request) && endedAt(request) >= weekStart) lists.weekCount++
+    if (isBotRequestCompletedToday(request, today)) {
+      lists.today.push(request)
+      continue
+    }
     if (request.archivedAt !== null) continue
     if (request.status === 'delivered' && botDeliveryWaits(request.delivery)) {
       lists.you.push(request)
@@ -225,15 +262,11 @@ export function botTaskLists(requests: readonly BotRequest[], now: number): BotT
         lists.host.push(request)
         break
       case 'approval_timeout':
-        lists.notDone.push(request)
-        break
       case 'failed':
       case 'expired':
-        if (endedAt(request) >= today) lists.notDone.push(request)
+        if (isBotRequestNotDone(request, today)) lists.notDone.push(request)
         break
       case 'delivered':
-        if (endedAt(request) >= today) lists.today.push(request)
-        break
       case 'cancelled':
         break
     }
@@ -339,13 +372,22 @@ export function botDeliveryOutcome(
   const pr = botDeliveryPr(delivery)
   if (delivery.choice === 'discard') return { kind: 'discarded' }
   if (botDeliveryMerged(delivery)) return { kind: 'merged', pr }
+  if (delivery.passedAt !== undefined) return null
   if (botDeliveryWaits(delivery)) return { kind: 'choose', stuck: botDeliveryStuck(delivery) }
   const steps = delivery.steps.filter((step) => step.kind !== 'cleanup')
+  if (steps.length === 0) return null
   // A rule that stops before merging leaves the merge to the user.
   if (!steps.some((step) => step.kind === 'merge') && !steps.some((s) => s.state === 'running')) {
     return { kind: 'waitsMerge', pr }
   }
   return { kind: 'delivering', pr }
+}
+
+const FULL_COMMIT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+
+/** What a delivery merges into, as labels name it: a full commit id in its short form. */
+export function deliveryBaseName(base: string): string {
+  return FULL_COMMIT_ID.test(base) ? base.slice(0, 7) : base
 }
 
 /** Where a job came from, as the work record's source filter groups it. */
@@ -432,6 +474,34 @@ export function botLastLikeRun(
   return last
 }
 
+export type { BotRequestSourceLookup, ResolvedBotRequestSource }
+
+export interface BotWorkRecordSearchOptions extends BotRequestSourceLookup {
+  t?: TFunction<'bots'>
+}
+
+function sourceTranslator(
+  t: TFunction<'bots'> | undefined,
+): BotRequestSourceTranslator | undefined {
+  if (!t) return undefined
+  return (key, params) => t(key, params)
+}
+
+/**
+ * Resolves a request's historical origin name, display label, and searchable terms in one place so
+ * the work record list, task detail "From" row, and work record search stay strictly consistent.
+ */
+export function resolveBotRequestSource(
+  request: Pick<BotRequest, 'source'>,
+  lookup?: BotRequestSourceLookup,
+  options?: { t?: TFunction<'bots'>; variant?: 'record' | 'detail' },
+): ResolvedBotRequestSource {
+  return resolveSharedBotRequestSource(request, lookup, {
+    translate: sourceTranslator(options?.t),
+    variant: options?.variant,
+  })
+}
+
 /**
  * The work record: every job the Bot took, archived ones too, each task once as its latest
  * attempt, by the day it came in, newest first.
@@ -439,25 +509,15 @@ export function botLastLikeRun(
 export function botWorkRecord(
   requests: readonly BotRequest[],
   filter: BotRecordFilter,
+  options?: BotWorkRecordSearchOptions,
 ): BotRecordDay[] {
   const { rows } = groupBotAttempts(requests)
-  const words = filter.query.trim().toLowerCase()
+  const translate = sourceTranslator(options?.t)
   const byDay = new Map<number, BotRequest[]>()
   for (const request of rows) {
     if (filter.source !== 'all' && botRecordSource(request) !== filter.source) continue
     if (filter.result !== 'all' && botRecordResult(request) !== filter.result) continue
-    if (words) {
-      const text = [
-        request.title,
-        request.projectName,
-        request.source.channelTitle,
-        request.source.senderLabel,
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase()
-      if (!text.includes(words)) continue
-    }
+    if (!matchesBotWorkRecordQuery(request, filter.query, options, { translate })) continue
     const day = startOfDay(request.createdAt)
     const list = byDay.get(day)
     if (list) list.push(request)
@@ -470,4 +530,26 @@ export function botWorkRecord(
       requests: list.sort((a, b) => b.createdAt - a.createdAt),
       minutes: Math.round(list.reduce((sum, request) => sum + botWorkedMs(request), 0) / 60_000),
     }))
+}
+
+/** Part state shown for a non-attention Bot task row. */
+export function botTaskRowPartState(
+  request: Pick<BotRequest, 'status' | 'continuesAt'>,
+  done: boolean,
+): 'running' | 'queued' | 'done' | 'ended' {
+  if (isBotRequestWaitingLimit(request) || request.status === 'queued') return 'queued'
+  if (request.status === 'running' || request.status === 'received') return 'running'
+  return done ? 'done' : 'ended'
+}
+
+/** Primary timestamp shown beside a Bot task's detail state pill. */
+export function botTaskDetailTimestamp(request: BotRequest): number {
+  const { status } = request
+  if (status === 'delivered' || BOT_TERMINAL_STATUSES.has(status)) {
+    return request.endedAt ?? request.updatedAt
+  }
+  if (isBotRequestWaitingLimit(request)) return request.continuesAt!
+  if (status === 'approval_timeout') return request.releasedAt ?? request.updatedAt
+  if (status === 'running' || status === 'received') return request.startedAt ?? request.createdAt
+  return request.updatedAt
 }

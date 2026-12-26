@@ -1,9 +1,10 @@
-// 设置 › 浏览器 › 网络 › 代理：内置浏览器三态独立代理（跟随全局 / 不使用代理 / 自定义）。
+// 设置 › 高级 › 网络 › 内置浏览器代理：内置浏览器三态独立代理（跟随全局 / 不使用代理 / 自定义）。
 
 import { useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
 import { DEFAULT_BROWSER_PROXY, DEFAULT_SETTINGS, type BrowserProxyMode } from '@shared/settings'
+import { wrongBypassRanges } from '@shared/proxy-bypass'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { openSettingsRow } from '@renderer/stores/view'
 import {
@@ -17,6 +18,7 @@ import {
   updateBrowserProxyNoProxy,
   updateBrowserProxyUrl,
 } from '@renderer/stores/browser-proxy-state'
+import { BypassNote } from './bypass-note'
 import { ControlError, Segmented, SetInput } from './controls'
 import { BlockLine } from './rows'
 import { useApply } from './use-apply'
@@ -41,6 +43,7 @@ export function BrowserProxyRow({ label }: { label: ReactNode }) {
 
   const urlInput = useRef<HTMLInputElement>(null)
   const noteId = useId()
+  const bypassNoteId = useId()
   const shownMode = displayedBrowserProxyMode(browserProxy, draft)
   const issue = liveBrowserProxyIssue(browserProxy, draft)
   const invalid = issue !== null
@@ -71,11 +74,13 @@ export function BrowserProxyRow({ label }: { label: ReactNode }) {
   const customNoteKey =
     notice.kind === 'custom-socks-credentials'
       ? 'browser.proxy.socksCredentials'
-      : notice.kind === 'custom-invalid'
-        ? 'browser.proxy.invalid'
-        : notice.kind === 'custom-draft'
-          ? 'browser.proxy.draftNote'
-          : 'browser.proxy.customActiveNote'
+      : notice.kind === 'custom-path-query-fragment'
+        ? 'browser.proxy.pathQueryFragment'
+        : notice.kind === 'custom-invalid'
+          ? 'browser.proxy.invalid'
+          : notice.kind === 'custom-draft'
+            ? 'browser.proxy.draftNote'
+            : 'browser.proxy.customActiveNote'
 
   return (
     <>
@@ -145,6 +150,8 @@ export function BrowserProxyRow({ label }: { label: ReactNode }) {
             </span>
             <SetInput
               value={draft.noProxy}
+              aria-invalid={wrongBypassRanges(draft.noProxy).length > 0 || undefined}
+              aria-describedby={bypassNoteId}
               placeholder="localhost, 127.0.0.1, .internal"
               spellCheck={false}
               onChange={(e) =>
@@ -155,6 +162,7 @@ export function BrowserProxyRow({ label }: { label: ReactNode }) {
               className="k-input--wide"
             />
           </label>
+          <BypassNote id={bypassNoteId} list={draft.noProxy} />
           <p id={noteId} role="status" className="k-subnote" data-invalid={invalid || undefined}>
             {t(customNoteKey)}
           </p>

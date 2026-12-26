@@ -4,7 +4,7 @@ import {
   emptyBrowserExtensionDownloadState,
   type BrowserExtensionUpdateStatus,
 } from '@shared/browser-extension-updates'
-import { FLEET_UPDATE_ROW } from '@shared/fleet-harness-updates'
+import { FLEET_UPDATE_ROW, fleetHarnessRowId } from '@shared/fleet-harness-updates'
 import type { AgentId, HarnessId } from '@shared/thread'
 import type { UpdateStatus } from '@shared/updates'
 import {
@@ -249,7 +249,7 @@ describe('resolveOpenUpdatesPlan (#6761)', () => {
       })
     })
 
-    it('routes single-computer dismissed multi-harness updates to Settings > Harnesses list', () => {
+    it('routes single-computer dismissed multi-harness updates to Settings > Updates', () => {
       const plan = resolveOpenUpdatesPlan(
         makePlanInput({
           hasMountedListCard: false,
@@ -262,15 +262,15 @@ describe('resolveOpenUpdatesPlan (#6761)', () => {
       )
       expect(plan).toEqual({
         kind: 'open-settings',
-        section: 'harnesses',
+        section: 'updates',
         item: null,
-        row: null,
+        row: FLEET_UPDATE_ROW,
         hostId: null,
         closeModals: false,
       })
     })
 
-    it('routes single-computer skipped harness updates to Settings > Harnesses when no app update exists', () => {
+    it('routes single-computer skipped harness updates to Settings > Updates when no app update exists', () => {
       const plan = resolveOpenUpdatesPlan(
         makePlanInput({
           hasMountedListCard: false,
@@ -283,9 +283,9 @@ describe('resolveOpenUpdatesPlan (#6761)', () => {
       )
       expect(plan).toEqual({
         kind: 'open-settings',
-        section: 'harnesses',
+        section: 'updates',
         item: null,
-        row: null,
+        row: FLEET_UPDATE_ROW,
         hostId: null,
         closeModals: false,
       })
@@ -332,7 +332,7 @@ describe('resolveOpenUpdatesPlan (#6761)', () => {
   })
 
   describe('Scenario 3: single update item card (HarnessCard / AppCard / BrowserExtensionCard)', () => {
-    it('routes a single local harness update directly to that harness page in Settings > Harnesses', () => {
+    it('routes a single local harness update directly to that harness row in Settings > Updates', () => {
       const plan = resolveOpenUpdatesPlan(
         makePlanInput({
           hasMountedListCard: false,
@@ -345,9 +345,9 @@ describe('resolveOpenUpdatesPlan (#6761)', () => {
       )
       expect(plan).toEqual({
         kind: 'open-settings',
-        section: 'harnesses',
-        item: 'codex',
-        row: null,
+        section: 'updates',
+        item: null,
+        row: fleetHarnessRowId(null, 'codex'),
         hostId: null,
         closeModals: false,
       })
@@ -368,9 +368,9 @@ describe('resolveOpenUpdatesPlan (#6761)', () => {
       )
       expect(plan).toEqual({
         kind: 'open-settings',
-        section: 'harnesses',
-        item: 'codex',
-        row: null,
+        section: 'updates',
+        item: null,
+        row: fleetHarnessRowId(null, 'codex'),
         hostId: null,
         closeModals: false,
       })
@@ -455,7 +455,7 @@ describe('collectLocalPendingUpdates (#6761)', () => {
       status: null,
       statuses: [
         makeHarnessWithOffer('codex', 'codex'),
-        // Non-default agent sharing a harness should be ignored.
+        // Another agent of the same harness adds no second entry.
         makeHarnessWithOffer('codex~work' as AgentId, 'codex', { isDefault: false }),
         // Unregistered default agent should be ignored.
         makeHarnessWithOffer('claude-code', 'claude-code', { registered: false }),
@@ -482,6 +482,22 @@ describe('collectLocalPendingUpdates (#6761)', () => {
 
     expect(result.activeHarnessIds).toEqual(['codex', 'opencode', 'cursor', 'devin'])
     expect(result.skippedHarnessIds).toEqual(['cline'])
+  })
+
+  it('collects the update of a harness whose default agent is off (#10128)', () => {
+    const local = collectLocalPendingUpdates({
+      status: null,
+      statuses: [
+        makeHarnessWithOffer('codex', 'codex', { registered: false }),
+        makeHarnessWithOffer('codex~1' as AgentId, 'codex', { isDefault: false }),
+        makeHarnessWithOffer('codex~2' as AgentId, 'codex', { isDefault: false }),
+      ],
+    })
+    expect(local.activeHarnessIds).toEqual(['codex'])
+    expect(resolveOpenUpdatesPlan(makePlanInput({ local }))).toMatchObject({
+      section: 'updates',
+      row: fleetHarnessRowId(null, 'codex~1' as AgentId),
+    })
   })
 
   it('detects active and dismissed offline browser extension updates', () => {

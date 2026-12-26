@@ -43,7 +43,10 @@ import { findProjectForRepoPath, sameRepoPath } from '@renderer/stores/project-r
 import { useProjectsStore } from '@renderer/stores/projects'
 import { Clamp } from '../clamp'
 import { Diff } from '../markdown'
+import { rowGlide } from '@renderer/lib/row-glide'
 import { PANEL } from './helpers'
+
+const glideFiles = rowGlide('.ks-undo__file-head')
 
 export interface TurnUndoDialogProps {
   open: boolean
@@ -109,7 +112,7 @@ export function TurnUndoDialog({
 }: TurnUndoDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="ks-undo-dialog w-3xl max-w-[92vw] gap-3 sm:max-w-3xl">
+      <DialogContent size="wide" showCloseButton={false} className="ks-undo-dialog">
         {open && (
           <TurnUndoDialogBody
             sessionId={sessionId}
@@ -250,12 +253,12 @@ function TurnUndoDialogBody({
 
   return (
     <>
-      <DialogHeader className="pr-8">
+      <DialogHeader>
         <DialogTitle>{t('session:undoTurn.title')}</DialogTitle>
         <DialogDescription>{t('session:undoTurn.description')}</DialogDescription>
       </DialogHeader>
 
-      <div className="ks-undo__body">
+      <div ref={glideFiles} className="ks-undo__body">
         {stalePaths && stalePaths.length > 0 && (
           <div role="status" data-undo-stale="" className="ks-undo__banner ks-undo__banner--warn">
             <span className="mt-0.5 shrink-0">
@@ -402,11 +405,12 @@ function TurnUndoDialogBody({
         ) : null}
       </div>
 
-      <DialogFooter className="items-center sm:justify-between">
+      <DialogFooter>
         <Button
           type="button"
           variant="outline"
-          size="dialog"
+          size="md"
+          className="sm:mr-auto"
           disabled={loading || applying}
           onClick={recheck}
           data-undo-recheck=""
@@ -415,28 +419,19 @@ function TurnUndoDialogBody({
           {t('session:undoTurn.recheck')}
         </Button>
 
-        <div className="flex items-center gap-1.5">
-          <Button
-            type="button"
-            variant="outline"
-            size="dialog"
-            disabled={applying}
-            onClick={onClose}
-          >
-            {t('common:actions.cancel')}
-          </Button>
-          <Button
-            type="button"
-            variant="destructive"
-            size="dialog"
-            disabled={confirmDisabled}
-            onClick={() => void apply()}
-            data-undo-confirm=""
-          >
-            {applying ? <Spinner className="size-3.5" /> : <Icon icon={Undo02Icon} size={13} />}
-            {applying ? t('session:undoTurn.applying') : t('session:undoTurn.confirm')}
-          </Button>
-        </div>
+        <Button type="button" variant="outline" size="md" disabled={applying} onClick={onClose}>
+          {t('common:actions.cancel')}
+        </Button>
+        <Button
+          type="button"
+          size="md"
+          disabled={confirmDisabled}
+          onClick={() => void apply()}
+          data-undo-confirm=""
+        >
+          {applying ? <Spinner className="size-3.5" /> : <Icon icon={Undo02Icon} size={13} />}
+          {applying ? t('session:undoTurn.applying') : t('session:undoTurn.confirm')}
+        </Button>
       </DialogFooter>
     </>
   )

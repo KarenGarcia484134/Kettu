@@ -1,4 +1,16 @@
 {
+  "download": {
+    "notFound": "找不到域名 {{host}}。",
+    "refused": "{{host}} 拒绝了连接。",
+    "reset": "还没有传完，{{host}} 就断开了连接。",
+    "timedOut": "{{host}} 迟迟没有回应。",
+    "certificate": "{{host}} 的证书没有通过验证。",
+    "unreachable": "连不上 {{host}}。",
+    "proxySilent": "代理 {{proxy}} 没有回应，所以连不上 {{host}}。",
+    "proxyFailed": "代理 {{proxy}} 没能连上 {{host}}。",
+    "direct": "{{reason}}没有使用代理。",
+    "viaProxy": "{{reason}}使用了代理 {{proxy}}。"
+  },
   "remote": {
     "connectionEnded": "连接已断开",
     "hostCouldNotAnswer": "这台电脑没能回应",
@@ -24,6 +36,7 @@
     "streamGivenUp": "那台电脑中止了这次传输",
     "fileShort": "文件变短了，读不满 {{size}} 字节",
     "bytesUnreadable": "没能读取文件内容",
+    "archiveFileGrew": "有文件在打包时增长到了 4 GiB 以上，请重新下载。",
     "sshTooSlow": "ssh：命令耗时太久，已被停止",
     "pageNotFound": "找不到这个页面。",
     "pageUnreadable": "Kettu 读不了这个文件。",
@@ -39,6 +52,8 @@
     "tooMany": "等待处理的终端请求太多",
     "unknownProject": "终端只能在已知项目的文件夹里打开",
     "outsideProject": "终端只能在所属项目的文件夹里打开",
+    "notSignIn": "项目之外只能运行智能体的登录命令",
+    "noHome": "打不开用户主目录",
     "shellExited": "Shell 已退出",
     "noSuchTerminal": "这个会话里没有终端“{{id}}”",
     "terminalGone": "没有终端“{{id}}”",
@@ -51,7 +66,8 @@
       "control": "里面有控制字符",
       "invisible": "里面有不可见字符"
     },
-    "noBracketedPaste": "这个 Shell 不支持括号粘贴，没法把代码的多行一次送进去"
+    "noMultiline": "{{shell}} 不能把多行代码作为一个整体运行。可以复制后逐行运行。",
+    "restarted": "命令执行前终端已重启"
   },
   "devices": {
     "notAllowed": "这台电脑不允许设备使用它的移动设备",
@@ -81,7 +97,15 @@
     "simulatorNotStarted": "模拟器的画面还没有启动",
     "simulatorStopped": "模拟器的画面已停止（退出：{{code}}）",
     "screenshotFailed": "截图失败（{{status}}）",
+    "screenshotTimedOut": "截图超时",
+    "screenshotTooLarge": "截图体积过大",
+    "screenshotError": "没能截取设备画面",
+    "deviceStreamSlow": "手机画面一直没有启动。请解锁手机、重新插拔数据线后再试。",
     "deviceStreamStopped": "设备的画面已停止（退出：{{code}}）",
+    "ddiProbeFailed": "无法准备开发者磁盘映像：{{reason}}",
+    "ddiProbeTimedOut": "准备开发者磁盘映像超时",
+    "textInputFailed": "没能把文字输入到设备",
+    "textInputTimedOut": "向设备输入文字超时",
     "androidStreamSlow": "Android 的画面一直没有启动",
     "androidStopped": "Android 的画面已停止（退出：{{code}}）",
     "androidVideoStopped": "Android 的视频已停止",
@@ -95,7 +119,8 @@
       "developer-mode-off": "请在设备上打开开发者模式",
       "ddi-not-mounted": "开发者磁盘映像还没有挂载",
       "not-paired": "请在设备上信任这台电脑",
-      "camera-in-use": "设备上有 App 正在使用摄像头或麦克风"
+      "camera-in-use": "设备上有 App 正在使用摄像头或麦克风",
+      "permission": "请在「系统设置 › 隐私与安全性」中允许摄像头和麦克风"
     }
   },
   "remoteDesktop": {
@@ -103,6 +128,7 @@
     "officialRelayRestricted": "赞助中继池与主中继不支持远程桌面视频传输。请改用 P2P 直连、局域网/VPN 直连、优质中继池或自建 kettu-relay。"
   },
   "push": {
+    "stillRunning_other": "本轮已回复，还有 {{count}} 个后台任务 · {{body}}",
     "deviceRequestTitle": "{{device}} 想连接 {{host}}",
     "deviceRequestBody": "打开核对验证码并添加。",
     "deviceJoinedTitle": "{{device}} 已加入 {{host}}",

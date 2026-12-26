@@ -4,6 +4,7 @@
 import type { AccountRefreshProblem } from '../account'
 import type { DirectStatus } from '../host-control'
 import type { PairedDevice } from './device'
+import type { DeviceSessionReport } from './sessions'
 import type { RelayRoutingMode } from './relay'
 import type { RelayConnection, RelayRegionStatus, RelayStatus } from './relay-host'
 
@@ -35,6 +36,11 @@ export interface RemoteStatus {
   devices: PairedDevice[]
   /** The ids of the devices with a session open now. */
   online: string[]
+  /**
+   * Each connected device's session: its path, relay, round trip and standby. Only the host's
+   * owner reads it; absent from older hosts, which report `online` alone.
+   */
+  sessions?: DeviceSessionReport[]
   /** The key is kept in a file only the user can read, without the system's encryption. */
   plainTextKey: boolean
   /**
@@ -74,6 +80,8 @@ export type RelayReport =
     }
   | {
       state: 'signed_out'
+      /** Why the host can use no account at all; absent when signing in is all it takes. */
+      accountProblem?: string
       own?: OwnRelayReport
       ownRelays?: OwnRelayReport[]
       mode?: RelayRoutingMode
@@ -135,6 +143,8 @@ export function relayReport(options: {
   /** The Kettu relay may be used here: Kettu's services are on. */
   cloud: boolean
   signedIn: boolean
+  /** Why the host can use no account at all, or null. */
+  accountProblem?: string | null
   relays: RelayStatus[]
   officialRelays?: RelayStatus[]
   communityRelays?: RelayStatus[]
@@ -184,7 +194,8 @@ export function relayReport(options: {
     return { state: 'off', ...meta }
   }
   if (!options.signedIn) {
-    return { state: 'signed_out', ...meta }
+    const { accountProblem } = options
+    return { state: 'signed_out', ...(accountProblem ? { accountProblem } : {}), ...meta }
   }
   const officialConnected = options.relays.some((r) => r.connection.state === 'connected')
   const authProblem = !officialConnected && options.authProblem ? options.authProblem : undefined

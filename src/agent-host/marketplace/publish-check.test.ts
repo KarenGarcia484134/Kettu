@@ -13,6 +13,7 @@ import {
   checkFolder,
   describe as describeText,
   findSecrets,
+  listingIssueProblems,
   publishLimitsFor,
 } from './publish-check'
 
@@ -85,6 +86,15 @@ async function put(files: Record<string, string | Buffer>, under = root): Promis
 }
 
 const SKILL = '---\nname: changelog-writer\ndescription: One line per change.\n---\n\n# Body\n'
+
+/** One image for each of the five states a listed avatar needs. */
+const every = (image: string) => ({
+  idle: image,
+  working: image,
+  needs: image,
+  paused: image,
+  done: image,
+})
 
 describe('checkFolder', () => {
   it('reads a skill, leaving out the repository, dependency dirs, and OS metadata files', async () => {
@@ -234,6 +244,30 @@ describe('checkFolder', () => {
       expect(check.adds.at(-1)).toEqual({ label: 'script', items: ['tools'] })
     })
 
+    it('lists the systems of a program of its own, which has to be a released file', async () => {
+      const source = 'https://github.com/bea/pulse'
+      const released = {
+        platform: 'linux',
+        arch: 'x64',
+        url: `${source}/releases/download/v1/pulse`,
+        sha256: 'ab'.repeat(32),
+        size: 5,
+      }
+      const local = { platform: 'win32', arch: 'arm64', path: 'build/pulse.exe' }
+      const own = (programs: unknown[]) =>
+        plugin({}, { permissions: ['native'], native: { source, start: 'auto', programs } })
+      await put({ ...files(), 'plugin.json': own([released]) })
+      const check = await checkFolder(root, APP)
+      expect(check.problems).toEqual([])
+      expect(check.adds.at(-1)).toEqual({ label: 'native', items: ['linux x64'] })
+      expect(check.runs).toContain('pulse')
+
+      await put({ ...files(), 'plugin.json': own([released, local]) })
+      expect((await checkFolder(root, APP)).problems).toEqual([
+        expect.objectContaining({ path: 'plugin.json', message: expect.stringContaining('path') }),
+      ])
+    })
+
     it('gives the reader’s reason when the package cannot be installed', async () => {
       await put({ ...files(), 'plugin.json': plugin({ name: 'Not A Name' }) })
       const check = await checkFolder(root, APP)
@@ -331,9 +365,9 @@ describe('checkFolder', () => {
       expect(check.tags).toEqual(['git', 'review'])
       expect(check.native).toBe(true)
       expect(check.locales).toMatchObject({
-        en: { title: 'Review Kit', description: 'Reviews changes.' },
-        'zh-CN': { title: 'Review Kit ZH', description: 'Chinese summary.' },
-        ja: { title: 'Review Kit JA', description: 'Japanese summary.' },
+        en: { name: 'Review Kit', description: 'Reviews changes.' },
+        'zh-CN': { name: 'Review Kit ZH', description: 'Chinese summary.' },
+        ja: { name: 'Review Kit JA', description: 'Japanese summary.' },
       })
       expect(check.adds).toContainEqual({ label: 'templates', items: ['report'] })
     })
@@ -412,7 +446,7 @@ steps:
         manifest: 'workflow.yaml',
         slug: 'release-notes',
         name: 'Release notes',
-        description: 'Draft the release notes from what merged, then…',
+        description: 'Draft the release notes from what merged, then let you review them.',
         about: '# Release notes\n\nUse it weekly.',
         version: null,
         adds: [
@@ -471,7 +505,7 @@ steps:
       expect(check.problems[0]!.message).toMatch(/no Latin letters or digits/)
     })
 
-    it('extracts workflow locales normalized to title and description (#5700)', async () => {
+    it('extracts workflow locales normalized to name and description (#5700)', async () => {
       const localizedWorkflow = `${WORKFLOW}locales:
   zh-CN:
     name: 发布说明
@@ -489,11 +523,11 @@ steps:
       expect(check.problems).toEqual([])
       expect(check.locales).toEqual({
         'zh-CN': {
-          title: '发布说明',
+          name: '发布说明',
           description: '根据合入记录整理发布说明，并由你确认。',
         },
         en: {
-          title: 'Release Notes',
+          name: 'Release Notes',
         },
       })
 
@@ -501,6 +535,26 @@ steps:
       const plainCheck = await checkFolder(plainDir, APP)
       expect(plainCheck.problems).toEqual([])
       expect(plainCheck.locales).toBeNull()
+      expect(plainCheck.minKettuVersion).toBeNull()
+    })
+
+    it('sets minKettuVersion to 0.1.109 when workflow.yaml configures limits.parallel', async () => {
+      const parallelWorkflow = `format: 2
+name: Parallel Check
+description: Runs five branches concurrently.
+limits:
+  parallel: 5
+steps:
+  - id: run
+    name: Run
+    prompt: Work in parallel.
+    next: done
+`
+      const dir = await put({ 'workflow.yaml': parallelWorkflow }, path.join(root, 'parallel-wf'))
+      const check = await checkFolder(dir, APP)
+      expect(check.problems).toEqual([])
+      expect(check.kind).toBe('workflow')
+      expect(check.minKettuVersion).toBe('0.1.109')
     })
   })
 
@@ -717,6 +771,53 @@ steps:
         expect.stringMatching(/more than 500 files/),
       ])
     })
+
+    it('names the preview image a theme is missing', async () => {
+      const folder = path.join(root, 'theme-previews')
+      await put(
+        {
+          'theme.json': JSON.stringify({
+            ...JSON.parse(THEME_JSON),
+            previews: { light: 'assets/light.svg', dark: 'assets/dark.svg' },
+          }),
+          'assets/light.svg': SVG,
+        },
+        folder,
+      )
+      const check = await checkFolder(folder, APP)
+      expect(check.kind).toBe('theme')
+      expect(check.problems.map((p) => p.message)).toEqual([
+        expect.stringContaining('assets/dark.svg'),
+      ])
+
+      await put({ 'assets/dark.svg': SVG }, folder)
+      expect((await checkFolder(folder, APP)).problems).toEqual([])
+    })
+
+    it('stops a theme on what its components get wrong, but not on advice', async () => {
+      const html = 'components/composer.foot.html'
+      const css = 'components/composer.foot.css'
+      await put({
+        'theme.json': THEME_JSON,
+        'assets/a.svg': SVG,
+        [html]: '\n<k-each of="limits" class="row">{item.label}</k-each>',
+        [css]: '@keyframes ease {}\nb { filter: url("assets/a.svg#gone") }',
+      })
+      const check = await checkFolder(root, APP)
+      expect(check.problems.map((p) => [p.path, p.message])).toEqual([
+        [html, expect.stringMatching(/“class”.*line 2/)],
+        [css, expect.stringMatching(/SVG filter.*line 2/)],
+      ])
+      await put({
+        [html]: '<k-each of="limits"><b class="row">{item.label}</b></k-each>',
+        [css]: '@keyframes ease {}',
+      })
+      const advised = await checkFolder(root, APP)
+      expect(advised.problems).toEqual([])
+      expect(advised.theme?.hints).toEqual([
+        expect.objectContaining({ path: css, message: expect.stringMatching(/“ease”.*line 1/) }),
+      ])
+    })
   })
 
   it('refuses a folder holding a secret, without saying the secret', async () => {
@@ -819,29 +920,303 @@ describe('describe', () => {
     expect(about).toBe(long.trim())
   })
 
-  it('cuts a long first sentence at a word, within the limit', () => {
+  it('keeps a long first sentence whole, for the check to report rather than cut', () => {
     const long = 'Writes the changelog from merged pull requests, one line each, newest first.'
-    const { description, about } = describeText(long)
-    expect(description).toBe('Writes the changelog from merged pull requests…')
-    expect(Array.from(description).length).toBeLessThanOrEqual(MOST)
-    expect(about).toBe(long)
-  })
-
-  it('cuts text without spaces by characters, and never inside an emoji', () => {
+    expect(describeText(long)).toEqual({ description: long, about: null })
     const zh =
       '把合并过的拉取请求整理成更新日志，每条一行，最新的排在最前面，并按类型分组，再按日期排序，最后附上作者的名字，方便大家回头查看每一次的改动'
-    const cut = describeText(zh)
-    expect(Array.from(cut.description).length).toBeLessThanOrEqual(MOST)
-    expect(Array.from(cut.description).length).toBeGreaterThan(MOST - 15)
-    expect(cut.description.endsWith('…')).toBe(true)
-    expect(cut.about).toBe(zh)
-    const emoji = describeText('\u{1F600}'.repeat(MOST + 10))
-    expect(Array.from(emoji.description)).toHaveLength(MOST)
-    expect(emoji.description).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/)
+    expect(describeText(zh)).toEqual({ description: zh, about: null })
+    expect(describeText('\u{1F600}'.repeat(MOST + 10)).description).not.toContain('…')
   })
 
   it('ends at a Chinese full stop', () => {
     const { description } = describeText(`整理更新日志。${'更多说明。'.repeat(20)}`)
     expect(description).toBe('整理更新日志。')
+  })
+})
+
+describe('a listing’s text in every kind', () => {
+  const LISTING = JSON.stringify({
+    language: 'en',
+    category: 'dev',
+    tags: ['git'],
+    examples: { en: ['Write the notes'], 'zh-CN': ['写说明'] },
+    locales: { 'zh-CN': { name: '发布说明', description: '写发布说明。' } },
+  })
+  const README = { 'README.md': '# Notes\n', 'README.zh-CN.md': '# 说明\n' }
+
+  it('reads a skill’s .kettu/listing.json and READMEs, leaving SKILL.md’s text to agents', async () => {
+    await put({ 'SKILL.md': SKILL, '.kettu/listing.json': LISTING, ...README })
+    const check = await checkFolder(root, APP)
+    expect(check.problems).toEqual([])
+    expect(check).toMatchObject({
+      name: 'Changelog writer',
+      description: 'One line per change.',
+      language: 'en',
+      category: 'dev',
+      tags: ['git'],
+      locales: { 'zh-CN': { name: '发布说明', description: '写发布说明。' } },
+    })
+    expect(check.listing).toMatchObject({
+      examples: { en: ['Write the notes'], 'zh-CN': ['写说明'] },
+      readmes: { original: 'README.md', byLanguage: { 'zh-CN': 'README.zh-CN.md' } },
+      missingLanguages: [],
+      issues: [],
+    })
+    expect(check.files.map((file) => file.path)).toContain('.kettu/listing.json')
+  })
+
+  it('lets a plugin’s .kettu/listing.json win over its sh.kettu entry', async () => {
+    await put({
+      'plugin.json': JSON.stringify({
+        $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json',
+        name: 'review-kit',
+        version: '1.0.0',
+        description: 'Reviews a change.',
+        extensions: {
+          'sh.kettu': {
+            format: 1,
+            category: 'productivity',
+            tags: ['old'],
+            locales: { 'zh-CN': { title: '旧名字', description: '旧的简介。' } },
+          },
+        },
+      }),
+      '.kettu/listing.json': JSON.stringify({
+        category: 'dev',
+        locales: { 'zh-CN': { name: '审查工具' } },
+      }),
+    })
+    const check = await checkFolder(root, APP)
+    expect(check.problems).toEqual([])
+    expect(check.category).toBe('dev')
+    expect(check.tags).toEqual(['old'])
+    expect(check.locales?.['zh-CN']).toMatchObject({ name: '审查工具', description: '旧的简介。' })
+    expect(check.plugin?.titles['zh-CN']).toBe('审查工具')
+  })
+
+  it('reads an MCP server’s .kettu/listing.json beside its server.json', async () => {
+    await put({
+      'server.json': JSON.stringify({
+        name: 'io.example/tracker',
+        description: 'Tracks issues.',
+        version: '1.0.0',
+        remotes: [{ type: 'streamable-http', url: 'https://tracker.example.com/mcp' }],
+      }),
+      '.kettu/listing.json': JSON.stringify({ locales: { 'zh-CN': { name: '问题跟踪' } } }),
+    })
+    const check = await checkFolder(root, APP)
+    expect(check.kind).toBe('mcp-server')
+    expect(check.locales).toEqual({ 'zh-CN': { name: '问题跟踪' } })
+    expect(check.listing?.missingLanguages).toEqual(['zh-CN'])
+  })
+
+  it('reads a workflow’s category, tags and locales', async () => {
+    await put({
+      'workflow.yaml': `format: 1
+name: Release notes
+description: Drafts the notes.
+category: dev
+tags: [release, notes]
+locales:
+  zh-CN:
+    name: 发布说明
+    description: 起草发布说明。
+steps:
+  - id: draft
+    name: Draft
+    prompt: Draft the notes.
+    outcomes:
+      - name: Done
+        end: done
+`,
+      ...README,
+    })
+    const check = await checkFolder(root, APP)
+    expect(check.problems).toEqual([])
+    expect(check).toMatchObject({
+      category: 'dev',
+      tags: ['release', 'notes'],
+      locales: { 'zh-CN': { name: '发布说明', description: '起草发布说明。' } },
+    })
+    expect(check.listing?.readmes.byLanguage).toEqual({ 'zh-CN': 'README.zh-CN.md' })
+  })
+
+  it('reads a theme’s locales and lets its package carry READMEs and listing.json', async () => {
+    await put({
+      'theme.json': JSON.stringify({
+        kettuTheme: 2,
+        name: 'Paper',
+        description: 'A light paper theme.',
+        version: '1.0.0',
+        locales: { 'zh-CN': { name: '纸张', description: '浅色纸张主题。' } },
+        light: { colors: { 'bg-app': '#ffffff' } },
+      }),
+      '.kettu/listing.json': JSON.stringify({ category: 'appearance' }),
+      ...README,
+    })
+    const check = await checkFolder(root, APP)
+    expect(check.problems).toEqual([])
+    expect(check).toMatchObject({
+      kind: 'theme',
+      category: 'appearance',
+      locales: { 'zh-CN': { name: '纸张', description: '浅色纸张主题。' } },
+    })
+    expect(check.listing?.readmes.byLanguage).toEqual({ 'zh-CN': 'README.zh-CN.md' })
+  })
+
+  it('takes an avatar pack’s README.<lang>.md and its locales', async () => {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="36" fill="currentColor"/></svg>'
+    await put({
+      'avatars.json': JSON.stringify({
+        format: 1,
+        id: 'pixel-crew',
+        version: '1.0.0',
+        name: { en: 'Pixel Crew', 'zh-CN': '像素小队' },
+        description: 'Pixel companions.',
+        avatars: [
+          {
+            id: 'cat',
+            name: 'Cat',
+            mode: 'tinted',
+            defaultPalette: 'indigo',
+            states: every('assets/cat.svg'),
+          },
+        ],
+      }),
+      'assets/cat.svg': svg,
+      '.kettu/listing.json': JSON.stringify({ category: 'appearance' }),
+      ...README,
+    })
+    const check = await checkFolder(root, APP)
+    expect(check.problems).toEqual([])
+    expect(check).toMatchObject({
+      kind: 'avatar-pack',
+      category: 'appearance',
+      locales: { 'zh-CN': { name: '像素小队' } },
+    })
+    expect(check.listing?.readmes.byLanguage).toEqual({ 'zh-CN': 'README.zh-CN.md' })
+  })
+
+  it('names each avatar of a pack and the states it misses', async () => {
+    const image = 'assets/cat.svg'
+    const rig = {
+      v: 1,
+      box: [0, 0, 128, 128],
+      body: {
+        o: [64, 64],
+        shapes: [{ k: 'circle', cx: 64, cy: 64, r: 40, fill: 'paper:m' }],
+        pose: { working: { rot: 8 }, needs: { ty: -6 }, done: { ty: -2 } },
+        loop: { paused: { bobY: 2 } },
+      },
+    }
+    await put({
+      'avatars.json': JSON.stringify({
+        format: 1,
+        id: 'pixel-crew',
+        version: '1.0.0',
+        name: 'Pixel Crew',
+        description: 'Pixel companions.',
+        avatars: [
+          { id: 'cat', name: 'Cat', mode: 'tinted', states: { idle: image, working: image } },
+          { id: 'dog', name: 'Dog', mode: 'tinted', states: every(image) },
+          { id: 'fox', name: 'Fox', mode: 'tinted', states: { idle: image }, rig },
+          {
+            id: 'owl',
+            name: 'Owl',
+            mode: 'tinted',
+            states: { idle: image, paused: image },
+            rig,
+          },
+        ],
+      }),
+      [image]:
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9"><circle cx="4" cy="4" r="3"/></svg>',
+    })
+    const { problems } = await checkFolder(root, APP)
+    expect(problems.map((p) => [p.path, p.check, p.message.split('.')[0]])).toEqual([
+      ['avatars.json', 'manifest', 'The avatar Cat (cat) is missing needs, paused, done'],
+      ['avatars.json', 'manifest', 'The avatar Fox (fox) is missing paused'],
+    ])
+  })
+
+  it('reports an over-long name or one line by field, without cutting it, for a first publish', async () => {
+    const line = 'Drafts release notes from every pull request merged since the last tag.'
+    await put({
+      'SKILL.md': `---\nname: changelog-writer\ndescription: ${line}\n---\n`,
+      '.kettu/listing.json': JSON.stringify({
+        locales: { 'zh-CN': { name: '发布说明', description: '字'.repeat(33) } },
+      }),
+    })
+    const check = await checkFolder(root, APP)
+    expect(check.problems).toEqual([])
+    expect(check.description).toBe(line)
+    expect(check.listing?.issues).toEqual([
+      {
+        path: 'description',
+        field: 'description',
+        language: 'en',
+        problem: 'long',
+        over: 11,
+        wide: false,
+      },
+      {
+        path: 'locales.zh-CN.description',
+        field: 'description',
+        language: 'zh-CN',
+        problem: 'long',
+        over: 3,
+        wide: true,
+      },
+    ])
+    expect(listingIssueProblems(check).map((p) => p.message)).toEqual([
+      'The one-line description (en) is 11 characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it.',
+      'The one-line description (zh-CN) is 3 CJK characters too long to fit on one line in a list. Shorten it: Kettu doesn’t cut it.',
+    ])
+  })
+
+  it('asks for English when the original is in another language', async () => {
+    await put({ 'SKILL.md': '---\nname: notes\ndescription: 写发布说明。\n---\n' })
+    const check = await checkFolder(root, APP)
+    expect(check.language).toBe('zh-CN')
+    expect(check.listing?.issues).toEqual([
+      {
+        path: 'locales.en.description',
+        field: 'description',
+        language: 'en',
+        problem: 'missing',
+      },
+    ])
+    expect(check.listing?.missingLanguages).toEqual(['en'])
+  })
+
+  it('finds the screenshots the service will: the ones named, else .kettu/screenshots', async () => {
+    const files = {
+      'SKILL.md': SKILL,
+      'a.png': 'x',
+      '.kettu/screenshots/10.png': 'x',
+      '.kettu/screenshots/2.webp': 'x',
+      '.kettu/screenshots/notes.txt': 'x',
+    }
+    await put(files)
+    const own = (await checkFolder(root, APP)).listing?.screenshots
+    expect(own).toEqual(['.kettu/screenshots/2.webp', '.kettu/screenshots/10.png'])
+    const screenshots = ['screenshots/10.png', 'a.png']
+    await put({ ...files, '.kettu/listing.json': JSON.stringify({ screenshots }) })
+    const named = (await checkFolder(root, APP)).listing?.screenshots
+    expect(named).toEqual(['.kettu/screenshots/10.png', 'a.png'])
+  })
+
+  it('names each field of .kettu/listing.json that does not read', async () => {
+    await put({
+      'SKILL.md': SKILL,
+      '.kettu/listing.json': JSON.stringify({ language: 'x y', screenshots: ['../a.png'] }),
+    })
+    const check = await checkFolder(root, APP)
+    expect(check.problems.map((p) => [p.path, p.message])).toEqual([
+      ['.kettu/listing.json', 'language must be a BCP 47 language tag, such as en or zh-CN.'],
+      ['.kettu/listing.json', 'screenshots must list at most 8 paths inside the folder.'],
+    ])
   })
 })

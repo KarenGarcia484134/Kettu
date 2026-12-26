@@ -27,9 +27,9 @@ import {
   buildAgyPlaceholderModelMap,
   decodeAgyGenMetadata,
   decodeAgyStepMetadata,
-  isAgyPlaceholderModel,
   matchAgyStepGenMetadata,
   resolveAgyModelName,
+  resolveAgyResponseModel,
   type AgyProtoGenMetadata,
   type AgyProtoRetryInfo,
 } from '../acp/agy-proto'
@@ -55,7 +55,15 @@ import {
   type TranscriptLine,
 } from './claude-transcript'
 import { parseLines, readPageFrom, type PageRules } from './pages'
-import { foldAll, readRanges, type ModelRequestsReader, type RequestsTarget } from './reader'
+import {
+  foldAll,
+  MEMORY_RAW_PREFIX,
+  readRanges,
+  RECORD_RAW_PREFIX,
+  tagPage,
+  type ModelRequestsReader,
+  type RequestsTarget,
+} from './reader'
 
 type Rec = Record<string, unknown>
 
@@ -258,7 +266,7 @@ function receivedPartsOf(record: Rec): {
 }
 
 function isResolvedRequestModel(model: string | null): model is string {
-  return Boolean(model && !isAgyPlaceholderModel(model))
+  return resolveAgyResponseModel(model) !== null
 }
 
 function inferMissingRequestModels(turns: readonly RequestTurn[]): void {
@@ -381,7 +389,7 @@ export function parseAgyTranscript(
       status,
       error,
       records: ranges.length,
-      raw: encodeRanges(ranges),
+      raw: `${RECORD_RAW_PREFIX}${encodeRanges(ranges)}`,
     }
     turn.requests.push(request)
     pendingSent = []
@@ -494,11 +502,11 @@ async function enrichTurnsFromDb(
   const dbFile = agyConversationDbFile(sessionId, baseHome, appDataDir)
   if (!dbFile) return
 
-  const byStep = new Map<number, ModelRequest>()
+  const byStep = new Map<number, { req: ModelRequest; turn: RequestTurn }>()
   for (const turn of turns) {
     for (const req of turn.requests) {
       const m = /^step-(\d+)$/.exec(req.id)
-      if (m?.[1]) byStep.set(Number(m[1]), req)
+      if (m?.[1]) byStep.set(Number(m[1]), { req, turn })
     }
   }
   if (byStep.size === 0) return
@@ -553,7 +561,7 @@ async function enrichTurnsFromDb(
         return placeholderMap
       }
 
-      for (const [idx, req] of byStep) {
+      for (const [idx, { req, turn }] of byStep) {
         const meta = stepMetas.get(idx)
         if (!meta) continue
         const gen = matchAgyStepGenMetadata(meta, (genIdx) => genMetas.get(genIdx))
@@ -565,12 +573,26 @@ async function enrichTurnsFromDb(
         const requestId = meta.modelUsage?.requestId ?? gen?.usage?.requestId ?? null
         if (requestId && !req.requestId) req.requestId = requestId
 
+        // Calibrate sentAt from SQLite createdAtMs when transcript flush timestamps are missing or later.
+        const createdAt =
+          meta.createdAtMs !== null && Number.isFinite(meta.createdAtMs) && meta.createdAtMs > 0
+            ? meta.createdAtMs
+            : null
+        if (createdAt !== null && (req.sentAt === null || createdAt < req.sentAt)) {
+          req.sentAt = createdAt
+          if (turn.startedAt !== null && createdAt < turn.startedAt) {
+            turn.startedAt = createdAt
+          }
+        }
         const ended = meta.finishedGeneratingAtMs ?? meta.completedAtMs
         if (ended !== null && (req.sentAt === null || ended >= req.sentAt)) {
           req.endedAt = ended
         }
 
-        if (!isResolvedRequestModel(req.model)) {
+        const responseModel = resolveAgyResponseModel(gen?.responseModel)
+        if (responseModel) {
+          req.model = responseModel
+        } else if (!isResolvedRequestModel(req.model)) {
           const resolveModel = (map: ReadonlyMap<string, string>) =>
             resolveAgyModelName({
               responseModel: gen?.responseModel,
@@ -836,7 +858,11 @@ export function antigravityModelRequests(deps: {
   return {
     async page(target, before) {
       const resolved = await resolveFile(target)
-      if (!resolved) return deps.fallback ? deps.fallback.page(target, before) : null
+      if (!resolved) {
+        if (!deps.fallback) return null
+        const page = await deps.fallback.page(target, before)
+        return page ? tagPage(page, MEMORY_RAW_PREFIX) : null
+      }
       const { file, appDataDir } = resolved
       const { size } = await stat(file)
       const end = before === null ? size : Math.min(size, Number(before))
@@ -871,17 +897,26 @@ export function antigravityModelRequests(deps: {
     },
 
     async raw(target, raw, full) {
-      // ACP fallback raw handles use `start-end` (without colon); transcript byte ranges use `start:end`.
-      if (!raw.includes(':') && deps.fallback) return deps.fallback.raw(target, raw, full)
-      const resolved = await resolveFile(target)
-      if (!resolved) throw new Error(t('modelRequest.noSessionFile'))
-      const { file, appDataDir } = resolved
-      const { size } = await stat(file)
-      if (!full) return readRanges(fileSource(file, size), raw, false)
-      const result = await readRanges(fileSource(file, size), raw, true)
-      const fullFile = agyFullTranscriptFile(target.acpSessionId, home(target), appDataDir)
-      const hydrated = await hydrateFullRecords(result.records, fullFile)
-      return foldAll(hydrated, true)
+      // Both `encodeRanges` and `acpModelRequests` emit `start-end` handles, so route by explicit
+      // prefix instead of inspecting delimiters.
+      if (raw.startsWith(RECORD_RAW_PREFIX)) {
+        const ranges = raw.slice(RECORD_RAW_PREFIX.length)
+        const resolved = await resolveFile(target)
+        if (!resolved) throw new Error(t('modelRequest.noSessionFile'))
+        const { file, appDataDir } = resolved
+        const { size } = await stat(file)
+        if (!full) return readRanges(fileSource(file, size), ranges, false)
+        const result = await readRanges(fileSource(file, size), ranges, true)
+        const fullFile = agyFullTranscriptFile(target.acpSessionId, home(target), appDataDir)
+        const hydrated = await hydrateFullRecords(result.records, fullFile)
+        return foldAll(hydrated, true)
+      }
+      if (raw.startsWith(MEMORY_RAW_PREFIX)) {
+        if (!deps.fallback) throw new Error(t('modelRequest.noRecord'))
+        return deps.fallback.raw(target, raw.slice(MEMORY_RAW_PREFIX.length), full)
+      }
+      if (deps.fallback) return deps.fallback.raw(target, raw, full)
+      throw new Error('Not a request of this session')
     },
   }
 }

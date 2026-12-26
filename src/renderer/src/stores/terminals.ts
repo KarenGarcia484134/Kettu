@@ -1,6 +1,10 @@
 import { useMemo } from 'react'
 import { create } from 'zustand'
-import { isSummaryBotWorkReadOnly } from '@renderer/stores/bots'
+import {
+  isSummaryBotWorkReadOnly,
+  resolveShownBotChatSession,
+  useBotsStore,
+} from '@renderer/stores/bots'
 import { IDLE_CONTROL, type ActiveControl } from '@shared/control'
 import type { PortConnectionState } from '@shared/port-rpc'
 import {
@@ -8,6 +12,7 @@ import {
   type TerminalCommand,
   type TerminalEvent,
   type TerminalInfo,
+  type TerminalOwner,
 } from '@shared/terminal-host'
 import { findLocalUrl } from '@shared/terminal-text'
 import { emitAppEvent } from '@renderer/app/events'
@@ -34,7 +39,13 @@ import {
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { foldSurface } from '@renderer/stores/surface-tabs'
 import {
+  agentOpenedTerminals,
+  clearTerminalOpenRequest,
+  closeAgentOpenedPanel,
+  consumeTerminalOpenRequest,
+  keepSidePanelOpen,
   newSessionPanel,
+  openAgentTerminal,
   panelSession,
   shownLayoutSessions,
   toggleTerminal,
@@ -88,11 +99,14 @@ export const useTerminalsStore = create<TerminalsStore>()(() => ({
 
 /** Whether the user's typing into the terminal is held back now. */
 export function holdsTerminalInput(id: string): boolean {
-  return useTerminalsStore.getState().controls[id]?.kind === 'agent'
+  const state = useTerminalsStore.getState()
+  if (state.controls[id]?.kind !== 'agent') return false
+  return state.byId[id]?.waiting !== 'password'
 }
 
-/** The user's Take over: the terminal is theirs until they hand it back or the turn ends. */
+/** The user's Take over: reveals the terminal and holds it until they hand it back or the turn ends. */
 export function takeOverTerminal(id: string): void {
+  revealTerminal(id)
   void terminals('terminals.takeOver', { id }).catch((error: unknown) =>
     setError(panelsOf([id]), error),
   )
@@ -137,8 +151,35 @@ const sinks = new Map<string, Sink>()
 /** Starts a drawn terminal's screen over from a replay of its recent output. */
 const replays = new Map<string, Sink>()
 
+interface SignInWatch {
+  agentId: string
+  hostId: string | null
+  sawBusy: boolean
+  /** The dialog's shell stays after its command, so another try in it is followed too. */
+  keep: boolean
+  /** Its last command was reported, so closing the terminal has nothing to add. */
+  reported: boolean
+}
+
 /** Terminals started to sign in an agent; when their command returns, the session retries. */
-const signIns = new Map<string, { agentId: string; hostId: string | null; sawBusy: boolean }>()
+const signIns = new Map<string, SignInWatch>()
+
+function signInReturned(id: string, watch: SignInWatch): void {
+  if (watch.keep) {
+    watch.sawBusy = false
+    watch.reported = true
+  } else signIns.delete(id)
+  emitAppEvent({ kind: 'sign-in-finished', agentId: watch.agentId, hostId: watch.hostId })
+}
+
+/** The terminal is gone: a sign-in cut short may still have changed the account. */
+function signInGone(id: string): void {
+  const watch = signIns.get(id)
+  if (!watch) return
+  signIns.delete(id)
+  if (watch.reported) return
+  emitAppEvent({ kind: 'sign-in-finished', agentId: watch.agentId, hostId: watch.hostId })
+}
 
 /** The end of each terminal's last output, so an address split across two chunks is found. */
 const urlTails = new Map<string, string>()
@@ -167,8 +208,14 @@ export function orderTerminals<T extends { id: string; createdAt: number }>(
   })
 }
 
-/** The side panel a terminal shows in: its session's, or its project's New session's. */
-export function terminalPanel(t: Pick<TerminalInfo, 'projectPath' | 'sessionId'>): string {
+/**
+ * The side panel a terminal shows in: its session's, or its project's New session's. A home folder
+ * sign-in shows in none, only in the sign-in dialog, so its key names no project.
+ */
+export function terminalPanel(
+  t: Pick<TerminalInfo, 'projectPath' | 'sessionId' | 'signIn'>,
+): string {
+  if (t.signIn) return newSessionPanel('\0sign-in')
   return t.sessionId ?? newSessionPanel(t.projectPath)
 }
 
@@ -219,18 +266,29 @@ function upsert(info: TerminalInfo, announceArrival = true): void {
   })
   if (!known && showOnArrival.delete(panel)) showTerminal(panel, info.id)
   else if (!known && info.owner && (announceArrival || info.control.kind !== 'idle')) {
-    agentTerminalArrived(panel, info.id, info.owner.sessionId)
+    agentTerminalArrived(panel, info.id, info.owner)
   }
   if (isAgentPasswordWaiting(info) && (!before || !isAgentPasswordWaiting(before))) {
     passwordAsked(panel, info)
   }
-  replyRunInfo(info.id, info.busy, info.exitCode)
+  // Its shell asks something before the command can go in, which only the user can answer.
+  if (info.owner && info.commandHeld && before && !before.commandHeld) {
+    agentTerminalArrived(panel, info.id, info.owner)
+  }
+  replyRunInfo(
+    info.id,
+    info.busy,
+    info.exitCode,
+    info.commandHeld === true,
+    info.commandCompleted === true,
+  )
   const signIn = signIns.get(info.id)
   if (signIn) {
-    if (info.busy) signIn.sawBusy = true
-    else if (signIn.sawBusy || info.exitCode !== null) {
-      signIns.delete(info.id)
-      emitAppEvent({ kind: 'sign-in-finished', agentId: signIn.agentId, hostId: signIn.hostId })
+    if (info.busy) {
+      signIn.sawBusy = true
+      signIn.reported = false
+    } else if (signIn.sawBusy || (info.exitCode !== null && !signIn.reported)) {
+      signInReturned(info.id, signIn)
     }
   }
 }
@@ -250,15 +308,36 @@ function withControl(
 }
 
 /**
+ * Whether `sessionId` is currently visible on screen, either in a visible session layout pane or
+ * as the active chat of the front Bot workbench.
+ */
+function isSessionShownOnScreen(sessionId: string): boolean {
+  const view = useViewStore.getState()
+  if (view.settings.open) return false
+  if (shownLayoutSessions(view).includes(sessionId)) return true
+  if (view.main.kind !== 'bot') return false
+  const { botId } = view.main
+  if (view.botManage?.botId === botId) return false
+  const botsState = useBotsStore.getState()
+  const bot = botsState.byId[botId]
+  if (bot) return resolveShownBotChatSession(bot, botsState.chatShown) === sessionId
+  const page = view.botPagePanel
+  return page !== null && page.botId === botId && panelSession(page.panel) === sessionId
+}
+
+/**
  * An agent's new terminal: in a session on screen the pane opens on its tab, without taking the
  * keyboard; elsewhere it only joins the tabs.
  */
-function agentTerminalArrived(panel: string, id: string, sessionId: string): void {
-  if (!shownLayoutSessions(useViewStore.getState()).includes(sessionId)) return
+function agentTerminalArrived(panel: string, id: string, owner: TerminalOwner): void {
+  if (!isSessionShownOnScreen(owner.sessionId)) return
   useTerminalsStore.setState((s) =>
     s.split[panel] === id ? s : { active: { ...s.active, [panel]: id } },
   )
-  toggleTerminal(panel, true)
+  if (!owner.fromReply) return openAgentTerminal(panel)
+  // A code block of a reply is the user's to run.
+  keepSidePanelOpen(panel)
+  toggleTerminal(panel, true, { explicit: false })
 }
 
 /**
@@ -267,8 +346,8 @@ function agentTerminalArrived(panel: string, id: string, sessionId: string): voi
  */
 function passwordAsked(panel: string, info: TerminalInfo): void {
   const sessionId = info.owner?.sessionId ?? info.sessionId
-  if (!sessionId || !shownLayoutSessions(useViewStore.getState()).includes(sessionId)) return
-  toggleTerminal(panel, true)
+  if (!sessionId || !isSessionShownOnScreen(sessionId)) return
+  openAgentTerminal(panel)
   showTerminal(panel, info.id)
 }
 
@@ -298,7 +377,8 @@ export function revealTerminal(id: string): void {
   const t = useTerminalsStore.getState().byId[id]
   if (!t) return
   const panel = terminalPanel(t)
-  toggleTerminal(panel, true)
+  keepSidePanelOpen(panel)
+  toggleTerminal(panel, true, { explicit: false })
   showTerminal(panel, id)
 }
 
@@ -321,8 +401,12 @@ function endCreate(panel: string): void {
   else createsInFlight.delete(panel)
 }
 
-function createInFlight(panel: string): boolean {
+export function isTerminalCreating(panel: string): boolean {
   return (createsInFlight.get(panel) ?? 0) > 0
+}
+
+function createInFlight(panel: string): boolean {
+  return isTerminalCreating(panel)
 }
 
 export interface TerminalOpenState {
@@ -331,9 +415,11 @@ export interface TerminalOpenState {
 }
 
 /**
- * Whether this open of the pane was the user's. `opening` stays set for a second run of the same
- * open, and clears when the panel changes or the pane closes, so a restored or switched session
- * is not taken for one just opened.
+ * Whether this open of the pane was the user's, which moves the keyboard to it; an agent's terminal
+ * that opened it never does. Consumes any explicit open request bound to
+ * `now.panel` (so switching off a retained split side panel preserves the user's open intent),
+ * keeps `opening` set for a second run of the same open, and clears when the panel changes
+ * passively or the pane closes so a restored or switched session is not taken for one just opened.
  */
 export function trackTerminalOpen(
   before: TerminalOpenState,
@@ -341,7 +427,10 @@ export function trackTerminalOpen(
   opening: boolean,
 ): { opening: boolean; explicitOpen: boolean } {
   if (!now.open) return { opening: false, explicitOpen: false }
-  const nextOpening = before.panel === now.panel ? opening || !before.open : false
+  const requested = consumeTerminalOpenRequest(now.panel)
+  const nextOpening =
+    requested ||
+    (before.panel === now.panel && !agentOpenedTerminals(now.panel) && (opening || !before.open))
   return { opening: nextOpening, explicitOpen: nextOpening }
 }
 
@@ -379,7 +468,7 @@ export function forgetTerminal(id: string): void {
   replyRunClosed(id)
   sinks.delete(id)
   replays.delete(id)
-  signIns.delete(id)
+  signInGone(id)
   urlTails.delete(id)
   const known = useTerminalsStore.getState().byId[id]
   const removedFrom = known ? terminalPanel(known) : null
@@ -409,9 +498,10 @@ export function forgetTerminal(id: string): void {
     return { byId, active, order, controls }
   })
   if (!removedFrom || createInFlight(removedFrom)) return
-  if (terminalsOf(useTerminalsStore.getState().byId, removedFrom).length === 0) {
-    foldSurface(removedFrom, 'terminal')
-  }
+  const left = terminalsOf(useTerminalsStore.getState().byId, removedFrom)
+  const agents = left.some((t) => t.owner && !t.owner.fromReply)
+  if (!agents && closeAgentOpenedPanel(removedFrom)) return
+  if (left.length === 0) foldSurface(removedFrom, 'terminal')
 }
 
 function unsplit(s: TerminalsStore, panel: string): Pick<TerminalsStore, 'split' | 'focusedSide'> {
@@ -541,6 +631,8 @@ async function startTerminal(
   size?: Size,
   options?: CreateTerminalOptions & { split?: boolean },
 ): Promise<TerminalInfo | null> {
+  clearTerminalOpenRequest(panel)
+  keepSidePanelOpen(panel)
   beginCreate(panel)
   setError([panel], null)
   const sessionId = panelSession(panel)
@@ -561,6 +653,8 @@ async function startTerminal(
         agentId: options.signInAgent,
         hostId: hostOfPath(projectPath),
         sawBusy: false,
+        keep: false,
+        reported: false,
       })
     }
     upsert(info)
@@ -571,6 +665,25 @@ async function startTerminal(
   } finally {
     endCreate(panel)
   }
+}
+
+/** About what the dialog fits, so a long command is not wrapped twice. */
+const SIGN_IN_SIZE = { cols: 80, rows: 15 }
+
+/**
+ * Runs an agent's sign-in command in the home folder of the host it is on, for the sign-in dialog.
+ * Throws when that host cannot open the terminal.
+ */
+export async function createSignInTerminal(
+  hostId: string | null,
+  agentId: string,
+  command: string,
+): Promise<TerminalInfo> {
+  const info = await terminalsAt(hostId, 'terminals.signIn', { command, ...SIGN_IN_SIZE })
+  signIns.set(info.id, { agentId, hostId, sawBusy: false, keep: true, reported: false })
+  upsert(info, false)
+  useTerminalsStore.setState({ focusing: info.id })
+  return info
 }
 
 /** Gives the terminals New session started in a project to the session it created. */
@@ -600,9 +713,11 @@ export async function assignTerminals(projectPath: string, sessionId: string): P
   }
 }
 
-/** Whether closing `t` would stop a command that is still running. */
-export function isRunningTerminal(t: Pick<TerminalState, 'busy' | 'exitCode' | 'stale'>): boolean {
-  return !t.stale && t.busy && t.exitCode === null
+/** Whether closing `t` would stop a command that is still running or not yet confirmed idle. */
+export function isRunningTerminal(
+  t: Pick<TerminalState, 'busy' | 'commandPending' | 'exitCode' | 'stale'>,
+): boolean {
+  return !t.stale && (t.busy || t.commandPending === true) && t.exitCode === null
 }
 
 /** The terminals of these sessions with a command running, as their store last heard. */
@@ -717,6 +832,26 @@ export function moveTerminal(panel: string, id: string, toIndex: number): void {
   })
 }
 
+/** Replaces stored terminal tab order for one or more panels (e.g. when docking to the bottom). */
+export function setTerminalOrders(orders: Record<string, readonly string[]>): void {
+  const entries = Object.entries(orders)
+  if (entries.length === 0) return
+  useTerminalsStore.setState((s) => {
+    let nextOrder: Record<string, string[]> | null = null
+    for (const [panel, rawIds] of entries) {
+      const ids = [...new Set(rawIds)]
+      const before = s.order[panel] ?? []
+      if (ids.length === before.length && ids.every((id, index) => id === before[index])) {
+        continue
+      }
+      nextOrder ??= { ...s.order }
+      if (ids.length > 0) nextOrder[panel] = ids
+      else delete nextOrder[panel]
+    }
+    return nextOrder ? { order: nextOrder } : s
+  })
+}
+
 export async function killTerminal(id: string): Promise<void> {
   try {
     await terminals('terminals.kill', { id })
@@ -804,6 +939,7 @@ function markStale(test: (id: string) => boolean): void {
           ...t,
           stale: true,
           busy: false,
+          commandPending: undefined,
           waiting: null,
           waitingSource: null,
           control: IDLE_CONTROL,
@@ -814,7 +950,10 @@ function markStale(test: (id: string) => boolean): void {
     }
     return byId === s.byId ? s : { byId, controls }
   })
-  for (const id of ended) replyRunClosed(id)
+  for (const id of ended) {
+    replyRunClosed(id)
+    signInGone(id)
+  }
 }
 
 /** Another host's terminal host stopped or restarted: these terminals ended with it. */
@@ -836,7 +975,9 @@ export async function reattachTerminals(hostId: string): Promise<void> {
   try {
     const list = await terminalsAt(hostId, 'terminals.list', {})
     const alive = new Set(list.map((t) => t.id))
-    markStale((id) => terminalHost(id) === hostId && !alive.has(id))
+    // Only those known before the request: the list may predate a terminal started meanwhile.
+    const asked = new Set(known.map((t) => t.id))
+    markStale((id) => asked.has(id) && !alive.has(id))
     for (const info of list) upsert(info)
     await Promise.all(
       known.map(async ({ id }) => {
@@ -856,10 +997,16 @@ export async function reattachTerminals(hostId: string): Promise<void> {
 
 /** After connecting to the terminal host, marks the terminals it no longer has as stale. */
 async function reconcileTerminals(): Promise<void> {
+  // Only those known before the request: the list may predate a terminal started meanwhile.
+  const asked = new Set(
+    Object.values(useTerminalsStore.getState().byId)
+      .filter((t) => !t.stale && terminalHost(t.id) === null)
+      .map((t) => t.id),
+  )
   try {
     const list = await terminals('terminals.list', {})
     const alive = new Set(list.map((t) => t.id))
-    markStale((id) => terminalHost(id) === null && !alive.has(id))
+    markStale((id) => asked.has(id) && !alive.has(id))
     for (const info of list) upsert(info, false)
   } catch (error) {
     setError(

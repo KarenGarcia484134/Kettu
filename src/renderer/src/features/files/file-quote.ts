@@ -4,6 +4,7 @@
 
 import type { Text } from '@codemirror/state'
 import { QUOTE_LIMIT, quoteBlock } from '@renderer/features/session/entries/quote-block'
+import { rootFileDisplayPath } from './multi-root'
 
 export interface FilePassage {
   /** The first and last line it covers, from 1; null for a passage of rendered Markdown. */
@@ -14,6 +15,8 @@ export interface FilePassage {
 }
 
 export interface FileReviewPayload {
+  projectPath?: string
+  root?: string
   path: string
   startLine: number
   endLine: number
@@ -162,6 +165,15 @@ export function spanLines(text: string, from: number, to: number): [number, numb
   return [lineAt(start), lineAt(Math.max(start, last - 1))]
 }
 
+/** The passage from `from` to `to` in the plain text of a file, without the line breaks at its ends. */
+export function textPassage(text: string, from: number, to: number): FilePassage | null {
+  const raw = text.slice(from, to)
+  const head = /^[\r\n]*/.exec(raw)![0].length
+  const words = raw.slice(head).replace(/[\r\n]+$/, '')
+  if (!words.trim()) return null
+  return { lines: spanLines(text, from + head, to), text: words.replace(/\r$/gm, '') }
+}
+
 /** Formats a 1-based line range as `L12` or `L12–L18`; null for rendered Markdown passages. */
 export function formatPassageLines(lines: [number, number] | null): string | null {
   if (!lines) return null
@@ -194,7 +206,7 @@ export function formatFileReviewsPrompt(
   return reviews
     .map((item) => {
       const quoted = fileQuote(
-        item.path,
+        rootFileDisplayPath(item.root, item.path, item.projectPath),
         { lines: [item.startLine, item.endLine], text: item.text },
         limit,
       )

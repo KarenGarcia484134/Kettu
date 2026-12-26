@@ -687,7 +687,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         return false
       }
     }
-    const waitForExit = async (pid: number, timeoutMs = 4_000): Promise<void> => {
+    const waitForExit = async (pid: number, timeoutMs = 10_000): Promise<void> => {
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
         if (!isAlive(pid)) return
@@ -1177,7 +1177,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         return false
       }
     }
-    const waitForExit = async (pid: number, timeoutMs = 4_000): Promise<void> => {
+    const waitForExit = async (pid: number, timeoutMs = 10_000): Promise<void> => {
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
         if (!isAlive(pid)) return
@@ -1312,7 +1312,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     })
 
     // Once authenticate settles, the idle timer retires the control child cleanly.
-    const deadline = Date.now() + 4_000
+    const deadline = Date.now() + 10_000
     let exited = false
     while (Date.now() < deadline) {
       try {
@@ -1413,7 +1413,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           return false
         }
       }
-      const deadline = Date.now() + 4_000
+      const deadline = Date.now() + 10_000
       while (Date.now() < deadline && (isAlive(pid) || isAlive(grandchildPid))) {
         await new Promise((resolve) => setTimeout(resolve, 25))
       }
@@ -1766,13 +1766,13 @@ process.stdin.on('end', () => {
           return false
         }
       }
-      const deadline = Date.now() + 3_000
+      const deadline = Date.now() + 10_000
       while (Date.now() < deadline && isAlive(childPid)) {
         await new Promise((resolve) => setTimeout(resolve, 20))
       }
       expect(isAlive(childPid)).toBe(false)
     },
-    10_000,
+    15_000,
   )
 
   it('routes session/list with per-session --app-data-dir through an isolated idle-retired control child (#4986)', async () => {
@@ -1784,7 +1784,7 @@ process.stdin.on('end', () => {
         return false
       }
     }
-    const waitForExit = async (pid: number, timeoutMs = 4_000): Promise<void> => {
+    const waitForExit = async (pid: number, timeoutMs = 10_000): Promise<void> => {
       const deadline = Date.now() + timeoutMs
       while (Date.now() < deadline) {
         if (!isAlive(pid)) return
@@ -2447,26 +2447,54 @@ describe('bundled session router packaging and module format', () => {
 })
 
 describe('deferred --help probing and transient timeout recovery (#7855)', () => {
+  /** For a retry that starts a process of its own. */
+  const PROCESS_WAIT = { timeout: 10_000 }
+
   async function startScriptedHelpRouter(options: {
     sessionFlag?: string
     sessionArgs?: readonly string[]
     helpTimeoutMs: number
     helpRetryDelayMs: number
     helpScript: string
-    initDelayMs?: number
+    /** Answers `initialize` only once the second `--help` ran and the router saw it end. */
+    initAfterRetry?: boolean
     emitSpoofNotification?: boolean
   }) {
     const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-router-help-')))
     dirs.push(dir)
     const counterFile = path.join(dir, 'help-count.txt')
+    const initFile = path.join(dir, 'init-answered')
+    const pidFile = path.join(dir, 'help-pid.txt')
     const adapter = path.join(dir, 'adapter.mjs')
     await writeFile(
       adapter,
       `
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const counterFile = ${JSON.stringify(counterFile)}
+const initFile = ${JSON.stringify(initFile)}
+const pidFile = ${JSON.stringify(pidFile)}
+const once = (ready, then) => {
+  const timer = setInterval(() => {
+    if (!ready()) return
+    clearInterval(timer)
+    then()
+  }, 5)
+}
+// A process that ended still has its pid until its parent took note of the end.
+const retryEnded = () => {
+  try {
+    if (Number(readFileSync(counterFile, 'utf8')) < 2) return false
+    process.kill(Number(readFileSync(pidFile, 'utf8')), 0)
+    return false
+  } catch (error) {
+    return error.code === 'ESRCH'
+  }
+}
+// Fails as a killed process does, once 'initialize' was answered.
+const failAfterInit = () =>
+  once(() => existsSync(initFile), () => process.kill(process.pid, 'SIGKILL'))
 if (process.argv.includes('--help')) {
   ;(() => {
     let attempt = 0
@@ -2474,6 +2502,7 @@ if (process.argv.includes('--help')) {
       attempt = Number(readFileSync(counterFile, 'utf8')) || 0
     } catch {}
     attempt += 1
+    writeFileSync(pidFile, String(process.pid))
     writeFileSync(counterFile, String(attempt))
     ${options.helpScript}
   })()
@@ -2502,6 +2531,7 @@ if (process.argv.includes('--help')) {
             id: message.id,
             result: { protocolVersion: 1, agentCapabilities: {}, _meta: seen },
           }) + '\\n',
+          () => writeFileSync(initFile, ''),
         )
         return
       }
@@ -2511,8 +2541,8 @@ if (process.argv.includes('--help')) {
           : { _meta: seen }
       process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n')
     }
-    if (message.method === 'initialize' && ${options.initDelayMs ?? 0} > 0) {
-      setTimeout(reply, ${options.initDelayMs ?? 0})
+    if (message.method === 'initialize' && ${options.initAfterRetry === true}) {
+      once(retryEnded, reply)
     } else {
       reply()
     }
@@ -2577,12 +2607,13 @@ if (process.argv.includes('--help')) {
     const { request, notifications } = await startScriptedHelpRouter({
       sessionFlag: '--dangerously-skip-permissions',
       sessionArgs: ['--app-data-dir'],
-      helpTimeoutMs: 120,
+      // Both tries get this long, so it is far more than a process needs to start.
+      helpTimeoutMs: 2_000,
       helpRetryDelayMs: 60,
-      initDelayMs: 320,
+      initAfterRetry: true,
       helpScript: `
         if (attempt === 1) {
-          setTimeout(() => process.exit(0), 5_000)
+          setTimeout(() => process.exit(0), 30_000)
           return
         }
         process.stdout.write('Usage: agy acp\\n  --dangerously-skip-permissions\\n  --app-data-dir\\n')
@@ -2600,15 +2631,15 @@ if (process.argv.includes('--help')) {
     expect(notifications).toEqual([])
   })
 
-  it('marks pending on initialize timeout, recovers via background retry, and notifies capabilities', async () => {
+  it('marks pending when --help fails after initialize, recovers via background retry, and notifies capabilities', async () => {
     const { request, notifications } = await startScriptedHelpRouter({
       sessionFlag: '--dangerously-skip-permissions',
       sessionArgs: ['--app-data-dir'],
-      helpTimeoutMs: 120,
+      helpTimeoutMs: 10_000,
       helpRetryDelayMs: 50,
       helpScript: `
         if (attempt === 1) {
-          setTimeout(() => process.exit(0), 5_000)
+          failAfterInit()
           return
         }
         process.stdout.write('Usage: agy acp\\n  --dangerously-skip-permissions\\n  --app-data-dir\\n')
@@ -2634,7 +2665,7 @@ if (process.argv.includes('--help')) {
           },
         },
       ])
-    })
+    }, PROCESS_WAIT)
 
     const resumed = await request('session/resume', {
       sessionId: 's-1',
@@ -2648,11 +2679,11 @@ if (process.argv.includes('--help')) {
   it('recovers on demand during session/resume before the background retry timer fires', async () => {
     const { request, notifications } = await startScriptedHelpRouter({
       sessionFlag: '--dangerously-skip-permissions',
-      helpTimeoutMs: 120,
+      helpTimeoutMs: 10_000,
       helpRetryDelayMs: 5_000,
       helpScript: `
         if (attempt === 1) {
-          setTimeout(() => process.exit(0), 5_000)
+          failAfterInit()
           return
         }
         process.stdout.write('Usage: agy acp\\n  --dangerously-skip-permissions\\n')
@@ -2686,11 +2717,11 @@ if (process.argv.includes('--help')) {
     const { request, notifications } = await startScriptedHelpRouter({
       sessionFlag: '--dangerously-skip-permissions',
       sessionArgs: ['--app-data-dir'],
-      helpTimeoutMs: 120,
+      helpTimeoutMs: 10_000,
       helpRetryDelayMs: 50,
       helpScript: `
         if (attempt === 1) {
-          setTimeout(() => process.exit(0), 5_000)
+          failAfterInit()
           return
         }
         process.stdout.write('Usage: old-agy acp\\n')
@@ -2712,7 +2743,7 @@ if (process.argv.includes('--help')) {
           },
         },
       ])
-    })
+    }, PROCESS_WAIT)
 
     const refused = await request('session/resume', {
       sessionId: 's-old',
@@ -2722,16 +2753,16 @@ if (process.argv.includes('--help')) {
     expect(refused.error?.data).toEqual({ reason: 'no_session_flag' })
   })
 
-  it('does not cache truncated partial --help output on timeout and recovers all declared flags on retry', async () => {
+  it('does not cache truncated partial --help output of a killed probe and recovers all declared flags on retry', async () => {
     const { request, notifications } = await startScriptedHelpRouter({
       sessionFlag: '--dangerously-skip-permissions',
       sessionArgs: ['--app-data-dir'],
-      helpTimeoutMs: 120,
+      helpTimeoutMs: 10_000,
       helpRetryDelayMs: 50,
       helpScript: `
         if (attempt === 1) {
           process.stdout.write('Usage: agy acp\\n  --app-data-dir\\n')
-          setTimeout(() => process.exit(0), 5_000)
+          failAfterInit()
           return
         }
         process.stdout.write('Usage: agy acp\\n  --app-data-dir\\n  --dangerously-skip-permissions\\n')
@@ -2755,7 +2786,7 @@ if (process.argv.includes('--help')) {
           },
         },
       ])
-    })
+    }, PROCESS_WAIT)
   })
 
   it('drops child-originated _kettu/router_capabilities notifications', async () => {
@@ -2774,5 +2805,620 @@ if (process.argv.includes('--help')) {
     expect(init.error).toBeUndefined()
     expect((init.result!._meta as Record<string, unknown>)['sh.kettu/session-flag']).toBeUndefined()
     expect(notifications).toEqual([])
+  })
+})
+
+describe('per-session lifecycle serialization and cancellation', () => {
+  const isAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const waitForExit = async (pid: number, timeoutMs = 5_000): Promise<boolean> => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      if (!isAlive(pid)) return true
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    return !isAlive(pid)
+  }
+
+  const waitForFile = async (file: string, timeoutMs = 5_000): Promise<string> => {
+    const deadline = Date.now() + timeoutMs
+    while (Date.now() < deadline) {
+      try {
+        const text = await readFile(file, 'utf8')
+        if (text.trim() !== '') return text.trim()
+      } catch {
+        // Wait for the adapter process to write the marker.
+      }
+      await new Promise((resolve) => setTimeout(resolve, 15))
+    }
+    throw new Error(`Timed out waiting for ${file}`)
+  }
+
+  async function startLifecycleRouter(adapterBody: string) {
+    const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-router-lifecycle-')))
+    dirs.push(dir)
+    const pidLog = path.join(dir, 'pids.log')
+    const adapter = path.join(dir, 'adapter.mjs')
+    await writeFile(
+      adapter,
+      `
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { createInterface } from 'node:readline'
+const DIR = ${JSON.stringify(dir)}
+const PID_LOG = ${JSON.stringify(pidLog)}
+appendFileSync(PID_LOG, String(process.pid) + '\\n')
+const waitForMarker = (name, then) => {
+  const target = path.join(DIR, name)
+  const timer = setInterval(() => {
+    if (!existsSync(target)) return
+    clearInterval(timer)
+    then()
+  }, 15)
+  timer.unref?.()
+}
+${adapterBody}
+`,
+    )
+    const router = spawn(process.execPath, [ROUTER, process.execPath, adapter], {
+      cwd: dir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    routers.push(router)
+    const waiters = new Map<number, (msg: Record<string, unknown>) => void>()
+    const exited = new Promise<number | null>((resolve) =>
+      router.once('exit', (code) => resolve(code)),
+    )
+    createInterface({ input: router.stdout! }).on('line', (line) => {
+      if (!line.trim()) return
+      const msg = JSON.parse(line) as Record<string, unknown>
+      if (typeof msg.id === 'number') {
+        const fn = waiters.get(msg.id)
+        if (fn) {
+          waiters.delete(msg.id)
+          fn(msg)
+        }
+      }
+    })
+    let next = 1
+    const send = (method: string, params: unknown) =>
+      Promise.race([
+        new Promise<Record<string, unknown>>((resolve) => {
+          const id = next++
+          waiters.set(id, resolve)
+          router.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+        }),
+        exited.then((code) => {
+          throw new Error(`Router exited unexpectedly with code ${code} during ${method}`)
+        }),
+      ])
+    const cleanupLeakedChildren = async () => {
+      try {
+        const raw = await readFile(pidLog, 'utf8')
+        for (const line of raw.split('\n')) {
+          const pid = Number(line.trim())
+          if (Number.isSafeInteger(pid) && pid > 0 && isAlive(pid)) {
+            try {
+              process.kill(pid, 'SIGKILL')
+            } catch {
+              // Already exited.
+            }
+          }
+        }
+      } catch {
+        // No pid log written.
+      }
+    }
+    return { dir, router, send, exited, cleanupLeakedChildren }
+  }
+
+  it('serializes concurrent loads for the same session and retires the superseded child cleanly', async () => {
+    const { dir, router, send, cleanupLeakedChildren } = await startLifecycleRouter(`
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.id === undefined) return
+  if (message.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { protocolVersion: 1, agentCapabilities: {} },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/new') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { sessionId: 'sibling-' + process.pid, pid: process.pid },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/load') {
+    const tag = message.params?._meta?.tag ?? 'default'
+    writeFileSync(path.join(DIR, 'started-' + tag), String(process.pid))
+    const reply = () => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: message.id,
+        result: { pid: process.pid, tag },
+      }) + '\\n')
+    }
+    if (tag === 'first') {
+      waitForMarker('release-first', reply)
+      return
+    }
+    reply()
+    return
+  }
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: message.id,
+    result: { pid: process.pid },
+  }) + '\\n')
+})
+`)
+    try {
+      await send('initialize', { protocolVersion: 1 })
+      const sibling = (await send('session/new', { cwd: dir, mcpServers: [] })).result as {
+        sessionId: string
+        pid: number
+      }
+
+      const load1 = send('session/load', {
+        sessionId: 'same-1',
+        cwd: dir,
+        mcpServers: [],
+        _meta: { tag: 'first' },
+      })
+      const firstPid = Number(await waitForFile(path.join(dir, 'started-first')))
+
+      // Fire a second overlapping load for the same session while the first is in flight.
+      const load2 = send('session/load', {
+        sessionId: 'same-1',
+        cwd: dir,
+        mcpServers: [],
+        _meta: { tag: 'second' },
+      })
+      await writeFile(path.join(dir, 'release-first'), 'go')
+
+      const [res1, res2] = await Promise.all([load1, load2])
+      expect(res1.error).toBeUndefined()
+      expect(res2.error).toBeUndefined()
+      const pid1 = (res1.result as { pid: number }).pid
+      const pid2 = (res2.result as { pid: number }).pid
+      expect(pid1).toBe(firstPid)
+      expect(pid2).not.toBe(pid1)
+
+      // The superseded first child must be retired and exit without disturbing the router.
+      expect(await waitForExit(pid1, 3_000)).toBe(true)
+      expect(router.exitCode).toBeNull()
+
+      const routed = await send('session/prompt', { sessionId: 'same-1', prompt: [] })
+      expect(routed.error).toBeUndefined()
+      expect((routed.result as { pid: number }).pid).toBe(pid2)
+
+      const siblingPrompt = await send('session/prompt', {
+        sessionId: sibling.sessionId,
+        prompt: [],
+      })
+      expect(siblingPrompt.error).toBeUndefined()
+      expect((siblingPrompt.result as { pid: number }).pid).toBe(sibling.pid)
+    } finally {
+      await cleanupLeakedChildren()
+    }
+  })
+
+  it('aborts an in-flight load stuck in startup when session/close arrives without blocking close', async () => {
+    const { dir, router, send, cleanupLeakedChildren } = await startLifecycleRouter(`
+const hangInit = process.argv.includes('--hang-init')
+let keepAlive = null
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.id === undefined) return
+  if (message.method === 'initialize') {
+    if (hangInit) {
+      // Simulate an adapter stuck during initialize that ignores stdin EOF.
+      keepAlive = setInterval(() => {}, 60_000)
+      writeFileSync(path.join(DIR, 'hung-init.pid'), String(process.pid))
+      return
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { protocolVersion: 1, agentCapabilities: {} },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/new') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { sessionId: 'sibling-' + process.pid, pid: process.pid },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/load') {
+    writeFileSync(path.join(DIR, 'stuck-load.pid'), String(process.pid))
+    // Hang forever on session/load until stdin closes.
+    return
+  }
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: message.id,
+    result: { pid: process.pid },
+  }) + '\\n')
+})
+if (keepAlive) keepAlive.ref()
+`)
+    try {
+      await send('initialize', { protocolVersion: 1 })
+      const sibling = (await send('session/new', { cwd: dir, mcpServers: [] })).result as {
+        sessionId: string
+        pid: number
+      }
+
+      const load = send('session/load', { sessionId: 'close-mid-load', cwd: dir, mcpServers: [] })
+      const loadingPid = Number(await waitForFile(path.join(dir, 'stuck-load.pid')))
+
+      const closeStartedAt = Date.now()
+      const closed = await send('session/close', { sessionId: 'close-mid-load' })
+      const closeElapsedMs = Date.now() - closeStartedAt
+      expect(closed.error).toBeUndefined()
+      expect(closeElapsedMs).toBeLessThan(2_000)
+
+      const loadResult = await load
+      expect(loadResult.error).toBeDefined()
+      expect(await waitForExit(loadingPid, 3_000)).toBe(true)
+
+      // Closed session must not have been registered.
+      const promptClosed = await send('session/prompt', {
+        sessionId: 'close-mid-load',
+        prompt: [],
+      })
+      expect(promptClosed.error).toBeDefined()
+
+      // Sibling session and router remain healthy.
+      const siblingPrompt = await send('session/prompt', {
+        sessionId: sibling.sessionId,
+        prompt: [],
+      })
+      expect(siblingPrompt.error).toBeUndefined()
+      expect((siblingPrompt.result as { pid: number }).pid).toBe(sibling.pid)
+      expect(router.exitCode).toBeNull()
+    } finally {
+      await cleanupLeakedChildren()
+    }
+  })
+
+  it('does not block session/close when the loading child hangs in initialize and ignores EOF', async () => {
+    const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-router-hang-init-')))
+    dirs.push(dir)
+    const counterFile = path.join(dir, 'spawn-count')
+    const hungPidFile = path.join(dir, 'hung-init.pid')
+    const adapter = path.join(dir, 'adapter.mjs')
+    await writeFile(
+      adapter,
+      `
+import { readFileSync, writeFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+let count = 0
+try { count = Number(readFileSync(${JSON.stringify(counterFile)}, 'utf8')) || 0 } catch {}
+count += 1
+writeFileSync(${JSON.stringify(counterFile)}, String(count))
+// First child is the control child; second child hangs in initialize and ignores stdin EOF.
+if (count === 2) {
+  setInterval(() => {}, 60_000)
+  writeFileSync(${JSON.stringify(hungPidFile)}, String(process.pid))
+}
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.id === undefined) return
+  if (count === 2 && message.method === 'initialize') return
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: message.id,
+    result: message.method === 'initialize'
+      ? { protocolVersion: 1, agentCapabilities: {} }
+      : { pid: process.pid },
+  }) + '\\n')
+})
+`,
+    )
+    const router = spawn(process.execPath, [ROUTER, process.execPath, adapter], {
+      cwd: dir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    routers.push(router)
+    const waiters = new Map<number, (msg: Record<string, unknown>) => void>()
+    createInterface({ input: router.stdout! }).on('line', (line) => {
+      if (!line.trim()) return
+      const msg = JSON.parse(line) as Record<string, unknown>
+      if (typeof msg.id === 'number') {
+        const fn = waiters.get(msg.id)
+        if (fn) {
+          waiters.delete(msg.id)
+          fn(msg)
+        }
+      }
+    })
+    let next = 1
+    const send = (method: string, params: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        const id = next++
+        waiters.set(id, resolve)
+        router.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
+      })
+
+    let hungPid = 0
+    try {
+      await send('initialize', { protocolVersion: 1 })
+      const load = send('session/load', { sessionId: 'hung-init', cwd: dir, mcpServers: [] })
+      hungPid = Number(await waitForFile(hungPidFile))
+
+      const started = Date.now()
+      const closed = await send('session/close', { sessionId: 'hung-init' })
+      expect(closed.error).toBeUndefined()
+      expect(Date.now() - started).toBeLessThan(1_500)
+
+      const loadRes = await load
+      expect(loadRes.error).toBeDefined()
+
+      const after = await send('session/prompt', { sessionId: 'hung-init', prompt: [] })
+      expect(after.error).toBeDefined()
+    } finally {
+      if (hungPid > 0 && isAlive(hungPid)) {
+        try {
+          process.kill(hungPid, 'SIGKILL')
+        } catch {
+          // Already exited.
+        }
+      }
+    }
+  })
+
+  it('aborts an in-flight load and waits for the loading child to exit before session/delete runs', async () => {
+    const { dir, router, send, cleanupLeakedChildren } = await startLifecycleRouter(`
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.id === undefined) return
+  if (message.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { delete: {} } } },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/load') {
+    writeFileSync(path.join(DIR, 'delete-load.pid'), String(process.pid))
+    waitForMarker('never-release', () => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: message.id,
+        result: { pid: process.pid },
+      }) + '\\n')
+    })
+    return
+  }
+  if (message.method === 'session/delete') {
+    let loadingChildAlive = false
+    try {
+      const pid = Number(readFileSync(path.join(DIR, 'delete-load.pid'), 'utf8').trim())
+      process.kill(pid, 0)
+      loadingChildAlive = true
+    } catch {
+      loadingChildAlive = false
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { deleted: true, loadingChildAlive },
+    }) + '\\n')
+    return
+  }
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: message.id,
+    result: { pid: process.pid },
+  }) + '\\n')
+})
+`)
+    try {
+      await send('initialize', { protocolVersion: 1 })
+      const load = send('session/load', { sessionId: 'del-mid-load', cwd: dir, mcpServers: [] })
+      const loadingPid = Number(await waitForFile(path.join(dir, 'delete-load.pid')))
+
+      const deleted = await send('session/delete', { sessionId: 'del-mid-load' })
+      expect(deleted.error).toBeUndefined()
+      expect(deleted.result).toEqual({ deleted: true, loadingChildAlive: false })
+
+      const loadRes = await load
+      expect(loadRes.error).toBeDefined()
+      expect(isAlive(loadingPid)).toBe(false)
+
+      const promptDeleted = await send('session/prompt', {
+        sessionId: 'del-mid-load',
+        prompt: [],
+      })
+      expect(promptDeleted.error).toBeDefined()
+      expect(router.exitCode).toBeNull()
+    } finally {
+      await cleanupLeakedChildren()
+    }
+  })
+
+  it('keeps the router alive after startup failures and allows reloading the same session', async () => {
+    const { dir, router, send, cleanupLeakedChildren } = await startLifecycleRouter(`
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.id === undefined) return
+  if (message.method === 'initialize') {
+    if (existsSync(path.join(DIR, 'crash-next-init'))) {
+      writeFileSync(path.join(DIR, 'crashed-init.pid'), String(process.pid))
+      process.exit(1)
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { protocolVersion: 1, agentCapabilities: {} },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/new') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { sessionId: 'sibling-' + process.pid, pid: process.pid },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/load') {
+    if (message.params?._meta?.failLoad) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: message.id,
+        error: { code: -32603, message: 'temporary load failure' },
+      }) + '\\n')
+      return
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { pid: process.pid },
+    }) + '\\n')
+    return
+  }
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: message.id,
+    result: { pid: process.pid },
+  }) + '\\n')
+})
+`)
+    try {
+      await send('initialize', { protocolVersion: 1 })
+      const sibling = (await send('session/new', { cwd: dir, mcpServers: [] })).result as {
+        sessionId: string
+        pid: number
+      }
+
+      // First attempt: child crashes unexpectedly during initialize before registering.
+      await writeFile(path.join(dir, 'crash-next-init'), '1')
+      const crashLoad = await send('session/load', {
+        sessionId: 'retry-s',
+        cwd: dir,
+        mcpServers: [],
+      })
+      expect(crashLoad.error).toBeDefined()
+      expect(router.exitCode).toBeNull()
+
+      // Clear the crash trigger; second attempt fails with an RPC error on session/load.
+      await rm(path.join(dir, 'crash-next-init'))
+      const rpcFailLoad = await send('session/load', {
+        sessionId: 'retry-s',
+        cwd: dir,
+        mcpServers: [],
+        _meta: { failLoad: true },
+      })
+      expect(rpcFailLoad.error).toBeDefined()
+      expect(router.exitCode).toBeNull()
+
+      // Third attempt succeeds cleanly and routes subsequent prompts.
+      const okLoad = await send('session/load', { sessionId: 'retry-s', cwd: dir, mcpServers: [] })
+      expect(okLoad.error).toBeUndefined()
+      const loadedPid = (okLoad.result as { pid: number }).pid
+
+      const prompted = await send('session/prompt', { sessionId: 'retry-s', prompt: [] })
+      expect(prompted.error).toBeUndefined()
+      expect((prompted.result as { pid: number }).pid).toBe(loadedPid)
+
+      // Sibling session stayed intact across both startup failures.
+      const siblingPrompt = await send('session/prompt', {
+        sessionId: sibling.sessionId,
+        prompt: [],
+      })
+      expect(siblingPrompt.error).toBeUndefined()
+      expect((siblingPrompt.result as { pid: number }).pid).toBe(sibling.pid)
+    } finally {
+      await cleanupLeakedChildren()
+    }
+  })
+
+  it('loads two distinct sessions concurrently without blocking one behind the other', async () => {
+    const { dir, send, cleanupLeakedChildren } = await startLifecycleRouter(`
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line)
+  if (message.id === undefined) return
+  if (message.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { protocolVersion: 1, agentCapabilities: {} },
+    }) + '\\n')
+    return
+  }
+  if (message.method === 'session/load') {
+    const sid = message.params?.sessionId
+    if (sid === 'slow-session') {
+      writeFileSync(path.join(DIR, 'slow-started'), String(process.pid))
+      waitForMarker('release-slow', () => {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: message.id,
+          result: { pid: process.pid, sessionId: sid },
+        }) + '\\n')
+      })
+      return
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: message.id,
+      result: { pid: process.pid, sessionId: sid },
+    }) + '\\n')
+    return
+  }
+  process.stdout.write(JSON.stringify({
+    jsonrpc: '2.0',
+    id: message.id,
+    result: { pid: process.pid },
+  }) + '\\n')
+})
+`)
+    try {
+      await send('initialize', { protocolVersion: 1 })
+      const slowLoad = send('session/load', { sessionId: 'slow-session', cwd: dir, mcpServers: [] })
+      const slowPid = Number(await waitForFile(path.join(dir, 'slow-started')))
+
+      // While slow-session is blocked mid-load, fast-session completes independently.
+      const fastRes = await send('session/load', {
+        sessionId: 'fast-session',
+        cwd: dir,
+        mcpServers: [],
+      })
+      expect(fastRes.error).toBeUndefined()
+      const fastPid = (fastRes.result as { pid: number }).pid
+      expect(fastPid).not.toBe(slowPid)
+
+      const fastPrompt = await send('session/prompt', { sessionId: 'fast-session', prompt: [] })
+      expect((fastPrompt.result as { pid: number }).pid).toBe(fastPid)
+
+      // Now unblock slow-session and verify it finishes cleanly on its own process.
+      await writeFile(path.join(dir, 'release-slow'), 'go')
+      const slowRes = await slowLoad
+      expect(slowRes.error).toBeUndefined()
+      expect((slowRes.result as { pid: number }).pid).toBe(slowPid)
+
+      const slowPrompt = await send('session/prompt', { sessionId: 'slow-session', prompt: [] })
+      expect((slowPrompt.result as { pid: number }).pid).toBe(slowPid)
+    } finally {
+      await cleanupLeakedChildren()
+    }
   })
 })

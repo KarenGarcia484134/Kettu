@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { isStepInfoNotice, type ThreadEntry } from './thread'
+import { linkSshExecs, sshExecChar } from './ssh-exec-link'
+import {
+  isStepInfoNotice,
+  type SshExecEntry,
+  type SshExecNodeOutcome,
+  type ThreadEntry,
+  type ToolEntry,
+} from './thread'
 import {
   buildItems,
   findItemForEntry,
@@ -188,5 +195,362 @@ describe('buildItems info notice grouping (#4559)', () => {
     expect(keys[gapPos + 1]).toBe('reply:t2')
     expect(gapSplitIndex(rawOrder, rawSig, 'u1')).toBeNull()
     expect(gapSplitIndex(rawOrder, rawSig, 'missing')).toBeNull()
+  })
+})
+
+describe('SSH commands (#9295)', () => {
+  type NodeStatus = SshExecNodeOutcome['status']
+
+  const user = (id: string): ThreadEntry => ({ kind: 'user', id, content: [], at: 1 })
+  const call = (id: string, command: string, changes: Partial<ToolEntry> = {}): ToolEntry => ({
+    kind: 'tool',
+    id,
+    toolKind: 'other',
+    title: 'mcp__kettu__ssh_exec',
+    status: 'completed',
+    rawInput: JSON.stringify({ servers: ['web-1'], command }),
+    locations: [],
+    content: [],
+    permission: null,
+    permissionResult: null,
+    ...changes,
+  })
+  const exec = (
+    id: string,
+    command: string,
+    nodes: Record<string, NodeStatus> = { 'web-1': 'ok' },
+    changes: Partial<SshExecEntry> = {},
+  ): SshExecEntry => ({
+    kind: 'ssh_exec',
+    id,
+    targets: Object.keys(nodes).map((alias) => ({
+      id: `id-${alias}`,
+      alias,
+      endpoint: `${alias}.example`,
+      tier: 'standard',
+    })),
+    command,
+    hasProduction: false,
+    highRiskMatches: [],
+    defaultCanary: false,
+    canaryTargetAlias: 'web-1',
+    fullAccessOverride: false,
+    expiresAt: null,
+    phase: 'settled',
+    outcome: {
+      kind: 'done',
+      durationMs: 5,
+      nodes: Object.entries(nodes).map(([alias, status]) => ({
+        serverId: `id-${alias}`,
+        alias,
+        status,
+        exitCode: status === 'ok' ? 0 : 1,
+        durationMs: 5,
+      })),
+    },
+    after: null,
+    ...changes,
+  })
+  const agent = (id: string): ThreadEntry => ({
+    kind: 'agent',
+    id,
+    markdown: 'Next.',
+    attachments: [],
+    streaming: false,
+  })
+  const thought = (id: string): ThreadEntry => ({
+    kind: 'thought',
+    id,
+    markdown: 'Hm.',
+    streaming: false,
+  })
+  const BASE: Partial<Record<ThreadEntry['kind'], string>> = {
+    user: 'u',
+    agent: 'a',
+    thought: 'h',
+    tool: 't',
+  }
+
+  /** What a thread draws after its messages: each run by its steps, and entries on their own. */
+  function rows(entries: ThreadEntry[], collapse = false): string[] {
+    const order = entries.map((entry) => entry.id)
+    const byId = Object.fromEntries(entries.map((entry) => [entry.id, entry]))
+    const links = linkSshExecs(order, byId)
+    const signature = entries
+      .map((entry) => sshExecChar(entry, byId, links) ?? BASE[entry.kind] ?? 'o')
+      .join('')
+    const shown = withoutHidden(order, signature)
+    return buildItems(shown.order, shown.signature, false, collapse).flatMap((item) => {
+      if (item.type === 'run') return [`${item.signature}:${item.ids.join('+')}`]
+      if (item.type === 'turn_steps') return [`steps:${item.ids.join('+')}`]
+      return item.type === 'entry' && item.char !== 'u' ? [`${item.char}:${item.id}`] : []
+    })
+  }
+
+  it('shows a success on its call and folds the ones in a row, thoughts included', () => {
+    expect(rows([user('u'), call('t1', 'ls'), exec('e1', 'ls')])).toEqual(['k:t1'])
+    expect(
+      rows([
+        user('u'),
+        call('t1', 'ls'),
+        exec('e1', 'ls'),
+        thought('h1'),
+        call('t2', 'ls'),
+        exec('e2', 'ls'),
+        call('t3', 'pwd'),
+        call('t4', 'id'),
+        exec('e4', 'id'),
+        exec('e3', 'pwd'),
+        thought('h2'),
+      ]),
+    ).toEqual(['khkkk:t1+h1+t2+t3+t4', 'h:h2'])
+  })
+
+  it('starts another run after words, other tools and a new turn', () => {
+    const read = call('r', '', { title: 'Read a.ts', toolKind: 'read' })
+    expect(
+      rows([
+        user('u'),
+        call('t1', 'a'),
+        exec('e1', 'a'),
+        agent('a1'),
+        call('t2', 'b'),
+        exec('e2', 'b'),
+        read,
+        call('t3', 'c'),
+        exec('e3', 'c'),
+        user('u2'),
+        call('t4', 'd'),
+        exec('e4', 'd'),
+      ]),
+    ).toEqual(['k:t1', 'a:a1', 'k:t2', 't:r', 'k:t3', 'k:t4'])
+  })
+
+  it('keeps failed, running and waiting commands apart, also in a folded turn', () => {
+    const entries = [
+      user('u'),
+      call('t1', 'a'),
+      exec('e1', 'a'),
+      call('t2', 'b', { status: 'failed' }),
+      exec('e2', 'b', { 'web-1': 'failed' }),
+      call('t3', 'c'),
+      exec('e3', 'c'),
+      call('t4', 'd', { status: 'failed' }),
+      call('t5', 'e'),
+      exec('e5', 'e'),
+      agent('a1'),
+    ]
+    expect(rows(entries)).toEqual(['k:t1', 'K:t2', 'k:t3', 'K:t4', 'k:t5', 'a:a1'])
+    expect(rows(entries, true)).toEqual([
+      'steps:t1',
+      'K:t2',
+      'steps:t3',
+      'K:t4',
+      'steps:t5',
+      'a:a1',
+    ])
+
+    const open = (phase: SshExecEntry['phase'], nodes?: Record<string, NodeStatus>) =>
+      rows([
+        user('u'),
+        call('t1', 'a'),
+        exec('e1', 'a'),
+        call('t2', 'b', { status: 'in_progress' }),
+        exec('e2', 'b', nodes, { phase, outcome: null }),
+      ])
+    expect(open('rolling')).toEqual(['k:t1', 'K:t2'])
+    expect(open('rolling', { 'web-1': 'ok', 'web-2': 'ok' })).toEqual(['k:t1', 'K:t2', 'o:e2'])
+    expect(open('pending_exec')).toEqual(['k:t1', 'K:t2', 'o:e2'])
+  })
+
+  it('counts a command as failed when any of its servers failed', () => {
+    const on = (nodes: Record<string, NodeStatus>) =>
+      rows([user('u'), call('t', 'a'), exec('e', 'a', nodes)])
+    expect(on({ 'web-1': 'ok', 'web-2': 'ok' })).toEqual(['k:t'])
+    expect(on({ 'web-1': 'ok', 'web-2': 'failed' })).toEqual(['K:t'])
+    expect(on({ 'web-1': 'ok', 'web-2': 'timeout', 'web-3': 'skipped' })).toEqual(['K:t'])
+  })
+
+  it('links the calls of every harness, and keeps an outcome that has no call', () => {
+    const args = { servers: ['web-1'], command: 'ls' }
+    const calls: Partial<ToolEntry>[] = [
+      { title: 'kettu: ssh_exec' },
+      { title: 'kettu：ssh_exec' },
+      { title: 'kettu_ssh_exec', rawInput: 'ls' },
+      { title: 'Run mcp_kettu_ssh_exec' },
+      { title: 'ssh_exec' },
+      {
+        title: 'mcp__kettu__call_kettu_tool',
+        rawInput: JSON.stringify({ tool: 'ssh_exec', arguments: args }),
+      },
+      {
+        title: 'Run call_mcp_tool',
+        rawInput: JSON.stringify({ ServerName: 'kettu', ToolName: 'ssh_exec', Arguments: args }),
+      },
+      { title: 'kettu.ssh_exec', rawInput: 'await tools.kettu.ssh_exec(args)' },
+      { rawInput: undefined },
+    ]
+    for (const changes of calls) {
+      const stored = [
+        user('u'),
+        call('t', 'ls', changes),
+        exec('e', 'ls', undefined, { after: 't' }),
+      ]
+      expect(rows(stored), changes.title).toEqual(['k:t'])
+    }
+    expect(rows([user('u'), exec('e', 'ls')])).toEqual(['o:e'])
+    expect(rows([user('u'), call('t', 'pwd'), exec('e', 'ls', undefined, { after: 't' })])).toEqual(
+      ['t:t', 'o:e'],
+    )
+  })
+
+  it('links the same command on several servers by its server', () => {
+    const on = (id: string, server: string) =>
+      call(id, 'ls', { rawInput: JSON.stringify({ servers: [server], command: 'ls' }) })
+    const entries = [
+      on('t1', 'web-1'),
+      on('t2', 'web-2'),
+      exec('e1', 'ls', { 'web-1': 'failed' }),
+      exec('e2', 'ls', { 'web-2': 'ok' }),
+    ]
+    expect(rows([user('u'), ...entries])).toEqual(['K:t1', 'k:t2'])
+  })
+})
+
+describe('rounds that background work sets off (#10219)', () => {
+  it('keeps the reply before the line out of the folded steps, with or without a turn end', () => {
+    for (const signature of ['utabtae', 'utaebtae']) {
+      const order = [...signature].map((char, i) => `${char}${i}`)
+      const second = signature.indexOf('b')
+      const items = buildItems(order, signature, false, true)
+      expect(items.map((item) => (item.type === 'entry' ? item.id : item.type))).toEqual([
+        'u0',
+        'turn_steps',
+        'a2',
+        'reply',
+        `b${second}`,
+        'turn_steps',
+        `a${second + 2}`,
+        'reply',
+      ])
+      const replies = items.flatMap((item) => (item.type === 'reply' ? [item.agentIds] : []))
+      expect(replies).toEqual([['a2'], [`a${second + 2}`]])
+    }
+  })
+})
+
+describe('finished replies before steered messages', () => {
+  const names = (signature: string, live = false) => {
+    const order = [...signature].map((char, i) => `${char}${i}`)
+    const items = buildItems(order, signature, live, true)
+    return {
+      items,
+      kinds: items.map((item) => (item.type === 'entry' ? item.id : item.type)),
+    }
+  }
+
+  it('keeps a completed reply visible when the user steers a follow-up before turn end', () => {
+    const { items, kinds } = names('uhashthae')
+    expect(kinds).toEqual(['u0', 'turn_steps', 'a2', 's3', 'turn_steps', 'a7', 'reply'])
+    expect(items[1]).toMatchObject({ type: 'turn_steps', ids: ['h1'] })
+    expect(items[4]).toMatchObject({ type: 'turn_steps', ids: ['h4', 't5', 'h6'] })
+
+    const multi = names('uhashta' + 'shtae')
+    expect(multi.kinds).toEqual([
+      'u0',
+      'turn_steps',
+      'a2',
+      's3',
+      'turn_steps',
+      'a6',
+      's7',
+      'turn_steps',
+      'a10',
+      'reply',
+    ])
+
+    // While the turn is still running, nothing folds early and no reply footer appears yet.
+    const running = names('uhasht', true)
+    expect(running.kinds).toEqual(['u0', 'run', 'a2', 's3', 'run', 'status'])
+  })
+
+  it('keeps a completed reply visible when a sub-session report steers into the turn', () => {
+    const afterReply = names('utastae')
+    expect(afterReply.kinds).toEqual(['u0', 'turn_steps', 'a2', 's3', 'turn_steps', 'a5', 'reply'])
+
+    // When a steered report arrived before the reply finished, a mid-turn turn_end divides it.
+    const withRoundBreak = names('utsaetae')
+    expect(withRoundBreak.kinds).toEqual([
+      'u0',
+      'turn_steps',
+      's2',
+      'a3',
+      'reply',
+      'turn_steps',
+      'a6',
+      'reply',
+    ])
+  })
+
+  it('still folds ordinary intermediate commentary before work, with or without a steer', () => {
+    const plain = names('uhatae')
+    expect(plain.kinds).toEqual(['u0', 'turn_steps', 'a4', 'reply'])
+    expect(plain.items[1]).toMatchObject({ type: 'turn_steps', ids: ['h1', 'a2', 't3'] })
+
+    const steeredAfterWork = names('uhatstae')
+    expect(steeredAfterWork.kinds).toEqual(['u0', 'turn_steps', 's4', 'turn_steps', 'a6', 'reply'])
+    expect(steeredAfterWork.items[1]).toMatchObject({
+      type: 'turn_steps',
+      ids: ['h1', 'a2', 't3'],
+    })
+
+    // Commentary before tool folds while the finished reply after the tool stays visible above s.
+    const commentaryThenReply = names('uhatastae')
+    expect(commentaryThenReply.kinds).toEqual([
+      'u0',
+      'turn_steps',
+      'a4',
+      's5',
+      'turn_steps',
+      'a7',
+      'reply',
+    ])
+    expect(commentaryThenReply.items[1]).toMatchObject({
+      type: 'turn_steps',
+      ids: ['h1', 'a2', 't3'],
+    })
+
+    // Info notices keep their pre-answer vs post-answer rule inside the pre-steer segment too.
+    expect(names('utaistae').kinds).toEqual([
+      'u0',
+      'turn_steps',
+      'a2',
+      'i3',
+      's4',
+      'turn_steps',
+      'a6',
+      'reply',
+    ])
+    expect(names('utiastae').kinds).toEqual([
+      'u0',
+      'turn_steps',
+      'a3',
+      's4',
+      'turn_steps',
+      'a6',
+      'reply',
+    ])
+
+    // If the turn ends on work with no answer after work in any segment, keep its only text.
+    const noAnswerAnywhere = names('uhatste')
+    expect(noAnswerAnywhere.kinds).toEqual([
+      'u0',
+      'turn_steps',
+      'a2',
+      'turn_steps',
+      's4',
+      'turn_steps',
+      'reply',
+    ])
   })
 })

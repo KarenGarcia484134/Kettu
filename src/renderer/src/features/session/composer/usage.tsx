@@ -10,6 +10,7 @@ import {
 import {
   ArrowDown01Icon,
   ArrowRight01Icon,
+  Database01Icon,
   MoreHorizontalIcon,
   RefreshIcon,
   Timer02Icon,
@@ -17,18 +18,21 @@ import {
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
 import type { AgentAccount, ContextList, PlanLimit } from '@shared/agent-host'
+import { selectActiveModelLimit, showsPlanLimitsForAccount } from '@shared/plan-limits'
 import {
   CONTEXT_REFRESH_MS,
+  contextKey,
   type ContextDefinitionEstimate,
-  type ContextEstimates,
   type ContextReport,
 } from '@shared/context'
 import { changedCount, type McpRunState, type SessionMcpServer } from '@shared/mcp-insight'
+import { Bar } from '@renderer/components/ui/bar'
+import { Ring } from '@renderer/components/ui/ring'
 import {
   McpToolChangesDialog,
   McpToolChangesTag,
 } from '@renderer/features/marketplace/mcp-tool-changes'
-import type { LastRequest } from '@shared/model-requests'
+import { cacheHitShare, type LastRequest } from '@shared/model-requests'
 import {
   authoritativeExpiry,
   cacheHitOf,
@@ -71,15 +75,9 @@ import {
   contextSummary,
   formatPartShare,
   showContextEstimates,
-  shownUsage,
 } from '@renderer/features/session/composer/context-bar'
 import { PANEL } from '@renderer/features/session/entries/helpers'
-import {
-  planReset,
-  planResetShort,
-  usageTone,
-  type UsageTone,
-} from '@renderer/features/sidebar/plan-usage'
+import { planReset, planResetShort, usageTone } from '@renderer/features/sidebar/plan-usage'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
 import {
@@ -100,17 +98,32 @@ import { limitPercent, shownPercent, type LimitView } from '@renderer/lib/plan-l
 import { menuCollisionPadding } from '@renderer/lib/platform'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
+import { rowGlide } from '@renderer/lib/row-glide'
+import { refreshExternalQuotas } from '@renderer/stores/external-quotas'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useThreadsStore } from '@renderer/stores/threads'
-import { loadContext, refreshLimits, useUsageStore } from '@renderer/stores/usage'
+import { contextReadWait, loadContext, refreshLimits } from '@renderer/stores/usage'
 import {
   isBotBoardPanel,
   openMarketplace,
+  openUsage,
   toggleSidePane,
   useViewStore,
 } from '@renderer/stores/view'
 import { itemKey } from '@renderer/features/marketplace/model'
 import { ItemTile } from '@renderer/features/marketplace/tiles'
+import {
+  contextTone,
+  METER,
+  useContextEstimates,
+  useContextRead,
+  useContextReading,
+  useShownCacheHit,
+} from './context-reading'
+import { NamedModelMark } from './model-mark'
+import type { ThemedTrigger } from '@renderer/features/theme-components/active'
+import { LimitsPart } from '@renderer/features/usage/limits-part'
+import { agentName } from '@renderer/stores/agents'
 import { REQUESTS_ICON } from '@renderer/features/requests/icon'
 import { readsModelRequests } from '@renderer/features/requests/support'
 import { BackgroundDots, TurnDots } from '@renderer/features/session/turn-dots'
@@ -124,80 +137,14 @@ import {
   type PlanLimitItem,
 } from './plan-limit-groups'
 
+const glideServers = rowGlide('.kettu-ctx__mcp-row', ':has(.kettu-ctx__mcp-more[data-popup-open])')
+
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 
-/** The context's usage level, which colors its ring: see usageTone for the four. */
-const contextTone = (share: number): UsageTone =>
-  usageTone({ usedPercent: share * 100, state: 'ok' })
-
-/** Active model's tightest non-expired plan limit: reached first, then highest used, then soonest reset. */
+/** Active model's tightest non-expired plan limit, switching to active resource packs when covered. */
 function activeModelLimit(limits: PlanLimit[], now: number): PlanLimit | null {
-  const active = limits.filter((l) => l.resetsAt === null || l.resetsAt > now)
-  if (active.length === 0) return null
-  const resets = (l: PlanLimit): number => l.resetsAt ?? Infinity
-  const reached = active
-    .filter((l) => l.state === 'reached')
-    .sort(
-      (a, b) =>
-        Number(Boolean(a.extraUsage)) - Number(Boolean(b.extraUsage)) || resets(b) - resets(a),
-    )[0]
-  if (reached) return reached
-  return (
-    [...active].sort(
-      (a, b) => (b.usedPercent ?? -1) - (a.usedPercent ?? -1) || resets(a) - resets(b),
-    )[0] ?? null
-  )
-}
-
-const RING_TONE = {
-  // A plan limit's pie, in the color of its level (lib/plan-limit.ts).
-  'limit-ok': 'text-limit-ok',
-  'limit-warn': 'text-limit-warn',
-  'limit-bad': 'text-limit-bad',
-  muted: 'text-muted-foreground',
-  low: 'text-usage-green',
-  medium: 'text-usage-blue',
-  high: 'text-usage-orange',
-  critical: 'text-usage-red',
-} as const
-
-/**
- * A pie on a disc tinted in its color: a filling wedge, which a short arc would not be, cannot
- * read as a spinner, and the disc shows how much is left.
- */
-export function Ring({
-  share,
-  tone,
-  className,
-}: {
-  share: number
-  tone: keyof typeof RING_TONE
-  /** Its size: 16 px unless given. */
-  className?: string
-}) {
-  // A circle stroked as wide as its diameter paints the wedge that its dash covers.
-  const r = 3.75
-  const c = 2 * Math.PI * r
-  return (
-    <svg
-      aria-hidden
-      viewBox="0 0 16 16"
-      className={cn('size-4 shrink-0 -rotate-90', RING_TONE[tone], className)}
-    >
-      <circle cx="8" cy="8" r="7.5" className="fill-current opacity-(--ring-tint)" />
-      <circle
-        cx="8"
-        cy="8"
-        r={r}
-        fill="none"
-        strokeWidth={r * 2}
-        strokeDasharray={c}
-        strokeDashoffset={c * (1 - Math.min(1, Math.max(0, share)))}
-        className="stroke-current transition-[stroke-dashoffset] duration-(--duration-slow) ease-out-quint"
-      />
-    </svg>
-  )
+  return selectActiveModelLimit(limits, now)
 }
 
 /**
@@ -211,6 +158,7 @@ export function CacheButton({
   turnCache,
   running,
   used,
+  trigger,
 }: {
   cache: CacheExpiry | null
   /** Latest main-thread request, used as fallback and single-step comparison inside the popover. */
@@ -221,6 +169,7 @@ export function CacheButton({
   running: boolean
   /** The context the next message reads again once the cache has expired. */
   used: number
+  trigger?: ThemedTrigger
 }) {
   const { t } = useTranslation('composer')
   const timed = authoritativeExpiry(cache)
@@ -238,24 +187,29 @@ export function CacheButton({
   return (
     <Popover>
       <PopoverTrigger
+        nativeButton={trigger?.native ?? true}
         render={
-          <button
-            type="button"
-            aria-label={t('usage.cache.button', { time: label })}
-            data-phase={phase}
-            data-tone={warn ? 'warn' : undefined}
-            data-expired={expired ? '' : undefined}
-            className="ui-as-tray-link kettu-tray-link--meter kettu-tray-link--cache"
-          />
+          trigger?.element ?? (
+            <button
+              type="button"
+              aria-label={t('usage.cache.button', { time: label })}
+              data-phase={phase}
+              data-tone={warn ? 'warn' : undefined}
+              data-expired={expired ? '' : undefined}
+              className="ui-as-tray-link kettu-tray-link--meter kettu-tray-link--cache"
+            />
+          )
         }
       >
-        <span
-          className="kettu-tray-cache__ttl"
-          data-state={expired ? 'expired' : warn ? 'warn' : 'ok'}
-        >
-          <Glyph icon={Timer02Icon} size={13} className="kettu-tray-cache__icon" />
-          <span className="tabular kettu-tray-cache__label">{label}</span>
-        </span>
+        {!trigger && (
+          <span
+            className="kettu-tray-cache__ttl"
+            data-state={expired ? 'expired' : warn ? 'warn' : 'ok'}
+          >
+            <Glyph icon={Timer02Icon} size={13} className="kettu-tray-cache__icon" />
+            <span className="tabular kettu-tray-cache__label">{label}</span>
+          </span>
+        )}
       </PopoverTrigger>
       <PopoverContent side="top" align="end" sideOffset={8} className="kettu-pop w-70">
         <CachePart
@@ -268,23 +222,6 @@ export function CacheButton({
         />
       </PopoverContent>
     </Popover>
-  )
-}
-
-function CacheArc({ share }: { share: number }) {
-  const clamped = Math.min(1, Math.max(0, share))
-  return (
-    <svg className="kettu-cache__arc" viewBox="0 0 64 36" aria-hidden>
-      <path d="M6 32a26 26 0 0 1 52 0" pathLength={100} className="kettu-cache__track" />
-      {clamped > 0 && (
-        <path
-          d="M6 32a26 26 0 0 1 52 0"
-          pathLength={100}
-          className="kettu-cache__fill"
-          strokeDasharray={`${clamped * 100} 100`}
-        />
-      )}
-    </svg>
   )
 }
 
@@ -349,7 +286,8 @@ function CachePart({
 }) {
   const { t } = useTranslation('composer')
   const tokenUnit = useTokenUnit()
-  const left = useCacheLeft(cache.expiresAt, (ms) => ms, true) ?? 0
+  const leftSeconds = useCacheLeft(cache.expiresAt, (ms) => Math.ceil(ms / 1000), true) ?? 0
+  const left = leftSeconds * 1000
   const expired = phase === 'expired'
   const read = tokens(used, tokenUnit)
   const hours = cache.ttl % HOUR === 0
@@ -357,7 +295,7 @@ function CachePart({
   const share = Math.min(1, Math.max(0, left / cache.ttl))
   return (
     <div className="kettu-cache">
-      <CacheArc share={share} />
+      <Ring look="arc" value={share} size={57} width={5} className="kettu-cache__arc" />
       <b>{t('usage.cache.title')}</b>
       <span className="kettu-cache__line tabular">
         {expired ? (
@@ -398,18 +336,16 @@ function CachePart({
   )
 }
 
-/** A usage level's place among the four colors the context ring and the plan bars share. */
-const METER = { low: 'ok', medium: 'mid', high: 'high', critical: 'full' } as const
-
 /**
- * How much of the context is used, as a ring and its percentage, and a plan limit nearing its end
- * before them, on the composer's tray. It opens a compact context usage card with a progress bar
+ * How much of the context is used, as a ring and its percentage, and before them a plan limit
+ * nearing its end and, when chosen, the latest request's cache hit, on the composer's tray. It opens a compact context usage card with a progress bar
  * and optional breakdown, followed by the session's tokens and the plan's limits.
  */
 export function ContextButton({
   sessionId,
   agentId,
   limitAgentId,
+  externalSourceKey,
   agentName,
   idle,
   closed,
@@ -418,17 +354,23 @@ export function ContextButton({
   live,
   estimates,
   usage,
+  lastRequest,
   context,
   limits,
   holding,
   account,
   model,
+  effort,
+  showsUsed,
   subagent,
+  trigger,
 }: {
   sessionId: string
   agentId: AgentId
   /** 待切换智能体时用于刷新套餐限额的目标智能体 ID；未传时默认跟随 agentId，为 null 时跳过刷新。 */
   limitAgentId?: AgentId | null
+  /** External quota source key refreshed when opening the popover on a custom Model API session. */
+  externalSourceKey?: string | null
   /** Display name of the current agent, used in context estimate notes. */
   agentName?: string
   /** No turn runs. */
@@ -443,6 +385,8 @@ export function ContextButton({
   live: boolean
   estimates?: boolean
   usage: SessionUsage | null
+  /** Latest main-thread request, whose cache hit the tray can show. */
+  lastRequest?: LastRequest | null
   context?: ContextReport
   limits: PlanLimit[]
   /** Of `limits`, those that hold this session's model back, which the tray warns about. */
@@ -450,8 +394,13 @@ export function ContextButton({
   account: AgentAccount | null
   /** The model's name, for the card's chip. */
   model: string | null
+  /** The effort's name, after the model's in the card's chip. */
+  effort?: string | null
+  /** The tray also says how many tokens are used. */
+  showsUsed?: boolean
   /** A sub-agent's context: its agent counts the total but breaks down only the parent's. */
   subagent?: boolean
+  trigger?: ThemedTrigger
 }) {
   const { t } = useTranslation('composer')
   const limitView = useLimitView()
@@ -461,8 +410,7 @@ export function ContextButton({
   // The review dialog lives outside the popover, which would otherwise stack over it.
   const [reviewing, setReviewing] = useState<SessionMcpServer | null>(null)
   const now = useNow()
-  // An account of another kind has no plan; an unknown one shows the limits the agent reports.
-  const subscribed = account ? account.kind === 'account' : limits.length > 0
+  const subscribed = showsPlanLimitsForAccount(account, limits)
   const activeLimit = subscribed ? activeModelLimit(holding, now) : null
   const showContext = indicators.includes('context')
   const showQuota = indicators.includes('quota')
@@ -474,25 +422,21 @@ export function ContextButton({
   // The reset time matters on the tray only once the limit is used up.
   const resetText = activeLimit?.state === 'reached' ? quotaReset : null
   const hasContext = showContext && usage !== null
-  const cached = useUsageStore((s) => s.context[sessionId])
+  const cacheHit = useShownCacheHit(sessionId, lastRequest)
+  const hasCacheHit = indicators.includes('cacheHit') && cacheHit !== null
+  const cacheHitText = t('usage.lastRequest.cacheHit', { percent: hitPercent(cacheHit) })
   const sidePanelAvailable = useViewStore(
     (s) => s.main.kind !== 'bot' && !isBotBoardPanel(s, sessionId),
   )
-  // A closed session's own report is the one stored with it: only the host pushes newer ones.
-  const pushed = closed ? undefined : context
-  const read = pushed ?? (closed ? closedReport(context, cached) : cached)
-  const shown = shownUsage(usage, read?.breakdown ?? null)
-  const pending = Boolean(shown?.pending)
+  const { pushed, read, shown, pending } = useContextReading(sessionId, closed, usage, context)
   // Older hosts answer on demand; current hosts push every direct snapshot with the session. A
   // closed session's agent is asked only from the popover, since a read starts it.
-  const key = !pending && usage && usage.size > 0 ? `${usage.used}/${usage.size}` : null
+  const key = !pending && usage && usage.size > 0 ? contextKey(usage) : null
   const waiting = !!key && (!read || (!read.loading && read.key !== key))
-  const readNow = direct && !closed && !context && key !== null && !read?.error && waiting
-  useEffect(() => {
-    if (readNow && key) loadContext(sessionId, key)
-  }, [readNow, sessionId, key])
-  if (!hasContext && !hasQuota) return null
-  const share = !pending && shown && shown.size > 0 ? shown.used / shown.size : 0
+  useContextRead(sessionId, key, direct && !closed && !context && !read?.error && waiting)
+  if (!trigger && !hasContext && !hasQuota && !hasCacheHit) return null
+  const sized = !!shown && shown.size > 0
+  const share = !pending && sized ? shown.used / shown.size : 0
   const tone = pending ? 'low' : contextTone(share)
   const percent = Math.round(share * 100)
   const quotaPercent = hasQuota && activeLimit ? limitPercent(activeLimit, limitView) : null
@@ -504,18 +448,35 @@ export function ContextButton({
         ? `${quotaReset} (${fullTime(activeLimit.resetsAt)})`
         : t('usage.limits.resets', { time: fullTime(activeLimit.resetsAt) })
       : undefined
+  const shownAutoCompact =
+    shown &&
+    shown.size > 0 &&
+    typeof shown.autoCompactWindow === 'number' &&
+    Number.isFinite(shown.autoCompactWindow) &&
+    shown.autoCompactWindow > 0 &&
+    shown.autoCompactWindow < shown.size
+      ? shown.autoCompactWindow
+      : null
   const contextTitle = !hasContext
     ? undefined
     : !pending && read?.error
       ? t('usage.breakdown.refreshFailed')
       : !pending && shown && shown.size > 0
-        ? t('usage.context.summary', {
-            percent,
-            used: tokens(shown.used, tokenUnit),
-            size: tokens(shown.size, tokenUnit),
-          })
-        : undefined
+        ? [
+            t('usage.context.summary', {
+              percent,
+              used: tokens(shown.used, tokenUnit),
+              size: tokens(shown.size, tokenUnit),
+            }),
+            ...(shownAutoCompact !== null
+              ? [t('usage.context.autoCompactAt', { size: tokens(shownAutoCompact, tokenUnit) })]
+              : []),
+          ].join(' · ')
+        : !pending
+          ? t('usage.window.unknown')
+          : undefined
   const ariaParts: string[] = []
+  if (hasCacheHit) ariaParts.push(cacheHitText)
   if (hasQuota && activeLimit && quotaPercent !== null) {
     ariaParts.push(
       t(limitView === 'left' ? 'usage.limits.left' : 'usage.limits.used', {
@@ -530,7 +491,9 @@ export function ContextButton({
     ariaParts.push(
       pending
         ? t('usage.contextPending')
-        : t(read?.error ? 'usage.contextPercentStale' : 'usage.contextPercent', { percent }),
+        : !sized
+          ? t('usage.window.unknown')
+          : t(read?.error ? 'usage.contextPercentStale' : 'usage.contextPercent', { percent }),
     )
   }
   const ariaLabel = ariaParts.length > 0 ? ariaParts.join(' · ') : t('usage.title')
@@ -542,59 +505,74 @@ export function ContextButton({
       refreshLimits(targetLimitAgentId, sessionHost(sessionId)).catch((error: unknown) =>
         console.warn(`Could not read the plan limits: ${errorMessage(error)}`),
       )
+    } else if (externalSourceKey) {
+      refreshExternalQuotas(sessionHost(sessionId), { sourceKey: externalSourceKey }).catch(
+        (error: unknown) =>
+          console.warn(`Could not read the external quotas: ${errorMessage(error)}`),
+      )
     }
     if (pending) return
     const own = closed ? read : context
     const stale =
       !own?.breakdown || own.error || Date.now() - own.breakdown.observedAt >= CONTEXT_REFRESH_MS
+    // Asked by hand, a direct read goes ahead of the pause; the card reads a report after it.
     if (reports && (idle || live) && usage && (!own || (!own.loading && stale))) {
-      loadContext(sessionId, `${usage.used}/${usage.size}`, direct)
+      if (direct || contextReadWait(sessionId) === 0) {
+        loadContext(sessionId, contextKey(usage), direct)
+      }
     }
   }
   return (
     <>
       <Popover open={open} onOpenChange={onOpenChange}>
         <PopoverTrigger
+          nativeButton={trigger?.native ?? true}
           render={
-            <button
-              type="button"
-              data-pending={pending ? '' : undefined}
-              aria-label={ariaLabel}
-              title={!pending && read?.error ? t('usage.breakdown.refreshFailed') : undefined}
-              className="ui-as-tray-link kettu-tray-link--meter"
-            />
+            trigger?.element ?? (
+              <button
+                type="button"
+                data-pending={pending ? '' : undefined}
+                aria-label={ariaLabel}
+                title={!pending && read?.error ? t('usage.breakdown.refreshFailed') : undefined}
+                className="ui-as-tray-link kettu-tray-link--meter"
+              />
+            )
           }
         >
-          {hasQuota && activeLimit && quotaPercent !== null && (
+          {!trigger && hasCacheHit && (
+            <span className="kettu-tray-hit" title={cacheHitText}>
+              <Glyph icon={Database01Icon} size={13} />
+              <span className="tabular kettu-tray-hit__percent">{hitPercent(cacheHit)}</span>
+            </span>
+          )}
+          {!trigger && hasQuota && activeLimit && quotaPercent !== null && (
             <span
               className="kettu-tray-quota"
               data-level={quotaLevel}
               data-alert={quotaAlert ? '' : undefined}
               title={quotaTitle}
             >
-              <span className="kettu-tray-quota__bar" aria-hidden>
-                <span
-                  className="kettu-tray-quota__fill"
-                  style={{
-                    transform: `scaleX(${Math.min(1, Math.max(0, quotaPercent / 100))})`,
-                  }}
-                />
-              </span>
+              <Bar className="kettu-tray-quota__bar" value={quotaPercent} />
               <span className="kettu-tray-quota__window">{limitLength(activeLimit)}</span>
               <span className="tabular kettu-tray-quota__percent">{quotaPercent}%</span>
               {resetText && <span className="tabular kettu-tray-quota__reset">{resetText}</span>}
             </span>
           )}
-          {hasContext && (
+          {!trigger && hasContext && (
             <span
               className="kettu-tray-context"
               data-level={pending ? 'ok' : METER[tone]}
               title={contextTitle}
             >
-              <MeterRing share={share} level={METER[tone]} />
+              <Ring value={share} className="kettu-meter-ring" data-level={METER[tone]} />
               <span className="tabular kettu-tray-meter__percent">
-                {pending ? '—' : `${read?.error ? '≈' : ''}${percent}%`}
+                {pending || !sized ? '—' : `${read?.error ? '≈' : ''}${percent}%`}
               </span>
+              {showsUsed && !pending && sized && (
+                <span className="tabular kettu-tray-context__used">
+                  {tokens(shown.used, tokenUnit)}
+                </span>
+              )}
             </span>
           )}
         </PopoverTrigger>
@@ -611,6 +589,7 @@ export function ContextButton({
           <div className="kettu-ctx">
             {shown && (
               <ContextPart
+                key={`${sessionId}/${agentId}`}
                 sessionId={sessionId}
                 agentId={agentId}
                 agentName={agentName}
@@ -623,6 +602,7 @@ export function ContextButton({
                 report={read}
                 managed={pushed !== undefined && direct}
                 model={model}
+                effort={effort}
                 subagent={subagent}
               />
             )}
@@ -658,6 +638,10 @@ export function ContextButton({
                 limits={limits}
                 holding={holding}
                 account={account}
+                onOpen={() => {
+                  setOpen(false)
+                  openUsage()
+                }}
               />
             )}
           </div>
@@ -758,8 +742,8 @@ function McpServersPart({
     const hostId = sessionHost(sessionId)
     openMarketplace(
       server
-        ? { item: itemKey({ kind: 'mcp', id: server.serverId }), hostId }
-        : { tab: 'mcp', hostId },
+        ? { item: itemKey({ kind: 'mcp', id: server.serverId }), tab: 'installed', hostId }
+        : { tab: 'installed', subtab: 'mcp', hostId },
     )
   }
   if (changed.length === 0 && (servers === null || servers.length === 0)) return null
@@ -812,7 +796,7 @@ function McpServersPart({
         <Collapsible open={expanded} className="kettu-ctx__mcp-panel">
           <CollapsibleContent className="kettu-ctx__collapse">
             <div className="kettu-ctx__collapse-inner">
-              <ul id={listId} className="kettu-ctx__mcp-list">
+              <ul ref={glideServers} id={listId} className="kettu-ctx__mcp-list">
                 {servers.map((server) => (
                   <McpServerRow
                     key={server.serverId}
@@ -990,41 +974,6 @@ function McpServerRow({
   )
 }
 
-/**
- * A closed session's report: the one stored with it, until a read from the popover brings a newer
- * breakdown; a read that runs or failed shows on the stored rows.
- */
-function closedReport(
-  stored: ContextReport | undefined,
-  read: ContextReport | undefined,
-): ContextReport | undefined {
-  if (!read || !stored?.breakdown) return read ?? stored
-  if (read.breakdown && read.breakdown.observedAt >= stored.breakdown.observedAt) return read
-  return { ...stored, loading: read.loading, error: read.error }
-}
-
-/** The tray's ring: a thin ink ring that takes the warning or danger color when tight, 14 px. */
-function MeterRing({ share, level }: { share: number; level: string }) {
-  const r = 5.75
-  const c = 2 * Math.PI * r
-  const used = Math.min(1, Math.max(0, share))
-  return (
-    <svg className="kettu-meter-ring" data-level={level} viewBox="0 0 14 14" aria-hidden>
-      <circle cx="7" cy="7" r={r} className="kettu-meter-ring__track" />
-      {used > 0 && (
-        <circle
-          cx="7"
-          cy="7"
-          r={r}
-          className="kettu-meter-ring__arc"
-          strokeDasharray={`${used * c} ${c}`}
-          transform="rotate(-90 7 7)"
-        />
-      )}
-    </svg>
-  )
-}
-
 const SKILLS = /^skills$/i
 const MEMORY_FILES = /^memory files$/i
 // What fits a list row of the context card beside its count.
@@ -1060,6 +1009,7 @@ function ContextPart({
   report,
   managed,
   model,
+  effort,
   subagent,
 }: {
   sessionId: string
@@ -1077,6 +1027,7 @@ function ContextPart({
   report: ContextReport | undefined
   managed: boolean
   model: string | null
+  effort?: string | null
   subagent?: boolean
 }) {
   const { t } = useTranslation('composer')
@@ -1088,23 +1039,30 @@ function ContextPart({
   const [expanded, setExpanded] = useState(false)
   const [hot, setHot] = useState<string | null>(null)
   const [opened, setOpened] = useState<string | null>(null)
+  // Kept here, so that a list stays open while the card shows something else for a moment.
+  const [openLists, setOpenLists] = useState<readonly string[]>([])
+  const listState = (id: string) => ({
+    open: openLists.includes(id),
+    onOpenChange: (open: boolean) =>
+      setOpenLists((ids) => (open ? [...ids, id] : ids.filter((other) => other !== id))),
+  })
   const pending = Boolean(usage.pending)
-  const key = pending ? '' : `${usage.used}/${usage.size}`
+  const key = pending ? '' : contextKey(usage)
   const view = pending
     ? ({ kind: 'none' } as const)
     : breakdownView(report, key, { reports, idle, live })
   // Managed reports are refreshed by the host, independently of this popover's lifetime.
   const waiting = !pending && (!report || (!report.loading && report.key !== key))
-  const readNow = !pending && reports && !managed && (idle || live) && waiting
-  useEffect(() => {
-    if (readNow) loadContext(sessionId, key)
-  }, [readNow, sessionId, key])
+  useContextRead(sessionId, key, !pending && reports && !managed && (idle || live) && waiting)
   const rows = view.kind === 'rows' ? view.rows : null
   const lists = view.kind === 'rows' ? (report?.breakdown?.lists ?? []) : []
   const busy = view.kind === 'rows' && view.dimmed
   const retry = () => loadContext(sessionId, key, true)
   const listOf = (name: string) => lists.find((l) => l.name.toLowerCase() === name.toLowerCase())
-  const summary = contextSummary(pending ? { used: 0, size: usage.size } : usage, rows)
+  const summary = contextSummary(
+    pending ? { used: 0, size: usage.size, autoCompactWindow: usage.autoCompactWindow } : usage,
+    rows,
+  )
   const tone = pending ? 'low' : contextTone(summary.share)
   const segments = pending ? [] : barSegments(rows, summary.used, summary.cap)
   const breakdownRows = rows ? rows.filter((row) => row.part.kind !== 'free') : null
@@ -1113,6 +1071,7 @@ function ContextPart({
     (l) => !rows?.some((r) => r.name.toLowerCase() === l.name.toLowerCase()),
   )
   const showEstimates = !pending && showContextEstimates(estimates, view)
+  const definitions = useContextEstimates(sessionId, closed, showEstimates && expanded)
   const hasBreakdownRows = Boolean(breakdownRows && breakdownRows.length > 0)
   const showStaleNote =
     !pending && view.kind === 'rows' && view.stale && Boolean(report?.error || (!live && !idle))
@@ -1133,21 +1092,32 @@ function ContextPart({
       unlisted.length > 0 ||
       showSubagentNote ||
       showStaleNote)
+  const sized = summary.cap > 0
   const freeText = pending
     ? ''
-    : summary.level === 'full'
-      ? summary.over > 0
-        ? t('usage.window.over', { n: tokens(summary.over, tokenUnit) })
-        : t('usage.window.full')
-      : summary.level === 'warn'
-        ? t('usage.window.left', { n: tokens(summary.free, tokenUnit) })
-        : t('usage.window.free', { n: tokens(summary.free, tokenUnit) })
+    : !sized
+      ? t('usage.window.unknown')
+      : summary.level === 'full'
+        ? summary.over > 0
+          ? t('usage.window.over', { n: tokens(summary.over, tokenUnit) })
+          : t('usage.window.full')
+        : summary.level === 'warn'
+          ? t('usage.window.left', { n: tokens(summary.free, tokenUnit) })
+          : t('usage.window.free', { n: tokens(summary.free, tokenUnit) })
   const statusTone = !pending && summary.level !== 'ok' ? summary.level : undefined
   const statTitle = pending
     ? t('usage.contextPending')
-    : `${t('usage.context.tokens', {
-        tokens: `${exactCount(summary.used)} / ${exactCount(summary.cap)}`,
-      })} · ${freeText}`
+    : [
+        t('usage.context.tokens', {
+          tokens: sized
+            ? `${exactCount(summary.used)} / ${exactCount(summary.cap)}`
+            : exactCount(summary.used),
+        }),
+        freeText,
+        ...(summary.autoCompactWindow !== null
+          ? [t('usage.context.autoCompactAt', { size: exactCount(summary.autoCompactWindow) })]
+          : []),
+      ].join(' · ')
   const toggleDetails = () => {
     if (expanded) setHot(null)
     setExpanded((isOpen) => !isOpen)
@@ -1163,11 +1133,14 @@ function ContextPart({
         <div className="kettu-ctx__head">
           <span className="kettu-ctx__title">{t('usage.context.title')}</span>
           {model && (
-            <span className="kettu-ctx__model" title={model}>
+            <span className="kettu-ctx__model" title={effort ? `${model} ${effort}` : model}>
               <span className="kettu-ctx__model-icon">
-                <AgentMark agent={agentId} size={12} />
+                <NamedModelMark name={model} agentId={agentId} size={12} />
               </span>
-              <span>{model}</span>
+              <span>
+                {model}
+                {effort && <span className="kettu-ctx__effort">{effort}</span>}
+              </span>
             </span>
           )}
         </div>
@@ -1176,17 +1149,21 @@ function ContextPart({
           className="kettu-ctx__bar"
           role="meter"
           aria-valuemin={0}
-          aria-valuemax={pending ? undefined : summary.cap}
-          aria-valuenow={pending ? undefined : Math.min(summary.used, summary.cap)}
-          aria-valuetext={pending ? t('usage.contextPending') : undefined}
+          aria-valuemax={pending || !sized ? undefined : summary.cap}
+          aria-valuenow={pending || !sized ? undefined : Math.min(summary.used, summary.cap)}
+          aria-valuetext={
+            pending ? t('usage.contextPending') : sized ? undefined : t('usage.window.unknown')
+          }
           aria-label={
             pending
               ? t('usage.contextPending')
-              : t('usage.window.used', {
-                  used: tokens(summary.used, tokenUnit),
-                  cap: tokens(summary.cap, tokenUnit),
-                  percent: summary.percent,
-                })
+              : !sized
+                ? t('usage.context.title')
+                : t('usage.window.used', {
+                    used: tokens(summary.used, tokenUnit),
+                    cap: tokens(summary.cap, tokenUnit),
+                    percent: summary.percent,
+                  })
           }
           data-hot={hotRow ? '' : undefined}
           onPointerLeave={() => setHot(null)}
@@ -1229,14 +1206,18 @@ function ContextPart({
                 {tokens(hotRow.tokens, tokenUnit)} ({formatPartShare(hotRow.tokens, summary.cap)})
               </span>
             </span>
-          ) : pending ? (
+          ) : pending || !sized ? (
             <span className="kettu-ctx__stat" title={statTitle}>
-              <strong className="kettu-ctx__percent">—</strong>
+              <strong className="kettu-ctx__percent">
+                {pending ? '—' : tokens(summary.used, tokenUnit)}
+              </strong>
               <span className="kettu-ctx__sep" aria-hidden>
                 ·
               </span>
               <span className="kettu-ctx__counts">
-                {t('usage.window.of', { n: tokens(summary.cap, tokenUnit) })}
+                {!sized
+                  ? t('usage.window.unknown')
+                  : t('usage.window.of', { n: tokens(summary.cap, tokenUnit) })}
               </span>
             </span>
           ) : (
@@ -1265,7 +1246,7 @@ function ContextPart({
                 className={cn('kettu-ctx__details-chevron', expanded && 'rotate-180')}
               />
             </button>
-          ) : pending ? null : (
+          ) : pending || !sized ? null : (
             <span className="kettu-ctx__free" data-tone={statusTone} title={freeText}>
               {freeText}
             </span>
@@ -1273,6 +1254,17 @@ function ContextPart({
         </div>
         {pending && <p className="kettu-ctx__note">{t('usage.breakdown.pending')}</p>}
       </div>
+
+      {summary.autoCompactWindow !== null && (
+        <p
+          className="kettu-ctx__note tabular"
+          title={t('usage.context.tokens', { tokens: exactCount(summary.autoCompactWindow) })}
+        >
+          {t('usage.context.autoCompactAt', {
+            size: tokens(summary.autoCompactWindow, tokenUnit),
+          })}
+        </p>
+      )}
 
       {showSuggestionSkippedNote && (
         <p className="kettu-ctx__note">
@@ -1422,6 +1414,7 @@ function ContextPart({
               <div className="kettu-ctx__pad">
                 <BreakdownError
                   message={t('usage.breakdown.error', { error: view.error })}
+                  busy={report?.loading}
                   onRetry={retry}
                 />
               </div>
@@ -1432,16 +1425,16 @@ function ContextPart({
             {unlisted.length > 0 && (
               <div className="kettu-ctx__pad">
                 {unlisted.map((list) => (
-                  <ListPart key={list.name} list={list} />
+                  <ListPart key={list.name} list={list} {...listState(`list:${list.name}`)} />
                 ))}
               </div>
             )}
             {showEstimates && (
               <ContextEstimatePart
-                key={`${sessionId}/${agentId}`}
-                sessionId={sessionId}
+                {...definitions}
                 closed={closed}
                 agentName={agentName}
+                listState={listState}
               />
             )}
           </div>
@@ -1471,8 +1464,7 @@ function UsageLines({ sessionId, usage }: { sessionId: string; usage: SessionUsa
   const sessionHit =
     totals && totals.cacheRead !== null && sessionInput > 0 ? totals.cacheRead / sessionInput : null
   const lastInput = last ? (last.input ?? 0) + (last.cacheRead ?? 0) + (last.cacheWrite ?? 0) : 0
-  const lastHit =
-    last && last.cacheRead !== null && lastInput > 0 ? last.cacheRead / lastInput : null
+  const lastHit = last ? cacheHitShare(last) : null
   const sessionBlock = session && (
     <UsageBlock
       label={t('usage.context.session')}
@@ -1910,28 +1902,47 @@ function PlanLimits({
   limits,
   holding,
   account,
+  onOpen,
 }: {
   agentId?: AgentId | null
   limits: PlanLimit[]
   holding: PlanLimit[]
   account: AgentAccount | null
+  onOpen: () => void
 }) {
   const { t } = useTranslation('composer')
   const agentDot = useAgentDot(agentId ?? null, undefined)
   if (limits.length === 0) return null
   const plan = account?.label ? joinPlanTier(account.label, account.tier) : null
   return (
-    <div className="kettu-ctx__plan">
-      <div className="kettu-ctx__plan-head">
-        <span className="kettu-ctx__plan-title">
-          {agentDot && <AgentColorDot color={agentDot} size={6} />}
-          <span className="whitespace-nowrap">{t('usage.limits.title')}</span>
-          <PlanViewToggle />
-        </span>
-        {plan && <span className="kettu-ctx__tier">{plan}</span>}
+    <LimitsPart
+      place="composer"
+      name={agentId ? agentName(agentId) : (account?.label ?? '')}
+      agent={agentId}
+      plan={plan}
+      limits={limits}
+      holding={holding}
+      mark={agentId && <AgentMark agent={agentId} size={16} />}
+      view={<PlanViewToggle />}
+      onOpen={onOpen}
+      root={<div />}
+    >
+      <div className="kettu-ctx__plan">
+        <div className="kettu-ctx__plan-head">
+          <span className="kettu-ctx__plan-title">
+            {agentDot && <AgentColorDot color={agentDot} size={6} />}
+            <span className="whitespace-nowrap">{t('usage.limits.title')}</span>
+            <PlanViewToggle />
+          </span>
+          {plan && (
+            <span className="kettu-ctx__tier" title={plan}>
+              {plan}
+            </span>
+          )}
+        </div>
+        <PlanLimitGroups limits={limits} holding={holding} />
       </div>
-      <PlanLimitGroups limits={limits} holding={holding} />
-    </div>
+    </LimitsPart>
   )
 }
 
@@ -1948,22 +1959,35 @@ function BreakdownRows({ label }: { label: string }) {
   )
 }
 
-function BreakdownError({ message, onRetry }: { message: string; onRetry: () => void }) {
+function BreakdownError({
+  message,
+  busy,
+  onRetry,
+}: {
+  message: string
+  busy?: boolean
+  onRetry: () => void
+}) {
   const { t } = useTranslation('common')
   return (
     <div className="flex items-start gap-2 text-small text-tertiary">
       <p className="min-w-0 flex-1">{message}</p>
-      <Button variant="outline" size="xs" onClick={onRetry} className="shrink-0">
+      <Button variant="outline" size="xs" disabled={busy} onClick={onRetry} className="shrink-0">
         {t('actions.retry')}
       </Button>
     </div>
   )
 }
 
-function ListPart({ list }: { list: ContextList }) {
+interface ListState {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+}
+
+function ListPart({ list, ...state }: { list: ContextList } & ListState) {
   const empty = list.items.length === 0
   return (
-    <Collapsible>
+    <Collapsible {...state}>
       <CollapsibleTrigger
         disabled={empty}
         className="group/list -mx-2 flex h-6 w-[calc(100%+1rem)] items-center gap-1.5 rounded-md px-2 text-secondary outline-none transition-colors duration-(--duration-fast) enabled:hover:bg-hover focus-visible:bg-hover focus-ring"
@@ -1996,41 +2020,22 @@ function ListPart({ list }: { list: ContextList }) {
   )
 }
 
-type EstimateReading = { estimates: ContextEstimates | null } | { error: string }
-
 /**
  * What the agent can load, sized by estimate: a section of its own under the measured context,
  * since these sizes are of everything available and no part of the total above.
  */
 function ContextEstimatePart({
-  sessionId,
+  reading,
+  retry,
   closed,
   agentName,
-}: {
-  sessionId: string
+  listState,
+}: ReturnType<typeof useContextEstimates> & {
   closed: boolean
   agentName?: string
+  listState: (id: string) => ListState
 }) {
   const { t } = useTranslation('composer')
-  const [reading, setReading] = useState<EstimateReading | null>(null)
-  const [attempt, setAttempt] = useState(0)
-
-  useEffect(() => {
-    if (closed) return
-    let current = true
-    host('sessions.contextEstimates', { sessionId }).then(
-      (estimates) => {
-        if (current) setReading({ estimates })
-      },
-      (error: unknown) => {
-        if (current) setReading({ error: errorMessage(error) })
-      },
-    )
-    return () => {
-      current = false
-    }
-  }, [attempt, closed, sessionId])
-
   const estimates = reading && 'estimates' in reading ? reading.estimates : null
   const disconnected = closed || (reading !== null && 'estimates' in reading && !estimates)
   const failed = !disconnected && reading !== null && !estimates?.skills && !estimates?.mcpServers
@@ -2057,17 +2062,19 @@ function ContextEstimatePart({
               ? t('usage.breakdown.error', { error: reading.error })
               : t('usage.estimates.readFailed')
           }
-          onRetry={() => {
-            setReading(null)
-            setAttempt((n) => n + 1)
-          }}
+          onRetry={retry}
         />
       ) : (
         <>
-          <EstimateList name={t('usage.estimates.skills')} items={estimates?.skills ?? null} />
+          <EstimateList
+            name={t('usage.estimates.skills')}
+            items={estimates?.skills ?? null}
+            {...listState('skills')}
+          />
           <EstimateList
             name={t('usage.estimates.mcpServers')}
             items={estimates?.mcpServers ?? null}
+            {...listState('mcpServers')}
           />
           <p className="kettu-ctx__defs-note">
             {t('usage.estimates.note', { agent: agentName || t('usage.estimates.agentFallback') })}
@@ -2082,10 +2089,11 @@ function ContextEstimatePart({
 function EstimateList({
   name,
   items,
+  ...state
 }: {
   name: string
   items: ContextDefinitionEstimate[] | null
-}) {
+} & ListState) {
   const { t } = useTranslation('composer')
   const tokenUnit = useTokenUnit()
   const known = items?.map((item) => item.tokens).filter((count) => count !== null) ?? []
@@ -2099,7 +2107,7 @@ function EstimateList({
   const partial = !unknown && known.length < items.length
   const empty = !items || items.length === 0
   return (
-    <Collapsible>
+    <Collapsible {...state}>
       <CollapsibleTrigger disabled={empty} className="group/def kettu-ctx__def">
         <span className="kettu-ctx__def-swatch" aria-hidden />
         <span className="kettu-ctx__def-name">
@@ -2156,7 +2164,11 @@ export function PlanPart({
           <span>{t('usage.limits.title')}</span>
           <PlanViewToggle />
         </span>
-        {plan && <span className="kettu-ctx__tier">{plan}</span>}
+        {plan && (
+          <span className="kettu-ctx__tier" title={plan}>
+            {plan}
+          </span>
+        )}
       </div>
       <PlanLimitGroups limits={limits} holding={holding} />
     </div>

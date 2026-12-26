@@ -12,11 +12,12 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   container: ui-as-main / inline-size;
 }
 .kbn {
   width: 100%;
-  max-width: 704px;
+  max-width: calc(704px * var(--ui-scale));
   margin: 0 auto;
   padding: 28px 32px 56px;
 }
@@ -61,7 +62,7 @@
 }
 .kbn-ident__name {
   width: 100%;
-  height: 30px;
+  height: calc(30px * var(--ui-scale));
   margin-left: -6px;
   padding: 0 6px;
   border: 0;
@@ -69,8 +70,8 @@
   outline: none;
   background: none;
   font-family: var(--font-display);
-  font-size: calc(22px * var(--type-scale-display));
-  line-height: 30px;
+  font-size: calc(22px * var(--type-scale-display) * var(--ui-scale));
+  line-height: calc(30px * var(--ui-scale));
   font-weight: var(--weight-semibold);
   color: var(--strong);
 }
@@ -98,12 +99,12 @@
 .kbn-ident__handle {
   display: inline-flex;
   align-items: center;
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   margin-left: -4px;
   padding: 0 4px;
   border-radius: var(--radius);
   font-family: var(--font-mono);
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
 }
 .kbn-ident__handle:hover {
   background: var(--bg-hover);
@@ -115,7 +116,15 @@
     0 0 0 3px var(--accent-soft);
 }
 .kbn-ident__handle[data-bad] {
+  background: var(--danger-tint);
   color: var(--danger);
+  box-shadow: inset 0 0 0 var(--hairline) var(--danger-border);
+}
+.kbn-ident__handle[data-bad]:focus-within {
+  background: var(--card);
+  box-shadow:
+    inset 0 0 0 var(--hairline) var(--danger),
+    0 0 0 3px var(--destructive-ring-color);
 }
 .kbn-ident__handle input {
   field-sizing: content;
@@ -126,6 +135,15 @@
   font: inherit;
   color: inherit;
 }
+.kbn-ident__hint {
+  margin: 0;
+  font-size: var(--text-small);
+  line-height: calc(16px * var(--ui-scale));
+  color: var(--text-tertiary);
+}
+.kbn-ident__hint[data-bad] {
+  color: var(--danger);
+}
 .kbn-ident__dot {
   color: var(--faint);
 }
@@ -134,7 +152,7 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 6px;
   border-radius: var(--radius);
   font-size: var(--ui-size);
@@ -158,13 +176,13 @@
   min-width: 100%;
   margin: 0;
   padding: 6px 8px 4px;
-  font-size: calc(11.5px * var(--type-scale-caption));
-  line-height: 16px;
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
 }
 /* Cross-device sync mode menu: full-sentence descriptions wrap cleanly instead of widening or truncating. */
 .kbn-sync-menu .ui-as-menu {
-  width: min(360px, calc(100vw - 24px));
+  width: min(360px * var(--ui-scale), calc(100vw - 24px));
 }
 .kbn-sync-menu .ui-as-menu__list {
   gap: 2px;
@@ -179,7 +197,7 @@
 }
 .kbn-sync-menu .ui-as-menu__label small {
   overflow: visible;
-  line-height: 17px;
+  line-height: calc(17px * var(--ui-scale));
   white-space: normal;
   text-overflow: clip;
   text-wrap: pretty;
@@ -205,8 +223,11 @@
   flex: 1;
   min-width: 0;
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
+}
+.kbn__note[data-bad] {
+  color: var(--danger);
 }
 
 /* The role's file name after its heading */
@@ -217,13 +238,16 @@
 }
 
 /* The resources' heading over its three groups */
+.kbn-description {
+  margin-top: var(--space-2);
+}
 .kbn .kbn-res-head {
   margin: 28px 0 0;
 }
 .kbn .kbn-res-head h2 {
   font-size: var(--text-heading);
   font-weight: var(--weight-semibold);
-  line-height: 22px;
+  line-height: calc(22px * var(--ui-scale));
 }
 .kbn .kbn-res-head + .k-groups > .k-group:first-child > .ui-sg-head {
   margin-top: 16px;
@@ -236,7 +260,7 @@
 .kbn-role__text {
   display: block;
   width: 100%;
-  min-height: 132px;
+  min-height: calc(132px * var(--ui-scale));
   max-height: 420px;
   padding: 14px 16px;
   border: 0;
@@ -273,7 +297,7 @@
   box-shadow: inset 0 var(--hairline) 0 var(--line);
 }
 
-.kbn-avatar-pop.ui-as-popover {
+.kbn-avatar-pop:is(.ui-as-popover, .k-anchored) {
   width: 420px;
   max-width: calc(100vw - 32px);
   padding: 0;
@@ -313,18 +337,22 @@
   display: grid;
   flex: none;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: calc(24px * var(--ui-scale));
+  height: calc(24px * var(--ui-scale));
   color: var(--text-secondary);
+}
+/* Under the row's text: its padding, its mark and the gap after it. */
+.kbg-row + .k-run-failure {
+  padding-left: calc(16px + 24px + var(--space-3));
 }
 .kbg-level {
   display: inline-flex;
   align-items: center;
   gap: calc(5px * var(--spacing-scale));
-  height: 26px;
+  height: calc(26px * var(--ui-scale));
   padding: 0 7px 0 9px;
   border-radius: calc(var(--radius) * 7 / 6);
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   color: var(--text-secondary);
   white-space: nowrap;
   transition: background-color var(--duration-fast) ease-out;
@@ -350,14 +378,14 @@
   align-items: center;
   gap: calc(10px * var(--spacing-scale));
   width: 100%;
-  height: 44px;
+  height: calc(44px * var(--ui-scale));
   padding: 0 16px;
   font-size: var(--ui-size);
   color: var(--text-secondary);
   transition: color var(--duration-sm) ease;
 }
-.kbg-add__row::before {
-  content: '';
+/* What the card's gliding fill covers; an open menu fills it on its own. */
+.kbg-add__fill {
   position: absolute;
   inset: 3px 4px;
   z-index: -1;
@@ -368,21 +396,20 @@
 .kbg-add__row[aria-expanded='true'] {
   color: var(--text-primary);
 }
-.kbg-add__row:hover::before,
-.kbg-add__row[aria-expanded='true']::before {
+.kbg-add__row[aria-expanded='true'] > .kbg-add__fill {
   background: var(--bg-hover);
 }
 
 /* The add popover, opening upward from the add row, its left edge on the card's */
-.kbg-pop.ui-as-popover {
-  width: 400px;
+.kbg-pop:is(.ui-as-popover, .k-anchored) {
+  width: calc(400px * var(--ui-scale));
   max-width: calc(100vw - 32px);
   padding: 0;
 }
 .kbg-pop__panel {
   display: flex;
   flex-direction: column;
-  max-height: min(460px, 70vh);
+  max-height: min(460px * var(--ui-scale), 70vh);
 }
 .kbg-pop__tabs {
   padding: 8px 8px 4px;
@@ -392,7 +419,7 @@
   flex: none;
   align-items: center;
   gap: var(--space-2);
-  height: 30px;
+  height: calc(30px * var(--ui-scale));
   margin: 4px 8px;
   padding: 0 9px;
   border-radius: calc(var(--radius) * 4 / 3);
@@ -413,7 +440,7 @@
   outline: none;
   background: none;
   font: inherit;
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   color: var(--text-primary);
 }
 .kbg-pop__search input::placeholder {
@@ -439,7 +466,7 @@
   display: flex;
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
-  height: 24px;
+  height: calc(24px * var(--ui-scale));
   padding: 0 8px;
   font-size: var(--text-small);
   font-weight: var(--weight-semibold);
@@ -467,7 +494,7 @@
   align-items: center;
   gap: calc(9px * var(--spacing-scale));
   width: 100%;
-  min-height: 30px;
+  min-height: calc(30px * var(--ui-scale));
   padding: 0 8px;
   border-radius: calc(var(--radius) * 7 / 6);
   font-size: var(--ui-size);
@@ -507,7 +534,7 @@
 .kbg-pick__tag {
   flex: none;
   margin-left: auto;
-  font-size: calc(11.5px * var(--type-scale-caption));
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
   color: var(--text-tertiary);
 }
 .kbg-check {
@@ -537,7 +564,7 @@
   justify-items: start;
   gap: calc(6px * var(--spacing-scale));
   padding: 10px 8px;
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   color: var(--text-secondary);
 }
 .kbg-pop__link {
@@ -572,7 +599,7 @@
 }
 .kbg-folder__label {
   flex: none;
-  font-size: calc(11.5px * var(--type-scale-caption));
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
   color: var(--text-tertiary);
 }
 .kbg-folder__host {
@@ -580,8 +607,8 @@
   align-items: center;
   gap: calc(5px * var(--spacing-scale));
   min-width: 0;
-  max-width: 180px;
-  height: 28px;
+  max-width: calc(180px * var(--ui-scale));
+  height: calc(28px * var(--ui-scale));
   padding: 0 7px;
   border-radius: var(--radius);
   background: var(--bg-hover);
@@ -606,7 +633,7 @@
 .kbg-folder__form input {
   flex: 1;
   min-width: 0;
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 8px;
   border: 0;
   border-radius: calc(var(--radius) * 7 / 6);
@@ -644,6 +671,16 @@
 }
 .kbg-pop__gap {
   flex: 1;
+}
+/* A grant row's end: Read | Write, then remove. */
+.kbg-row__control {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6px * var(--spacing-scale));
+}
+.kbg-access .ui-segc__opt {
+  min-width: calc(44px * var(--ui-scale));
+  justify-content: center;
 }
 
 /* ---------- Settings, in the Bot page's place ---------- */
@@ -694,16 +731,17 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-/* One-page scrolling Bot Settings with sticky left TOC (A3 layout, #4661). */
-.kbs-scroll--onepage {
+/* Bot Settings as pages: a sticky left nav of grouped pages, as App Settings has, and one page
+   at a time beside it. */
+.kbs-scroll--paged {
   container: kbs-settings / inline-size;
 }
 .kbs-shell {
   display: grid;
-  grid-template-columns: 204px minmax(0, 1fr);
+  grid-template-columns: calc(204px * var(--ui-scale)) minmax(0, 1fr);
   gap: 0 calc(36px * var(--spacing-scale));
   width: 100%;
-  max-width: 980px;
+  max-width: calc(980px * var(--ui-scale));
   margin: 0 auto;
   padding: 20px 36px 72px;
 }
@@ -735,70 +773,24 @@
 .kbs-toc__who-text b {
   font-size: var(--ui-size);
   font-weight: var(--weight-semibold);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--ink);
 }
 .kbs-toc__who-text span {
-  font-size: calc(11.5px * var(--type-scale-caption));
-  line-height: 15px;
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
+  line-height: calc(15px * var(--ui-scale));
   color: var(--text-tertiary);
 }
 .kbs-toc__nav {
+  position: relative;
+  isolation: isolate;
   display: flex;
   flex-direction: column;
-  gap: calc(2px * var(--spacing-scale));
-}
-.kbs-toc__entry {
-  display: flex;
-  flex-direction: column;
-}
-.kbs-toc__sep {
-  border: 0;
-  height: 1px;
-  margin: 8px 10px;
-  background: var(--line);
-}
-.kbs-toc__item {
-  display: flex;
-  align-items: center;
-  gap: calc(9px * var(--spacing-scale));
-  width: 100%;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: calc(var(--radius) * 4 / 3);
-  font-size: var(--ui-size);
-  color: var(--text-primary);
-  text-align: left;
-  transition:
-    background-color var(--duration-fast) ease,
-    color var(--duration-fast) ease;
-}
-.kbs-toc__item > svg {
-  flex: none;
-  color: inherit;
-  transition: color var(--duration-fast) ease;
-}
-.kbs-toc__item:hover {
-  background: var(--bg-hover);
-  color: var(--ink);
-}
-.kbs-toc__item[data-active] {
-  background: var(--bg-selected);
-  color: var(--ink);
-  font-weight: var(--weight-medium);
-}
-.kbs-toc__label {
-  flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
-.kbs-toc__count {
-  flex: none;
-  font-size: calc(11.5px * var(--type-scale-caption));
-  font-variant-numeric: tabular-nums;
-  color: var(--text-tertiary);
+/* The gliding fill is the rows' hover background. */
+.kbs .kbs-toc__nav .ui-as-side__item:hover:not([aria-current='page']) {
+  background: none;
 }
 .kbs-content {
   min-width: 0;
@@ -807,30 +799,11 @@
   container: ui-as-main / inline-size;
 }
 .kbs-sec {
-  scroll-margin-top: 20px;
-  padding: 24px 0 28px;
-  border-top: var(--border-width) solid var(--line);
+  padding: 4px 0 28px;
 }
-.kbs-sec--first {
-  padding-top: 4px;
-  border-top: 0;
-}
-.kbs-sec__head {
-  margin-bottom: 14px;
-}
-.kbs-sec__head h2 {
-  margin: 0;
-  font-size: calc(15.5px * var(--type-scale-heading));
-  font-weight: var(--weight-semibold);
-  line-height: 22px;
-  letter-spacing: -0.01em;
-  color: var(--ink);
-}
-.kbs-sec__sub {
-  margin: 3px 0 0;
-  font-size: calc(12.5px * var(--type-scale-small));
-  line-height: 18px;
-  color: var(--text-tertiary);
+/* The same 24 px from a page's head to its groups as a Settings page. */
+.kbs .k-page-head {
+  margin-bottom: 24px;
 }
 .kbs-ask-acts {
   display: inline-flex;
@@ -839,6 +812,7 @@
   justify-content: flex-end;
   gap: calc(6px * var(--spacing-scale));
 }
+/* Narrow: the nav becomes one scrolling row of pages above the page, its groups split by a rule. */
 @container kbs-settings (max-width: 780px) {
   .kbs-shell {
     grid-template-columns: minmax(0, 1fr);
@@ -857,32 +831,35 @@
   .kbs-toc__back.k-back {
     margin-bottom: 6px;
   }
-  .kbs-toc__who,
-  .kbs-toc__sep {
+  .kbs-toc__who {
     display: none;
   }
   .kbs-toc__nav {
-    flex-direction: row;
-    align-items: center;
-    gap: var(--space-1);
     overflow-x: auto;
     scrollbar-width: none;
   }
   .kbs-toc__nav::-webkit-scrollbar {
     display: none;
   }
-  .kbs-toc__entry {
-    flex: none;
+  .kbs-toc__nav .kettu-settings__groups {
+    display: flex;
+    align-items: center;
+    width: max-content;
   }
-  .kbs-toc__item {
+  .kbs-toc__nav .kettu-settings__group {
+    flex-direction: row;
+    gap: var(--space-1);
+  }
+  .kbs-toc__nav .kettu-settings__group + .kettu-settings__group {
+    margin: 0 0 0 8px;
+    padding: 0 0 0 8px;
+    box-shadow: inset 0.5px 0 0 var(--line);
+  }
+  .kbs-toc__nav .ui-as-side__item {
     width: auto;
-    height: 28px;
-    padding: 0 9px;
-    gap: calc(6px * var(--spacing-scale));
-    font-size: calc(12.5px * var(--type-scale-small));
   }
-  .kbs-sec {
-    scroll-margin-top: 88px;
+  .kbs-toc__nav .ui-as-side__text {
+    flex: none;
   }
 }
 .kbs-agent-field .ui-mdpc__trigger {
@@ -909,11 +886,11 @@
   display: inline-flex;
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
-  height: 26px;
+  height: calc(26px * var(--ui-scale));
   padding: 0 4px 0 5px;
   border-radius: calc(var(--radius) * 7 / 6);
   background: var(--bg-subtle);
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   color: var(--text-primary);
   white-space: nowrap;
 }
@@ -948,7 +925,6 @@
 
 /* 负左边距置于外层包裹器而非按钮自身，避免与 .kbw-ident 的 max-width: 100% 冲突导致宽屏恒定截断 6px */
 .kbw-ident-wrap {
-  min-width: 0;
   margin-left: -6px;
 }
 .kbw-ident {
@@ -957,7 +933,7 @@
   gap: var(--space-2);
   max-width: 100%;
   min-width: 0;
-  height: 30px;
+  height: calc(30px * var(--ui-scale));
   padding: 0 8px 0 6px;
   border-radius: calc(var(--radius) * 4 / 3);
   overflow-x: clip;
@@ -975,10 +951,9 @@
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
-  font-size: var(--text-subheading, calc(15px * var(--type-scale-heading)));
+  font-size: var(--text-subheading, calc(15px * var(--type-scale-heading) * var(--ui-scale)));
   font-weight: var(--weight-semibold);
-  line-height: 20px;
-  letter-spacing: -0.006em;
+  line-height: calc(20px * var(--ui-scale));
   color: var(--fill-ink);
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -995,7 +970,7 @@
   overflow: hidden;
   font-family: var(--font-mono);
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -1028,7 +1003,7 @@
 .kbw-bar-sep {
   flex: none;
   width: 1px;
-  height: 14px;
+  height: calc(14px * var(--ui-scale));
   margin: 0 2px;
   background: var(--border-subtle);
 }
@@ -1070,16 +1045,15 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  max-width: 480px;
+  max-width: calc(480px * var(--ui-scale));
   margin-bottom: 22px;
   text-align: center;
 }
 .kbw-hero__title {
   margin: 14px 0 0;
-  font-size: calc(22px * var(--type-scale-display));
+  font-size: calc(22px * var(--type-scale-display) * var(--ui-scale));
   font-weight: var(--weight-semibold);
-  line-height: 29px;
-  letter-spacing: -0.02em;
+  line-height: calc(29px * var(--ui-scale));
   color: var(--text-primary);
 }
 .kbw-hero__desc {
@@ -1097,14 +1071,14 @@
   gap: calc(6px * var(--spacing-scale));
   margin-top: 10px;
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
 }
 .kbw-hero__meta-link {
   display: inline-flex;
   align-items: center;
   gap: calc(5px * var(--spacing-scale));
-  height: 24px;
+  height: calc(24px * var(--ui-scale));
   padding: 0 7px;
   border-radius: var(--radius);
   color: var(--text-tertiary);
@@ -1120,7 +1094,7 @@
   display: inline-flex;
   align-items: center;
   gap: calc(5px * var(--spacing-scale));
-  height: 24px;
+  height: calc(24px * var(--ui-scale));
   padding: 0 4px;
 }
 .kbw-hero__meta-dot {
@@ -1156,16 +1130,16 @@
 }
 .kbw-chat-empty__title {
   margin: 0;
-  font-size: calc(17px * var(--type-scale-heading));
+  font-size: calc(17px * var(--type-scale-heading) * var(--ui-scale));
   font-weight: var(--weight-semibold);
-  line-height: 24px;
+  line-height: calc(24px * var(--ui-scale));
   color: var(--text-primary);
 }
 .kbw-chat-empty__desc {
-  max-width: 380px;
+  max-width: calc(380px * var(--ui-scale));
   margin: 0;
   font-size: var(--ui-size);
-  line-height: 20px;
+  line-height: calc(20px * var(--ui-scale));
   color: var(--text-secondary);
   text-wrap: pretty;
 }
@@ -1205,8 +1179,8 @@
 }
 
 /* The channel menu, under the add row */
-.kbc-pop.ui-as-popover {
-  width: 380px;
+.kbc-pop:is(.ui-as-popover, .k-anchored) {
+  width: calc(380px * var(--ui-scale));
   max-width: calc(100vw - 32px);
   padding: 6px;
 }
@@ -1219,9 +1193,9 @@
   display: flex;
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 8px;
-  font-size: calc(11.5px * var(--type-scale-caption));
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
   font-weight: var(--weight-medium);
   color: var(--text-tertiary);
 }
@@ -1234,7 +1208,7 @@
   align-items: center;
   gap: calc(10px * var(--spacing-scale));
   width: 100%;
-  min-height: 40px;
+  min-height: calc(40px * var(--ui-scale));
   padding: 5px 8px;
   border-radius: calc(var(--radius) * 4 / 3);
   font-size: var(--ui-size);
@@ -1264,7 +1238,7 @@
   text-overflow: ellipsis;
 }
 .kbc-mi__d {
-  font-size: calc(11.5px * var(--type-scale-caption));
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
   color: var(--text-tertiary);
 }
 .kbc-mi__end {
@@ -1272,7 +1246,7 @@
   flex: none;
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
-  font-size: calc(11.5px * var(--type-scale-caption));
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
   color: var(--text-tertiary);
 }
 .kbc-pop__sep {
@@ -1283,14 +1257,57 @@
 .kbc-pop__note {
   margin: 0;
   padding: 6px 8px 4px;
-  font-size: calc(11.5px * var(--type-scale-caption));
-  line-height: 16px;
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
 }
 
 /* A channel's page */
 .kbc-problem[data-warn] {
   color: var(--warning);
+}
+/* Its lines say who is meant and what is asked, so they wrap instead of being cut off. */
+.kbc-page .kbg-row .ui-sg-label small {
+  display: -webkit-box;
+  white-space: normal;
+  text-wrap: pretty;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+/* One width for every role's choice, so the column lines up in either language. */
+.kbc-access.k-select {
+  width: calc(180px * var(--ui-scale));
+}
+.kbc-agree {
+  display: inline-flex;
+  gap: var(--space-2);
+}
+/* A choice or a switch stays beside its words where wider controls go under them. */
+@container ui-as-main (max-width: 600px) {
+  .kbc-row.k-item,
+  .kbc-page .ui-sg-row:has(.kbc-access, .ui-ss-switch) {
+    flex-direction: row;
+    align-items: center;
+  }
+  /* The icon keeps beside its words, and the buttons line up under them. */
+  :is(.kbc-page, #bot-settings-channels) .kbg-row.ui-sg-row {
+    flex-flow: row wrap;
+    align-items: center;
+  }
+  :is(.kbc-page, #bot-settings-channels) .kbg-row > .ui-sg-label {
+    flex: 1 1 60%;
+  }
+  :is(.kbc-page, #bot-settings-channels) .kbg-row > .ui-sg-control {
+    flex-basis: 100%;
+    padding-left: calc(24px * var(--ui-scale) + var(--space-3));
+  }
+}
+@media (max-width: 480px) {
+  .kettu-sd .ui-sg-row:has(.kbc-access) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-2);
+  }
 }
 
 /* The pairing code card */
@@ -1303,7 +1320,7 @@
 .kbc-code__num {
   flex: none;
   font-family: var(--font-mono);
-  font-size: calc(30px * var(--type-scale-display));
+  font-size: calc(30px * var(--type-scale-display) * var(--ui-scale));
   font-weight: var(--weight-semibold);
   letter-spacing: 0.14em;
   color: var(--text-primary);
@@ -1314,8 +1331,8 @@
   margin: 0;
   padding-left: 18px;
   list-style: decimal;
-  font-size: calc(12.5px * var(--type-scale-small));
-  line-height: 20px;
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
+  line-height: calc(20px * var(--ui-scale));
   color: var(--text-secondary);
 }
 .kbc-code__side b {
@@ -1333,7 +1350,7 @@
   gap: var(--space-2);
   padding: 10px 18px;
   border-top: var(--border-width) solid var(--border-subtle);
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   color: var(--text-secondary);
 }
 .kbc-wait__left {
@@ -1350,7 +1367,7 @@
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  height: 40px;
+  height: calc(40px * var(--ui-scale));
   padding: 0 12px 0 14px;
   overflow: clip;
   border-bottom: var(--border-width) solid var(--border-subtle);
@@ -1375,11 +1392,11 @@
   position: relative;
   display: inline-flex;
   flex: 0 1 auto;
-  min-width: 76px;
-  max-width: 204px;
+  min-width: calc(76px * var(--ui-scale));
+  max-width: calc(204px * var(--ui-scale));
   align-items: center;
   gap: calc(2px * var(--spacing-scale));
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 10px;
   border-radius: calc(var(--radius) * 4 / 3);
   font-size: var(--ui-size);
@@ -1397,7 +1414,7 @@
 /* 估算宽超过舒适宽度的长标题对齐 planBotChatStrip() 156px 预算，消除 Flexbox 冻结效应并在空余时舒展至上限。 */
 .kbw-chat[data-flex-tier='long'] {
   flex: 1 1 156px;
-  min-width: 76px;
+  min-width: calc(76px * var(--ui-scale));
   max-width: var(--kbw-chat-max, 204px);
 }
 /* 极窄屏仅展示当前活跃对话时放宽最大宽度与收缩限制，充分利用剩余空间且不挤占右侧溢出入口。 */
@@ -1499,7 +1516,7 @@
   flex: none;
   align-items: center;
   gap: var(--space-1);
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 8px;
   border-radius: calc(var(--radius) * 4 / 3);
   font-size: var(--text-small);
@@ -1555,7 +1572,7 @@
   background: var(--bg-subtle);
   list-style: none;
   font-size: var(--text-small);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-secondary);
 }
 .kbd__list li {
@@ -1594,7 +1611,7 @@
   background: var(--bg-subtle);
   box-shadow: inset 0 0 0 1px var(--border-subtle);
   font-size: var(--ui-size);
-  line-height: 19px;
+  line-height: calc(19px * var(--ui-scale));
   color: var(--text-secondary);
 }
 .kbb-banner > svg {
@@ -1648,6 +1665,7 @@
 }
 .kbp-main-area {
   position: relative;
+  margin-top: calc(var(--head-height) + var(--border-width));
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -1684,9 +1702,6 @@
   text-align: left;
   transition: background-color var(--duration-fast) ease;
 }
-.kbp-row:is(button, [role='button']):hover {
-  background: var(--bg-hover);
-}
 .kbp-row__mk {
   display: grid;
   flex: none;
@@ -1710,7 +1725,7 @@
   min-width: 0;
   overflow: hidden;
   font-size: var(--ui-size);
-  line-height: 19px;
+  line-height: calc(19px * var(--ui-scale));
   color: var(--text-primary);
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -1732,7 +1747,7 @@
   margin-top: 3px;
   overflow: hidden;
   font-size: var(--text-caption);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
   white-space: nowrap;
 }
@@ -1772,7 +1787,7 @@
   gap: var(--space-1);
   min-width: 0;
   max-width: min(100%, 280px);
-  height: 20px;
+  height: calc(20px * var(--ui-scale));
   padding: 0 6px;
   overflow: hidden;
   border-radius: var(--radius);
@@ -1817,7 +1832,7 @@
   background: var(--border-default);
 }
 .kbp-link-act {
-  height: 22px;
+  height: calc(22px * var(--ui-scale));
   padding: 0 6px;
   border-radius: calc(var(--radius) * 5 / 6);
   font-size: var(--text-caption);
@@ -1903,7 +1918,7 @@
   flex: none;
   align-items: center;
   gap: calc(3px * var(--spacing-scale));
-  height: 24px;
+  height: calc(24px * var(--ui-scale));
   padding: 0 6px;
   border-radius: calc(var(--radius) * 5 / 6);
   font-size: var(--text-caption);
@@ -1922,8 +1937,8 @@
   display: inline-grid;
   flex: none;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: calc(24px * var(--ui-scale));
+  height: calc(24px * var(--ui-scale));
   border-radius: calc(var(--radius) * 5 / 6);
   color: var(--text-tertiary);
   transition:
@@ -1961,7 +1976,7 @@
   overflow: hidden;
   font-size: var(--text-small);
   font-weight: var(--weight-medium);
-  line-height: 17px;
+  line-height: calc(17px * var(--ui-scale));
   color: var(--fill-ink);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1969,7 +1984,7 @@
 .kbp-dock__single-sub {
   overflow: hidden;
   font-size: var(--text-caption);
-  line-height: 15px;
+  line-height: calc(15px * var(--ui-scale));
   color: var(--text-tertiary);
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1988,7 +2003,7 @@
   z-index: 12;
   display: flex;
   flex-direction: column;
-  max-height: min(336px, 55vh);
+  max-height: min(336px * var(--ui-scale), 55vh);
   border-top-left-radius: var(--radius-card);
   border-top-right-radius: var(--radius-card);
   background: var(--bg-app);
@@ -2008,7 +2023,7 @@
   flex: none;
   align-items: center;
   justify-content: space-between;
-  height: 36px;
+  height: calc(36px * var(--ui-scale));
   padding: 0 8px 0 12px;
   border-bottom: var(--border-width) solid var(--border-subtle);
 }
@@ -2036,8 +2051,8 @@
 .kbp-dock__close {
   display: inline-grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: calc(24px * var(--ui-scale));
+  height: calc(24px * var(--ui-scale));
   border-radius: var(--radius);
   color: var(--text-tertiary);
   transition:
@@ -2049,6 +2064,9 @@
   color: var(--fill-ink);
 }
 .kbp-dock__sheet-list {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--bg-hover);
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -2060,7 +2078,7 @@
 }
 .kbp-dock__sheet-list .kbp-row__mk {
   width: 16px;
-  height: 19px;
+  height: calc(19px * var(--ui-scale));
   margin-top: 0;
 }
 .kbp-dock__sheet-list .kbp-row__meta {
@@ -2106,18 +2124,17 @@
 }
 .kbp-td__title {
   margin: 6px 0 0;
-  font-size: var(--text-subheading, calc(15px * var(--type-scale-heading)));
-  line-height: 20px;
+  font-size: var(--text-subheading, calc(15px * var(--type-scale-heading) * var(--ui-scale)));
+  line-height: calc(20px * var(--ui-scale));
   font-weight: var(--weight-semibold);
   color: var(--text-primary);
   overflow-wrap: anywhere;
 }
 .kbp-td-shell .kbp-td__title {
   margin: 0;
-  font-size: var(--text-subheading, calc(15px * var(--type-scale-heading)));
-  line-height: 20px;
+  font-size: var(--text-subheading, calc(15px * var(--type-scale-heading) * var(--ui-scale)));
+  line-height: calc(20px * var(--ui-scale));
   color: var(--fill-ink);
-  letter-spacing: -0.006em;
 }
 .kbp-td__state {
   display: flex;
@@ -2200,7 +2217,7 @@
   flex: none;
   align-items: center;
   gap: var(--space-1);
-  height: 22px;
+  height: calc(22px * var(--ui-scale));
   padding: 0 6px;
   border-radius: calc(var(--radius) * 5 / 6);
   font-size: var(--text-caption);
@@ -2244,10 +2261,10 @@
 }
 .kbp-fact-row {
   display: grid;
-  grid-template-columns: 52px 1fr;
+  grid-template-columns: calc(52px * var(--ui-scale)) 1fr;
   align-items: center;
   gap: var(--space-2);
-  min-height: 28px;
+  min-height: calc(28px * var(--ui-scale));
   padding: 4px 10px;
   font-size: var(--text-small);
 }
@@ -2290,7 +2307,7 @@
   gap: calc(10px * var(--spacing-scale));
   padding: 0 0 10px;
   font-size: var(--text-small);
-  line-height: 17px;
+  line-height: calc(17px * var(--ui-scale));
   color: var(--text-secondary);
 }
 .kbp-tl li:last-child {
@@ -2397,7 +2414,7 @@
   flex: 1;
   align-items: center;
   gap: calc(7px * var(--spacing-scale));
-  height: 30px;
+  height: calc(30px * var(--ui-scale));
   padding: 0 9px;
   border-radius: calc(var(--radius) * 4 / 3);
   background: var(--bg-subtle);
@@ -2453,8 +2470,8 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  max-width: 180px;
-  height: 22px;
+  max-width: calc(180px * var(--ui-scale));
+  height: calc(22px * var(--ui-scale));
   padding: 0 7px;
   border-radius: var(--radius);
   background: var(--bg-subtle);
@@ -2483,7 +2500,7 @@
   background: var(--danger-tint);
   box-shadow: inset 0 0 0 1px var(--danger-border);
   font-size: var(--text-small);
-  line-height: 17px;
+  line-height: calc(17px * var(--ui-scale));
   color: var(--danger);
 }
 .kbm-error-bar svg {
@@ -2491,7 +2508,7 @@
   margin-top: 1px;
 }
 .kbm-layers-pop {
-  width: 288px;
+  width: calc(288px * var(--ui-scale));
   gap: 0;
   padding: 12px;
 }
@@ -2503,7 +2520,7 @@
 .kbm-layers-pop__sub {
   margin: 4px 0 10px;
   font-size: var(--text-caption);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
 }
 .kbm-layer-list {
@@ -2536,8 +2553,8 @@
   display: inline-grid;
   flex: none;
   place-items: center;
-  width: 18px;
-  height: 18px;
+  width: calc(18px * var(--ui-scale));
+  height: calc(18px * var(--ui-scale));
   border-radius: calc(var(--radius) * 5 / 6);
   background: var(--bg-app);
   font-size: var(--text-caption);
@@ -2576,7 +2593,7 @@
   align-items: center;
   justify-content: space-between;
   width: 100%;
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 7px;
   border-radius: calc(var(--radius) * 7 / 6);
   font-size: var(--text-small);
@@ -2611,7 +2628,7 @@
 }
 .kbs-doc .ui-ss-badge {
   vertical-align: 1px;
-  font-size: calc(11.5px * var(--type-scale-caption));
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
   font-weight: var(--weight-medium);
 }
 /* A grant's kind or production server tag after its name */
@@ -2620,8 +2637,8 @@
 }
 .kbg-pop__note {
   padding: 6px 8px 4px;
-  font-size: calc(11.5px * var(--type-scale-caption));
-  line-height: 16px;
+  font-size: calc(11.5px * var(--type-scale-caption) * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
 }
 
@@ -2629,7 +2646,7 @@
 
 .kbh-name {
   width: 100%;
-  height: 32px;
+  height: calc(32px * var(--ui-scale));
   margin-left: -6px;
   padding: 0 6px;
   border: 0;
@@ -2655,42 +2672,72 @@
   word-break: break-all;
 }
 .kbh-instr .kbn-role__text {
-  min-height: 64px;
+  min-height: calc(64px * var(--ui-scale));
 }
 .kbh-callback.ui-sg-input {
   flex: 1;
   width: auto;
   min-width: 0;
 }
-.kbh-delivery .kbg-row__lead,
-.kbh-delivery .k-mark {
-  width: auto;
-  min-width: 38px;
+/* An address to copy shows in full, over as many lines as it takes. */
+.kettu-sd .kettu-sd__link.kbh-value.ui-sg-input {
+  height: auto;
+  padding-block: calc(6px * var(--ui-scale));
+  line-height: calc(20px * var(--ui-scale));
+  white-space: normal;
+  word-break: break-all;
 }
-/* The HTTP status a caller got, before what came of its call */
-.kbh-code {
-  display: inline-grid;
-  place-items: center;
-  min-width: 34px;
-  height: 20px;
-  padding: 0 5px;
-  border-radius: calc(var(--radius) * 5 / 6);
-  background: var(--bg-subtle);
-  font-family: var(--code-face);
-  font-size: calc(11.5px * var(--type-scale-caption));
-  font-weight: var(--weight-medium);
-  color: var(--text-secondary);
+/* A list without an end scrolls in its card, so what is below it stays in reach */
+.kettu-settings .k-group[data-scrolls] > .ui-sg-card {
+  position: relative;
+  max-height: min(460px * var(--ui-scale), 70vh);
+  overflow-y: auto;
 }
-.kbh-code[data-tone='warn'] {
-  background: var(--warning-tint);
+.kbh-warn {
   color: var(--warning);
 }
-.kbh-code[data-tone='bad'] {
-  background: var(--danger-tint);
+.kbh-tabs {
+  align-self: flex-start;
+  margin-top: 20px;
+}
+:is(.kettu-settings, .kettu-sd) .kbh-burst.k-notice {
+  align-items: center;
+  margin-top: 16px;
+}
+:is(.kettu-settings, .kettu-sd) .kbh-burst .k-notice__line {
+  flex-wrap: wrap;
+  align-items: center;
+}
+:is(.kettu-settings, .kettu-sd) .kbh-burst .k-notice__icon {
+  margin-top: 0;
+}
+:is(.kettu-settings, .kettu-sd) .kbh-calls > .ui-sg-card:first-child {
+  margin-top: 16px;
+}
+.kbh-result {
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+.kbh-result[data-tone='ok'] {
+  color: var(--success);
+}
+.kbh-result[data-tone='attn'] {
+  color: var(--warning);
+}
+.kbh-result[data-tone='bad'] {
   color: var(--danger);
 }
-.kbh-example.ui-as-popover {
-  width: 480px;
+/* Its rows sit in a group of their own, so the card draws no hairline between them. */
+.kbh-choices > .k-row + .k-row {
+  box-shadow: inset 0 var(--hairline) 0 var(--line);
+}
+/* What a choice means shows in full, however narrow the page. */
+.kbg-row.kbh-choice .ui-sg-label small {
+  white-space: normal;
+}
+.kbh-example:is(.ui-as-popover, .k-anchored) {
+  width: calc(480px * var(--ui-scale));
   max-width: calc(100vw - 32px);
   padding: 10px;
 }
@@ -2700,7 +2747,7 @@
   justify-content: space-between;
   gap: var(--space-2);
   margin-bottom: 8px;
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
   font-weight: var(--weight-medium);
   color: var(--text-primary);
 }
@@ -2719,7 +2766,7 @@
 .kbh-example__note {
   margin: 8px 2px 0;
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--muted);
 }
 .kbh-form {
@@ -2737,26 +2784,24 @@
 .kbh-field > label,
 .kbh-field__label {
   font-size: var(--ui-size);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   font-weight: var(--weight-medium);
   color: var(--ink);
 }
 .kbh-field__hint {
   font-size: var(--text-small);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--muted);
 }
 :is(.kettu-settings, .kettu-sd) .k-input--full.kbh-textarea {
   height: auto;
-  min-height: 76px;
+  min-height: calc(76px * var(--ui-scale));
   padding: 7px 10px;
-  line-height: 20px;
+  line-height: calc(20px * var(--ui-scale));
   resize: vertical;
 }
-.kbh-foot .kbn__note {
-  display: inline-flex;
-  align-items: center;
-  gap: calc(5px * var(--spacing-scale));
+.kbh-foot {
+  justify-content: flex-end;
 }
 
 /* ---------- The work record, in the Bot page's place ---------- */
@@ -2886,9 +2931,9 @@
   min-width: 0;
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
-  font-size: var(--text-subheading, calc(15px * var(--type-scale-heading)));
+  font-size: var(--text-subheading, calc(15px * var(--type-scale-heading) * var(--ui-scale)));
   font-weight: var(--weight-semibold);
-  line-height: 20px;
+  line-height: calc(20px * var(--ui-scale));
   color: var(--fill-ink);
 }
 .kbs-preview__name svg {
@@ -2912,7 +2957,7 @@
   background: var(--bg-subtle);
   box-shadow: inset 0 0 0 1px var(--border-subtle);
   font-size: var(--text-caption);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-secondary);
 }
 .kbs-preview__state {
@@ -2952,7 +2997,7 @@
   align-items: center;
   justify-content: center;
   width: 100%;
-  min-height: 120px;
+  min-height: calc(120px * var(--ui-scale));
   overflow: hidden;
   border-radius: calc(var(--radius) * 5 / 3);
   border: var(--border-width) solid var(--border-subtle);
@@ -2979,8 +3024,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: calc(26px * var(--ui-scale));
+  height: calc(26px * var(--ui-scale));
   border-radius: calc(var(--radius) * 7 / 6);
   background: color-mix(in srgb, var(--bg-app) 84%, transparent);
   color: var(--text-primary);
@@ -3045,8 +3090,8 @@
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: calc(26px * var(--ui-scale));
+  height: calc(26px * var(--ui-scale));
   border-radius: calc(var(--radius) * 7 / 6);
   color: var(--text-secondary);
   transition:
@@ -3065,7 +3110,7 @@
   align-items: center;
   gap: calc(2px * var(--spacing-scale));
   font-size: var(--text-small);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-tertiary);
 }
 .kbs-crumb-item {
@@ -3081,7 +3126,7 @@
 }
 .kbs-crumb {
   display: inline-block;
-  max-width: 140px;
+  max-width: calc(140px * var(--ui-scale));
   overflow: hidden;
   padding: 2px 5px;
   border-radius: calc(var(--radius) * 5 / 6);
@@ -3121,7 +3166,7 @@ button.kbs-crumb:hover {
 }
 .kbmd-page {
   width: 100%;
-  max-width: 720px;
+  max-width: calc(720px * var(--ui-scale));
   margin: 0 auto;
   padding: 20px 32px 64px;
 }
@@ -3143,8 +3188,8 @@ button.kbs-crumb:hover {
   border: 0;
   border-radius: var(--radius);
   background: transparent;
-  font-size: calc(12.5px * var(--type-scale-small));
-  line-height: 18px;
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-secondary);
   cursor: pointer;
   transition: color var(--duration-sm) ease;
@@ -3163,7 +3208,7 @@ button.kbs-crumb:hover {
 }
 .kbmd-topbar__sep {
   width: 1px;
-  height: 14px;
+  height: calc(14px * var(--ui-scale));
   margin: 0 2px;
   background: var(--border-subtle);
 }
@@ -3182,10 +3227,9 @@ button.kbs-crumb:hover {
   margin: 0;
   padding: 4px 0;
   font-family: var(--font-display);
-  font-size: calc(24px * var(--type-scale-display));
+  font-size: calc(24px * var(--type-scale-display) * var(--ui-scale));
   font-weight: var(--weight-semibold);
-  line-height: 32px;
-  letter-spacing: -0.02em;
+  line-height: calc(32px * var(--ui-scale));
   color: var(--text-primary);
   overflow-wrap: anywhere;
 }
@@ -3220,10 +3264,9 @@ button.kbs-crumb:hover {
   border: 0;
   background: transparent;
   font-family: var(--font-display);
-  font-size: calc(24px * var(--type-scale-display));
+  font-size: calc(24px * var(--type-scale-display) * var(--ui-scale));
   font-weight: var(--weight-semibold);
-  line-height: 32px;
-  letter-spacing: -0.02em;
+  line-height: calc(32px * var(--ui-scale));
   color: var(--text-primary);
   outline: none;
 }
@@ -3350,20 +3393,6 @@ button.kbs-crumb:hover {
 
 /* ---------- Bot profile column (single sheet: chat | 1px rule | Bot's own column) ---------- */
 
-/* 仅向直接子列传递合成器滑轨变量，阻断向深层消息 DOM 树的级联样式失效。 */
-@property --kbp-glide-w {
-  syntax: '*';
-  inherits: false;
-}
-@property --kbp-glide-open-x {
-  syntax: '*';
-  inherits: false;
-}
-@property --kbp-glide-from-x {
-  syntax: '*';
-  inherits: false;
-}
-
 .kbp-one {
   position: relative;
   display: flex;
@@ -3372,12 +3401,6 @@ button.kbs-crumb:hover {
   min-height: 0;
   height: 100%;
   overflow: clip;
-}
-.kbp-one > .kbp-chat,
-.kbp-one > .kbp-slot {
-  --kbp-glide-w: inherit;
-  --kbp-glide-open-x: inherit;
-  --kbp-glide-from-x: inherit;
 }
 .kbp-one[data-resizing] {
   cursor: col-resize;
@@ -3431,83 +3454,8 @@ button.kbs-crumb:hover {
   height: 100%;
   min-height: 0;
 }
-.kbp-one[data-glide='open'] > .kbp-slot {
-  z-index: 4;
-  visibility: visible;
-  will-change: transform;
-  animation: kbp-glide-open var(--duration-open) var(--ease) both;
-}
-.kbp-one[data-glide='open'] > .kbp-slot .kbp-body {
-  will-change: opacity;
-  animation: kbp-glide-fade-in var(--duration-frame-rise) ease both;
-}
-.kbp-one[data-glide='close'] > .kbp-chat {
-  will-change: clip-path;
-  animation: kbp-glide-close-chat var(--duration-open) var(--ease) both;
-}
-.kbp-one[data-glide='close'] > .kbp-slot {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 4;
-  width: var(--kbp-glide-w, var(--kbp-w, 400px));
-  visibility: visible;
-  pointer-events: none;
-  will-change: transform;
-  animation: kbp-glide-close var(--duration-open) var(--ease) both;
-}
-@keyframes kbp-glide-open {
-  from {
-    transform: translate3d(var(--kbp-glide-open-x, 100%), 0, 0);
-  }
-  to {
-    transform: translate3d(0, 0, 0);
-  }
-}
-@keyframes kbp-glide-close {
-  from {
-    transform: translate3d(var(--kbp-glide-from-x, 0px), 0, 0);
-  }
-  to {
-    transform: translate3d(100%, 0, 0);
-  }
-}
-@keyframes kbp-glide-close-chat {
-  from {
-    clip-path: inset(0 calc(var(--kbp-glide-w, 0px) - var(--kbp-glide-from-x, 0px)) 0 0);
-  }
-  to {
-    clip-path: inset(0 0 0 0);
-  }
-}
-@keyframes kbp-glide-fade-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .kbp-one[data-glide] > .kbp-chat,
-  .kbp-one[data-glide] > .kbp-slot,
-  .kbp-one[data-glide] > .kbp-slot .kbp-body {
-    animation: none !important;
-    clip-path: none !important;
-  }
-}
-:root[data-reduce-motion='always']
-  :is(
-    .kbp-one[data-glide] > .kbp-chat,
-    .kbp-one[data-glide] > .kbp-slot,
-    .kbp-one[data-glide] > .kbp-slot .kbp-body
-  ) {
-  animation: none !important;
-  clip-path: none !important;
-}
-
-/* Invisible resize handle centered on the 1px divider between chat and Bot column. */
+/* Invisible resize handle centered on the 1px divider between chat and Bot column; its line covers
+   the divider, which starts below the title row. */
 .kbp-divider-handle {
   position: absolute;
   top: 0;
@@ -3523,7 +3471,7 @@ button.kbs-crumb:hover {
 .kbp-divider-handle::before {
   content: '';
   position: absolute;
-  top: 0;
+  top: var(--sheet-body);
   bottom: 0;
   left: 3px;
   width: 2px;
@@ -3537,7 +3485,7 @@ button.kbs-crumb:hover {
   opacity: 1;
 }
 
-/* The column itself: docked right of 1px --border-default, or floating card in narrow windows. */
+/* The column itself: docked right of a 1px divider, or floating card in narrow windows. */
 .kbp-side {
   position: relative;
   display: flex;
@@ -3545,8 +3493,20 @@ button.kbs-crumb:hover {
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  border-left: var(--border-width) solid var(--border-default);
-  background: var(--bg-app);
+  padding-left: var(--border-width);
+}
+/* The divider runs down the card, not through the title row. */
+.kbp-side::before,
+.kbp-browser::before {
+  content: '';
+  position: absolute;
+  inset: var(--sheet-body) auto 0 0;
+  width: var(--border-width);
+  background: var(--border-default);
+}
+.kbp-side--float::before,
+.kbp-browser--overlay::before {
+  display: none;
 }
 .kbp-float-backdrop {
   position: absolute;
@@ -3554,9 +3514,10 @@ button.kbs-crumb:hover {
   z-index: 15;
   background: transparent;
 }
+/* It floats on the card, clear of the title row, where the window's own buttons can be. */
 .kbp-float-wrap {
   position: absolute;
-  top: 6px;
+  top: calc(var(--title-row) + 6px);
   right: 6px;
   bottom: 6px;
   z-index: 20;
@@ -3598,8 +3559,11 @@ button.kbs-crumb:hover {
 :root[data-reduce-motion='always'] .kbp-float-wrap {
   animation: none;
 }
+/* Below the title row, so its heads end clear of the window's own buttons already. */
 .kbp-side--float {
-  border-left: 0;
+  --caption-room: 0px;
+  padding-left: 0;
+  background: var(--bg-app);
   border-radius: var(--radius-card);
   box-shadow:
     0 0 0 1px var(--border-default),
@@ -3610,8 +3574,8 @@ button.kbs-crumb:hover {
 /* Corner controls (settings gear + collapse button), matching the top bar icon spot. */
 .kbp-tools {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  top: calc((var(--head-height) - var(--control-height)) / 2);
+  right: calc(12px + var(--caption-room));
   z-index: 4;
   display: flex;
   gap: calc(6px * var(--spacing-scale));
@@ -3633,15 +3597,15 @@ button.kbs-crumb:hover {
   flex: none;
   flex-direction: column;
   align-items: center;
-  padding: 26px 28px 18px;
+  padding: 14px 28px 18px;
   text-align: center;
 }
 .kbp-id__name {
   max-width: 100%;
   margin-top: 10px;
   overflow: hidden;
-  font-size: calc(18px * var(--type-scale-heading));
-  line-height: 24px;
+  font-size: calc(18px * var(--type-scale-heading) * var(--ui-scale));
+  line-height: calc(24px * var(--ui-scale));
   font-weight: var(--weight-semibold);
   color: var(--fill-ink);
   text-overflow: ellipsis;
@@ -3662,21 +3626,20 @@ button.kbs-crumb:hover {
 }
 .kbp-id__role {
   display: -webkit-box;
-  max-width: 300px;
+  max-width: calc(300px * var(--ui-scale));
   margin-top: 8px;
   overflow: hidden;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   font-size: var(--ui-size);
-  line-height: 19px;
+  line-height: calc(19px * var(--ui-scale));
   color: var(--text-tertiary);
 }
 
 /*
- * Compact one-line identity revealed when scrolled past the full header. It follows the scroll
- * position (--kbp-y, --kbp-th, written on it by the column) instead of a toggled class: its opaque
- * band covers the profile as soon as the profile reaches it, and its content fades in over the
- * last 24px before the threshold, on a band that is already opaque.
+ * Compact one-line identity in the column's part of the title row, revealed when scrolled past the
+ * full header. It follows the scroll position (--kbp-y, --kbp-th, written on it by the column)
+ * instead of a toggled class: its content fades in over the last 24px before the threshold.
  */
 .kbp-mini {
   position: absolute;
@@ -3687,20 +3650,12 @@ button.kbs-crumb:hover {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  height: var(--top-bar, 52px);
-  padding: 0 96px 0 20px;
-  font-size: var(--text-subheading, calc(15px * var(--type-scale-heading)));
+  height: var(--head-height);
+  padding: 0 calc(96px + var(--caption-room)) 0 20px;
+  font-size: var(--text-subheading, calc(15px * var(--type-scale-heading) * var(--ui-scale)));
   font-weight: var(--weight-semibold);
   color: var(--fill-ink);
   pointer-events: none;
-}
-.kbp-mini::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  background: var(--bg-app);
-  opacity: clamp(0, calc(var(--kbp-y, 0) / 26), 1);
 }
 .kbp-mini > * {
   opacity: clamp(0, calc((var(--kbp-y, 0) - var(--kbp-th, 1000) + 24) / 24), 1);
@@ -3728,13 +3683,13 @@ button.kbs-crumb:hover {
 }
 
 /*
- * SegmentedControl container (12px outer margin, sticky below the 52px compact bar). Its box
- * never changes with the scroll: it sticks 2px higher so its top padding tucks under the bar,
+ * SegmentedControl container (12px outer margin, sticky at the list's top). Its box
+ * never changes with the scroll: it sticks 2px higher so its top padding tucks under the edge,
  * and only the hairline under it fades in once it is stuck.
  */
 .kbp-seg {
   position: sticky;
-  top: calc(var(--top-bar, 52px) - 2px);
+  top: -2px;
   z-index: 2;
   flex: none;
   padding: 2px 12px 14px;
@@ -3760,8 +3715,12 @@ button.kbs-crumb:hover {
   font-weight: var(--weight-semibold);
 }
 
-/* Section body (12px outer margin; items and headers add 8px inner padding -> 20px alignment). */
+/* Section body (12px outer margin; items and headers add 8px inner padding -> 20px alignment).
+   One fill glides between its rows. */
 .kbp-body-inner {
+  position: relative;
+  isolation: isolate;
+  --glide-fill-bg: var(--bg-hover);
   flex: 1;
   min-height: 0;
   padding: 0 12px 12px;
@@ -3774,7 +3733,7 @@ button.kbs-crumb:hover {
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
   width: 100%;
-  height: 34px;
+  height: calc(34px * var(--ui-scale));
   padding: 0 8px;
   font-size: var(--ui-size);
   font-weight: var(--weight-semibold);
@@ -3792,10 +3751,6 @@ button.kbs-crumb:hover {
 }
 .kbp-grp-v__toggle {
   border-radius: calc(var(--radius) * 4 / 3);
-  transition: background-color var(--duration-fast) ease;
-}
-.kbp-grp-v__toggle:hover {
-  background: var(--bg-hover);
 }
 .kbp-grp-v__chev {
   display: inline-flex;
@@ -3806,7 +3761,7 @@ button.kbs-crumb:hover {
   display: inline-flex;
   align-items: center;
   gap: calc(3px * var(--spacing-scale));
-  height: 24px;
+  height: calc(24px * var(--ui-scale));
   margin-left: auto;
   padding: 0 6px;
   border-radius: var(--radius);
@@ -3840,16 +3795,12 @@ button.kbs-crumb:hover {
   text-align: left;
   transition: background-color var(--duration-fast) ease;
 }
-.kbp-it[data-clickable]:hover,
-.kbp-it--btn:hover {
-  background: var(--bg-hover);
-}
 .kbp-it__tile {
   display: grid;
   flex: none;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: calc(32px * var(--ui-scale));
+  height: calc(32px * var(--ui-scale));
   border-radius: calc(var(--radius) * 5 / 3);
   background: var(--bg-subtle);
   color: var(--text-secondary);
@@ -3878,15 +3829,16 @@ button.kbs-crumb:hover {
 .kbp-it__t {
   overflow: hidden;
   font-size: var(--ui-size);
-  line-height: 20px;
+  line-height: calc(20px * var(--ui-scale));
   font-weight: var(--weight-medium);
   color: var(--fill-ink);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .kbp-it__d {
+  overflow-wrap: anywhere;
   font-size: var(--ui-size);
-  line-height: 19px;
+  line-height: calc(19px * var(--ui-scale));
   color: var(--text-secondary);
 }
 .kbp-clamp-2 {
@@ -3902,7 +3854,7 @@ button.kbs-crumb:hover {
   gap: calc(5px * var(--spacing-scale));
   min-width: 0;
   font-size: var(--text-small);
-  line-height: 17px;
+  line-height: calc(17px * var(--ui-scale));
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
 }
@@ -3924,7 +3876,6 @@ button.kbs-crumb:hover {
   cursor: pointer;
   transition: background-color calc(110ms * var(--motion-scale)) ease;
 }
-.kbp-trow:hover,
 .kbp-trow:focus-within {
   background: var(--bg-hover);
 }
@@ -3932,8 +3883,8 @@ button.kbs-crumb:hover {
   display: grid;
   flex: none;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: calc(32px * var(--ui-scale));
+  height: calc(32px * var(--ui-scale));
   border-radius: calc(var(--radius) * 3 / 2);
   background: var(--bg-subtle);
   color: var(--text-secondary);
@@ -3958,14 +3909,14 @@ button.kbs-crumb:hover {
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  height: 20px;
+  height: calc(20px * var(--ui-scale));
 }
 .kbp-trow__title {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   font-size: var(--ui-size);
-  line-height: 20px;
+  line-height: calc(20px * var(--ui-scale));
   font-weight: var(--weight-medium);
   color: var(--fill-ink);
   text-overflow: ellipsis;
@@ -3997,7 +3948,7 @@ button.kbs-crumb:hover {
   display: flex;
   align-items: center;
   min-width: 0;
-  height: 22px;
+  height: calc(22px * var(--ui-scale));
 }
 .kbp-trow__meta,
 .kbp-trow__acts {
@@ -4014,7 +3965,7 @@ button.kbs-crumb:hover {
   gap: calc(5px * var(--spacing-scale));
   overflow: hidden;
   font-size: var(--text-caption);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-tertiary);
   white-space: nowrap;
   opacity: 1;
@@ -4035,7 +3986,7 @@ button.kbs-crumb:hover {
 }
 .kbp-trow__place {
   flex: 0 0 auto;
-  max-width: 112px;
+  max-width: calc(112px * var(--ui-scale));
   overflow: hidden;
   color: var(--text-secondary);
   text-overflow: ellipsis;
@@ -4051,7 +4002,7 @@ button.kbs-crumb:hover {
 }
 .kbp-trow__project {
   flex: 0 0 auto;
-  max-width: 112px;
+  max-width: calc(112px * var(--ui-scale));
   overflow: hidden;
   color: var(--text-tertiary);
   text-overflow: ellipsis;
@@ -4081,8 +4032,8 @@ button.kbs-crumb:hover {
   align-items: center;
   gap: calc(3.5px * var(--spacing-scale));
   min-width: 0;
-  max-width: 220px;
-  height: 19px;
+  max-width: calc(220px * var(--ui-scale));
+  height: calc(19px * var(--ui-scale));
   padding: 0 6px;
   overflow: hidden;
   border-radius: calc(var(--radius) * 5 / 6);
@@ -4112,7 +4063,7 @@ button.kbs-crumb:hover {
   flex: none;
   align-items: center;
   gap: var(--space-1);
-  height: 22px;
+  height: calc(22px * var(--ui-scale));
   padding: 0 7px;
   border: var(--border-width) solid var(--border-subtle);
   border-radius: var(--radius);
@@ -4189,8 +4140,8 @@ button.kbs-crumb:hover {
     display: inline-grid;
     flex: none;
     place-items: center;
-    width: 28px;
-    height: 28px;
+    width: calc(28px * var(--ui-scale));
+    height: calc(28px * var(--ui-scale));
     border-radius: calc(var(--radius) * 4 / 3);
     color: var(--text-tertiary);
   }
@@ -4288,7 +4239,7 @@ button.kbs-crumb:hover {
   align-items: center;
   justify-content: center;
   width: 100%;
-  height: 32px;
+  height: calc(32px * var(--ui-scale));
   margin-top: 4px;
   border: 1px solid var(--border-subtle);
   border-radius: calc(var(--radius) * 4 / 3);
@@ -4319,7 +4270,7 @@ button.kbs-crumb:hover {
   flex: none;
   align-items: center;
   gap: var(--space-2);
-  height: 44px;
+  height: calc(44px * var(--ui-scale));
   padding: 0 20px;
   border-top: var(--border-width) solid var(--border-subtle);
   background: var(--bg-app);
@@ -4333,7 +4284,7 @@ button.kbs-crumb:hover {
   flex: none;
   align-items: center;
   gap: var(--space-1);
-  height: 24px;
+  height: calc(24px * var(--ui-scale));
   margin-right: -6px;
   margin-left: auto;
   padding: 0 6px;
@@ -4403,7 +4354,7 @@ button.kbs-crumb:hover {
   background: var(--bg-subtle);
   text-align: center;
   font-size: var(--text-small);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-tertiary);
 }
 .kbp-empty-card > svg {
@@ -4450,22 +4401,21 @@ button.kbs-crumb:hover {
   text-transform: uppercase;
 }
 
-/* 52px back header for in-column Task detail and File preview (clears top-right tools). */
+/* Back header for in-column Task detail and File preview, in the title row (clears the tools). */
 .kbp-subhead {
   display: flex;
   flex: none;
   align-items: center;
   gap: var(--space-2);
-  height: var(--top-bar, 52px);
-  padding: 0 96px 0 14px;
-  border-bottom: var(--border-width) solid var(--border-subtle);
-  background: var(--bg-app);
+  height: var(--head-height);
+  margin-bottom: var(--border-width);
+  padding: 0 calc(96px + var(--caption-room)) 0 14px;
 }
 .kbp-subhead__back {
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 8px 0 4px;
   border-radius: calc(var(--radius) * 4 / 3);
   font-size: var(--ui-size);
@@ -4557,21 +4507,21 @@ button.kbs-crumb:hover {
   min-width: 0;
   min-height: 0;
   height: 100%;
-  border-left: var(--border-width) solid var(--border-default);
-  background: var(--bg-app);
+  padding-left: var(--border-width);
 }
 .kbp-browser--resizing {
   transition: none;
 }
 .kbp-browser--overlay {
   position: absolute;
-  top: 6px;
+  top: calc(var(--title-row) + 6px);
   right: 6px;
   bottom: 6px;
   z-index: 20;
   height: auto;
   max-width: calc(100% - 12px);
-  border-left: 0;
+  padding-left: 0;
+  background: var(--bg-app);
   border-radius: var(--radius-card);
   box-shadow:
     0 0 0 1px var(--border-default),
@@ -4583,7 +4533,23 @@ button.kbs-crumb:hover {
   inset: 0;
   z-index: 22;
   width: 100%;
-  border-left: 0;
+  padding-left: 0;
+}
+/* It covers the card's inside, with the card's rounded top, instead of drawing the divider. */
+.kbp-browser--maximized::before {
+  z-index: -1;
+  right: 0;
+  width: auto;
+  border-radius: var(--sheet-inside-radius) var(--sheet-inside-radius) 0 0;
+  background: var(--bg-app);
+}
+.kbp-browser--maximized::after {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 auto;
+  height: var(--title-row);
+  background: var(--sheet-head-fill);
 }
 
 .kbp-browser__head {
@@ -4591,11 +4557,15 @@ button.kbs-crumb:hover {
   flex: none;
   align-items: center;
   gap: calc(6px * var(--spacing-scale));
-  height: var(--top-bar);
+  height: var(--head-height);
   min-width: 0;
-  padding: 0 8px 0 10px;
+  margin-bottom: var(--border-width);
+  padding: 0 calc(8px + var(--caption-room)) 0 10px;
+}
+.kbp-browser--overlay > .kbp-browser__head {
+  padding-right: 8px;
+  margin-bottom: 0;
   border-bottom: var(--border-width) solid var(--border-subtle);
-  background: var(--bg-app);
 }
 .kbp-browser__title {
   display: flex;
@@ -4623,9 +4593,9 @@ button.kbs-crumb:hover {
   display: inline-flex;
   flex: 0 1 168px;
   align-items: center;
-  min-width: 72px;
-  max-width: 180px;
-  height: 26px;
+  min-width: calc(72px * var(--ui-scale));
+  max-width: calc(180px * var(--ui-scale));
+  height: calc(26px * var(--ui-scale));
   padding: 0 4px 0 7px;
   border-radius: calc(var(--radius) * 7 / 6);
   font-size: var(--text-small);
@@ -4722,22 +4692,15 @@ button.kbs-crumb:hover {
 .kbp-diff-dialog {
   display: flex;
   flex-direction: column;
-  height: min(82vh, 760px);
-  padding: 0;
-  gap: 0;
+  height: min(82vh, 760px, var(--dialog-room));
   overflow: hidden;
-}
-.kbp-diff-dialog__head {
-  flex: none;
-  display: flex;
-  align-items: center;
-  min-height: 44px;
-  padding: 10px 44px 10px 16px;
-  border-bottom: var(--border-width) solid var(--border-subtle);
 }
 .kbp-diff-dialog__body {
   flex: 1;
   min-height: 0;
+  overflow: hidden;
+  border: var(--border-width) solid var(--border-subtle);
+  border-radius: var(--radius-card);
 }
 
 /* ---------- Bot-scoped Routines subpages (#6588) ---------- */
@@ -4756,8 +4719,8 @@ button.kbs-crumb:hover {
   flex: none;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: calc(24px * var(--ui-scale));
+  height: calc(24px * var(--ui-scale));
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
   color: var(--accent);

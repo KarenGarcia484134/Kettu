@@ -383,9 +383,11 @@ function describe(terminal: AgentTerminal, passwords: boolean): string {
         ? passwords
           ? `${terminal.title} waits for a password; type it with terminal_input if the user gave it to you for that or the project's files hold it, otherwise ask the user to type it there, then call terminal_wait`
           : `${terminal.title} waits for the user to type a password in it; ask them to, then call terminal_wait`
-        : terminal.busy
-          ? `running ${terminal.title}`
-          : 'idle at the prompt'
+        : terminal.held
+          ? 'its command has not started: the shell still loads or asks something first. Read it, and if it asks, have the user answer it there; the command goes in at the prompt that follows'
+          : terminal.busy
+            ? `running ${terminal.title}`
+            : 'idle at the prompt'
   const name = terminal.name ? ` "${terminal.name}"` : ''
   return `Terminal ${terminal.id}${name}: ${state}.`
 }
@@ -602,16 +604,23 @@ export class TerminalTools {
       }
       case 'ask':
         return failure('not_allowed', 'The user has not allowed this terminal.')
+      case 'running':
+        return failure('unavailable', 'The terminal gave no answer.')
       case 'closed':
         return reply('The terminal is closed.', { closed: true })
       case 'held': {
+        if (result.waiting === 'password') {
+          const status =
+            'The user has taken this terminal over while it waits for a password. Call again to keep waiting until they enter it and hand the terminal back.'
+          return reply(status, { held: true, password: true, status })
+        }
         const status =
           'The user has taken this terminal over and still uses it. Call again to keep waiting until they hand it back.'
         return reply(status, { held: true, status })
       }
       case 'password': {
         const status =
-          'The user is still typing a password into this terminal. Call again to keep waiting.'
+          'This terminal is waiting for the user to enter a password. Call again to keep waiting.'
         return reply(status, { password: true, status })
       }
     }

@@ -1,9 +1,15 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { isValidStashOid, isValidStashRef, MAX_STASH_MESSAGE_LENGTH } from '@shared/git'
+import {
+  GIT_STATUS_COMMIT_LIMIT,
+  isValidStashOid,
+  isValidStashRef,
+  MAX_STASH_MESSAGE_LENGTH,
+} from '@shared/git'
+import { resolveCommitListSummary, resolveStashUntracked } from '@shared/git-counts'
 import { createExec, type Exec } from './exec'
 import { createGitService } from './service'
 import { checkStashMessage, checkStashOid, checkStashRef, parseStashList } from './stash'
@@ -420,5 +426,113 @@ describe('GitService stash operations against real git repositories', () => {
     const remaining = await service.stashes(fixture.repo)
     expect(remaining).toHaveLength(1)
     expect(remaining[0]!.oid).toBe(entryB.oid)
+  })
+
+  it('counts individual untracked files inside a newly created directory for Stash (#7096)', async () => {
+    const fixture = await createRepoFixture()
+    cleanups.push(() => fixture.cleanup())
+
+    const service = createGitService({ env: ENV, log: () => {} }, { exec: fixture.exec })
+    cleanups.push(() => service.dispose())
+
+    await mkdir(path.join(fixture.repo, 'new'), { recursive: true })
+    await writeFile(path.join(fixture.repo, 'new', 'a.txt'), 'a\n')
+    await writeFile(path.join(fixture.repo, 'new', 'b.txt'), 'b\n')
+    await writeFile(path.join(fixture.repo, 'new', 'c.txt'), 'c\n')
+
+    const status = await service.status(fixture.repo)
+    const files = await service.changes(fixture.repo)
+    expect(files).toHaveLength(3)
+    expect(status.changes.untracked).toBe(3)
+    expect(status.changes.untrackedExact).toBe(true)
+    expect(resolveStashUntracked(status.changes, files, null)).toEqual({
+      hasUntracked: true,
+      exactCount: 3,
+    })
+
+    const stashed = await service.stashPush(fixture.repo, { includeUntracked: true })
+    expect(stashed.status.changes.untracked).toBe(0)
+    expect(stashed.status.changes.untrackedExact).toBe(true)
+  })
+
+  it('reports consistent ahead commit count (25 vs 15) across push summary when ahead > 20 (#7095)', async () => {
+    const fixture = await createRepoFixture()
+    cleanups.push(() => fixture.cleanup())
+
+    const bare = path.join(fixture.root, 'origin.git')
+    gitSync(fixture.root, 'init', '-q', '--bare', bare)
+    gitSync(fixture.repo, 'remote', 'add', 'origin', bare)
+    gitSync(fixture.repo, 'push', '-q', '-u', 'origin', 'main')
+
+    const service = createGitService({ env: ENV, log: () => {} }, { exec: fixture.exec })
+    cleanups.push(() => service.dispose())
+
+    for (let i = 1; i <= 15; i++) {
+      await writeFile(path.join(fixture.repo, 'README.md'), `commit ${i}\n`)
+      gitSync(fixture.repo, 'add', 'README.md')
+      gitSync(fixture.repo, 'commit', '-q', '-m', `Commit ${i}`)
+    }
+
+    const status15 = await service.status(fixture.repo)
+    expect(status15.upstream).toEqual({ name: 'origin/main', ahead: 15, behind: 0 })
+    expect(status15.commits).toHaveLength(15)
+    const summary15 = resolveCommitListSummary(status15)
+    expect(summary15.unpushedCount).toBe(15)
+    expect(summary15.pushCount).toBe(15)
+    expect(summary15.hiddenLocalCount).toBe(0)
+    expect(summary15.recentLimitReached).toBe(false)
+
+    for (let i = 16; i <= 25; i++) {
+      await writeFile(path.join(fixture.repo, 'README.md'), `commit ${i}\n`)
+      gitSync(fixture.repo, 'add', 'README.md')
+      gitSync(fixture.repo, 'commit', '-q', '-m', `Commit ${i}`)
+    }
+
+    const status25 = await service.status(fixture.repo)
+    expect(status25.upstream).toEqual({ name: 'origin/main', ahead: 25, behind: 0 })
+    expect(status25.commits).toHaveLength(GIT_STATUS_COMMIT_LIMIT)
+    const summary25 = resolveCommitListSummary(status25)
+    expect(summary25.unpushedCount).toBe(25)
+    expect(summary25.pushCount).toBe(25)
+    expect(summary25.hiddenLocalCount).toBe(5)
+    expect(summary25.recentLimitReached).toBe(true)
+  })
+
+  it('stashes only the selected file paths while leaving other tracked and untracked changes untouched', async () => {
+    const fixture = await createRepoFixture()
+    cleanups.push(() => fixture.cleanup())
+
+    const service = createGitService({ env: ENV, log: () => {} }, { exec: fixture.exec })
+    cleanups.push(() => service.dispose())
+
+    await writeFile(path.join(fixture.repo, 'README.md'), 'stash-me\n')
+    await writeFile(path.join(fixture.repo, 'keep.txt'), 'base-keep\n')
+    gitSync(fixture.repo, 'add', 'keep.txt')
+    gitSync(fixture.repo, 'commit', '-q', '-m', 'Add keep.txt')
+
+    await writeFile(path.join(fixture.repo, 'README.md'), 'stash-me-2\n')
+    await writeFile(path.join(fixture.repo, 'keep.txt'), 'still-dirty\n')
+    await writeFile(path.join(fixture.repo, 'u-stash.txt'), 'untracked-stash\n')
+    await writeFile(path.join(fixture.repo, 'u-keep.txt'), 'untracked-keep\n')
+
+    const pushed = await service.stashPush(fixture.repo, {
+      message: 'selected files',
+      includeUntracked: true,
+      paths: ['README.md', 'u-stash.txt'],
+    })
+    expect(pushed.status.repo).not.toBeNull()
+    expect(await readFile(path.join(fixture.repo, 'README.md'), 'utf8')).toBe('init\n')
+    expect(await readFile(path.join(fixture.repo, 'keep.txt'), 'utf8')).toBe('still-dirty\n')
+    expect(await readFile(path.join(fixture.repo, 'u-keep.txt'), 'utf8')).toBe('untracked-keep\n')
+    await expect(readFile(path.join(fixture.repo, 'u-stash.txt'), 'utf8')).rejects.toThrow()
+
+    const list = await service.stashes(fixture.repo)
+    expect(list).toHaveLength(1)
+    expect(list[0]!.message).toBe('selected files')
+
+    // Path traversal outside the repository is refused before invoking git.
+    await expect(service.stashPush(fixture.repo, { paths: ['../outside.txt'] })).rejects.toThrow(
+      /Not a repository path/i,
+    )
   })
 })

@@ -9,9 +9,11 @@ import type { PlanLimit } from '@shared/agent-host'
 import { t } from '../i18n'
 import { balance, number, object, time, type VendorUsage } from './common'
 import {
-  askVendor,
+  askWithLiveToken,
   parseSignIn,
   readSignInFile,
+  SignInMissingError,
+  tokenExpired,
   UsageReadError,
   variable,
   type SignInPlace,
@@ -74,14 +76,21 @@ async function storedToken(place: SignInPlace): Promise<string> {
     variable(place, 'CLINE_PROVIDER_SETTINGS_PATH') ??
     path.join(dataDir, 'settings', 'providers.json')
   const text = await readSignInFile(file)
-  const settings =
-    text === null ? null : object(object(object(parseSignIn(text))?.providers)?.cline)
+  const providers = text === null ? null : object(object(parseSignIn(text))?.providers)
+  const settings = object(providers?.cline)
   const auth = object(object(settings?.settings)?.auth)
   const token = typeof auth?.accessToken === 'string' ? auth.accessToken.trim() : ''
-  if (!token) throw new UsageReadError(t('usageRead.notSignedIn', { vendor: VENDOR }))
+  if (!token) {
+    // Cline also runs with a key, its own or another provider's.
+    const others = Object.keys(providers ?? {}).some((id) => id !== 'cline')
+    if (others || object(settings?.settings)?.apiKey) {
+      throw new UsageReadError(t('usageRead.notSignedIn', { vendor: VENDOR }))
+    }
+    throw new SignInMissingError(VENDOR)
+  }
   const expiresAt = number(auth?.expiresAt)
   if (expiresAt !== null && expiresAt > 0 && expiresAt <= place.now) {
-    throw new UsageReadError(t('usageRead.signInExpired', { vendor: VENDOR }))
+    throw tokenExpired(VENDOR, auth?.refreshToken)
   }
   return token.toLowerCase().startsWith('workos:') ? token : `workos:${token}`
 }
@@ -89,7 +98,7 @@ async function storedToken(place: SignInPlace): Promise<string> {
 export async function readClineUsage(place: SignInPlace): Promise<VendorUsage> {
   const token = await storedToken(place)
   const ask = (route: string) =>
-    askVendor(
+    askWithLiveToken(
       {
         vendor: VENDOR,
         origins: CLINE_ORIGINS,

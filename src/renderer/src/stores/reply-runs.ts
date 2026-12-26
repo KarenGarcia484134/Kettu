@@ -40,6 +40,9 @@ const keyOf = new Map<string, string>() // terminal id -> its run's key
 const raw = new Map<string, string>() // run terminal id -> its latest output
 const sawBusy = new Set<string>()
 const busyNow = new Set<string>()
+const completed = new Set<string>()
+const held = new Set<string>() // their command is not typed yet
+const endUnseen = new Set<string>() // may end without having shown as busy, once typed
 const tailTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
 export function replyRunKey(sessionId: string, command: string): string {
@@ -101,12 +104,18 @@ export function replyRunStarted(
     },
   }))
   // A quick command can be over before the run's answer.
-  if (sawBusy.has(terminalId) && !busyNow.has(terminalId)) {
+  if ((sawBusy.has(terminalId) || completed.has(terminalId)) && !busyNow.has(terminalId)) {
     update(key, { endedAt: Date.now() })
     return
   }
   if (!knowsBusy) return
+  endUnseen.add(terminalId)
+  if (!held.has(terminalId)) endQuickRun(key, terminalId)
+}
+
+function endQuickRun(key: string, terminalId: string): void {
   setTimeout(() => {
+    if (held.has(terminalId)) return
     const run = useReplyRunsStore.getState().byKey[key]
     if (run?.terminalId === terminalId && !sawBusy.has(terminalId) && !busyNow.has(terminalId)) {
       update(key, { endedAt: Date.now() })
@@ -131,17 +140,43 @@ export function replyRunData(terminalId: string, data: string): void {
 }
 
 /** A run terminal's host told its state: the run ends when its command leaves the foreground. */
-export function replyRunInfo(terminalId: string, busy: boolean, exitCode: number | null): void {
+export function replyRunInfo(
+  terminalId: string,
+  busy: boolean,
+  exitCode: number | null,
+  commandHeld = false,
+  commandCompleted = false,
+): void {
   if (!raw.has(terminalId)) return
+  if (commandHeld) {
+    // What ran so far belongs to the shell's start, not to the command.
+    held.add(terminalId)
+    sawBusy.delete(terminalId)
+    busyNow.delete(terminalId)
+    completed.delete(terminalId)
+    return
+  }
+  if (held.delete(terminalId) && endUnseen.has(terminalId)) {
+    const key = keyOf.get(terminalId)
+    if (key) endQuickRun(key, terminalId)
+  }
   if (busy) {
     sawBusy.add(terminalId)
     busyNow.add(terminalId)
+    completed.delete(terminalId)
     return
   }
   busyNow.delete(terminalId)
+  if (commandCompleted) completed.add(terminalId)
+  else completed.delete(terminalId)
   const key = keyOf.get(terminalId)
   const run = key ? useReplyRunsStore.getState().byKey[key] : undefined
-  if (key && run && run.endedAt === null && (sawBusy.has(terminalId) || exitCode !== null)) {
+  if (
+    key &&
+    run &&
+    run.endedAt === null &&
+    (sawBusy.has(terminalId) || completed.has(terminalId) || exitCode !== null)
+  ) {
     update(key, { endedAt: Date.now() })
   }
 }
@@ -151,6 +186,9 @@ function forget(terminalId: string): void {
   raw.delete(terminalId)
   sawBusy.delete(terminalId)
   busyNow.delete(terminalId)
+  completed.delete(terminalId)
+  held.delete(terminalId)
+  endUnseen.delete(terminalId)
   const timer = tailTimers.get(terminalId)
   if (timer) clearTimeout(timer)
   tailTimers.delete(terminalId)

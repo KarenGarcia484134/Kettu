@@ -1,11 +1,16 @@
 // Limits of the attachments a message carries, checked in the composer and again by the host,
 // and the rules both use to tell how an attachment is sent.
 
+import { cutText, repairCutText } from './whole-text'
+
 /** Attachments in one prompt. */
 export const ATTACHMENT_LIMIT = 20
 
 /** Images attached to a single side-chat question or steered follow-up. */
 export const SIDE_IMAGE_LIMIT = 10
+
+/** Characters in the passage a side-chat question quotes. */
+export const SIDE_QUOTE_CHARS = 16_000
 
 /** 单条消息随 prompt 内联发送的字节上限（含文本、内联小文本与 base64 图片；链接型大文件不计入）。 */
 export const PROMPT_BYTES = 20 * 1024 * 1024
@@ -76,6 +81,7 @@ interface Sendable {
   type: 'image' | 'file' | 'folder' | 'text'
   mimeType: string | null
   size: number | null
+  animated?: boolean
 }
 
 /** Whether a file goes with its contents to an agent that takes embedded context. */
@@ -90,7 +96,9 @@ export function embedsText(attachment: Sendable): boolean {
 
 /** 单个附件计入 `PROMPT_BYTES` 的体积：图片按 base64 计，仅不超过内联阈值的文本计入，走文件链接的附件记为 0。 */
 export function promptShare(attachment: Sendable): number {
-  if (attachment.type === 'image') return sentBytes(attachment.size ?? 0)
+  if (attachment.type === 'image') {
+    return attachment.animated ? 0 : sentBytes(attachment.size ?? 0)
+  }
   if (attachment.type === 'text') {
     return attachment.size !== null && attachment.size <= EMBED_BYTES ? attachment.size : 0
   }
@@ -121,7 +129,7 @@ export function lineCount(text: string): number {
 export function textThumb(text: string): string {
   const lines = text
     .split(/\r\n|\r|\n/, PREVIEW_LINES)
-    .map((line) => line.slice(0, PREVIEW_LINE_CHARS))
+    .map((line) => repairCutText(cutText(line, PREVIEW_LINE_CHARS)))
   return `data:text/plain;charset=utf-8;lines=${lineCount(text)},${encodeURIComponent(lines.join('\n'))}`
 }
 

@@ -1,6 +1,6 @@
 import { memo, useMemo, useState } from 'react'
 import {
-  Archive01Icon,
+  Archive03Icon,
   ArrowDown01Icon,
   ArrowRight01Icon,
   ArrowUp01Icon,
@@ -51,6 +51,7 @@ import {
 import { hasSessionIndicator } from './row-status'
 import { RowBody, RowEnd, SessionIndicator } from './session-indicator'
 import { SessionRow, SessionRowTime } from './session-row'
+import { SidebarFold } from './sidebar-fold'
 
 /** Stands in for a Bot the list has not loaded, or one that is gone: its name's first letter. */
 const UNKNOWN_BOT_AVATAR: BotAvatarSpec = { kind: 'monogram', text: '', palette: 'slate' }
@@ -157,25 +158,26 @@ export const BotWorkGroupRow = memo(function BotWorkGroupRow({
       style={{ paddingLeft: INDENT_PAD, WebkitTouchCallout: 'none' }}
     >
       <RowBody>
-        <span className="ui-as-chat-row__logo relative">
+        <span className="ui-as-chat-row__logo ui-as-chat-row__logo--bot relative">
           <BotAvatar
             avatar={bot?.avatar ?? UNKNOWN_BOT_AVATAR}
             name={name}
             botId={botId}
-            size={14}
+            size={18}
             surface="sidebar"
           />
         </span>
         <span className="ui-as-side__text" dir="auto">
           {name}
         </span>
-        <span className="kettu-row-fold-toggle inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[11.5px] font-normal text-(--faint) tabular-nums">
+        <span className="kettu-row-fold-toggle inline-flex shrink-0 items-center gap-0.5 rounded px-1 text-[calc(11.5px*var(--ui-scale))] font-normal text-(--faint) tabular-nums">
           <span>{count}</span>
           <Glyph icon={open ? ArrowDown01Icon : ArrowRight01Icon} size={11} />
         </span>
         <RowEnd empty={!hasEndContent}>
           {!open && hasDraft && (
             <span
+              data-kettu-slot="row-badge"
               data-session-draft-tag=""
               data-surface={current ? '' : undefined}
               title={t('sidebar:row.draftTooltip')}
@@ -197,11 +199,13 @@ export const BotWorkGroupRow = memo(function BotWorkGroupRow({
   return (
     <li className="relative flex shrink-0 flex-col">
       <div
+        data-kettu-slot="session-row"
         className="ui-as-chat-row"
         data-indent=""
         data-menu={menuOpen || moreOpen || undefined}
         data-has-tools="1"
         data-has-badges=""
+        data-reserve-end=""
       >
         <ContextMenu
           onOpenChange={(next) => {
@@ -243,7 +247,7 @@ export const BotWorkGroupRow = memo(function BotWorkGroupRow({
           </DropdownMenu>
         </span>
       </div>
-      {open && (
+      <SidebarFold open={open}>
         <ul className="flex flex-col">
           <AnimatePresence initial={false}>
             {nodes.map((node, index) => (
@@ -257,7 +261,7 @@ export const BotWorkGroupRow = memo(function BotWorkGroupRow({
             ))}
           </AnimatePresence>
         </ul>
-      )}
+      </SidebarFold>
     </li>
   )
 })
@@ -355,7 +359,7 @@ function BotWorkGroupMenuItems({
         </DropdownMenuItem>
         {finishedIds.length > 0 && (
           <DropdownMenuItem onClick={() => archiveFinishedSessions(finishedIds, t)}>
-            <MenuGlyph icon={Archive01Icon} />
+            <MenuGlyph icon={Archive03Icon} />
             {t('botWork.archiveFinished', { count: finishedIds.length })}
           </DropdownMenuItem>
         )}

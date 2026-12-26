@@ -32,17 +32,17 @@ export type CacheTtlReader = (
   configDir: string | null,
 ) => Promise<number | null>
 
+interface WrittenUsage {
+  cache_creation?: {
+    ephemeral_5m_input_tokens?: unknown
+    ephemeral_1h_input_tokens?: unknown
+  } | null
+}
+
 interface Line {
   type?: unknown
   isSidechain?: unknown
-  message?: {
-    usage?: {
-      cache_creation?: {
-        ephemeral_5m_input_tokens?: unknown
-        ephemeral_1h_input_tokens?: unknown
-      } | null
-    } | null
-  } | null
+  message?: { usage?: WrittenUsage | null } | null
 }
 
 const tokenCount = (value: unknown): number =>
@@ -63,7 +63,12 @@ export function cacheTtlOfLine(json: string): number | null {
     return null
   }
   if (line?.type !== 'assistant' || line.isSidechain === true) return null
-  const split = line.message?.usage?.cache_creation
+  return cacheTtlOfUsage(line.message?.usage)
+}
+
+/** The lifetime of what a message with this usage wrote to the cache; null when it tells none. */
+export function cacheTtlOfUsage(usage: WrittenUsage | null | undefined): number | null {
+  const split = usage?.cache_creation
   if (typeof split !== 'object' || split === null) return null
   const tokens5m = tokenCount(split.ephemeral_5m_input_tokens)
   const tokens1h = tokenCount(split.ephemeral_1h_input_tokens)
@@ -82,7 +87,7 @@ function ttlOf(line: Buffer): number | null {
  */
 export async function scanBackwards(
   file: string,
-  visit: (line: Buffer) => boolean,
+  visit: (line: Buffer, endOffset: number) => boolean,
   { limit = TAIL_LIMIT, chunk = CHUNK }: { limit?: number; chunk?: number } = {},
 ): Promise<void> {
   const handle = await open(file, 'r')
@@ -96,19 +101,20 @@ export async function scanBackwards(
       const start = Math.max(floor, end - chunk)
       const buffer = Buffer.alloc(end - start)
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, start)
-      const data = Buffer.concat([buffer.subarray(0, bytesRead), rest])
+      const data =
+        bytesRead === buffer.length ? Buffer.concat([buffer, rest]) : buffer.subarray(0, bytesRead)
       let stop = data.length
       while (stop > 0) {
         const newline = data.lastIndexOf(NEWLINE, stop - 1)
         if (newline === -1) break
-        if (visit(data.subarray(newline + 1, stop))) return
+        if (visit(data.subarray(newline + 1, stop), start + stop)) return
         stop = newline
       }
       rest = data.subarray(0, stop)
       end = start
     }
     // Whole only when it is the file's first line; otherwise it was cut at the limit.
-    if (floor === 0) visit(rest)
+    if (floor === 0) visit(rest, rest.length)
   } finally {
     await handle.close()
   }

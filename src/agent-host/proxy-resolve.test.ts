@@ -3,6 +3,7 @@ import https from 'node:https'
 import net, { type AddressInfo } from 'node:net'
 import type { Duplex } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { BYPASS_EXAMPLES } from '@shared/proxy-bypass.examples'
 import {
   createProxyAgent,
   matchesNoProxy,
@@ -79,6 +80,18 @@ describe('proxy URL normalization and redaction', () => {
       'socks5://user:pass@127.0.0.1:10808',
     )
     expect(normalizeProxyUrl('ftp://proxy.example.com:21')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:0')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:00')).toBeNull()
+    expect(normalizeProxyUrl('socks5://127.0.0.1:0')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:3128/path')).toBeNull()
+    expect(normalizeProxyUrl('http://alice:s3cr3t@127.0.0.1:3128/path')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:3128?q=1')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:3128#frag')).toBeNull()
+    expect(normalizeProxyUrl('http://127.0.0.1:3128//')).toBeNull()
+    expect(normalizeProxyUrl('socks5://127.0.0.1:1080/path')).toBeNull()
+    expect(normalizeProxyUrl('http://alice:s3cr3t@127.0.0.1:3128/')).toBe(
+      'http://alice:s3cr3t@127.0.0.1:3128',
+    )
     expect(normalizeProxyUrl('not a proxy')).toBeNull()
     expect(normalizeProxyUrl('')).toBeNull()
   })
@@ -126,6 +139,28 @@ describe('PAC and OS system proxy parsing', () => {
     )
     expect(matchesNoProxy(new URL('https://api.example.com/'), 'api.example.com:8443')).toBe(false)
     expect(matchesNoProxy(new URL('https://api.telegram.org/'), '*')).toBe(true)
+  })
+
+  it('matches a list as the desktop does, and looks no name up', () => {
+    for (const { list, url, direct } of BYPASS_EXAMPLES) {
+      expect(matchesNoProxy(new URL(url), list), `${list} ${url}`).toBe(direct)
+    }
+  })
+
+  it("reads the short ranges of macOS's own exceptions", () => {
+    const output = [
+      '<dictionary> {',
+      '  ExceptionsList : <array> {',
+      '    0 : *.local',
+      '    1 : 169.254/16',
+      '  }',
+      '  HTTPEnable : 1',
+      '  HTTPPort : 7890',
+      '  HTTPProxy : 127.0.0.1',
+      '}',
+    ].join('\n')
+    expect(parseMacScutilProxy(output, new URL('http://169.254.3.4/'))).toBeNull()
+    expect(parseMacScutilProxy(output, new URL('http://169.1.3.4/'))).toBe('http://127.0.0.1:7890')
   })
 
   it('parses Windows Internet Settings registry output for single and per-scheme proxies', () => {

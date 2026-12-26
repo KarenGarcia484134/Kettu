@@ -1,7 +1,7 @@
 // What a session's running turn is doing now, read from its latest entries: the thread's
 // nine dots act it out, and the agent host carries it in the session's summary.
 
-import type { Patch, ThreadState, ToolEntry, ToolKind } from './thread'
+import type { Patch, ThreadState, ToolEntry, ToolKind, TurnWaitState } from './thread'
 
 /**
  * What the agent is doing now in its running turn. For a tool call's work, `count` is how many
@@ -50,6 +50,7 @@ const QUIET = new Set([
   'control_note',
   'task_delivery',
   'plugin_denial',
+  'plugin_approval',
   'remote_delegation',
   'ssh_alert',
 ])
@@ -74,6 +75,9 @@ export function turnPhase(state: ThreadState | null | undefined): TurnPhase {
   const waitingModel: TurnPhase | null = modelWait
     ? { phase: 'waiting_model', count: modelWait.attempt ?? 1 }
     : null
+  // A thought whose text is hidden has no entry, only its estimate. Going silent outranks it.
+  const quiet: TurnPhase | null =
+    waitingModel ?? (estimatesThought(state) ? { phase: 'thinking', count: 1 } : null)
   const { order, byId } = state
   const running: ToolEntry[] = []
   let tools = false
@@ -86,7 +90,7 @@ export function turnPhase(state: ThreadState | null | undefined): TurnPhase {
       continue
     }
     // A subagent's card after the message: the agent waits on it rather than writes.
-    if (entry.kind === 'subagent' && !tools) return waitingModel ?? WORKING
+    if (entry.kind === 'subagent' && !tools) return quiet ?? WORKING
     // A pending control request waits for the user instead of continuing an earlier writing phase.
     if (entry.kind === 'control_ask' && entry.outcome === null && !tools) return WORKING
     // A blocking GenUI card waits for the user instead of continuing an earlier writing phase.
@@ -114,7 +118,7 @@ export function turnPhase(state: ThreadState | null | undefined): TurnPhase {
     if (entry.kind === 'compaction' && entry.status === 'in_progress') {
       return { phase: 'compacting', count: 1 }
     }
-    if (waitingModel) return waitingModel
+    if (quiet) return quiet
     if (entry.kind === 'thought') return entry.streaming ? { phase: 'thinking', count: 1 } : WORKING
     if (entry.kind === 'agent') return entry.streaming ? { phase: 'writing', count: 1 } : WORKING
     // The turn's own message, or anything that ends a step.
@@ -125,7 +129,67 @@ export function turnPhase(state: ThreadState | null | undefined): TurnPhase {
     return { phase, count: running.filter((tool) => TOOL_PHASES[tool.toolKind] === phase).length }
   }
   if (running.length > 0) return WORKING
-  return waitingModel ?? WORKING
+  return quiet ?? WORKING
+}
+
+function estimatesThought({ session }: ThreadState): boolean {
+  return session.status === 'running' && (session.thinkingTokens ?? null) !== null
+}
+
+/** What a `waiting_model` phase says, on every surface that names it. */
+export type ModelWaitKind = 'waiting' | 'preparing' | 'retrying'
+
+/**
+ * Whether the quiet turn retries, prepares its next step after a thought or reply, or still waits
+ * for the first output of a response.
+ */
+export function modelWaitKind(wait: TurnWaitState | null | undefined): ModelWaitKind {
+  if (wait?.attempt !== undefined) return 'retrying'
+  return wait?.responded ? 'preparing' : 'waiting'
+}
+
+/** A step of the model's response: a thought or text it wrote, or work that a new response follows. */
+export type ResponseStep = 'output' | 'work'
+
+// Entries whose changes say nothing of where the response stands.
+const ASIDE = new Set(['notice', 'git', 'turn_end'])
+
+/**
+ * The latest step `patches` carry, given the thread after them: `output` for a thought, which some
+ * agents keep empty, or reply text, `work` for a tool call or anything else in the turn, null when
+ * neither moved.
+ */
+export function latestResponseStep(
+  thread: Pick<ThreadState, 'byId'>,
+  patches: readonly Patch[],
+): ResponseStep | null {
+  for (let i = patches.length - 1; i >= 0; i--) {
+    const patch = patches[i]!
+    if (patch.op === 'entry.appendOutput') return 'work'
+    let text: string | undefined
+    let id: string
+    if (patch.op === 'entry.add') {
+      id = patch.entry.id
+      if (patch.entry.kind === 'thought') return 'output'
+      text = patch.entry.kind === 'agent' ? patch.entry.markdown : undefined
+    } else if (patch.op === 'entry.appendText') {
+      id = patch.id
+      text = patch.text
+    } else if (patch.op === 'entry.update') {
+      id = patch.id
+      text =
+        'markdown' in patch.changes && typeof patch.changes.markdown === 'string'
+          ? patch.changes.markdown
+          : undefined
+    } else {
+      continue
+    }
+    const kind = patch.op === 'entry.add' ? patch.entry.kind : thread.byId[id]?.kind
+    if (kind === undefined || ASIDE.has(kind)) continue
+    if (kind !== 'agent' && kind !== 'thought') return 'work'
+    if (text) return 'output'
+  }
+  return null
 }
 
 /**
@@ -138,7 +202,8 @@ export function writingEntryId(state: ThreadState | null | undefined): string | 
   if (
     state.session.status !== 'running' ||
     state.session.waitingBackground ||
-    state.session.modelWait != null
+    state.session.modelWait != null ||
+    estimatesThought(state)
   ) {
     return null
   }

@@ -1,8 +1,9 @@
 import { memo, useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { singleLineCommandPreview } from '@shared/command-preview'
+import { failedToolFallbackDetails, parseHookFailureEntry } from '@shared/hook-failure'
 import { isBinaryMediaPlaceholder } from '@shared/media'
-import { entryTextLineage, hasToolDigest, type ToolEntry } from '@shared/thread'
+import { entryTextLineage, hasToolDigest, type ToolContent, type ToolEntry } from '@shared/thread'
 import { emitAppEvent } from '@renderer/app/events'
 import { ToolCallSection } from '@renderer/components/affect/tool-call-card'
 import { Button } from '@renderer/components/ui/button'
@@ -13,20 +14,31 @@ import {
   ContextMenuTrigger,
 } from '@renderer/components/ui/context-menu'
 import { Spinner } from '@renderer/components/ui/spinner'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { errorMessage } from '@renderer/lib/host'
 import { useFindRevealNonce } from '@renderer/stores/find'
 import { loadFullEntry } from '@renderer/stores/threads'
 import { toolMedia } from '../media/named'
+import { Clamp } from '../clamp'
 import { useEntry } from '../use-thread'
+import { DiffCounts } from './diff-counts'
 import { toolLabel } from './helpers'
 import { fenceBody, numberedRead } from './read-code'
 import { extractCommandContent } from './shell'
 import { ShellBlock } from './shell-block'
 import { ThoughtSummaryView } from './thought-translation'
 import { toolCallStatus, useToolCallLabels } from './tool-call-model'
+import { ToolFileSection } from './tool-file-section'
 import { ContentBlock, ToolMedia } from './tool-parts'
 import { useDiffStats } from './use-diff-stats'
 import { expandPrefsKey, shouldAutoExpandFull, useThreadExpandPrefs } from './use-opened'
+
+type ContentPart = { item: ToolContent; index: number }
+
+const isDiffPart = (
+  part: ContentPart,
+): part is ContentPart & { item: Extract<ToolContent, { type: 'diff' }> } =>
+  part.item.type === 'diff'
 
 /**
  * A tool call's details, as sections of its step's card: its command and what it printed, its text
@@ -108,41 +120,118 @@ export const ToolBody = memo(function ToolBody({
       ? []
       : content
   const path = entry.locations[0]?.path
+  const failureDetails = command ? null : failedToolFallbackDetails(entry)
+  const fromHook = !command && parseHookFailureEntry(entry) !== null
+  // The card's own row already names the file and its counts, so a diff alone needs no head.
+  const onlyBlock =
+    visibleContent.length === 1 &&
+    media.length === 0 &&
+    !command &&
+    !Object.values(failureDetails ?? {}).some(Boolean)
+  const diffs = visibleContent.filter(isDiffPart)
+  const grouped = new Set(diffs.map((part) => part.item.path)).size > 1
+  const running = toolCallStatus(entry.status) === 'running'
+  // Nothing to show but what the call itself is, so the card says that nothing was printed.
+  const bare =
+    !fromHook &&
+    visibleContent.length === 0 &&
+    media.length === 0 &&
+    !Object.values(failureDetails ?? {}).some(Boolean)
+  const shell = command && (
+    <ShellBlock
+      sessionId={sessionId}
+      projectPath={projectPath}
+      command={command}
+      output={output}
+      status={entry.status}
+      bare={bare}
+      full={full}
+      fullKey={fullKey}
+      forceOpenNonce={revealNonce}
+    />
+  )
+  // Until its input is there, a call goes by its tool's name, which is no command to run or copy.
+  const unwritten = running && entry.rawInput === undefined
   return (
     <>
-      {command && (
+      {command && unwritten && shell}
+      {command && !unwritten && (
         <ContextMenu>
-          <ContextMenuTrigger render={<div className="min-w-0" />}>
-            <ShellBlock
-              sessionId={sessionId}
-              projectPath={projectPath}
-              command={command}
-              output={output}
-              status={entry.status}
-              full={full}
-              fullKey={fullKey}
-              forceOpenNonce={revealNonce}
-            />
-          </ContextMenuTrigger>
+          <ContextMenuTrigger render={<div className="min-w-0" />}>{shell}</ContextMenuTrigger>
           <ContextMenuContent>
             <ContextMenuItem
               onClick={() => emitAppEvent({ kind: 'run-in-terminal', panel: sessionId, command })}
             >
               {t('tool.runInTerminal')}
             </ContextMenuItem>
-            <ContextMenuItem onClick={() => void navigator.clipboard.writeText(command)}>
+            <ContextMenuItem onClick={() => void copyOrTell(command)}>
               {t('tool.copyCommand')}
             </ContextMenuItem>
           </ContextMenuContent>
         </ContextMenu>
       )}
+      {!command && bare && (
+        <p className="ks-shell-none">
+          {t(running ? 'toolCall.waitingForOutput' : 'toolCall.noOutput')}
+        </p>
+      )}
+      {fromHook && <p className="ks-hook-origin">{t('tool.hookOrigin')}</p>}
+      {failureDetails?.command && (
+        <ToolCallSection
+          label={t('toolCall.section.command')}
+          copy={failureDetails.command}
+          labels={labels}
+        >
+          <Clamp
+            maxHeight={200}
+            more={t('tool.showAll')}
+            defaultOpen={full}
+            resetKey={fullKey}
+            forceOpenNonce={revealNonce}
+          >
+            <pre className="ks-shell-command" data-selectable="" data-search-body="">
+              {failureDetails.command}
+            </pre>
+          </Clamp>
+        </ToolCallSection>
+      )}
+      {failureDetails?.titleDetail && (
+        <ToolCallSection
+          label={t('toolCall.section.details')}
+          copy={failureDetails.titleDetail}
+          labels={labels}
+        >
+          <pre className="ks-shell-command" data-selectable="" data-search-body="">
+            {failureDetails.titleDetail}
+          </pre>
+        </ToolCallSection>
+      )}
+      {failureDetails?.rawInputDetail && (
+        <ToolCallSection
+          label={t('toolCall.section.details')}
+          copy={failureDetails.rawInputDetail}
+          labels={labels}
+        >
+          <Clamp
+            maxHeight={200}
+            more={t('tool.showAll')}
+            defaultOpen={full}
+            resetKey={fullKey}
+            forceOpenNonce={revealNonce}
+          >
+            <pre className="ks-shell-command" data-selectable="" data-search-body="">
+              {failureDetails.rawInputDetail}
+            </pre>
+          </Clamp>
+        </ToolCallSection>
+      )}
       {visibleContent.map(({ item: c, index }) => {
-        const block = (shown: typeof c) => (
+        const block = (shown: typeof c, at = index) => (
           <ContentBlock
-            key={index}
+            key={at}
             sessionId={sessionId}
             entryId={entryId}
-            index={index}
+            index={at}
             content={shown}
             projectPath={projectPath}
             full={full}
@@ -166,7 +255,22 @@ export const ToolBody = memo(function ToolBody({
             </ToolCallSection>
           )
         }
-        if (c.type === 'diff') {
+        if (c.type === 'diff' && grouped) {
+          // A file's hunks show together, where its first one stands.
+          const own = diffs.filter((part) => part.item.path === c.path)
+          if (own[0]!.index !== index) return null
+          return (
+            <ToolFileSection
+              key={index}
+              path={c.path}
+              diffs={own.map((part) => part.item)}
+              projectPath={projectPath}
+            >
+              {own.map((part) => block(part.item, part.index))}
+            </ToolFileSection>
+          )
+        }
+        if (c.type === 'diff' && !onlyBlock) {
           return (
             <ToolCallSection key={index} label={t('toolCall.section.changes')} labels={labels}>
               {block(c)}
@@ -184,26 +288,23 @@ export const ToolBody = memo(function ToolBody({
 export function ToolSummary({
   entry,
   target,
+  files,
   note,
 }: {
   entry: ToolEntry
   target: string
+  /** Every file of an edit whose target counts them, for the tooltip. */
+  files?: string
   note?: string
 }) {
   const stats = useDiffStats(entry.content)
   const line = singleLineCommandPreview(target)
   return (
-    <span title={target}>
-      <span className="ks-tool-target" data-search-body="">
+    <span title={files ?? target}>
+      <span className="ks-tool-target" data-counted={files && ''} data-search-body="">
         {line}
       </span>
-      {stats && (stats.insertions > 0 || stats.deletions > 0) && (
-        <span className="ks-tool-stats tabular">
-          {' '}
-          <span className="ks-tool-add">+{stats.insertions}</span>{' '}
-          <span className="ks-tool-del">−{stats.deletions}</span>
-        </span>
-      )}
+      <DiffCounts stats={stats} />
       {note && <span className="ks-tool-note"> · {note}</span>}
     </span>
   )

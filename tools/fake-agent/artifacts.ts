@@ -4,6 +4,8 @@
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { McpServer } from '@agentclientprotocol/sdk/unstable'
+import { DIAGRAM_FILES, DIAGRAM_TITLE, diagramEdit } from './diagram.ts'
+import { parseCommentBatchPrompt, runCommentBatch } from './comment-batch.ts'
 import type { Scenario, Turn } from './turn.ts'
 
 export const CANVAS_TITLE = 'Fake canvas'
@@ -194,10 +196,15 @@ function proseLine(text: string): string | null {
   return lines.sort((a, b) => b.length - a.length)[0] ?? null
 }
 
-/** The words of the first heading or paragraph element of an HTML text. */
-function htmlWords(html: string): string | null {
-  const m = /<(h1|h2|p)[^>]*>([^<]{3,})</i.exec(html)
-  return m ? m[2]! : null
+/** A unique heading or paragraph snippet in an HTML text so `edits` always matches once. */
+function htmlEdit(html: string, suffix: string): { old_text: string; new_text: string } | null {
+  for (const m of html.matchAll(/<(h1|h2|p)([^>]*)>([^<]{3,})<\/\1>/gi)) {
+    const full = m[0]!
+    if (html.indexOf(full) === html.lastIndexOf(full)) {
+      return { old_text: full, new_text: `<${m[1]}${m[2]}>${m[3]}${suffix}</${m[1]}>` }
+    }
+  }
+  return null
 }
 
 /**
@@ -205,17 +212,43 @@ function htmlWords(html: string): string | null {
  * a deck, two cells of a sheet's row, the words of a page, or the words of a canvas's last frame.
  * Null when nothing fits.
  */
-async function streamedEdit(read: Call, id: string): Promise<StreamedEdit | null> {
+async function streamedEdit(
+  read: Call,
+  id: string,
+  frame: string | null = null,
+): Promise<StreamedEdit | null> {
   const first = await read('read_artifact', { id })
   if (first.isError) return null
-  const edit = await editOf(read, id, first.value)
+  const edit = await editOf(read, id, first.value, frame)
   return edit ? { ...edit, head: Number(first.value.head) } : null
+}
+
+async function resolveCanvasFrame(
+  read: Call,
+  id: string,
+  frame: string | null,
+): Promise<string | null> {
+  const doc = await read('read_artifact', { id, path: 'canvas.json' })
+  if (doc.isError) return null
+  const pages = (
+    JSON.parse(String(doc.value.text ?? '{}')) as {
+      pages?: { id?: string; name?: string; file: string }[]
+    }
+  ).pages
+  if (!pages || pages.length === 0) return null
+  if (!frame) return pages.at(-1)?.file ?? null
+  return (
+    pages.find((p) => p.file === frame || p.id === frame || p.name === frame)?.file ??
+    pages.at(-1)?.file ??
+    null
+  )
 }
 
 async function editOf(
   read: Call,
   id: string,
   value: Record<string, unknown>,
+  frame: string | null = null,
 ): Promise<Omit<StreamedEdit, 'head'> | null> {
   const type = value.type
   const text = String(value.text ?? '')
@@ -232,6 +265,7 @@ async function editOf(
       ? { old_text: `"${words}"`, new_text: `"${words}, and now it says a little more"` }
       : null
   }
+  if (type === 'diagram') return diagramEdit(text)
   if (type === 'sheet') {
     const m = /"([A-Z]+)(\d+)": \{\s*"v": (\d+),[^}]*\},\s*"([A-Z]+)\2": \{\s*"v": (\d+)/.exec(text)
     if (!m) return null
@@ -242,19 +276,13 @@ async function editOf(
   }
   const canvas = files.find((f) => f.path === 'canvas.json')
   if (canvas) {
-    const doc = await read('read_artifact', { id, path: canvas.path })
-    const pages = (JSON.parse(String(doc.value.text ?? '{}')) as { pages?: { file: string }[] })
-      .pages
-    const file = pages?.at(-1)?.file
+    const file = await resolveCanvasFrame(read, id, frame)
     if (!file) return null
-    const frame = await read('read_artifact', { id, path: file })
-    const words = htmlWords(String(frame.value.text ?? ''))
-    return words ? { path: file, old_text: words, new_text: `${words}, drawn again` } : null
+    const frameDoc = await read('read_artifact', { id, path: file })
+    const edit = htmlEdit(String(frameDoc.value.text ?? ''), ', drawn again')
+    return edit ? { path: file, ...edit } : null
   }
-  const words = htmlWords(text)
-  return words
-    ? { old_text: words, new_text: `${words}, rewritten while you watch it change` }
-    : null
+  return htmlEdit(text, ', rewritten while you watch it change')
 }
 
 /** What a `--from` folder's `artifact.json` may say. */
@@ -287,7 +315,12 @@ async function folderCall(
     .sort()
     .map((rel) => ({ path: rel.split(path.sep).join('/'), source: path.join(root, rel) }))
   const title = typeof spec.title === 'string' ? spec.title : path.basename(root)
-  if (spec.type === 'document' || spec.type === 'slides') {
+  if (
+    spec.type === 'document' ||
+    spec.type === 'slides' ||
+    spec.type === 'sheet' ||
+    spec.type === 'diagram'
+  ) {
     return { name: 'create_artifact_from_type', args: { type: spec.type, title, files } }
   }
   const capabilities = Array.isArray(spec.capabilities) ? { capabilities: spec.capabilities } : {}
@@ -332,7 +365,8 @@ async function say(turn: Turn, text: string): Promise<void> {
  * document` or `--type slides` makes "Fake report" or "Fake deck" from that type, with the
  * `--site` image in it when given, and `--type document` run again revises "Fake report" in a new
  * version; `--type sheet` makes "Fake sheet", and run again raises one of its numbers in a new
- * version. `--from <folder>`, which may repeat, makes one artifact of each
+ * version; `--type diagram` makes "Fake refund flow" from Mermaid, and run again changes the words of
+ * one step. `--from <folder>`, which may repeat, makes one artifact of each
  * folder of the project: an `artifact.json` there may give `title`, `capabilities` and `type`, and
  * every other file is one of its files. Each call shows as a tool call named as Claude Code names MCP
  * tools, and the reply lists what each call returned, or for `--from` names what it made, as an
@@ -480,7 +514,12 @@ export const artifacts: Scenario = async (turn) => {
     let text: string
     let isError: boolean
     try {
-      const result = await client.callTool({ name: 'update_artifact', arguments: args })
+      const latest = await call('read_artifact', { id: String(args.id) })
+      const freshArgs =
+        !latest.isError && typeof latest.value.head === 'number'
+          ? { ...args, base_version: latest.value.head }
+          : args
+      const result = await client.callTool({ name: 'update_artifact', arguments: freshArgs })
       const content = result.content as { type: string; text?: string }[]
       text = content.find((block) => block.type === 'text')?.text ?? ''
       isError = result.isError === true
@@ -499,9 +538,17 @@ export const artifacts: Scenario = async (turn) => {
     return { text, value: {}, isError }
   }
   try {
-    const { read, site, type, from, write } = turn.options
-    if (write) {
-      const found = await streamedEdit(call, write)
+    const { read, site, type, from, write, frame } = turn.options
+    const batchPrompt =
+      !write && !read && from.length === 0 && !type && !site
+        ? parseCommentBatchPrompt(turn.text)
+        : null
+    if (batchPrompt) {
+      const outcome = await runCommentBatch(turn, call, batchPrompt)
+      if (outcome.cancelled) return 'cancelled'
+      reply = outcome.reply
+    } else if (write) {
+      const found = await streamedEdit(call, write, frame)
       const result = found
         ? await streamWrite({
             id: write,
@@ -522,7 +569,12 @@ export const artifacts: Scenario = async (turn) => {
           ? `Could not write it: ${result.text}`
           : 'Wrote it.'
     } else if (read) {
-      await call('read_artifact', { id: read })
+      if (frame) {
+        const file = await resolveCanvasFrame(call, read, frame)
+        await call('read_artifact', file ? { id: read, path: file } : { id: read })
+      } else {
+        await call('read_artifact', { id: read })
+      }
     } else if (from.length > 0) {
       const made: string[] = []
       const failed: string[] = []
@@ -558,6 +610,24 @@ export const artifacts: Scenario = async (turn) => {
             files: [{ path: 'workbook.json', content: workbookWith(false) }],
           })
       reply = result.isError ? `Could not write the sheet: ${result.text}` : 'Wrote Fake sheet.'
+    } else if (type === 'diagram') {
+      await call('read_artifact_type', { type })
+      const listed = await call('list_artifacts', { query: DIAGRAM_TITLE })
+      const found = (listed.value.artifacts as { id: string; version: number }[] | undefined)?.[0]
+      const text = found ? await call('read_artifact', { id: found.id }) : null
+      const edit = text ? diagramEdit(String(text.value.text ?? '')) : null
+      const result = found
+        ? await call('update_artifact', {
+            id: found.id,
+            base_version: found.version,
+            edits: edit ? [edit] : [],
+          })
+        : await call('create_artifact_from_type', {
+            type,
+            title: DIAGRAM_TITLE,
+            files: DIAGRAM_FILES,
+          })
+      reply = result.isError ? `Could not write the diagram: ${result.text}` : result.text
     } else if (type === 'document' && !site && (report = await findReport(call))) {
       const result = await call('update_artifact', {
         id: report.id,

@@ -2,14 +2,19 @@
 // off with Not now or left unanswered, and one the service refused, each with the folder it came
 // from, for Marketplace › Published to show and publish later. Beside them, where each listing was
 // last published from and the session each version came from, which the service never learns.
+// A draft also keeps what the publisher changed on the publish page, so the page reopens as they
+// left it after the window or the app closed.
 
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import {
   LISTING_ID,
   isPublishableKind,
+  parseDraftEdits,
   type MarketProblem,
   type PublishDraft,
+  type PublishDraftEdits,
+  type PublishManifest,
   type PublishOrigin,
 } from '@shared/market-publish'
 import { JsonFile, type LogFn } from '../storage'
@@ -69,11 +74,29 @@ function parseOrigins(value: unknown): Record<string, PublishOrigin> {
   return origins
 }
 
+function isProblem(value: unknown): value is MarketProblem {
+  const problem = value as Partial<MarketProblem> | null
+  return (
+    typeof problem?.message === 'string' &&
+    (problem.path === undefined || typeof problem.path === 'string') &&
+    (problem.text === undefined || typeof problem.text === 'string')
+  )
+}
+
+/** A draft as read back, with only the problems and edits that still parse. */
+function readBack(stored: PublishDraft): PublishDraft {
+  const draft = { ...stored, problems: stored.problems.filter(isProblem) }
+  if (draft.edits === undefined) return draft
+  const { edits, ...rest } = draft
+  const parsed = parseDraftEdits(edits)
+  return parsed ? { ...rest, edits: parsed } : rest
+}
+
 export function parsePublishDraftsFile(data: Record<string, unknown>): PublishDraftsFile | string {
   if (!Array.isArray(data.drafts)) return '"drafts" must be a list'
   return {
     version: 1,
-    drafts: data.drafts.filter(isDraft).slice(-MAX_DRAFTS),
+    drafts: data.drafts.filter(isDraft).map(readBack).slice(-MAX_DRAFTS),
     origins: parseOrigins(data.origins),
   }
 }
@@ -89,7 +112,10 @@ export interface PublishedVersion {
   path: string
 }
 
-/** A draft as the tools make one; the store gives it its id and time. */
+/**
+ * A draft as the tools make one; the store gives it its id and time. One without problems was not
+ * checked by the service, so what it found in the folder before still stands.
+ */
 export type NewDraft = Omit<PublishDraft, 'id' | 'createdAt' | 'problems'> & {
   problems?: MarketProblem[]
 }
@@ -127,16 +153,55 @@ export class PublishDrafts {
     return [...this.drafts].reverse()
   }
 
-  /** Keeps a draft, in place of an earlier one of the same folder. */
+  /**
+   * Keeps a draft, in place of an earlier one of the same folder, whose edits from the publish
+   * page it takes over, and whose problems when it brings none.
+   */
   async put(draft: NewDraft): Promise<PublishDraft> {
     await this.ready
+    const was = this.drafts.find((d) => d.path === draft.path)
+    const edits = draft.edits ?? was?.edits
     const kept: PublishDraft = {
       ...draft,
+      ...(edits ? { edits } : {}),
       id: randomUUID(),
       createdAt: this.now(),
-      problems: draft.problems ?? [],
+      problems: draft.problems ?? was?.problems ?? [],
     }
     this.drafts = [...this.drafts.filter((d) => d.path !== draft.path), kept].slice(-MAX_DRAFTS)
+    this.save()
+    return kept
+  }
+
+  /**
+   * Keeps what the publisher changed on the publish page with the folder's draft: an existing
+   * draft keeps its id, its session and why it was refused; a folder with none gets one made from
+   * `manifest`, as it stands before the edits.
+   */
+  async saveEdits(
+    folder: string,
+    listingId: string | null,
+    manifest: PublishManifest,
+    edits: PublishDraftEdits,
+  ): Promise<PublishDraft> {
+    await this.ready
+    const was = this.drafts.find((d) => d.path === folder)
+    const kept: PublishDraft = was
+      ? { ...was, edits }
+      : {
+          id: randomUUID(),
+          path: folder,
+          manifest,
+          listingId,
+          sessionId: null,
+          sessionTitle: null,
+          agentId: null,
+          createdAt: this.now(),
+          error: null,
+          problems: [],
+          edits,
+        }
+    this.drafts = [...this.drafts.filter((d) => d.path !== folder), kept].slice(-MAX_DRAFTS)
     this.save()
     return kept
   }

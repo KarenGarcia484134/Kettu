@@ -5,6 +5,8 @@
 // (Apache-2.0, Copyright OpenAI):
 // https://github.com/openai/codex/tree/rust-v0.166.0/codex-rs/app-server-protocol
 
+import type { GatewayRow } from '../agent-gateway/listing'
+
 export type RequestId = string | number
 
 export interface ClientInfo {
@@ -34,6 +36,7 @@ export type ReasoningEffort = string
 
 export type AskForApproval =
   | 'untrusted'
+  | 'on-failure'
   | 'on-request'
   | 'never'
   | {
@@ -477,6 +480,8 @@ export interface Model {
   /** Catalog default service tier id for this model, when one is configured. */
   defaultServiceTier?: string | null
   isDefault: boolean
+  /** Set by Kettu on a model of the gateway Codex's configuration names. */
+  gateway?: GatewayRow
 }
 
 export interface ModelListResponse {
@@ -601,6 +606,10 @@ export interface ConfigLayer {
   name?: { type?: string } | null
   disabledReason?: string | null
   config?: {
+    approval_policy?: AskForApproval | null
+    approvals_reviewer?: ApprovalsReviewer | null
+    sandbox_mode?: SandboxMode | null
+    service_tier?: string | null
     mcp_servers?: Record<string, JsonValue> | null
     plugins?: Record<string, JsonValue> | null
   } | null
@@ -608,6 +617,10 @@ export interface ConfigLayer {
 
 export interface ConfigReadResponse {
   config?: {
+    approval_policy?: AskForApproval | null
+    approvals_reviewer?: ApprovalsReviewer | null
+    sandbox_mode?: SandboxMode | null
+    service_tier?: string | null
     mcp_servers?: Record<string, JsonValue> | null
     plugins?: Record<string, JsonValue> | null
   } | null

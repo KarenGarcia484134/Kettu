@@ -51,15 +51,41 @@ export interface ModelPrice {
   cacheWrite?: number
 }
 
+/**
+ * What the company that makes a model says about it. The provider's own prices and limits may
+ * differ, so it is only shown, as a reference: nothing is counted or launched with it.
+ */
+export interface ModelMakerFacts {
+  /** The maker's list price. */
+  price?: ModelPrice
+  maxOutputTokens?: number
+  reasoning?: boolean
+  reasoningLevels?: readonly ModelReasoningLevel[]
+  /** Whether the model reads images. */
+  images?: boolean
+}
+
 export type ProviderModelSource = 'preset' | 'synced' | 'custom'
+
+/** What the user can edit of a model, apart from its tick. */
+export type ModelEditField = 'name' | 'contextWindow' | 'price' | 'reasoning'
+
+/**
+ * True for a field the user set and false for one the user gave back to the provider. A field of a
+ * model that an earlier version marked as a whole is `maybe` edited, and so keeps its value, until
+ * a listing or a preset tells whether it is the provider's own.
+ */
+export type ModelEdits = Partial<Record<ModelEditField, boolean | 'maybe'>>
 
 export interface ProviderModel {
   /** Upstream model id without any `<provider>/` prefix. */
   id: string
   /** Optional display label; falls back to `id`. */
   name?: string
-  /** Context window in tokens, or null when unknown and awaiting user input. */
+  /** Context window in tokens, or null when unknown. */
   contextWindow: number | null
+  /** True when `contextWindow` comes from public model data, not from the provider or the user. */
+  contextFilled?: boolean
   /** Maximum output tokens when known. */
   maxOutputTokens?: number | null
   /** Whether this model supports reasoning / extended thinking. */
@@ -70,6 +96,8 @@ export interface ProviderModel {
   protocols?: readonly ProviderProtocol[]
   /** Price per million tokens in the provider's currency, or null when unpriced. */
   price: ModelPrice | null
+  /** True when the user took the price out, so no listing or preset fills it in again. */
+  priceCleared?: boolean
   /** Whether this model is shown in session model menus. */
   enabled: boolean
   /** Highlighted during preset setup. */
@@ -77,10 +105,24 @@ export interface ProviderModel {
   source: ProviderModelSource
   /** Flagged when a `/v1/models` sync newly discovered this model. */
   isNew?: boolean
+  /** When `isNew` was set, in ms since the epoch; a model stops being new after a week. */
+  newSince?: number
   /** Flagged when a `/v1/models` sync no longer sees this model upstream. */
   missingUpstream?: boolean
-  /** Preserves user edits when following preset manifest updates. */
+  /** When a sync first missed this model, in ms since the epoch. */
+  missingSince?: number
+  /** The user changed the model: some of its fields, as `edits` tells, or its tick. */
   userModified?: boolean
+  /** Set by the host on a `userModified` model whose tick is all the user is known to have changed. */
+  onlyTicked?: boolean
+  /** The fields the user edited, kept by the host. Read it through `modelEdits`. */
+  edits?: ModelEdits
+  /** Sent by the host from public model data and never stored; absent for a model it does not know. */
+  makerFacts?: ModelMakerFacts
+  /** What the provider last said about the edited fields, kept by the host. */
+  reported?: Partial<
+    Pick<ProviderModel, 'name' | 'contextWindow' | 'price' | 'reasoning' | 'reasoningLevels'>
+  >
 }
 
 /** Public key state sent to clients; never contains the secret. */
@@ -90,6 +132,11 @@ export interface ProviderKeySummary {
   last4: string | null
   /** True when kept in an unencrypted owner-only file (such as on the daemon). */
   plainText?: boolean
+  /**
+   * True while the key, or a header that holds one, was entered for another address: it is not used
+   * until the user confirms it for this one or enters it again.
+   */
+  unconfirmed?: boolean
 }
 
 export interface ProviderBalancePart {
@@ -112,7 +159,9 @@ export interface ProviderBalance {
    */
   scope?: ProviderBalanceScope
   parts?: readonly ProviderBalancePart[]
+  /** When the amount was read. */
   fetchedAt: number
+  /** Why the last read failed. An amount beside it is the last one read, at `fetchedAt`. */
   error: string | null
 }
 
@@ -127,6 +176,25 @@ export interface ProviderBalanceSpec {
   currency?: string
   /** Optional positive divisor for raw numeric balance values (e.g. `100` for cents, `500000` for quota points). */
   scale?: number
+}
+
+/** Mode for querying structured multi-window quotas via Kettu's open HTTP quota protocol (v1). */
+export type ProviderQuotaMode = 'off' | 'auto' | 'kettu-v1'
+
+export interface ProviderQuotaSpec {
+  /** `'off'` disables quota polling; `'auto'` derives `<origin>/v1/kettu/quotas`; `'kettu-v1'` uses `url`. */
+  mode: ProviderQuotaMode
+  /** Optional read-only GET endpoint URL (required when `mode === 'kettu-v1'`). */
+  url?: string
+}
+
+export interface ProviderQuotaProbeResult {
+  ok: boolean
+  url: string | null
+  cardCount: number
+  windowCount: number
+  latencyMs: number | null
+  error?: string | null
 }
 
 export type ProviderConnectionState =
@@ -165,6 +233,14 @@ export interface ProviderStatus {
   protocols?: Partial<Record<ProviderProtocol, ProviderProtocolTestResult>>
 }
 
+/**
+ * What happens with models the provider adds later: all of them go into the menu, only the ones of
+ * a series that is already in it, or none.
+ */
+export type ProviderNewModels = 'all' | 'series' | 'none'
+
+export const PROVIDER_NEW_MODELS: readonly ProviderNewModels[] = ['all', 'series', 'none']
+
 export interface ProviderBudget {
   monthlyAmount: number
   currency: string
@@ -190,6 +266,26 @@ export interface ProviderPresetRoute {
   endpoints: ProviderEndpoints
 }
 
+/** A figure of a partner's strip, such as "97%" above "Uptime". */
+export interface ProviderPresetBannerFact {
+  value: string
+  label: string
+  zhLabel?: string
+}
+
+/** The strip across the partner cards that a partner can have in place of a card of its own. */
+export interface ProviderPresetBanner {
+  text: string
+  zhText?: string
+  /** A second, quieter line. */
+  note?: string
+  zhNote?: string
+  /** What the ticket at the end says, for example a discount. */
+  offer?: string
+  zhOffer?: string
+  facts?: readonly ProviderPresetBannerFact[]
+}
+
 export interface ProviderPreset {
   id: string
   name: string
@@ -207,6 +303,8 @@ export interface ProviderPreset {
   /** Short one-line description (shown on partner cards or catalog hints). */
   description?: string
   zhDescription?: string
+  /** Shown in place of the partner card; the card's own fields stay for clients that do not know it. */
+  banner?: ProviderPresetBanner
   /** Optional tooltip hint explaining the preset's API domain (shown beside the address). */
   endpointHint?: string
   zhEndpointHint?: string
@@ -258,6 +356,8 @@ export interface ModelProvider {
   presetId: string | null
   /** Optional selected route id from `preset.routes` when configured from a multi-route preset. */
   routeId?: string | null
+  /** True when the user set addresses of their own, which preset updates leave alone. */
+  endpointsModified?: boolean
   followPresetUpdates: boolean
   /** True when endpoints target loopback (`127.0.0.1`, `localhost`, `[::1]`). */
   isLocal: boolean
@@ -269,11 +369,85 @@ export interface ModelProvider {
   currency: string | null
   balanceSpec: ProviderBalanceSpec | null
   balance: ProviderBalance | null
+  quotaSpec?: ProviderQuotaSpec | null
   budget: ProviderBudget | null
   status: ProviderStatus
   models: readonly ProviderModel[]
+  /**
+   * True once the user has ticked or unticked a model, so that ticking none means none. Absent on
+   * a provider nobody picked from, whose unticked models are still offered.
+   */
+  modelsPicked?: boolean
+  /** Switched off by the user: no menu and nothing automatic offers its models. */
+  disabled?: boolean
+  /** The user's choice for models added later; absent while the catalog's size decides. */
+  newModels?: ProviderNewModels
+  /** When the provider last answered with its models, in ms since the epoch. */
+  modelsCheckedAt?: number | null
   createdAt: number
   updatedAt: number
+}
+
+/** The part of a provider that says which of its models are offered. */
+export type ProviderModelSelection = Pick<ModelProvider, 'models' | 'modelsPicked' | 'disabled'>
+
+/** Whether the provider offers no model: it is switched off, or the user unticked all of them. */
+export function providerModelsCleared(provider: Partial<ProviderModelSelection>): boolean {
+  if (provider.disabled === true) return true
+  const models = provider.models ?? []
+  return provider.modelsPicked === true && models.length > 0 && !models.some((m) => m.enabled)
+}
+
+/**
+ * The models a provider offers in menus and automatic picks: the ticked ones, or all of them while
+ * the user has not picked any, since a large catalog arrives unticked.
+ */
+export function offeredProviderModels(provider: ProviderModelSelection): ProviderModel[] {
+  if (provider.disabled === true) return []
+  const available = provider.models.filter((m) => !m.missingUpstream)
+  const enabled = available.filter((m) => m.enabled)
+  return enabled.length > 0 || provider.modelsPicked === true ? enabled : available
+}
+
+/** The model a provider starts with when none is named, or '' when it offers none. */
+export function defaultProviderModelId(provider: ProviderModelSelection): string {
+  if (providerModelsCleared(provider)) return ''
+  const model =
+    offeredProviderModels(provider)[0] ??
+    provider.models.find((m) => m.enabled) ??
+    provider.models[0]
+  return model?.id ?? ''
+}
+
+/** Replaces a provider's models, noting a pick when a model it already had is ticked or unticked. */
+export function withProviderModels<T extends ProviderModelSelection>(
+  provider: T,
+  models: readonly ProviderModel[],
+): T {
+  const before = new Map(provider.models.map((m) => [m.id, m.enabled]))
+  const picked = models.some((m) => before.has(m.id) && before.get(m.id) !== m.enabled)
+  return { ...provider, models: [...models], ...(picked ? { modelsPicked: true } : {}) }
+}
+
+/** An endpoint as a key remembers it: without sign-in data, query, or a trailing slash. */
+export function providerKeyAddress(url: string): string {
+  try {
+    const parsed = new URL(url.trim())
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`.replace(/\/+$/, '')
+  } catch {
+    return url
+      .trim()
+      .replace(/[?#].*$/, '')
+      .replace(/\/+$/, '')
+  }
+}
+
+/** The addresses of `endpoints` as a key entered for them remembers them. */
+export function providerKeyAddresses(endpoints: ProviderEndpoints): string[] {
+  const urls = Object.values(endpoints).filter(
+    (url) => typeof url === 'string' && url.trim() !== '',
+  )
+  return [...new Set(urls.map(providerKeyAddress))].sort()
 }
 
 export interface ProviderCreateInput {
@@ -291,8 +465,12 @@ export interface ProviderCreateInput {
   apiKey?: string | null
   currency?: string | null
   balanceSpec?: ProviderBalanceSpec | null
+  quotaSpec?: ProviderQuotaSpec | null
   budget?: ProviderBudget | null
   models?: readonly ProviderModel[]
+  /** The user ticked or unticked a model while adding it (see `ModelProvider.modelsPicked`). */
+  modelsPicked?: boolean
+  newModels?: ProviderNewModels
 }
 
 export interface ProviderUpdatePatch {
@@ -305,8 +483,14 @@ export interface ProviderUpdatePatch {
   headers?: Record<string, string>
   currency?: string | null
   balanceSpec?: ProviderBalanceSpec | null
+  quotaSpec?: ProviderQuotaSpec | null
   budget?: ProviderBudget | null
   models?: readonly ProviderModel[]
+  /** Those of `models` that are new: refused when the provider has one with the same id by now. */
+  addedModelIds?: readonly string[]
+  disabled?: boolean
+  /** Null goes back to what suits the catalog's size. */
+  newModels?: ProviderNewModels | null
 }
 
 export type ProviderProbeMode = 'models' | 'minimal_request'
@@ -323,6 +507,7 @@ export interface ProviderTestInput {
   headers?: Record<string, string>
   apiKey?: string | null
   balanceSpec?: ProviderBalanceSpec | null
+  quotaSpec?: ProviderQuotaSpec | null
   /** Optional model id for `minimal_request` probes. */
   modelId?: string
   probeMode?: ProviderProbeMode
@@ -332,10 +517,15 @@ export interface ProviderDiscoveredModel {
   id: string
   name?: string
   contextWindow: number | null
+  /** True when `contextWindow` comes from public model data, not from the provider. */
+  contextFilled?: boolean
   maxOutputTokens?: number | null
   reasoning?: boolean
   reasoningLevels?: readonly ModelReasoningLevel[]
   protocols?: readonly ProviderProtocol[]
+  /** What the provider charges, when its listing says so. */
+  price?: ModelPrice
+  makerFacts?: ModelMakerFacts
 }
 
 export type ProviderTestOutcome =
@@ -361,6 +551,8 @@ export interface ProviderTestResult {
   balance?: ProviderBalance | null
   /** Populated when automatic balance probing detects a supported gateway reader (e.g. `sub2api`, `new-api`). */
   detectedBalanceSpec?: ProviderBalanceSpec | null
+  /** Populated when `quotaSpec` is explicitly configured during connection testing. */
+  quotaProbe?: ProviderQuotaProbeResult | null
 }
 
 export interface ProviderSyncModelsResult {
@@ -379,6 +571,11 @@ export interface ProviderSyncApplyInput {
   remove?: readonly string[]
 }
 
+export interface ProviderRefreshBalancesInput {
+  /** The providers whose balance is about to be shown or was just spent from; omit for all. */
+  providerIds?: readonly string[]
+}
+
 export interface ProviderRefreshModelsInput {
   /** Specific provider ids to refresh; omit to refresh all configured providers. */
   providerIds?: readonly string[]
@@ -388,6 +585,8 @@ export interface ProviderRefreshModelsInput {
 
 export interface ProviderRefreshModelsResult {
   updatedIds: readonly string[]
+  /** The providers that did not answer with their models; absent from an older host. */
+  failedIds?: readonly string[]
 }
 
 /** 从智能体配置文件中只读发现的第三方服务商或本地反代脱敏视图（不含明文密钥）。 */
@@ -457,6 +656,8 @@ export interface ProvidersApi {
   create(input: ProviderCreateInput): Promise<ModelProvider>
   update(providerId: string, patch: ProviderUpdatePatch): Promise<ModelProvider>
   setKey(providerId: string, apiKey: string): Promise<ModelProvider>
+  /** Uses the saved key with the addresses the user was shown. */
+  confirmKey(providerId: string, endpoints: ProviderEndpoints): Promise<ModelProvider>
   clearKey(providerId: string): Promise<ModelProvider>
   remove(providerId: string): Promise<void>
   test(input: ProviderTestInput): Promise<ProviderTestResult>
@@ -585,6 +786,29 @@ export function deriveBalanceEndpointUrl(
   }
 }
 
+/** Derives the default read-only Kettu quota endpoint (`<origin>/v1/kettu/quotas`) for a provider. */
+export function deriveQuotaEndpointUrl(
+  endpoints: ProviderEndpoints,
+  fallbackBaseUrl?: string,
+): string | null {
+  const base = deriveProviderOriginBase(endpoints, fallbackBaseUrl)
+  return base ? `${base}/v1/kettu/quotas` : null
+}
+
+/** Resolves the effective GET URL for a configured `ProviderQuotaSpec`, or null when disabled/unresolved. */
+export function resolveProviderQuotaUrl(
+  spec: ProviderQuotaSpec | null | undefined,
+  endpoints: ProviderEndpoints,
+  fallbackBaseUrl?: string,
+): string | null {
+  if (!spec || spec.mode === 'off') return null
+  if (spec.mode === 'kettu-v1') {
+    const custom = spec.url?.trim()
+    return custom ? custom : deriveQuotaEndpointUrl(endpoints, fallbackBaseUrl)
+  }
+  return deriveQuotaEndpointUrl(endpoints, fallbackBaseUrl)
+}
+
 export function isProviderProtocol(value: unknown): value is ProviderProtocol {
   return value === 'anthropic' || value === 'chat' || value === 'responses' || value === 'gemini'
 }
@@ -639,6 +863,60 @@ export function isLocalEndpoints(endpoints: ProviderEndpoints): boolean {
 const PROTOCOL_ENDPOINT_SUFFIX_RE = /\/(?:messages|chat\/completions|responses|models)$/i
 const ANTHROPIC_V1_ENDPOINT_SUFFIX_RE = /\/v1\/(?:messages|chat\/completions|responses|models)$/i
 const GEMINI_MODEL_ACTION_SUFFIX_RE = /\/models\/[^/]+:(?:stream)?generatecontent$/i
+
+/** Normalizes an address for comparing its host and path with a provider's or a preset's. */
+function normalizeEndpointForMatch(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    const path = parsed.pathname.replace(/\/+$/, '')
+    return `${parsed.protocol}//${parsed.host.toLowerCase()}${path.toLowerCase()}`
+  } catch {
+    return null
+  }
+}
+
+/** Whether `rawUrl` is any of the `endpoints`, with or without a trailing `/v1` or `/v1beta`. */
+export function matchesEndpointMap(rawUrl: string, endpoints: ProviderEndpoints): boolean {
+  const target = normalizeEndpointForMatch(rawUrl)
+  if (!target) return false
+  for (const candidate of [
+    endpoints.anthropic,
+    endpoints.chat,
+    endpoints.responses,
+    endpoints.gemini,
+  ]) {
+    if (!candidate) continue
+    const normalized = normalizeEndpointForMatch(candidate)
+    if (!normalized) continue
+    if (target === normalized) return true
+    if (target.replace(/\/v1(?:beta)?$/, '') === normalized.replace(/\/v1(?:beta)?$/, '')) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Whether two provider names read the same in a list. */
+export function sameProviderName(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase()
+}
+
+/** `name`, or with the first free number after it ("Magpie 2") when a provider already has it. */
+export function freeProviderName(
+  name: string,
+  providers: readonly Pick<ModelProvider, 'name'>[],
+): string {
+  const base = name.trim()
+  const taken = (candidate: string) =>
+    providers.some((provider) => sameProviderName(provider.name, candidate))
+  if (!base || !taken(base)) return base
+  for (let i = 2; ; i++) {
+    const suffix = ` ${i}`
+    const candidate = `${base.slice(0, PROVIDER_MAX_NAME_CHARS - suffix.length)}${suffix}`
+    if (!taken(candidate)) return candidate
+  }
+}
 
 /**
  * Strips mistakenly pasted trailing API operation paths (such as `/messages`, `/chat/completions`,

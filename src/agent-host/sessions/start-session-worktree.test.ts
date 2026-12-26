@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -9,7 +9,8 @@ import { Diagnostics } from '../diagnostics'
 import { HostError, invalidParams } from '../errors'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 import type { WorktreeManager } from '../worktrees/manager'
 
@@ -33,7 +34,7 @@ async function createWorktreeAndBotRoleHarness(options?: {
   botWorkContext?: (botId: string, sessionId: string) => Promise<string | null>
   roles?: Record<string, { ref: string; title: string; instructions: string }>
 }) {
-  const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-start-worktree-'))
+  const dir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'kettu-start-worktree-')))
   tempDirs.push(dir)
   const repoDir = path.join(dir, 'repo')
   const scratchDir = path.join(dir, 'scratch-1')
@@ -649,6 +650,10 @@ describe('Worktree baseBranch forwarding, base normalization, and resilient disc
       },
     })
 
+    // A discard is refused while the first turn still runs.
+    const ended = (id: string) =>
+      vi.waitFor(() => expect(h.sessions.summary(id).status).toBe('ready'))
+
     // 1. Already gone on disk and branch -> marks removed and returns 'gone'.
     inspectMode = 'gone'
     const goneSess = await h.sessions.createBotWorkSession({
@@ -661,6 +666,7 @@ describe('Worktree baseBranch forwarding, base normalization, and resilient disc
       worktree: true,
       bot: { botId: 'bot-1', role: 'work', requestId: 'req-d1', sourceKind: 'main' },
     })
+    await ended(goneSess.sessionId)
     expect(await h.sessions.removeBotWorktree(goneSess.sessionId, 'discarded')).toBe('gone')
     expect(h.sessions.worktreeState(goneSess.sessionId)).toBe('removed')
 
@@ -676,6 +682,7 @@ describe('Worktree baseBranch forwarding, base normalization, and resilient disc
       worktree: true,
       bot: { botId: 'bot-1', role: 'work', requestId: 'req-d2', sourceKind: 'main' },
     })
+    await ended(movedSess.sessionId)
     expect(await h.sessions.removeBotWorktree(movedSess.sessionId, 'discarded')).toBe('gone')
     expect(h.sessions.worktreeState(movedSess.sessionId)).toBe('removed')
 
@@ -693,9 +700,81 @@ describe('Worktree baseBranch forwarding, base normalization, and resilient disc
       worktree: true,
       bot: { botId: 'bot-1', role: 'work', requestId: 'req-d3', sourceKind: 'main' },
     })
+    await ended(raceSess.sessionId)
     expect(await h.sessions.removeBotWorktree(raceSess.sessionId, 'discarded')).toBe('gone')
     expect(removeCount).toBe(1)
     expect(inspectCount).toBe(2)
     expect(h.sessions.worktreeState(raceSess.sessionId)).toBe('removed')
+  })
+
+  it('attaches sessions.create({ worktree: { path } }) to verified linked worktrees of the same project and rejects others', async () => {
+    const baseOid = 'b'.repeat(40)
+    let linkedPath = ''
+    let otherProjectWt = ''
+    const h = await createWorktreeAndBotRoleHarness({
+      resolveLinkedWorktree: async (target) => {
+        if (target === linkedPath) {
+          return {
+            kind: 'linked_worktree',
+            mainRepoPath: h.repoDir,
+            worktreePath: linkedPath,
+            requestedPath: linkedPath,
+            branch: 'fix/money',
+            headOid: baseOid,
+            base: 'main',
+            baseOid,
+            bareMain: false,
+          }
+        }
+        if (target === otherProjectWt) {
+          return {
+            kind: 'linked_worktree',
+            mainRepoPath: path.join(path.dirname(h.repoDir), 'other-repo'),
+            worktreePath: otherProjectWt,
+            requestedPath: otherProjectWt,
+            branch: 'fix/other',
+            headOid: baseOid,
+            base: 'main',
+            baseOid,
+            bareMain: false,
+          }
+        }
+        return { kind: 'not_linked_worktree' }
+      },
+    })
+
+    linkedPath = path.join(h.wtRoot, 'atlas-money')
+    otherProjectWt = path.join(h.wtRoot, 'other-wt')
+    const plainDir = path.join(h.wtRoot, 'not-a-wt')
+    await mkdir(linkedPath, { recursive: true })
+    await mkdir(otherProjectWt, { recursive: true })
+    await mkdir(plainDir, { recursive: true })
+
+    // Verified linked worktree owned by the project succeeds cleanly.
+    const created = await h.sessions.create({
+      agentId: 'codex',
+      projectPath: h.repoDir,
+      worktree: { path: linkedPath },
+    })
+    expect(created.worktree?.path).toBe(linkedPath)
+    expect(created.worktree?.branch).toBe('fix/money')
+
+    // Linked worktree belonging to another repository is rejected with invalid_params.
+    await expect(
+      h.sessions.create({
+        agentId: 'codex',
+        projectPath: h.repoDir,
+        worktree: { path: otherProjectWt },
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_params' })
+
+    // Plain folder that is not a linked worktree is rejected with not_found.
+    await expect(
+      h.sessions.create({
+        agentId: 'codex',
+        projectPath: h.repoDir,
+        worktree: { path: plainDir },
+      }),
+    ).rejects.toMatchObject({ code: 'not_found' })
   })
 })

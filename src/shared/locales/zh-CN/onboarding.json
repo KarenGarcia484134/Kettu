@@ -55,12 +55,23 @@
   },
   "agents": {
     "title": "你的智能体准备好了",
+    "foundTitle": "找到了你的智能体",
+    "unstartedTitle": "{{agent}} 没能启动",
+    "unstartedTitleAll": "你的智能体都没能启动",
+    "unstartedLead": "Kettu 在这台电脑上找到了它，但它没能启动。重试一下，或先跳过，稍后再到设置 › 智能体里查看。",
+    "unstartedLeadAll": "Kettu 在这台电脑上找到了它们，但都没能启动。重试一下，或先跳过，稍后再到设置 › 智能体里查看。",
+    "unstartedHint": "它没有给出原因。",
     "lead": "Kettu 在这台电脑上找到了它们，沿用你在终端里已有的登录。",
     "ready": "可以用了",
     "note": "在设置 › 智能体里随时添加或移除",
     "start": "开始使用 Kettu",
     "noneTitle": "添加第一个智能体",
     "noneLead": "在这里装一个，或者在终端里装好后回来重新检测。",
+    "failedTitle": "没能读取智能体列表",
+    "failedLead": "重试一下，或先跳过，稍后再到设置 › 智能体里查看。",
+    "failed": "加载智能体列表失败",
+    "failedHint": "本地智能体服务暂时没有返回列表。",
+    "retry": "重试",
     "skip": "先跳过",
     "loading": "正在这台电脑上找智能体…"
   },
@@ -79,5 +90,14 @@
     "thisComputer": "这台电脑",
     "thisComputerHint": "这台电脑 · 你的智能体在这里运行",
     "caption": "Kettu 只转交加密后的会话，读不到内容"
+  },
+  "migrationStrip": {
+    "conjunction": " 与 ",
+    "title": "检测到本机装有 {{tools}}",
+    "description": "可现在或稍后在「设置 › 存储 › 导入」里只读带入项目、历史会话与 Bot。",
+    "notNow": "暂不",
+    "migrate": "去迁移…",
+    "unavailable": "从其他工具迁移的功能暂未开放。现在可以打开项目文件夹，或导入会话。",
+    "importOptions": "查看导入方式…"
   }
 }

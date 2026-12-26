@@ -8,6 +8,7 @@ import { useBotsStore } from '@renderer/stores/bots'
 import { otherHosts, useHostsStore } from '@renderer/stores/hosts'
 import { useRoutinesStore } from '@renderer/stores/routines'
 import { useSessionsStore } from '@renderer/stores/sessions'
+import { taskGone } from '@renderer/stores/task-absence'
 import { useTasksStore } from '@renderer/stores/tasks'
 import {
   goBack,
@@ -50,9 +51,8 @@ export function canShow(view: HistoryView): boolean {
     return view.routineId === null || !loaded || view.routineId in byId
   }
   if (view.kind === 'task') {
-    const { summaries, loaded } = useTasksStore.getState()
-    const task = summaries[view.taskId]
-    return task ? !task.archivedAt : !loaded
+    const task = useTasksStore.getState().summaries[view.taskId]
+    return task ? !task.archivedAt : !taskGone(view.taskId)
   }
   if (view.kind === 'bot' || view.kind === 'bot-edit') {
     const botId = view.botId
@@ -65,7 +65,7 @@ export function canShow(view: HistoryView): boolean {
       }
       return true
     }
-    const { byId, loaded, syncedAt } = useBotsStore.getState()
+    const { byId, loaded, loadedHosts } = useBotsStore.getState()
     if (botId in byId) return true
     const home = hostOfBotKey(botId)
     if (home !== null) {
@@ -73,7 +73,7 @@ export function canShow(view: HistoryView): boolean {
       if (state.status !== null && !otherHosts(state).some((host) => host.id === home)) {
         return false
       }
-      return !(home in syncedAt)
+      return !(home in loadedHosts)
     }
     return !loaded
   }
@@ -136,7 +136,11 @@ export function historyPlaces(
   direction: 'back' | 'forward',
 ): Step[] {
   return history[direction]
-    .filter(({ place }) => place.kind === 'settings' || (place.kind !== 'launch' && canShow(place)))
+    .filter(({ place }) => {
+      if (place.kind === 'settings') return true
+      if (place.kind === 'bot-settings') return canShow({ kind: 'bot', botId: place.botId })
+      return place.kind !== 'launch' && canShow(place)
+    })
     .filter((step) => stepShows(step, canShow))
     .reverse()
 }

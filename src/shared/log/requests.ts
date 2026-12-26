@@ -24,7 +24,7 @@ const CHOICE_KEYS = new Set([
 ])
 const ID_KEY = /(?:^id|Id)$/
 const IDS_KEY = /Ids$/
-const SECRET_KEY = /key|token|secret|passw|credential/i
+const SECRET_KEY = /key|token|secret|passw|credential|cookie|bearer|^(?:x[_-])?auth$/i
 const MAX_ID_CHARS = 128
 const MAX_LISTED_IDS = 20
 
@@ -36,9 +36,12 @@ const READS = new Set([
   'branches',
   'changes',
   'check',
+  'checkFailures',
   'checkFolder',
+  'checkOpen',
   'collect',
   'comments',
+  'commitAuthorAvatars',
   'complete',
   'consents',
   'content',
@@ -46,12 +49,15 @@ const READS = new Set([
   'currentPullRequest',
   'details',
   'discover',
+  'discoverImportable',
   'entry',
   'environment',
   'file',
   'fileDiff',
+  'gatewayModels',
   'get',
   'held',
+  'importableTitles',
   'incoming',
   'issue',
   'list',
@@ -59,15 +65,21 @@ const READS = new Set([
   'listArchived',
   'listSessions',
   'mcp',
+  'mergeOptions',
   'options',
   'outline',
   'outlineTitles',
   'page',
   'presets',
+  'previewImportable',
   'pullRequest',
+  'pullRequestDiscussions',
+  'pullRequestFiles',
   'read',
   'readFirstOptions',
   'readOptions',
+  'refreshGateway',
+  'refreshOptions',
   'replay',
   'repositories',
   'requests',
@@ -97,7 +109,7 @@ const READS = new Set([
 ])
 
 // Keystrokes and flow control: too many to log, and a terminal's input is never logged.
-const UNLOGGED = new Set(['terminals.input', 'terminals.ack'])
+const UNLOGGED = new Set(['terminals.input', 'terminals.ack', 'ssh.answerSignIn'])
 
 export function isReadMethod(method: string): boolean {
   const action = method.slice(method.lastIndexOf('.') + 1)

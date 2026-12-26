@@ -34,8 +34,10 @@ import { DEFAULT_SETTINGS } from '@shared/settings'
 import type { SignInBrowserId } from '@shared/signins'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { useRefresh } from '@renderer/components/refresh'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { BrowserMark } from '@renderer/features/browser/sign-in-parts'
 import { TurnDots } from '@renderer/features/session/turn-dots'
+import { errorMessage } from '@renderer/lib/host'
 import {
   openBrowserExtensionUpdateDialog,
   useBrowserExtensionUpdatesStore,
@@ -93,11 +95,13 @@ export function BrowserDefaultEngine({ label }: { label: string }) {
 function ExtensionProfileRow({
   inst,
   onSetDefault,
+  onPingFailed,
   updateVersion,
   updateTarget,
 }: {
   inst: ExternalExtensionInstance
   onSetDefault(instanceId: string): Promise<void>
+  onPingFailed(): void
   updateVersion?: string | null
   updateTarget?: BrowserExtensionDownloadTarget
 }) {
@@ -112,12 +116,14 @@ function ExtensionProfileRow({
       .run(() => window.kettu.browser.externalPingInstance(inst.instanceId))
       .then((res) => {
         setPing((prev) => ({ result: res, seq: (prev?.seq ?? 0) + 1 }))
+        if (!res.ok) onPingFailed()
       })
       .catch((error: unknown) => {
         setPing((prev) => ({
-          result: { ok: false, error: error instanceof Error ? error.message : String(error) },
+          result: { ok: false, error: errorMessage(error) },
           seq: (prev?.seq ?? 0) + 1,
         }))
+        onPingFailed()
       })
   }
 
@@ -215,9 +221,9 @@ function ExtensionProfileRow({
   )
 }
 
-type ExtensionDownloadVariant = 'empty' | 'connected' | 'autoconnect'
+type ExtensionDownloadVariant = 'empty' | 'connected'
 
-/** 展示官方浏览器扩展的官网下载、安装指南以及离线扩展就地更新入口行。 */
+/** Official browser extension download, setup guide, and offline in-place update row. */
 function ExtensionDownloadRow({
   variant,
   updateVersion,
@@ -237,9 +243,7 @@ function ExtensionDownloadRow({
     ? t('browser.engine.extensionUpdateAvailableHint')
     : variant === 'connected'
       ? t('browser.engine.extensionDownloadConnectedHint')
-      : variant === 'autoconnect'
-        ? t('browser.engine.extensionDownloadAutoconnectHint')
-        : t('browser.engine.extensionDownloadHint')
+      : t('browser.engine.extensionDownloadHint')
   return (
     <div className="ui-sg-row">
       <Thing
@@ -302,27 +306,37 @@ export function BrowserExternalConnectionRow() {
   const [status, setStatus] = useState<ExternalBrowserStatus | null>(null)
   const [testError, setTestError] = useState<string | null>(null)
   const probeSeq = useRef(0)
+  const statusSeq = useRef(0)
+  const mountedRef = useRef(true)
   const testRefresh = useRefresh()
   const registerRefresh = useRefresh()
   const recheckRefresh = useRefresh()
   const [copied, setCopied] = useState(false)
 
+  const applyLatestStatus = useCallback((seq: number, next: ExternalBrowserStatus): void => {
+    if (!mountedRef.current || statusSeq.current !== seq) return
+    setStatus(next)
+  }, [])
+
   const refresh = useCallback(async () => {
+    const seq = ++statusSeq.current
     try {
-      setStatus(await window.kettu.browser.externalStatus())
+      const next = await window.kettu.browser.externalStatus()
+      applyLatestStatus(seq, next)
     } catch {
       // Ignore transient probe failures.
     }
-  }, [])
+  }, [applyLatestStatus])
 
   useEffect(() => {
-    let active = true
+    mountedRef.current = true
     const mountSeq = probeSeq.current
+    const initialStatusSeq = ++statusSeq.current
     void loadSources().catch(() => {})
     void window.kettu.browser
       .externalStatus()
       .then((next) => {
-        if (!active) return
+        if (!mountedRef.current || statusSeq.current !== initialStatusSeq) return
         setStatus(next)
         if (probeSeq.current === mountSeq) {
           setTestError(next.connected ? null : next.error)
@@ -330,10 +344,11 @@ export function BrowserExternalConnectionRow() {
       })
       .catch(() => {})
     const reloadStatus = (): void => {
+      const seq = ++statusSeq.current
       void window.kettu.browser
         .externalStatus()
         .then((next) => {
-          if (!active) return
+          if (!mountedRef.current || statusSeq.current !== seq) return
           setStatus(next)
           if (next.connected) setTestError(null)
         })
@@ -342,7 +357,7 @@ export function BrowserExternalConnectionRow() {
     const offExternal = window.kettu.browser.onExternalState(reloadStatus)
     const offExtUpdate = window.kettu.browser.onExtensionUpdateChanged(reloadStatus)
     return () => {
-      active = false
+      mountedRef.current = false
       offExternal()
       offExtUpdate()
     }
@@ -350,18 +365,19 @@ export function BrowserExternalConnectionRow() {
 
   const testNow = (): void => {
     const seq = ++probeSeq.current
+    const reqSeq = ++statusSeq.current
     setTestError(null)
     void testRefresh
       .run(() => window.kettu.browser.externalTest())
       .then((next) => {
-        setStatus(next)
+        applyLatestStatus(reqSeq, next)
         if (probeSeq.current === seq) {
           setTestError(next.connected ? null : next.error)
         }
       })
       .catch((error: unknown) => {
         if (probeSeq.current === seq) {
-          setTestError(error instanceof Error ? error.message : String(error))
+          setTestError(errorMessage(error))
         }
       })
   }
@@ -374,29 +390,34 @@ export function BrowserExternalConnectionRow() {
   }
 
   const registerHost = (): void => {
+    const reqSeq = ++statusSeq.current
     void registerRefresh
       .run(() => window.kettu.browser.externalRegisterHost())
-      .then((next) => setStatus(next))
+      .then((next) => applyLatestStatus(reqSeq, next))
       .catch(() => {})
   }
 
   const recheckStatus = (): void => {
     probeSeq.current += 1
+    const reqSeq = ++statusSeq.current
     setTestError(null)
     void recheckRefresh
       .run(() => window.kettu.browser.externalStatus())
-      .then((next) => setStatus(next))
+      .then((next) => applyLatestStatus(reqSeq, next))
       .catch(() => {})
   }
 
   const setDefaultInstance = async (instanceId: string): Promise<void> => {
-    setStatus(await window.kettu.browser.externalSetDefaultInstance(instanceId))
+    const reqSeq = ++statusSeq.current
+    const next = await window.kettu.browser.externalSetDefaultInstance(instanceId)
+    applyLatestStatus(reqSeq, next)
   }
 
   const copyUrl = (): void => {
-    void navigator.clipboard?.writeText(REMOTE_DEBUGGING_URL)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 1600)
+    void copyOrTell(REMOTE_DEBUGGING_URL, () => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1600)
+    })
   }
 
   const testing = testRefresh.phase === 'turning'
@@ -411,7 +432,8 @@ export function BrowserExternalConnectionRow() {
       : t('browser.engine.errors.unknown', { detail: testError })
     : null
   const extInstances = status?.extensionInstances ?? []
-  const showExtension = mode !== 'autoconnect'
+  if (mode === 'builtin') return null
+  const showExtension = mode === 'extension'
   const outdatedByInstance = new Map(
     (extUpdateStatus?.outdatedInstances ?? []).map((item) => [item.instanceId, item]),
   )
@@ -437,6 +459,7 @@ export function BrowserExternalConnectionRow() {
               key={inst.instanceId}
               inst={inst}
               onSetDefault={setDefaultInstance}
+              onPingFailed={() => void refresh()}
               updateVersion={outdated && extOffer ? extOffer.version : null}
               updateTarget={outdated?.target}
             />
@@ -606,14 +629,15 @@ export function BrowserExternalConnectionRow() {
           upToDateVersion={upToDateVersion}
         />
       )}
-      {mode === 'autoconnect' && <ExtensionDownloadRow variant="autoconnect" />}
 
-      <div className="k-ext-card-note">
-        <span className="inline-flex h-4.5 shrink-0 items-center" aria-hidden>
-          <Icon icon={InformationCircleIcon} size={14} />
-        </span>
-        <span className="min-w-0 leading-normal">{t('browser.engine.chromiumNote')}</span>
-      </div>
+      {showExtension && (
+        <div className="k-ext-card-note">
+          <span className="inline-flex h-4.5 shrink-0 items-center" aria-hidden>
+            <Icon icon={InformationCircleIcon} size={14} />
+          </span>
+          <span className="min-w-0 leading-normal">{t('browser.engine.chromiumNote')}</span>
+        </div>
+      )}
     </>
   )
 }

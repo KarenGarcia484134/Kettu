@@ -1,45 +1,46 @@
 /* Built-in Desktop & Web Remote Desktop viewer.
    Uses Kettu design tokens exclusively (zero literal colors, full Light + Dark parity,
-   40px minimalist header, 28px controls, no left colored vertical bars). */
+   minimalist header in the title row, 28px controls, no left colored vertical bars). */
 
 .k-rd-page {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  background: var(--bg-app);
   color: var(--text-primary);
 }
 
-/* 40px minimalist header bar */
+/* Minimalist header in the title row */
 .k-rd-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: var(--space-3);
-  height: 40px;
+  height: var(--head-height);
   padding: 0 12px;
   flex: none;
-  background: var(--bg-surface);
-  box-shadow: inset 0 -0.5px 0 var(--border-subtle);
 }
 
 .k-rd-header[data-cornered] {
-  min-height: var(--top-bar);
   padding-left: var(--corner-inset);
 }
 
+.k-rd-header__start,
 .k-rd-header__left,
 .k-rd-header__right {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
-  -webkit-app-region: no-drag;
 }
 
 .k-rd-header__left {
   flex: 0 1 auto;
+  padding-right: var(--bar-room);
+}
+
+.k-rd-header__start {
+  flex: none;
+  margin-right: calc(var(--space-2) - var(--space-3));
 }
 
 .k-rd-header__right {
@@ -52,7 +53,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   border-radius: var(--radius);
   background: transparent;
   color: var(--text-secondary);
@@ -66,6 +67,7 @@
 }
 
 .k-rd-back-pill {
+  flex: none;
   gap: 4px;
   padding: 0 8px 0 5px;
   font-size: var(--text-small);
@@ -105,7 +107,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 24px;
+  height: calc(24px * var(--ui-scale));
   padding: 0 8px;
   border-radius: var(--radius);
   background: var(--bg-subtle);
@@ -148,7 +150,7 @@
   top: calc(100% + 6px);
   left: 0;
   z-index: 40;
-  min-width: 224px;
+  min-width: calc(224px * var(--ui-scale));
   padding: 10px 12px;
   border-radius: var(--radius-card);
   background: var(--bg-surface);
@@ -190,7 +192,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 10px;
   border-radius: var(--radius);
   background: var(--bg-subtle);
@@ -225,7 +227,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   padding: 0 10px;
   border-radius: var(--radius);
   background: var(--danger-tint);
@@ -246,6 +248,53 @@
   cursor: default;
 }
 
+/* Icon alone, at any width */
+.k-rd-bar-icon {
+  flex: none;
+  justify-content: center;
+  width: calc(28px * var(--ui-scale));
+  padding: 0;
+}
+
+/* What useViewerBarFold folds away, a step at a time */
+.k-rd-bar-more {
+  display: none;
+  justify-content: center;
+  width: 28px;
+  padding: 0;
+}
+
+.k-rd-header[data-fold~='quality'] .k-rd-bar-more {
+  display: inline-flex;
+}
+
+.k-rd-bar-more[data-popup-open] {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+/* Out of the row but still laid out: a segmented control sizes its options from their text, which
+   has no width under `display: none`, and would come back too narrow. */
+.k-rd-header[data-fold~='quality'] .k-rd-bar-quality,
+.k-rd-header[data-fold~='display'] .k-rd-bar-display {
+  position: absolute;
+  max-width: none;
+  visibility: hidden;
+}
+
+.k-rd-header[data-fold~='words'],
+.k-rd-header[data-fold~='words'] :is(.k-rd-header__start, .k-rd-header__left, .k-rd-header__right) {
+  gap: var(--space-1);
+}
+
+.k-rd-header[data-fold~='shortcuts'] .k-rd-bar-shortcuts,
+.k-rd-header[data-fold~='status'] .k-rd-back-pill > span,
+.k-rd-header[data-fold~='status'] .k-rd-stats > span:not(.k-rd-stats__dot),
+.k-rd-header[data-fold~='words'] .k-rd-crumb-sep,
+.k-rd-header[data-fold~='words'] :is(.k-rd-toggle-btn, .k-rd-disconnect) > span {
+  display: none;
+}
+
 /* Contextual info/warning banners (no left vertical colored bars) */
 .k-rd-banners {
   display: flex;
@@ -258,7 +307,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-3);
-  min-height: 36px;
+  min-height: calc(36px * var(--ui-scale));
   padding: 6px 12px;
   background: var(--bg-surface);
   box-shadow: inset 0 -0.5px 0 var(--border-subtle);
@@ -302,9 +351,15 @@
   background: var(--bg-app);
   outline: none;
 }
+/* With no banner, the screen comes first on the card, whose rounded top it takes. */
+.kettu-sheet-head + .k-rd-banners:empty + .k-rd-stage {
+  border-top-left-radius: var(--sheet-inside-radius);
+  border-top-right-radius: var(--sheet-inside-radius);
+}
 
 .k-rd-viewport {
   position: relative;
+  isolation: isolate;
   display: flex;
   flex: none;
   align-items: center;
@@ -345,15 +400,43 @@
   will-change: left, top;
 }
 
-/* Hidden IME / paste input sink */
+/*
+ * IME / paste input sink. It sits right below where the screen was last clicked, since an input
+ * method shows its candidates there, and stays inside the viewport so typing never scrolls or clips
+ * it. Its text stays on one line with room to grow, which keeps the candidates in place while
+ * typing, and becomes visible only while actively composing in control mode.
+ */
 .k-rd-ime-sink {
-  position: fixed;
-  top: -9999px;
-  left: -9999px;
-  width: 1px;
-  height: 1px;
+  position: absolute;
+  top: clamp(4px, var(--sink-y, 50%) + 12px, 100% - 28px);
+  left: clamp(4px, var(--sink-x, 50%), 100% - 164px);
+  box-sizing: border-box;
+  min-width: 1px;
+  max-width: min(calc(100% - 8px), clamp(160px, 100% - var(--sink-x, 50%) - 4px, 480px));
+  height: 24px;
+  padding: 0 5px;
+  border: 0;
+  outline: none;
+  overflow: hidden;
+  font-size: 16px;
+  line-height: 24px;
+  white-space: pre;
+  field-sizing: content;
+  resize: none;
   opacity: 0;
   pointer-events: none;
+}
+
+/* Preedit text exists only here because the remote host receives text once composition commits. */
+.k-rd-ime-sink[data-composing] {
+  z-index: 1;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  box-shadow:
+    var(--card-shadow),
+    0 0 0 0.5px var(--border-default);
+  color: var(--text-primary);
+  opacity: 1;
 }
 
 /* Empty / connecting / disconnected overlay */
@@ -367,12 +450,17 @@
   background: color-mix(in srgb, var(--bg-app) 88%, transparent);
 }
 
+/* Moving the mouse over the message still reaches the computer. */
+.k-rd-overlay[data-passthrough] {
+  pointer-events: none;
+}
+
 .k-rd-empty {
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: var(--space-3);
-  max-width: 380px;
+  max-width: calc(380px * var(--ui-scale));
   padding: 22px 24px;
   border-radius: var(--radius-card);
   background: var(--bg-surface);
@@ -401,7 +489,7 @@
 .k-rd-empty p {
   margin: 0;
   font-size: var(--text-small);
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--text-secondary);
 }
 
@@ -428,6 +516,83 @@
   flex-direction: column;
   gap: 4px;
   font-size: var(--text-caption);
-  line-height: 16px;
+  line-height: calc(16px * var(--ui-scale));
   color: var(--text-secondary);
+}
+
+.k-rd-empty__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-2);
+}
+
+/* Full screen: the picture reaches the edges, and the bar is a card over it that comes out at the
+   handle in the middle of the top edge. */
+.k-rd-page[data-fullscreen] {
+  position: relative;
+  background: var(--night);
+}
+
+.k-rd-page[data-fullscreen] .k-rd-stage {
+  padding: 0;
+  background: transparent;
+}
+
+.k-rd-page[data-fullscreen] .k-rd-viewport {
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.k-rd-page[data-fullscreen] .k-rd-header {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  z-index: 30;
+  width: min(calc(960px * var(--ui-scale)), calc(100% - 24px));
+  border-radius: var(--radius-card);
+  background: var(--bg-surface);
+  box-shadow:
+    var(--card-shadow),
+    inset 0 0 0 0.5px var(--border-default);
+  transform: translateX(-50%);
+  transition:
+    transform var(--duration-base) var(--ease-standard),
+    visibility 0s;
+}
+
+.k-rd-page[data-fullscreen] .k-rd-header[data-hidden] {
+  visibility: hidden;
+  transform: translate(-50%, calc(-100% - 16px));
+  transition:
+    transform var(--duration-base) var(--ease-standard),
+    visibility 0s var(--duration-base);
+}
+
+.k-rd-edge {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: 20;
+  display: flex;
+  justify-content: center;
+  width: 160px;
+  height: 8px;
+  padding-top: 2px;
+  transform: translateX(-50%);
+}
+
+.k-rd-edge > span {
+  width: 56px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--hud-bg);
+  box-shadow: 0 0 0 0.5px var(--hud-border, transparent);
+}
+
+/* A window of its own holds the viewer alone: its bar is the title row. */
+.k-screen-window {
+  height: 100svh;
+  background: var(--bg-desk);
 }

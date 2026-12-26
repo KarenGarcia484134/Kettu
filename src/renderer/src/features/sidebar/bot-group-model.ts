@@ -2,7 +2,7 @@
 
 import type { TFunction } from 'i18next'
 import { isActivelyRunning, type SessionSummary } from '@shared/agent-host'
-import { shouldShowBotsSectionRunningBadge } from '@shared/bot-sidebar-state'
+import { isPendingInBackground } from '@shared/bot-sidebar-state'
 import {
   botChannelConnection,
   botChatOfSession,
@@ -151,8 +151,6 @@ export function botSidebarSubtitle(
   }
 }
 
-export { shouldShowBotsSectionRunningBadge }
-
 /** 单个主机下 Bot 分区的实时运行统计结果。 */
 export interface HostBotsRunningSummary {
   /** 当前正在运行中的 Bot 会话/任务总数（按会话 ID 去重，不含排队与等待审批）。 */
@@ -167,7 +165,9 @@ function isSessionActivelyExecuting(summary: SessionSummary): boolean {
   if (summary.status === 'awaiting_permission') return false
   if (summary.origin === 'bot_work' && (summary.directPermissionCount ?? 0) > 0) return false
   if (summary.origin !== 'bot_work' && summary.permissionCount > 0) return false
-  return isActivelyRunning(summary) || summary.status === 'starting'
+  return (
+    isActivelyRunning(summary) || summary.status === 'starting' || isPendingInBackground(summary)
+  )
 }
 
 /**

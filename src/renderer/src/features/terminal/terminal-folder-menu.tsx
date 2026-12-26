@@ -16,15 +16,23 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
 import { useProjectsStore } from '@renderer/stores/projects'
+import { usePanelProjectOwner } from '@renderer/stores/panel-owner'
 import {
   groupTerminalFolders,
   terminalFolderOptions,
   type TerminalFolderOption,
 } from './terminal-folders'
 
-function useTerminalFolderOptions(projectPath: string): TerminalFolderOption[] {
+function useTerminalFolderOptions(
+  projectPath: string,
+  panel: string | null,
+): TerminalFolderOption[] {
   const projects = useProjectsStore((s) => s.projects)
-  return useMemo(() => terminalFolderOptions(projectPath, projects), [projectPath, projects])
+  const projectOwner = usePanelProjectOwner(panel)
+  return useMemo(
+    () => terminalFolderOptions(projectPath, projects, projectOwner),
+    [projectPath, projects, projectOwner],
+  )
 }
 
 function FolderMenuItems({
@@ -51,13 +59,15 @@ function FolderMenuItems({
         <span className="flex items-center gap-1.5">
           <span className="truncate text-primary">{option.name}</span>
           {option.isCurrent && (
-            <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.25 text-[10px] font-medium text-tertiary">
+            <span className="shrink-0 rounded-full bg-muted px-1.5 py-0.25 text-[calc(10px*var(--ui-scale))] font-medium text-tertiary">
               {t('panel.currentFolder')}
             </span>
           )}
         </span>
         {option.hint && (
-          <span className="block truncate font-mono text-[11px] text-tertiary">{option.hint}</span>
+          <span className="block truncate font-mono text-[calc(11px*var(--ui-scale))] text-tertiary">
+            {option.hint}
+          </span>
         )}
       </span>
     </DropdownMenuItem>
@@ -87,15 +97,17 @@ function FolderMenuItems({
  */
 export function TerminalFolderPicker({
   projectPath,
+  panel,
   onPick,
   variant = 'icon',
 }: {
   projectPath: string
+  panel: string | null
   onPick: (option: TerminalFolderOption) => void
   variant?: 'icon' | 'button'
 }) {
   const { t } = useTranslation('terminal')
-  const options = useTerminalFolderOptions(projectPath)
+  const options = useTerminalFolderOptions(projectPath, panel)
   if (options.length === 0) return null
   return (
     <DropdownMenu>
@@ -138,13 +150,15 @@ export function TerminalFolderPicker({
  */
 export function TerminalFolderSubmenu({
   projectPath,
+  panel,
   onPick,
 }: {
   projectPath: string
+  panel: string | null
   onPick: (option: TerminalFolderOption) => void
 }) {
   const { t } = useTranslation('terminal')
-  const options = useTerminalFolderOptions(projectPath)
+  const options = useTerminalFolderOptions(projectPath, panel)
   if (options.length === 0) return null
   return (
     <DropdownMenuSub>

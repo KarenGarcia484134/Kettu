@@ -23,7 +23,7 @@ import { longAgo, shortDuration } from '@renderer/lib/format'
 import { hostOfPath } from '@renderer/lib/host-paths'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
-import { ghStateOf, glabStateOf, useGitStore } from '@renderer/stores/git'
+import { ghInvalidTokenOf, ghStateOf, glabStateOf, useGitStore } from '@renderer/stores/git'
 import { CopyButton } from './copy-button'
 import { PrIcon } from './pr-icon'
 import { BADGE, prStateText, REVIEW_BADGE, REVIEW_KEY } from './pr-text'
@@ -50,6 +50,7 @@ export function PullRequestPart({
   const sessionId = useLinkSessionId()
   const hostId = hostOfPath(status.projectPath)
   const gh = useGitStore((s) => ghStateOf(s, hostId))
+  const invalidToken = useGitStore((s) => ghInvalidTokenOf(s, hostId))
   const glab = useGitStore((s) => glabStateOf(s, hostId, status.remote?.gitlab))
   const remoteHost = remoteHostOf(status.remote)
   if (!remoteHost) return null
@@ -155,6 +156,7 @@ export function PullRequestPart({
     )
   }
   if (gh === 'signed-out') {
+    if (invalidToken) return <Note>{t('prPart.invalidToken', { variable: invalidToken })}</Note>
     return (
       <Note
         action={
@@ -268,7 +270,7 @@ function PullRequestCard({
           tabIndex={-1}
           data-git-row=""
           title={pr.title}
-          className="mt-1.75 block rounded-sm text-control leading-snug font-medium tracking-[-0.004em] outline-none hover:underline focus:underline"
+          className="mt-1.75 block rounded-sm text-control leading-snug font-medium outline-none hover:underline focus:underline"
         >
           <span className="line-clamp-2">{pr.title}</span>
         </a>

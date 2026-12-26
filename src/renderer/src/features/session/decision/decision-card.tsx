@@ -11,9 +11,11 @@ import {
 } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
+import { decisionCardDraftKey } from '@shared/card-drafts'
 import {
   decisionOptionHeading,
   decisionOptionLetter,
+  resolveDecisionSelectedId,
   type DecisionAnswer,
   type DecisionCompareMode,
   type DecisionOption,
@@ -23,17 +25,21 @@ import type { DecisionEntry } from '@shared/thread'
 import { host } from '@renderer/lib/host'
 import { isMac } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
+import {
+  selectDecisionOption,
+  useStoredDecisionSelection,
+} from '@renderer/stores/decision-selection'
 import { useThreadsStore } from '@renderer/stores/threads'
 import { openArtifact } from '@renderer/stores/view'
 import { openOverviewDecision } from '@renderer/features/overview/use-overview'
+import { clearCardDraft, flushDraft, readCardDraft, writeCardDraft } from '../composer/drafts'
 import { useAnswering } from '../entries/use-answering'
 import { Markdown } from '../markdown'
+import { rowGlide } from '@renderer/lib/row-glide'
 import { DecisionCompareStage, DecisionPreviewMedia } from './decision-preview'
 import { optionShortTag } from './helpers'
 
-function defaultSelectedId(options: readonly DecisionOption[]): string | null {
-  return options.find((o) => o.recommended)?.id ?? null
-}
+const glideOptions = rowGlide('.ks-dec__opt', '[data-picked="true"]')
 
 function primaryPickLabel(
   t: ReturnType<typeof useTranslation<'session'>>['t'],
@@ -135,7 +141,7 @@ export function DecisionFullCard({
   const viewingOld = shown.version !== entry.version
   const interactive = !viewingOld && entry.status === 'waiting'
 
-  const modeKey = `${entry.id}:${shown.version}:${enlarged ? 1 : 0}`
+  const modeKey = `${sessionId}:${entry.id}:${shown.version}:${enlarged ? 1 : 0}`
   const [modeOverride, setModeOverride] = useState<{
     key: string
     mode: DecisionCompareMode
@@ -144,18 +150,36 @@ export function DecisionFullCard({
   const setMode = (nextMode: DecisionCompareMode) =>
     setModeOverride({ key: modeKey, mode: nextMode })
 
-  const pickKey = `${entry.id}:${shown.version}`
-  const [pickOverride, setPickOverride] = useState<{ key: string; id: string } | null>(null)
-  const selectedId =
-    pickOverride?.key === pickKey && shown.options.some((o) => o.id === pickOverride.id)
-      ? pickOverride.id
-      : defaultSelectedId(shown.options)
+  const storedSelection = useStoredDecisionSelection(sessionId, entry.id)
+  const selectedId = resolveDecisionSelectedId(storedSelection, shown.version, shown.options)
   const setSelectedId = useCallback(
-    (id: string) => setPickOverride({ key: pickKey, id }),
-    [pickKey],
+    (id: string) => {
+      if (!interactive) return
+      selectDecisionOption(sessionId, entry.id, shown.version, id)
+    },
+    [entry.id, interactive, sessionId, shown.version],
   )
 
-  const [note, setNote] = useState('')
+  const noteDraftKey = decisionCardDraftKey(entry.id, entry.version)
+  const [noteState, setNoteState] = useState<{ key: string; text: string }>(() => {
+    const saved = readCardDraft(sessionId, noteDraftKey)
+    return { key: noteDraftKey, text: saved?.kind === 'decision' ? saved.note : '' }
+  })
+  const note =
+    noteState.key === noteDraftKey
+      ? noteState.text
+      : (() => {
+          const saved = readCardDraft(sessionId, noteDraftKey)
+          return saved?.kind === 'decision' ? saved.note : ''
+        })()
+  const setNote = useCallback(
+    (next: string) => {
+      setNoteState({ key: noteDraftKey, text: next })
+      if (interactive) writeCardDraft(sessionId, noteDraftKey, { kind: 'decision', note: next })
+    },
+    [interactive, noteDraftKey, sessionId],
+  )
+  useEffect(() => () => flushDraft(sessionId), [sessionId])
   const [noteMissing, setNoteMissing] = useState(false)
   const noteInputRef = useRef<HTMLInputElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
@@ -176,7 +200,7 @@ export function DecisionFullCard({
         return
       }
       setNoteMissing(false)
-      await send(kind, async () => {
+      const sent = await send(kind, async () => {
         await host('decisions.answer', {
           sessionId,
           entryId: entry.id,
@@ -185,8 +209,12 @@ export function DecisionFullCard({
           ...(trimmed ? { note: trimmed } : {}),
         })
       })
+      if (sent) {
+        clearCardDraft(sessionId, noteDraftKey)
+        setNoteState({ key: noteDraftKey, text: '' })
+      }
     },
-    [answering, away, entry.id, interactive, note, selectedOption, send, sessionId],
+    [answering, away, entry.id, interactive, note, noteDraftKey, selectedOption, send, sessionId],
   )
 
   const handleUndo = useCallback(async () => {
@@ -421,7 +449,12 @@ export function DecisionFullCard({
             />
 
             {showOptionsList && (
-              <div className="ks-dec__opts" role="radiogroup" aria-label={shown.title}>
+              <div
+                ref={glideOptions}
+                className="ks-dec__opts"
+                role="radiogroup"
+                aria-label={shown.title}
+              >
                 {shown.options.map((opt, index) => {
                   const picked = selectedId === opt.id
                   const heading = decisionOptionHeading(opt, shown.options)
@@ -572,17 +605,13 @@ export const DecisionThreadCard = memo(function DecisionThreadCard({
   })
   const { answering, error, away, send } = useAnswering(sessionId)
 
-  const [pickOverride, setPickOverride] = useState<{ key: string; id: string } | null>(null)
+  const storedSelection = useStoredDecisionSelection(sessionId, entryId)
   const [expandedSettled, setExpandedSettled] = useState(false)
 
   if (!entry) return null
 
-  const pickKey = `${entry.id}:${entry.version}`
-  const selectedId =
-    pickOverride?.key === pickKey && entry.options.some((o) => o.id === pickOverride.id)
-      ? pickOverride.id
-      : defaultSelectedId(entry.options)
-  const setSelectedId = (id: string) => setPickOverride({ key: pickKey, id })
+  const selectedId = resolveDecisionSelectedId(storedSelection, entry.version, entry.options)
+  const setSelectedId = (id: string) => selectDecisionOption(sessionId, entry.id, entry.version, id)
 
   const currentLabel = t('decision.currentShort')
   const selectedOption = entry.options.find((o) => o.id === selectedId) ?? null

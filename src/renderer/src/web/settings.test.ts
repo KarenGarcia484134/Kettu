@@ -152,30 +152,30 @@ describe('WebSettings webRemoteAdmin delegation (#4426)', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('persists and normalizes appearance.sidebarPins and appearance.projectSort in browser storage', async () => {
+  it('persists and normalizes appearance.sidebarArrangement and appearance.projectSort in browser storage', async () => {
     const storage = memoryStorage()
     const first = new WebSettings(storage, 10)
-    expect(first.current().appearance.sidebarPins).toBe('byHost')
+    expect(first.current().appearance.sidebarArrangement).toBe('byHost')
     expect(first.current().appearance.projectSort).toBe('manual')
 
     const updated = await first.update({
-      appearance: { sidebarPins: 'global', projectSort: 'activity' },
+      appearance: { sidebarArrangement: 'flat', projectSort: 'activity' },
     })
-    expect(updated.appearance.sidebarPins).toBe('global')
+    expect(updated.appearance.sidebarArrangement).toBe('flat')
     expect(updated.appearance.projectSort).toBe('activity')
 
     const reloaded = new WebSettings(storage, 10)
-    expect(reloaded.current().appearance.sidebarPins).toBe('global')
+    expect(reloaded.current().appearance.sidebarArrangement).toBe('flat')
     expect(reloaded.current().appearance.projectSort).toBe('activity')
 
     storage.setItem(
       'kettu.settings',
       JSON.stringify({
-        appearance: { sidebarPins: 'bogus', projectSort: 'bogus' },
+        appearance: { sidebarArrangement: 'bogus', projectSort: 'bogus' },
       }),
     )
     const fallback = new WebSettings(storage, 10)
-    expect(fallback.current().appearance.sidebarPins).toBe('byHost')
+    expect(fallback.current().appearance.sidebarArrangement).toBe('byHost')
     expect(fallback.current().appearance.projectSort).toBe('manual')
   })
 
@@ -218,5 +218,111 @@ describe('WebSettings webRemoteAdmin delegation (#4426)', () => {
     )
     const fallback = new WebSettings(storage, 10)
     expect(fallback.current().appearance.codeBlockExpand).toBe(false)
+  })
+
+  it('persists and falls back appearance.uiSize in browser storage', async () => {
+    const storage = memoryStorage()
+    const first = new WebSettings(storage, 10)
+    expect(first.current().appearance.uiSize).toBe(13)
+    await first.update({ appearance: { uiSize: 16 } })
+    expect(new WebSettings(storage, 10).current().appearance.uiSize).toBe(16)
+
+    storage.setItem('kettu.settings', JSON.stringify({ appearance: { uiSize: 40 } }))
+    expect(new WebSettings(storage, 10).current().appearance.uiSize).toBe(13)
+  })
+
+  it('persists and falls back appearance.sidebarStyle in browser storage (#8173)', async () => {
+    const storage = memoryStorage()
+    const first = new WebSettings(storage, 10)
+    expect(first.current().appearance.sidebarStyle).toBe('classic')
+
+    const switched = await first.update({ appearance: { sidebarStyle: 'activity' } })
+    expect(switched.appearance.sidebarStyle).toBe('activity')
+
+    const reloaded = new WebSettings(storage, 10)
+    expect(reloaded.current().appearance.sidebarStyle).toBe('activity')
+
+    const back = await reloaded.update({ appearance: { sidebarStyle: 'classic' } })
+    expect(back.appearance.sidebarStyle).toBe('classic')
+
+    storage.setItem('kettu.settings', JSON.stringify({ appearance: { sidebarStyle: 'bogus' } }))
+    const fallback = new WebSettings(storage, 10)
+    expect(fallback.current().appearance.sidebarStyle).toBe('classic')
+  })
+
+  it('persists and sanitizes client-local hostWorkspaces in browser storage (#5003)', async () => {
+    const storage = memoryStorage()
+    const first = new WebSettings(storage, 10)
+    expect(first.current().hostWorkspaces).toEqual([])
+
+    const workspaces = [
+      { id: 'company', name: 'Company', hostIds: ['this-computer', 'corp-1'] },
+      { id: 'home', name: 'Home', hostIds: ['home-1'] },
+    ]
+    const updated = await first.update({ hostWorkspaces: workspaces })
+    expect(updated.hostWorkspaces).toEqual(workspaces)
+
+    const reloaded = new WebSettings(storage, 10)
+    expect(reloaded.current().hostWorkspaces).toEqual(workspaces)
+
+    storage.setItem(
+      'kettu.settings',
+      JSON.stringify({
+        hostWorkspaces: [
+          { id: 'bad id!', name: 'Bad', hostIds: [] },
+          { id: 'home', name: '  Home  ', hostIds: ['home-1', 'home-1'] },
+        ],
+      }),
+    )
+    const sanitized = new WebSettings(storage, 10)
+    expect(sanitized.current().hostWorkspaces).toEqual([
+      { id: 'home', name: 'Home', hostIds: ['home-1'] },
+    ])
+  })
+
+  it('persists usage.turnDisplay locally without sending it to older hosts and falls back safely', async () => {
+    const olderHostPart = hostSettingsPart(DEFAULT_SETTINGS)
+    const { link, request, emitAdmin } = createFakeSettingsLink(olderHostPart)
+    const storage = memoryStorage()
+    const settings = new WebSettings(storage, 10)
+    settings.attach(link)
+    settings.takeHost(olderHostPart)
+
+    expect(settings.current().usage.turnDisplay).toBe('cost')
+
+    const asTokens = await settings.update({ usage: { turnDisplay: 'tokens' } })
+    expect(asTokens.usage.turnDisplay).toBe('tokens')
+    // Must stay client-local so an older desktop host never rejects an unknown field.
+    expect(request).not.toHaveBeenCalled()
+
+    const asBoth = await settings.update({ usage: { turnDisplay: 'both' } })
+    expect(asBoth.usage.turnDisplay).toBe('both')
+    expect(request).not.toHaveBeenCalled()
+
+    // An older host broadcasting settings.changed without turnDisplay preserves the browser choice.
+    emitAdmin({ type: 'settings.changed', settings: olderHostPart })
+    expect(settings.current().usage.turnDisplay).toBe('both')
+
+    const reloaded = new WebSettings(storage, 10)
+    expect(reloaded.current().usage.turnDisplay).toBe('both')
+
+    storage.setItem('kettu.settings', JSON.stringify({ usage: { turnDisplay: 'bogus' } }))
+    expect(new WebSettings(storage, 10).current().usage.turnDisplay).toBe('cost')
+  })
+
+  it('persists and falls back client-local notifications.toastDuration in browser storage (#9979)', async () => {
+    const storage = memoryStorage()
+    const first = new WebSettings(storage, 10)
+    expect(first.current().notifications.toastDuration).toBe('6s')
+
+    const updated = await first.update({ notifications: { toastDuration: 'manual' } })
+    expect(updated.notifications.toastDuration).toBe('manual')
+
+    const reloaded = new WebSettings(storage, 10)
+    expect(reloaded.current().notifications.toastDuration).toBe('manual')
+
+    storage.setItem('kettu.settings', JSON.stringify({ notifications: { toastDuration: 'bogus' } }))
+    const fallback = new WebSettings(storage, 10)
+    expect(fallback.current().notifications.toastDuration).toBe('6s')
   })
 })

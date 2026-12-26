@@ -9,6 +9,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
   type PointerEvent as ReactPointerEvent,
+  type Ref,
   type RefObject,
 } from 'react'
 import {
@@ -19,7 +20,7 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
-  computeThumbGeometry,
+  computeThumbGeometryAt,
   hitTestSegments,
   normalizeSegmentBounds,
   type SegmentBound,
@@ -38,6 +39,10 @@ import {
   ContextMenuTrigger,
 } from '@renderer/components/ui/context-menu'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
+import type { ActiveComponent, ThemedAction } from '@renderer/features/theme-components/active'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
+import { press } from '@renderer/features/theme-components/press'
+import { Themed } from '@renderer/features/theme-components/themed'
 import {
   isPageHidden,
   isWindowBlurred,
@@ -54,6 +59,8 @@ export interface EffortAppearanceMenuProps {
   onStyleChange: (style: EffortStyle) => void
   effortGlow: boolean
   onGlowChange: (on: boolean) => void
+  /** Absent where the interface's language has no names of its own for the levels. */
+  translated?: { on: boolean; onChange: (on: boolean) => void }
   onOpenSettings: () => void
 }
 
@@ -194,7 +201,12 @@ function useHorizontalScrub({
       } catch {
         // Ignore capture release errors on detached targets.
       }
-      onCommit(sampleAt(el, e.clientX))
+      const sample = sampleAt(el, e.clientX)
+      onCommit(sample)
+      // A touch drag never focused a level, and focusing one would hold the morph capsule open.
+      if (e.pointerType !== 'touch' || el.contains(document.activeElement)) {
+        el.querySelector<HTMLButtonElement>(`[data-ef-idx="${sample.snapIdx}"]`)?.focus()
+      }
     },
     [trackRef, sampleAt, onCommit],
   )
@@ -211,6 +223,10 @@ function useHorizontalScrub({
     onPointerLeave,
   }
 }
+
+/** What a level shown by its short name is called in full. */
+const fullName = (lv: EffortItem): { title?: string; 'aria-label'?: string } =>
+  lv.short ? { title: lv.label, 'aria-label': lv.label } : {}
 
 export function EffortControl({
   levels,
@@ -268,6 +284,9 @@ export function EffortControl({
     [disabled, count, activeIdx, levels, value, onChange],
   )
 
+  const themed = useThemeComponent('composer.effort')
+  const drawn = themed && appearanceMenu ? null : style
+
   if (count === 0 && !unavailable) return null
 
   const body =
@@ -285,7 +304,20 @@ export function EffortControl({
       </div>
     ) : (
       <div className="k-ef-wrap" data-disabled={disabled ? '' : undefined}>
-        {style === 'morph' && (
+        {themed && drawn === null && (
+          <ThemedEffort
+            of={themed}
+            levels={levels}
+            activeIdx={activeIdx}
+            label={label}
+            labelId={labelId}
+            disabled={disabled}
+            groupRef={groupRef}
+            onChoose={chooseIndex}
+            onRadioKeyDown={onRadioKeyDown}
+          />
+        )}
+        {drawn === 'morph' && (
           <MorphEffort
             levels={levels}
             activeIdx={activeIdx}
@@ -299,7 +331,7 @@ export function EffortControl({
           />
         )}
 
-        {style === 'vernier' && (
+        {drawn === 'vernier' && (
           <VernierEffort
             levels={levels}
             activeIdx={activeIdx}
@@ -312,7 +344,7 @@ export function EffortControl({
           />
         )}
 
-        {style === 'spectrum' && (
+        {drawn === 'spectrum' && (
           <SpectrumEffort
             levels={levels}
             activeIdx={activeIdx}
@@ -326,7 +358,7 @@ export function EffortControl({
           />
         )}
 
-        {style === 'harmonic' && (
+        {drawn === 'harmonic' && (
           <HarmonicEffort
             levels={levels}
             activeIdx={activeIdx}
@@ -340,7 +372,7 @@ export function EffortControl({
           />
         )}
 
-        {style === 'classic' && (
+        {drawn === 'classic' && (
           <ClassicEffort
             levels={levels}
             activeIdx={activeIdx}
@@ -384,6 +416,14 @@ export function EffortControl({
         >
           {tSettings('appearance.effortGlow.name')}
         </ContextMenuCheckboxItem>
+        {appearanceMenu.translated && (
+          <ContextMenuCheckboxItem
+            checked={appearanceMenu.translated.on}
+            onCheckedChange={appearanceMenu.translated.onChange}
+          >
+            {tSettings('appearance.effortTranslated.name')}
+          </ContextMenuCheckboxItem>
+        )}
         <ContextMenuSeparator />
         <ContextMenuItem onClick={appearanceMenu.onOpenSettings}>
           <MenuGlyph icon={Settings02Icon} />
@@ -403,6 +443,98 @@ interface VariantSharedProps {
   groupRef: RefObject<HTMLDivElement | null>
   onChoose: (idx: number) => void
   onRadioKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void
+}
+
+/** The levels as the theme draws them, chosen, dragged across and stepped through as Kettu's are. */
+function ThemedEffort({
+  of,
+  levels,
+  activeIdx,
+  label,
+  labelId,
+  disabled,
+  groupRef,
+  onChoose,
+  onRadioKeyDown,
+}: VariantSharedProps & { of: ActiveComponent<'composer.effort'> }) {
+  const count = levels.length
+  const measureSegments = useCallback(
+    (): SegmentBound[] =>
+      Array.from(groupRef.current?.querySelectorAll('[data-ef-idx]') ?? [], (level) => {
+        const { left, width } = level.getBoundingClientRect()
+        return { left, width }
+      }),
+    [groupRef],
+  )
+  const scrub = useHorizontalScrub({
+    trackRef: groupRef,
+    count,
+    enabled: !disabled,
+    measureSegments,
+    onMove: (sample) => onChoose(sample.snapIdx),
+    onCommit: (sample) => onChoose(sample.snapIdx),
+  })
+  const step = (by: 1 | -1): ThemedAction => {
+    const next = levels[activeIdx + by]
+    return press({
+      label: next?.label ?? label,
+      disabled: disabled || !next,
+      onPress: () => onChoose(activeIdx + by),
+    })
+  }
+  return (
+    <Themed
+      of={of}
+      data={{
+        label,
+        level: levels[activeIdx]?.label ?? '',
+        index: activeIdx,
+        count,
+        levels: levels.map((level, i) => ({
+          id: level.id,
+          name: level.label,
+          chosen: i === activeIdx,
+          passed: i <= activeIdx,
+        })),
+        disabled,
+      }}
+      actions={{ up: step(1), down: step(-1) }}
+      actionOf={(id) => {
+        const i = levels.findIndex((level) => level.id === id)
+        if (i < 0) return null
+        return press({
+          label: levels[i]!.label,
+          disabled,
+          onPress: () => onChoose(i),
+          more: {
+            role: 'radio',
+            'aria-checked': i === activeIdx,
+            tabIndex: i === activeIdx ? 0 : -1,
+            'data-ef-idx': i,
+          },
+        })
+      }}
+      root={{
+        ref: groupRef as Ref<HTMLElement>,
+        role: 'radiogroup',
+        'aria-label': label,
+        onKeyDown: onRadioKeyDown,
+        ...scrub,
+      }}
+      fallback={
+        <ClassicEffort
+          levels={levels}
+          activeIdx={activeIdx}
+          label={label}
+          labelId={labelId}
+          disabled={disabled}
+          groupRef={groupRef}
+          onChoose={onChoose}
+          onRadioKeyDown={onRadioKeyDown}
+        />
+      }
+    />
+  )
 }
 
 const MAX_COMPACT_WIDTH_CACHE = 64
@@ -428,6 +560,7 @@ function compactWidthCacheKey(label: string): string {
   const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
   const fonts = typeof document.fonts !== 'undefined' ? document.fonts.status : ''
   return [
+    root.dataset.uiSize ?? '',
     root.dataset.textSize ?? '',
     root.style.getPropertyValue('--zoom'),
     root.hasAttribute('data-installed-theme') ? '1' : '0',
@@ -459,6 +592,9 @@ function writeCachedCompactWidth(label: string, width: number): void {
   }
 }
 
+/** How long the capsule's thumb slides to a chosen level, as `.k-ef-morph__thumb` has it. */
+const THUMB_GLIDE_MS = 230
+
 function MorphEffort({
   levels,
   activeIdx,
@@ -479,7 +615,10 @@ function MorphEffort({
   const lastThumbIdxRef = useRef<number | null>(null)
   const wasExpandedRef = useRef(false)
   const activeIdxRef = useRef(activeIdx)
-  const lastThumbStyleRef = useRef<{ x: string; w: string; snap: boolean } | null>(null)
+  const lastThumbStyleRef = useRef<{ x: string; w: string } | null>(null)
+  // When the thumb's slide ends, and whether a drag holds the thumb.
+  const glideEndRef = useRef(0)
+  const scrubbingRef = useRef(false)
   const lastTrackSizeRef = useRef<{ clientWidth: number; scrollWidth: number }>({
     clientWidth: -1,
     scrollWidth: -1,
@@ -508,8 +647,11 @@ function MorphEffort({
     return out
   }, [groupRef])
 
+  // `position` is a level's index, or a point between two while the thumb is dragged. Without
+  // `glide` the thumb is just there, as when the track itself changes size; a slide under way
+  // bends to the new place instead of being cut short.
   const syncThumb = useCallback(
-    (idx: number, snap: boolean) => {
+    (position: number, glide: boolean) => {
       const full = groupRef.current
       const thumb = thumbRef.current
       if (!full || !thumb) return
@@ -534,20 +676,20 @@ function MorphEffort({
             )
           : Array.from(btns, (btn) => ({ left: btn.offsetLeft, width: btn.offsetWidth }))
       lastTrackSizeRef.current = { clientWidth: fullClientWidth, scrollWidth: fullScrollWidth }
-      const geom = computeThumbGeometry(segments, idx)
+      const geom = computeThumbGeometryAt(segments, position)
       if (!geom) return
       // Phase 2: write style properties only when changed.
       const nextX = `${geom.x}px`
       const nextW = `${geom.width}px`
       const prevStyle = lastThumbStyleRef.current
-      if (prevStyle && prevStyle.x === nextX && prevStyle.w === nextW && prevStyle.snap === snap) {
-        return
-      }
-      lastThumbStyleRef.current = { x: nextX, w: nextW, snap }
-      if (snap) {
-        thumb.dataset.snap = ''
-      } else {
+      if (prevStyle && prevStyle.x === nextX && prevStyle.w === nextW) return
+      lastThumbStyleRef.current = { x: nextX, w: nextW }
+      const now = performance.now()
+      if (glide || now < glideEndRef.current) {
+        glideEndRef.current = now + THUMB_GLIDE_MS
         delete thumb.dataset.snap
+      } else {
+        thumb.dataset.snap = ''
       }
       full.style.setProperty('--ef-thumb-x', nextX)
       full.style.setProperty('--ef-thumb-w', nextW)
@@ -592,7 +734,8 @@ function MorphEffort({
     const isInitial = lastThumbIdxRef.current === null || !wasExpanded
     const idxChanged = lastThumbIdxRef.current !== activeIdx
     lastThumbIdxRef.current = activeIdx
-    syncThumb(activeIdx, isInitial || !idxChanged)
+    // A drag places the thumb itself, between the levels it passes.
+    if (!scrubbingRef.current) syncThumb(activeIdx, !isInitial && idxChanged)
 
     const full = groupRef.current
     const track = lastTrackSizeRef.current
@@ -618,25 +761,21 @@ function MorphEffort({
         if (full.clientWidth === prev.clientWidth && full.scrollWidth === prev.scrollWidth) return
       }
       if (typeof inlineSize === 'number') lastInlineWidth = inlineSize
-      syncThumb(activeIdxRef.current, true)
+      if (!scrubbingRef.current) syncThumb(activeIdxRef.current, false)
     }
     const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null
     ro?.observe(full)
     const onTransitionEnd = (e: TransitionEvent) => {
-      if (e.propertyName === 'width') {
-        syncThumb(activeIdxRef.current, true)
-        if (thumbRef.current) {
-          delete thumbRef.current.dataset.snap
-          if (lastThumbStyleRef.current) lastThumbStyleRef.current.snap = false
-        }
-      }
+      // The thumb's own width slides too; only the capsule's says the track has opened.
+      if (e.target !== capsule || e.propertyName !== 'width' || scrubbingRef.current) return
+      syncThumb(activeIdxRef.current, false)
     }
     capsule?.addEventListener('transitionend', onTransitionEnd)
     return () => {
       ro?.disconnect()
       capsule?.removeEventListener('transitionend', onTransitionEnd)
     }
-  }, [expanded, levels, groupRef, syncThumb])
+  }, [expanded, groupRef, syncThumb])
 
   useEffect(
     () => () => {
@@ -659,8 +798,15 @@ function MorphEffort({
     count: n,
     enabled: !disabled && expanded,
     measureSegments: measureClientSegments,
-    onMove: (sample) => onChoose(sample.snapIdx),
+    onMove: (sample) => {
+      scrubbingRef.current = true
+      syncThumb(sample.floatPos, true)
+      onChoose(sample.snapIdx)
+    },
     onCommit: (sample) => {
+      // Settles on the level that is chosen; one chosen by the release itself follows in the effect.
+      scrubbingRef.current = false
+      syncThumb(activeIdxRef.current, true)
       onChoose(sample.snapIdx)
       scheduleTouchCollapse()
     },
@@ -878,9 +1024,10 @@ function VernierEffort({
               tabIndex={i === activeIdx ? 0 : -1}
               data-ef-idx={i}
               className="k-ef-vernier__btn"
+              {...fullName(lv)}
               onClick={() => onChoose(i)}
             >
-              {lv.label}
+              {lv.short ?? lv.label}
             </button>
           ))}
         </div>
@@ -983,9 +1130,10 @@ function SpectrumEffort({
             data-passed={i < activeIdx ? '' : undefined}
             data-ef-idx={i}
             className="k-ef-spec__btn"
+            {...fullName(lv)}
             onClick={() => onChoose(i)}
           >
-            <span className="k-ef-spec__word">{lv.label}</span>
+            <span className="k-ef-spec__word">{lv.short ?? lv.label}</span>
           </button>
         ))}
       </div>
@@ -1316,9 +1464,10 @@ function HarmonicEffort({
               tabIndex={i === activeIdx ? 0 : -1}
               data-ef-idx={i}
               className="k-ef-wave__btn"
+              {...fullName(lv)}
               onClick={() => onChoose(i)}
             >
-              {lv.label}
+              {lv.short ?? lv.label}
             </button>
           ))}
         </div>
@@ -1371,9 +1520,10 @@ function ClassicEffort({
             tabIndex={i === activeIdx ? 0 : -1}
             data-ef-idx={i}
             className="k-ef-classic__btn"
+            {...fullName(lv)}
             onClick={() => onChoose(i)}
           >
-            {lv.label}
+            {lv.short ?? lv.label}
           </button>
         ))}
       </div>

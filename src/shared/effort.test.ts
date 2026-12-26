@@ -5,11 +5,15 @@ import {
   clampConfigThoughtLevel,
   effectiveEffortOf,
   formatEffortLabel,
+  isFastModeOption,
   loweredEffort,
   loweredLevel,
   lowestEffort,
+  namedEffortLevel,
   reconcileThoughtLevelForModelSwitch,
+  rememberedEffortForModel,
   resolveSessionEffectiveEffortLabel,
+  supportedRememberedEffort,
 } from './effort'
 
 function effortOption(
@@ -26,6 +30,30 @@ function effortOption(
     choices: values.map((choice) => ({ value: choice, name: choice })),
   }
 }
+
+describe('names Kettu gives agent options', () => {
+  it('knows the common levels, and leaves the others to the agent', () => {
+    expect(namedEffortLevel('XHigh')).toBe('xhigh')
+    expect(namedEffortLevel(' max ')).toBe('max')
+    for (const text of ['none', 'ultra', 'default', 'on', 'high-thinking', '', null, undefined]) {
+      expect(namedEffortLevel(text)).toBeNull()
+    }
+  })
+
+  it('tells fast mode from other options', () => {
+    const option = (id: string, category: ConfigOption['category'] = 'model_config') => ({
+      id,
+      category,
+    })
+    expect(isFastModeOption(option('fast'))).toBe(true)
+    expect(isFastModeOption(option('fast-mode'))).toBe(true)
+    expect(isFastModeOption(option('agent.fast_mode', 'other'))).toBe(true)
+    expect(isFastModeOption(option('ultracode', 'other'))).toBe(false)
+    expect(isFastModeOption(option('service-tier'))).toBe(false)
+    expect(isFastModeOption(option('fast_model'))).toBe(false)
+    expect(isFastModeOption(option('fast', 'model'))).toBe(false)
+  })
+})
 
 describe('effort selection helpers', () => {
   it('picks the lowest ranked effort offered across Codex, Pi and OpenCode conventions', () => {
@@ -237,5 +265,171 @@ describe('effort selection helpers', () => {
     expect(
       freshUpstream.config.find((o) => o.id === 'thought_level')?.choices?.map((c) => c.value),
     ).toEqual(['low', 'medium', 'high', 'xhigh', 'max'])
+  })
+
+  it('resolves per-model remembered effort verbatim and falls back to model default when unsupported (#10227)', () => {
+    const modelOpt: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'default',
+      choices: [
+        { value: 'default', name: 'Default', shownAs: 'opus' },
+        { value: 'opus', name: 'Opus' },
+        { value: 'sonnet', name: 'Sonnet' },
+      ],
+    }
+
+    // Resolves direct model keys and shownAs aliases without losing isolation across models.
+    const saved = { opus: 'xhigh', sonnet: 'low' }
+    expect(rememberedEffortForModel(saved, 'opus', modelOpt)).toBe('xhigh')
+    expect(rememberedEffortForModel(saved, 'default', modelOpt)).toBe('xhigh')
+    expect(rememberedEffortForModel(saved, 'sonnet', modelOpt)).toBe('low')
+    expect(rememberedEffortForModel(undefined, 'opus', modelOpt)).toBeUndefined()
+
+    // supportedRememberedEffort checks exact support and never clamps down to a lower level.
+    const narrow = effortOption('medium', ['low', 'medium', 'high'])
+    const wide = effortOption('medium', ['low', 'medium', 'high', 'xhigh'])
+    expect(supportedRememberedEffort(wide, 'xhigh')).toBe('xhigh')
+    expect(supportedRememberedEffort(narrow, 'xhigh')).toBeNull()
+
+    // Model switch with supported rememberedEffort restores it and emits effortSync.
+    const toOpus = reconcileThoughtLevelForModelSwitch({
+      config: [
+        { ...modelOpt, value: 'opus' },
+        effortOption('low', ['low', 'medium', 'high', 'xhigh']),
+      ],
+      targetModel: 'opus',
+      previousConfig: [
+        { ...modelOpt, value: 'sonnet' },
+        effortOption('low', ['low', 'medium', 'high', 'xhigh']),
+      ],
+      knownLevels: { opus: wide, sonnet: wide },
+      trustUpstreamChoices: true,
+      rememberedEffort: 'xhigh',
+    })
+    expect(toOpus.effortSync).toEqual({ id: 'thought_level', value: 'xhigh' })
+    expect(toOpus.config.find((o) => o.id === 'thought_level')?.value).toBe('xhigh')
+
+    // Model switch when saved xhigh is no longer supported falls back to model default (medium, NOT high).
+    const unsupported = reconcileThoughtLevelForModelSwitch({
+      config: [{ ...modelOpt, value: 'opus' }, effortOption('high', ['low', 'medium', 'high'])],
+      targetModel: 'opus',
+      previousConfig: [
+        { ...modelOpt, value: 'sonnet' },
+        effortOption('high', ['low', 'medium', 'high']),
+      ],
+      knownLevels: { opus: narrow, sonnet: wide },
+      trustUpstreamChoices: true,
+      rememberedEffort: 'xhigh',
+    })
+    expect(unsupported.effortSync).toEqual({ id: 'thought_level', value: 'medium' })
+    expect(unsupported.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+  })
+
+  it('keeps concrete model effort preferences isolated when an alias retargets to a new version', () => {
+    const choicesV1: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'opus',
+      choices: [
+        { value: 'default', name: 'Default', shownAs: 'opus' },
+        { value: 'opus', name: 'Opus 4.6' },
+        { value: 'claude-opus-4-6', name: 'Opus 4.6', shownAs: 'opus' },
+      ],
+    }
+    const choicesV2: ConfigOption = {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value: 'opus',
+      choices: [
+        { value: 'default', name: 'Default', shownAs: 'opus' },
+        { value: 'opus', name: 'Opus 4.7' },
+        { value: 'claude-opus-4-7', name: 'Opus 4.7', shownAs: 'opus' },
+        { value: 'claude-opus-4-6', name: 'Opus 4.6' },
+      ],
+    }
+
+    const saved = { 'claude-opus-4-6': 'high' }
+    expect(rememberedEffortForModel(saved, 'opus', choicesV1)).toBe('high')
+    expect(rememberedEffortForModel(saved, 'default', choicesV1)).toBe('high')
+    expect(rememberedEffortForModel(saved, 'claude-opus-4-6', choicesV1)).toBe('high')
+
+    expect(rememberedEffortForModel(saved, 'claude-opus-4-6', choicesV2)).toBe('high')
+    expect(rememberedEffortForModel(saved, 'claude-opus-4-7', choicesV2)).toBeUndefined()
+    expect(rememberedEffortForModel(saved, 'opus', choicesV2)).toBeUndefined()
+  })
+
+  it('emits effortSync when upstream omits thought_level during a model switch only when resolved effort differs (#11606)', () => {
+    const modelOpt = (value: string): ConfigOption => ({
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      value,
+      choices: [
+        { value: 'model-a', name: 'Model A' },
+        { value: 'model-b', name: 'Model B' },
+        { value: 'model-plain', name: 'Model Plain' },
+      ],
+    })
+    const knownLevels = {
+      'model-a': effortOption('medium', ['low', 'medium', 'high']),
+      'model-b': effortOption('medium', ['low', 'medium', 'high']),
+    }
+
+    // 1. Upstream omits thought_level, remembered effort ('low') differs from model-b default ('medium') -> must sync!
+    const rememberedDiffers = reconcileThoughtLevelForModelSwitch({
+      config: [modelOpt('model-b')],
+      targetModel: 'model-b',
+      previousConfig: [modelOpt('model-a'), effortOption('medium', ['low', 'medium', 'high'])],
+      knownLevels,
+      trustUpstreamChoices: true,
+      rememberedEffort: 'low',
+    })
+    expect(rememberedDiffers.config.find((o) => o.id === 'thought_level')?.value).toBe('low')
+    expect(rememberedDiffers.effortSync).toEqual({ id: 'thought_level', value: 'low' })
+
+    // 2. Upstream omits thought_level, previous model ran at 'high', remembered effort for model-b is 'medium' (matches default, differs from prevValue) -> must sync!
+    const differsFromPrev = reconcileThoughtLevelForModelSwitch({
+      config: [modelOpt('model-b')],
+      targetModel: 'model-b',
+      previousConfig: [modelOpt('model-a'), effortOption('high', ['low', 'medium', 'high'])],
+      knownLevels,
+      trustUpstreamChoices: true,
+      rememberedEffort: 'medium',
+    })
+    expect(differsFromPrev.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+    expect(differsFromPrev.effortSync).toEqual({ id: 'thought_level', value: 'medium' })
+
+    // 3. Upstream omits thought_level, resolved effort equals BOTH known default and previous model effort -> no redundant sync!
+    const unchanged = reconcileThoughtLevelForModelSwitch({
+      config: [modelOpt('model-b')],
+      targetModel: 'model-b',
+      previousConfig: [modelOpt('model-a'), effortOption('medium', ['low', 'medium', 'high'])],
+      knownLevels,
+      trustUpstreamChoices: true,
+      rememberedEffort: 'medium',
+    })
+    expect(unchanged.config.find((o) => o.id === 'thought_level')?.value).toBe('medium')
+    expect(unchanged.effortSync).toBeNull()
+
+    // 4. Target model has no effort levels (noLevels or unknown) -> never emits effortSync.
+    const unsupported = reconcileThoughtLevelForModelSwitch({
+      config: [modelOpt('model-plain')],
+      targetModel: 'model-plain',
+      previousConfig: [modelOpt('model-a'), effortOption('high', ['low', 'medium', 'high'])],
+      knownLevels,
+      noLevels: ['model-plain'],
+      trustUpstreamChoices: true,
+      rememberedEffort: 'low',
+    })
+    expect(unsupported.config.find((o) => o.category === 'thought_level')).toBeUndefined()
+    expect(unsupported.effortSync).toBeNull()
   })
 })

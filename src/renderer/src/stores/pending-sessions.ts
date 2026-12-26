@@ -10,6 +10,7 @@ export function clonePendingWorktree(
   worktree: PendingSessionWorktree | null | undefined,
 ): PendingSessionWorktree | null {
   if (!worktree) return null
+  if ('path' in worktree) return { path: worktree.path }
   return {
     base: worktree.base,
     ...(worktree.branch !== undefined ? { branch: worktree.branch } : {}),
@@ -22,12 +23,21 @@ export interface SubmittedNewSessionDraft {
   draft: string
   /** 提交时的纯文本内容（已包含产出品前缀，供失败回填比对）。 */
   text: string
+  /** The project its folder was chosen in, when that is an extra folder of the project. */
+  projectOwner?: string
+  /** The existing scratch folder a No project session starts in, in place of a new one. */
+  scratchFolder?: string
 }
 
 /** 正在创建中的会话：在后端 `sessions.create` 返回前展示在对应 pane，切走后转入后台继续完成。 */
 export interface PendingSession {
   /** 本次创建请求的唯一标识，用于并发创建时精确匹配，避免不同请求互相覆盖。 */
   id: string
+  /**
+   * The first message's own id, the same over every retry: the host creates one session for it,
+   * and a draft it was put back in loses what is this message's once it is on its way again.
+   */
+  messageId: string
   /** 当前展示该启动态的 pane ID；用户切去其他会话或重新打开新建会话后为 null，改为后台静默创建。 */
   paneId: string | null
   agentId: AgentId

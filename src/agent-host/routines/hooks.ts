@@ -28,6 +28,8 @@ export interface RoutineSessionHooks {
   turnEnded(sessionId: string, result: RunTurnResult): void
   /** The session left the index: its run keeps the record without it. */
   sessionGone(sessionId: string): void
+  /** The routine's current name; null once it is deleted. */
+  routineName?(routineId: string): string | null
 }
 
 /** The hooks are set once the routines manager exists, after the sessions manager. */
@@ -42,7 +44,11 @@ export interface RoutineSessionStart {
   /** Optional explicit model provider override (or null for official). */
   provider?: SessionProviderView | null
   prompt: string
+  /** The session's title; absent leaves it to the prompt and the agent. */
+  title?: string
   routine: RoutineRef
+  /** A session that came through a channel made, changed or ran the routine. */
+  startedOutside?: boolean
   /** What the run may do without asking. */
   scope: PermissionScope
   /** 允许本次运行在项目目录外只读与搜索的额外文件夹路径。 */
@@ -71,5 +77,13 @@ export interface RoutineSessions {
   cancel(sessionId: string): Promise<void>
   delete(sessionId: string): Promise<void>
   has(sessionId: string): boolean
+  /** What is known right now to keep a run's session from being deleted by itself, or null. */
+  runHold(sessionId: string): string | null
+  /** As `runHold`, after a look at its messages, its worktree and its terminals. */
+  settledRunHold(sessionId: string): Promise<string | null>
+  /** Not in the session list, but perhaps one of its entries that did not read. */
+  isUnreadable?(sessionId: string): boolean
+  /** Whether a client shows the session now, so a run that ends there is seen as it ends. */
+  inFront?(sessionId: string): boolean
   summary(sessionId: string): SessionSummary | null
 }

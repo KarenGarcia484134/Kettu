@@ -6,9 +6,12 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { isReadmeFile, LISTING_FILE } from '@shared/listing-manifest'
+import { COMPONENTS_DIR } from '@shared/theme-components/files'
 import { THEME_PACKAGE_MAX_BYTES, THEME_PACKAGE_MAX_FILES } from '@shared/themes'
 import { HostError } from '../errors'
 import { safePackagePath } from '../plugins/package'
+import type { GithubItem } from './github-fields'
 import { readSafeZipFiles } from './inspect'
 import { folderFiles, type FolderLimits, type Tarball } from './tarball'
 
@@ -20,6 +23,8 @@ const DEFAULT_LIMITS: FolderLimits = {
 
 interface StagedEntry {
   dir: string
+  /** What the repository its files came from says of them. */
+  github?: GithubItem
   createdAt: number
   expiresAt: number
 }
@@ -28,6 +33,12 @@ export interface PublishStagingOptions {
   baseDir?: string
   ttlMs?: number
   now?: () => number
+}
+
+export interface StagedFile {
+  path: string
+  data: Buffer
+  mode?: number
 }
 
 function inside(root: string, candidate: string): boolean {
@@ -55,6 +66,17 @@ export class PublishStaging {
     return this.findEntry(targetPath) !== null
   }
 
+  /** What the repository a staged folder came from says of it; null for any other. */
+  githubOf(targetPath: string): GithubItem | null {
+    return this.findEntry(targetPath)?.github ?? null
+  }
+
+  /** Keeps what a repository says of a staged folder for as long as the folder is. */
+  keepGithub(targetPath: string, item: GithubItem): void {
+    const entry = this.findEntry(targetPath)
+    if (entry) entry.github = item
+  }
+
   private findEntry(targetPath: string): StagedEntry | null {
     const resolved = path.resolve(targetPath)
     if (!inside(this.baseDir, resolved) || resolved === this.baseDir) return null
@@ -75,7 +97,7 @@ export class PublishStaging {
   }
 
   /** Writes validated relative files strictly inside a fresh staging directory. */
-  private async writeFiles(files: readonly { path: string; data: Buffer }[]): Promise<string> {
+  private async writeFiles(files: readonly StagedFile[]): Promise<string> {
     const dir = await this.allocate()
     try {
       for (const file of files) {
@@ -87,13 +109,22 @@ export class PublishStaging {
           throw new HostError('invalid_params', `Path escapes staging root: ${file.path}`)
         }
         await mkdir(path.dirname(dest), { recursive: true })
-        await writeFile(dest, file.data)
+        await writeFile(
+          dest,
+          file.data,
+          file.mode === undefined ? undefined : { mode: file.mode & 0o777 },
+        )
       }
       return dir
     } catch (error) {
       await this.discard(dir)
       throw error
     }
+  }
+
+  /** Writes validated relative package files into a fresh managed staging directory. */
+  async stageFiles(files: readonly StagedFile[]): Promise<string> {
+    return this.writeFiles(files)
   }
 
   /** Extracts one folder of a GitHub tarball into managed staging, rejecting symlinks and traversal. */
@@ -113,7 +144,10 @@ export class PublishStaging {
           (file) =>
             file.path === 'theme.json' ||
             file.path === 'theme.css' ||
-            file.path.startsWith('assets/'),
+            file.path.startsWith('assets/') ||
+            file.path.startsWith(COMPONENTS_DIR) ||
+            file.path === LISTING_FILE ||
+            isReadmeFile(file.path),
         )
       : extracted
     return this.writeFiles(filtered.map((file) => ({ path: file.path, data: file.data })))

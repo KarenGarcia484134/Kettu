@@ -57,6 +57,8 @@ export type ToastOptions = {
   duration?: number;
   /** Replaces the status icon */
   icon?: ReactNode;
+  /** What it is about beyond its type, for a drawing of the app's own */
+  tone?: "warning";
   /** Sends the toast to the <Toaster id="…"> with this id instead of the default one */
   toaster?: string;
   /** Called when the toast closes – by its timer, a swipe, Esc, the close button or toast.dismiss() */
@@ -93,7 +95,7 @@ export type ToasterProps = {
   hotkey?: string | null;
   /** A 1px line along the bottom of a toast that runs down with its timer */
   hairline?: boolean;
-  /** Show a close button on hover and focus (always on touch screens) */
+  /** Show a close button at the end of each toast */
   closeButton?: boolean;
   /** Name of the region for screen readers */
   label?: string;
@@ -101,7 +103,28 @@ export type ToasterProps = {
   closeLabel?: string;
   /** Marks the compact toast stack as an active overlay layer for native browser-view coverage checks */
   overlayLayer?: boolean;
+  /** Draws a toast's card in the app's own way; what a swipe, Esc, the timer and the stack do stays */
+  draw?: (toast: ToastView) => ReactNode;
   className?: string;
+};
+
+/** What a drawing of the app's own is given of a toast */
+export type ToastView = {
+  type: ToastType;
+  tone?: "warning";
+  title: ReactNode;
+  description?: ReactNode;
+  icon: ReactNode;
+  actions: readonly { label: string; icon?: ReactNode; run: () => void }[];
+  close: () => void;
+  /** Peeks out behind the newest one, so only its edge shows */
+  behind: boolean;
+  /** How long it stays in ms; undefined while it stays until it is closed */
+  duration?: number;
+  /** The line that runs down with its timer */
+  timer: ReactNode;
+  /** The toaster's own drawing, for when the other one fails */
+  fallback: ReactNode;
 };
 
 type ToastData = {
@@ -113,6 +136,7 @@ type ToastData = {
   secondaryAction?: ToastAction;
   duration?: number;
   icon?: ReactNode;
+  tone?: "warning";
   toaster?: string;
   onDismiss?: (id: ToastId) => void;
   /** Goes up with every update – restarts the timer and crossfades the text */
@@ -241,6 +265,18 @@ const keyOf = (t: ToastData) => String(t.id);
 const msOf = (n?: number) => (typeof n === "number" && (n === Infinity || (Number.isFinite(n) && n >= 0)) ? n : undefined);
 const hasText = (n: ReactNode) => n != null && n !== "" && n !== false;
 
+/** Runs a toast's action and closes the toast, unless the action keeps it open */
+function runAction(t: ToastData, action: ToastAction): void {
+  let kept = false;
+  const event = {
+    preventDefault: () => {
+      kept = true;
+    },
+  };
+  action.onClick(event as ReactMouseEvent<HTMLButtonElement>);
+  if (!kept) dismiss(t.id);
+}
+
 function ToastItem({
   t,
   layout,
@@ -250,6 +286,7 @@ function ToastItem({
   hairline,
   closeButton,
   closeLabel,
+  draw,
   onHeight,
 }: {
   t: ToastData;
@@ -261,6 +298,7 @@ function ToastItem({
   hairline: boolean;
   closeButton: boolean;
   closeLabel: string;
+  draw?: (toast: ToastView) => ReactNode;
   onHeight: (key: string, height: number) => void;
 }) {
   const [mounted, setMounted] = useState(false);
@@ -274,6 +312,7 @@ function ToastItem({
   const drag = useRef<{ pointer: number; x: number; y: number; axis: "x" | "y" | null; samples: { v: number; at: number }[] } | null>(null);
   const dragged = useRef(false);
   const removing = !!t.removing;
+  const drawnBehind = !!draw && layout.behind;
   // A custom icon that fails to load falls back to the status icon
   const [iconFailed, setIconFailed] = useState(false);
   useEffect(() => setIconFailed(false), [t.icon]);
@@ -288,13 +327,15 @@ function ToastItem({
   useLayoutEffect(() => {
     const el = contentRef.current;
     if (!el) return;
+    // A card of the app's own takes the front one's height while it is behind, which is not its own
+    if (drawnBehind) return;
     const key = keyOf(t);
     const report = () => onHeight(key, el.offsetHeight);
     report();
     const ro = new ResizeObserver(report);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [drawnBehind, !!draw]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // New text: the old one stays on top for a moment and fades out while the new one fades in
   useLayoutEffect(() => {
@@ -327,7 +368,7 @@ function ToastItem({
   /* Swipe: sideways in both directions, or out over the near edge; anything else rubber-bands back */
   const onPointerDown = (e: ReactPointerEvent<HTMLLIElement>) => {
     if (e.button !== 0 || removing) return;
-    if ((e.target as HTMLElement).closest("button, a, input, textarea, select")) return;
+    if ((e.target as HTMLElement).closest("button, a, input, textarea, select, [role='button']")) return;
     drag.current = { pointer: e.pointerId, x: e.clientX, y: e.clientY, axis: null, samples: [] };
     dragged.current = false;
   };
@@ -388,6 +429,126 @@ function ToastItem({
   const custom = !iconFailed && t.icon != null && t.type !== "loading";
   const icon = custom ? t.icon : t.type === "default" ? null : <StatusIcon />;
 
+  const content = (
+    <>
+      {icon && (
+        <span className="ui-ts__icon" data-type={custom ? "custom" : t.type} onErrorCapture={() => setIconFailed(true)}>
+          {icon}
+        </span>
+      )}
+      <div className="ui-ts__text">
+        <div className="ui-ts__copy" key={t.version} data-changed={t.version > 0 || undefined}>
+          {hasText(t.title) && (
+            <div className="ui-ts__title" dir="auto">
+              {t.title}
+            </div>
+          )}
+          {hasText(t.description) && (
+            <div className="ui-ts__desc" dir="auto">
+              {t.description}
+            </div>
+          )}
+        </div>
+        {ghost && (
+          <div className="ui-ts__copy ui-ts__ghost" key={`ghost-${ghost.version}`} aria-hidden="true">
+            {hasText(ghost.title) && (
+              <div className="ui-ts__title" dir="auto">
+                {ghost.title}
+              </div>
+            )}
+            {hasText(ghost.description) && (
+              <div className="ui-ts__desc" dir="auto">
+                {ghost.description}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      {(t.action || t.secondaryAction) && (
+        <div
+          className="ui-ts__actions"
+          data-multi-action={t.action && t.secondaryAction ? "" : undefined}
+        >
+          {t.action && (
+            <button
+              type="button"
+              className="ui-ts__action"
+              title={typeof t.action.label === "string" ? t.action.label : undefined}
+              onClick={(e) => {
+                t.action!.onClick(e);
+                if (!e.defaultPrevented) dismiss(t.id);
+              }}
+            >
+              {t.action.icon && (
+                <span className="ui-ts__action-icon" aria-hidden="true">
+                  {t.action.icon}
+                </span>
+              )}
+              <span className="ui-ts__action-label" dir="auto">
+                {t.action.label}
+              </span>
+            </button>
+          )}
+          {t.secondaryAction && (
+            <button
+              type="button"
+              className="ui-ts__action"
+              title={
+                typeof t.secondaryAction.label === "string"
+                  ? t.secondaryAction.label
+                  : undefined
+              }
+              onClick={(e) => {
+                t.secondaryAction!.onClick(e);
+                if (!e.defaultPrevented) dismiss(t.id);
+              }}
+            >
+              {t.secondaryAction.icon && (
+                <span className="ui-ts__action-icon" aria-hidden="true">
+                  {t.secondaryAction.icon}
+                </span>
+              )}
+              <span className="ui-ts__action-label" dir="auto">
+                {t.secondaryAction.label}
+              </span>
+            </button>
+          )}
+        </div>
+      )}
+      {closeButton && (
+        <button type="button" className="ui-ts__close" aria-label={closeLabel} onClick={() => dismiss(t.id)}>
+          <CloseGlyph />
+        </button>
+      )}
+    </>
+  );
+  const line = hairline && timed && (
+    <span
+      key={t.version}
+      className="ui-ts__timer"
+      aria-hidden="true"
+      style={{ animationDuration: `${duration}ms`, animationPlayState: running ? "running" : "paused" }}
+    />
+  );
+  const actions = [t.action, t.secondaryAction].filter((action) => action !== undefined);
+  const drawn = draw?.({
+    type: t.type,
+    tone: t.tone,
+    title: t.title,
+    description: t.description,
+    icon: icon && (
+      <span className="ui-ts__icon" data-type={custom ? "custom" : t.type} onErrorCapture={() => setIconFailed(true)}>
+        {icon}
+      </span>
+    ),
+    actions: actions.map((action) => ({ label: action.label, icon: action.icon, run: () => runAction(t, action) })),
+    close: () => dismiss(t.id),
+    behind: layout.behind,
+    duration: timed ? duration : undefined,
+    timer: line,
+    fallback: <div className="ui-ts__content">{content}</div>,
+  });
+
   return (
     <li
       className="ui-ts__toast"
@@ -418,112 +579,26 @@ function ToastItem({
     >
       <div ref={swipeRef} className="ui-ts__swipe">
         <div className="ui-ts__card">
-          <div ref={contentRef} className="ui-ts__content" data-action={t.action ? "" : undefined}>
-            {icon && (
-              <span className="ui-ts__icon" data-type={custom ? "custom" : t.type} onErrorCapture={() => setIconFailed(true)}>
-                {icon}
-              </span>
-            )}
-            <div className="ui-ts__text">
-              <div className="ui-ts__copy" key={t.version} data-changed={t.version > 0 || undefined}>
-                {hasText(t.title) && (
-                  <div className="ui-ts__title" dir="auto">
-                    {t.title}
-                  </div>
-                )}
-                {hasText(t.description) && (
-                  <div className="ui-ts__desc" dir="auto">
-                    {t.description}
-                  </div>
-                )}
-              </div>
-              {ghost && (
-                <div className="ui-ts__copy ui-ts__ghost" key={`ghost-${ghost.version}`} aria-hidden="true">
-                  {hasText(ghost.title) && (
-                    <div className="ui-ts__title" dir="auto">
-                      {ghost.title}
-                    </div>
-                  )}
-                  {hasText(ghost.description) && (
-                    <div className="ui-ts__desc" dir="auto">
-                      {ghost.description}
-                    </div>
-                  )}
-                </div>
-              )}
+          {drawn ? (
+            <div ref={contentRef} className="ui-ts__drawn">
+              {drawn}
             </div>
-            {(t.action || t.secondaryAction) && (
-              <div
-                className="ui-ts__actions"
-                data-multi-action={t.action && t.secondaryAction ? "" : undefined}
-              >
-                {t.action && (
-                  <button
-                    type="button"
-                    className="ui-ts__action"
-                    title={typeof t.action.label === "string" ? t.action.label : undefined}
-                    onClick={(e) => {
-                      t.action!.onClick(e);
-                      if (!e.defaultPrevented) dismiss(t.id);
-                    }}
-                  >
-                    {t.action.icon && (
-                      <span className="ui-ts__action-icon" aria-hidden="true">
-                        {t.action.icon}
-                      </span>
-                    )}
-                    <span className="ui-ts__action-label" dir="auto">
-                      {t.action.label}
-                    </span>
-                  </button>
-                )}
-                {t.secondaryAction && (
-                  <button
-                    type="button"
-                    className="ui-ts__action"
-                    title={
-                      typeof t.secondaryAction.label === "string"
-                        ? t.secondaryAction.label
-                        : undefined
-                    }
-                    onClick={(e) => {
-                      t.secondaryAction!.onClick(e);
-                      if (!e.defaultPrevented) dismiss(t.id);
-                    }}
-                  >
-                    {t.secondaryAction.icon && (
-                      <span className="ui-ts__action-icon" aria-hidden="true">
-                        {t.secondaryAction.icon}
-                      </span>
-                    )}
-                    <span className="ui-ts__action-label" dir="auto">
-                      {t.secondaryAction.label}
-                    </span>
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-          {hairline && timed && (
-            <span
-              key={t.version}
-              className="ui-ts__timer"
-              aria-hidden="true"
-              style={{ animationDuration: `${duration}ms`, animationPlayState: running ? "running" : "paused" }}
-            />
+          ) : (
+            <div ref={contentRef} className="ui-ts__content">
+              {content}
+            </div>
           )}
+          {!drawn && line}
         </div>
-        {closeButton && (
-          <button type="button" className="ui-ts__close" aria-label={closeLabel} onClick={() => dismiss(t.id)}>
-            <CloseGlyph />
-          </button>
-        )}
       </div>
     </li>
   );
 }
 
 /* ---------- The stack ---------- */
+
+// A dialog traps Tab, so the focus a toast took from one has to be given back
+const DIALOG = '[role="dialog"], [role="alertdialog"]';
 
 const POSITIONS: ToastPosition[] = ["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"];
 const PEEK = 10; // px each toast behind peeks out
@@ -545,6 +620,7 @@ export function Toaster({
   label = "Notifications",
   closeLabel = "Dismiss notification",
   overlayLayer = false,
+  draw,
   className,
 }: ToasterProps) {
   const all = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
@@ -619,7 +695,10 @@ export function Toaster({
       if (announced.current.get(key) === t.version) return;
       announced.current.set(key, t.version);
       const node = Array.from(section.querySelectorAll<HTMLElement>("[data-toast-id]")).find((el) => el.dataset.toastId === key);
-      const text = node?.querySelector(".ui-ts__copy:not(.ui-ts__ghost)")?.textContent?.trim();
+      const own = node?.querySelector(".ui-ts__copy:not(.ui-ts__ghost)")?.textContent;
+      // What a drawing of the app's own leaves out is read all the same
+      const words = [t.title, t.description].filter((part) => typeof part === "string").join(" ");
+      const text = (own ?? words).trim();
       if (!text) return;
       // A trailing no-break space that alternates makes the same message count as new
       const set = t.type === "error" ? setAssertive : setPolite;
@@ -648,6 +727,24 @@ export function Toaster({
 
   const toastNodes = () => Array.from(sectionRef.current?.querySelectorAll<HTMLElement>("[data-toast-id]:not([data-removing])") ?? []);
 
+  const rememberFocus = () => {
+    const active = deepActiveElement();
+    if (!sectionRef.current?.contains(active)) returnFocus.current = active as HTMLElement | null;
+  };
+  /** Gives focus back to the dialog it came from; false when it came from elsewhere */
+  const backToDialog = () => {
+    const from = returnFocus.current;
+    if (!from?.isConnected || !from.closest(DIALOG)) return false;
+    from.focus({ preventScroll: true });
+    return true;
+  };
+
+  // A focused toast that closes would leave the focus on the page behind the dialog
+  useLayoutEffect(() => {
+    const active = deepActiveElement();
+    if (sectionRef.current?.contains(active) && active?.closest("[data-removing]")) backToDialog();
+  }, [all]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // The hotkey jumps to the newest toast; Esc or Tab out gives focus back
   useEffect(() => {
     if (!hotkey) return;
@@ -656,15 +753,21 @@ export function Toaster({
       const first = toastNodes().find((el) => !el.inert);
       if (!first) return;
       e.preventDefault();
-      const active = deepActiveElement();
-      if (!sectionRef.current?.contains(active)) returnFocus.current = active as HTMLElement | null;
+      rememberFocus();
       first.focus();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [hotkey]);
+  }, [hotkey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
+    if (e.key === "Tab") {
+      const stops = toastNodes()
+        .filter((el) => !el.inert)
+        .flatMap((el) => [el, ...el.querySelectorAll<HTMLElement>("button")]);
+      if (e.target === (e.shiftKey ? stops[0] : stops[stops.length - 1]) && backToDialog()) e.preventDefault();
+      return;
+    }
     if (e.key !== "Escape" || !live.length) return;
     e.preventDefault();
     e.stopPropagation();
@@ -710,7 +813,10 @@ export function Toaster({
       onKeyDown={onKeyDown}
       onFocus={onFocus}
       onBlur={onBlur}
-      onPointerDownCapture={(e) => (pointerType.current = e.pointerType)}
+      onPointerDownCapture={(e) => {
+        pointerType.current = e.pointerType;
+        rememberFocus();
+      }}
       onPointerEnter={(e) =>
         e.pointerType === "mouse" && dispatchInteraction({ type: "hover", active: true, liveCount: live.length })
       }
@@ -738,6 +844,7 @@ export function Toaster({
             hairline={hairline}
             closeButton={closeButton}
             closeLabel={closeLabel}
+            draw={draw}
             onHeight={onHeight}
           />
         ))}
@@ -772,7 +879,7 @@ export const css = /* css */ `
   --ui-ts-shadow: 0 0 0 1px var(--ui-ts-line), 0 1px 2px rgba(0, 0, 0, 0.04), 0 8px 24px -6px rgba(0, 0, 0, 0.1);
   --ui-ts-focus: rgba(23, 23, 23, 0.22);
   --ui-ts-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --ui-ts-width: 356px;
+  --ui-ts-width: calc(356px * var(--ui-scale));
   --ui-ts-offset: 24px;
   position: fixed;
   z-index: 9999;
@@ -782,7 +889,7 @@ export const css = /* css */ `
   margin: 0;
   padding: 0;
   font-family: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  font-size: 13.5px;
+  font-size: calc(13.5px * var(--ui-scale));
   line-height: 1.45;
   color: var(--ui-ts-text);
   -webkit-font-smoothing: antialiased;
@@ -828,15 +935,21 @@ export const css = /* css */ `
 .ui-ts__toast:focus-visible .ui-ts__card { outline: 2px solid var(--ui-ts-focus); outline-offset: 2px; }
 
 /* Content is measured; the card clips it while it grows or shrinks */
-.ui-ts__content { display: flex; align-items: flex-start; gap: 10px; padding: 14px; transition: opacity 260ms ease; }
-.ui-ts__content[data-action] { padding-right: 10px; }
+.ui-ts__content { display: flex; align-items: center; gap: 10px; padding: 14px 10px 14px 14px; transition: opacity 260ms ease; }
 /* Toasts behind the front one only show their edge */
 .ui-ts__toast[data-behind] .ui-ts__content,
 .ui-ts__toast[data-behind] .ui-ts__timer { opacity: 0; }
 
+/* A card of the app's own brings its surface; behind the front one it takes that one's height */
+.ui-ts .ui-ts__card:has(> .ui-ts__drawn > [data-kc]) { overflow: visible; border-radius: 0; outline: none; background: none; box-shadow: none; backdrop-filter: none; -webkit-backdrop-filter: none; }
+.ui-ts__toast:focus-visible .ui-ts__drawn > [data-kc] { outline: 2px solid var(--ui-ts-focus); outline-offset: 2px; }
+.ui-ts__toast[data-behind] .ui-ts__drawn, .ui-ts__toast[data-behind] .ui-ts__drawn > [data-kc] { height: 100%; }
+.ui-ts__toast[data-behind] .ui-ts__drawn > [data-kc] > * { opacity: 0; }
+.ui-ts__drawn .ui-ts__timer { position: static; display: block; width: 100%; }
+
 .ui-ts__text { position: relative; flex: 1; min-width: 0; }
-.ui-ts__title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--ui-ts-ink); font-weight: 500; line-height: 20px; overflow-wrap: anywhere; }
-.ui-ts__desc { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; margin-top: 1px; font-size: 13px; line-height: 18px; color: var(--ui-ts-muted); overflow-wrap: anywhere; }
+.ui-ts__title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--ui-ts-ink); font-weight: 500; line-height: calc(20px * var(--ui-scale)); overflow-wrap: anywhere; }
+.ui-ts__desc { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; margin-top: 1px; font-size: calc(13px * var(--ui-scale)); line-height: calc(18px * var(--ui-scale)); color: var(--ui-ts-muted); overflow-wrap: anywhere; }
 /* Changed text slides in with a soft blur; the old text fades out on top */
 .ui-ts__copy[data-changed] { animation: ui-ts-text-in 300ms var(--ui-ts-ease) both; }
 .ui-ts__ghost { position: absolute; top: 0; left: 0; right: 0; pointer-events: none; animation: ui-ts-text-out 220ms ease both; }
@@ -865,8 +978,8 @@ export const css = /* css */ `
 .ui-ts__icon[data-type="info"] .ui-ts__info { opacity: 1; }
 
 .ui-ts:has([data-multi-action]) {
-  --ui-ts-width: 540px;
-  width: min(540px, calc(100% - 2 * var(--ui-ts-offset)));
+  --ui-ts-width: calc(540px * var(--ui-scale));
+  width: min(540px * var(--ui-scale), calc(100% - 2 * var(--ui-ts-offset)));
 }
 .ui-ts__toast:has([data-multi-action]) .ui-ts__title {
   display: block;
@@ -883,12 +996,12 @@ export const css = /* css */ `
 .ui-ts__action {
   flex: none;
   align-self: center;
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   margin: -4px 0;
   padding: 0 10px;
   border-radius: 8px;
   background: var(--ui-ts-button);
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--ui-scale));
   font-weight: 500;
   color: var(--ui-ts-ink);
   white-space: nowrap;
@@ -900,29 +1013,24 @@ export const css = /* css */ `
 .ui-ts__action-label { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ui-ts__action:hover { background: var(--ui-ts-button-hover); }
 
-/* Close: a small round button on the corner, shown on hover and focus */
+/* Close: a quiet glyph that ends the row, after the action. Its hit area reaches the card's edge and
+   stops short of the action. */
 .ui-ts__close {
-  position: absolute;
-  top: -7px;
-  left: -7px;
-  z-index: 1;
+  position: relative;
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-  background: var(--ui-ts-card);
-  box-shadow: 0 0 0 1px var(--ui-ts-line), 0 1px 3px rgba(0, 0, 0, 0.08);
+  flex: none;
+  width: calc(24px * var(--ui-scale));
+  height: calc(24px * var(--ui-scale));
+  margin: -3px 0 -3px -4px;
+  border-radius: 6px;
   color: var(--ui-ts-muted);
-  opacity: 0;
-  transform: scale(0.8);
-  transition: opacity 160ms ease, transform 200ms var(--ui-ts-ease), color 160ms ease;
+  transition: color 160ms ease, background-color 160ms ease;
 }
-.ui-ts__close::before { content: ""; position: absolute; inset: -6px; }
-.ui-ts__close:hover { color: var(--ui-ts-ink); }
-.ui-ts__toast:not([data-behind]):hover .ui-ts__close,
-.ui-ts__toast:not([data-behind]):focus-within .ui-ts__close { opacity: 1; transform: none; }
-.ui-ts__glyph { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+.ui-ts__close::before { content: ""; position: absolute; inset: -8px -8px -8px -2px; }
+.ui-ts__close:hover, .ui-ts__close:focus-visible { background: var(--ui-ts-button-hover); color: var(--ui-ts-ink); }
+.ui-ts__toast[data-behind] .ui-ts__close { pointer-events: none; }
+.ui-ts__glyph { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
 
 /* The timer as a hairline – it stops whenever the timer does */
 .ui-ts__timer {
@@ -955,12 +1063,10 @@ export const css = /* css */ `
   .ui-ts:not([data-inline])[data-y="bottom"] { bottom: max(12px, env(safe-area-inset-bottom)); }
   .ui-ts[data-y="top"] { top: 12px; }
 }
-/* Touch screens: a visible close button with a big hit area, a taller action button */
+/* Touch screens: a bigger close button and a taller action button */
 @media (hover: none) and (pointer: coarse) {
-  .ui-ts__toast:not([data-behind]) .ui-ts__close { opacity: 1; transform: none; }
-  .ui-ts__close { width: 24px; height: 24px; top: -8px; left: -8px; }
-  .ui-ts__close::before { inset: -8px; }
-  .ui-ts__action { height: 36px; margin: -8px -2px -8px 0; padding: 0 14px; border-radius: 10px; font-size: 13px; }
+  .ui-ts__close { width: calc(32px * var(--ui-scale)); height: calc(32px * var(--ui-scale)); margin: -7px -4px; }
+  .ui-ts__action { height: calc(36px * var(--ui-scale)); margin: -8px -2px -8px 0; padding: 0 14px; border-radius: 10px; font-size: calc(13px * var(--ui-scale)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .ui-ts *:not(.ui-ts__spin):not(.ui-ts__timer), .ui-ts *::before, .ui-ts *::after { animation: none !important; transition: none !important; }

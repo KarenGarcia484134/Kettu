@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   ArrowRight01Icon,
   AtIcon,
@@ -10,8 +11,21 @@ import {
   Link01Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { collectVisibleExternalSymlinks, folderEntryCount } from '@shared/files'
+import {
+  collectVisibleExternalSymlinks,
+  filterFolderReadEntries,
+  folderEntryCount,
+} from '@shared/files'
 import type { ChangeStatus } from '@shared/git'
+import {
+  collectRootExpandedFolders,
+  initialMultiRootExpanded,
+  multiRootEntryKey,
+  multiRootKey,
+  resolveMultiRootOpenFile,
+  resolveMultiRootScrollTarget,
+  revealMultiRootOpenFile,
+} from '@shared/multi-root-tree'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -27,11 +41,12 @@ import { fileManagerName } from '@renderer/lib/platform'
 import {
   loadFiles,
   openFile,
-  readIgnoredFolder,
+  readProjectFolder,
   useFilesStore,
   type FolderRead,
   type ProjectFiles,
 } from '@renderer/stores/files'
+import { explainFolderLink } from '@renderer/stores/folder-link'
 import { useTerminalAllowed } from '@renderer/stores/hosts'
 import { sameRepoPath } from '@renderer/stores/project-repos'
 import {
@@ -44,12 +59,15 @@ import {
 import { ChangeBadge } from './change-badge'
 import { columnOf, NO_PATHS, saveColumn } from './column'
 import { ExternalSymlinkNotice, ExternalSymlinkRow } from './external-symlinks'
+import { TruncatedListNotice } from './truncated-notice'
+import { TruncatedName } from './truncated-name'
 import { useAnchoredFileHover } from './file-hover-anchor'
 import { AnchoredFileHoverPopover } from './file-hover-popover'
 import { FileTypeIcon } from './file-type-icon'
 import { mentionPaths, useComposerTarget } from './mention-lines'
-import { parseRootFileTabId, type WorkspaceRoot } from './multi-root'
+import type { WorkspaceRoot } from './multi-root'
 import { copyPaths, hostFilePath, openTerminalIn, showFileInManager } from './operations'
+import { toLocalDesktopPath } from './wsl-local'
 import {
   folderOf,
   foldersAbove,
@@ -70,13 +88,20 @@ const NO_READS: Record<string, FolderRead> = {}
 interface RootTreeIndex {
   folders: Map<string, Folder>
   ignored: ReadonlySet<string>
-  unread: ReadonlySet<string>
+  ignoredUnread: ReadonlySet<string>
+  partialUnread: ReadonlySet<string>
+  hiddenIgnoredFiles: ReadonlySet<string>
+  hiddenIgnoredFolders: ReadonlySet<string>
+  hideIgnored: boolean
 }
 
 const treeIndexes = new WeakMap<ProjectFiles, { shown?: RootTreeIndex; hidden?: RootTreeIndex }>()
 
 const isUnread = (index: RootTreeIndex, folder: string): boolean =>
-  index.unread.has(folder) || insideAny(folder, index.unread)
+  index.ignoredUnread.has(folder) ||
+  insideAny(folder, index.ignoredUnread) ||
+  index.partialUnread.has(folder) ||
+  insideAny(folder, index.partialUnread)
 
 function buildRootIndex(files: ProjectFiles, hideIgnored: boolean): RootTreeIndex {
   let cached = treeIndexes.get(files)
@@ -88,41 +113,85 @@ function buildRootIndex(files: ProjectFiles, hideIgnored: boolean): RootTreeInde
   const known = cached[key]
   if (known) return known
   const ignoring = !hideIgnored && files.ignored.length + files.ignoredFolders.length > 0
+  const nonIgnoredFolders =
+    files.partialFolders.length > 0 ? [...files.folders, ...files.partialFolders] : files.folders
   const folders = ignoring
     ? indexFolders(
         [...files.paths, ...files.ignored],
-        [...files.folders, ...files.ignoredFolders],
+        [...nonIgnoredFolders, ...files.ignoredFolders],
         files.externalSymlinks,
       )
-    : indexFolders(files.paths, files.folders, files.externalSymlinks)
+    : indexFolders(files.paths, nonIgnoredFolders, files.externalSymlinks)
+  const partialUnread = files.partialFolders.length > 0 ? new Set(files.partialFolders) : NO_PATHS
   const index: RootTreeIndex = ignoring
     ? {
         folders,
         ignored: new Set([
           ...files.ignored,
-          ...ignoredOnly(folders, files.paths, files.folders, files.externalSymlinks),
+          ...ignoredOnly(folders, files.paths, nonIgnoredFolders, files.externalSymlinks),
         ]),
-        unread: new Set(files.ignoredFolders),
+        ignoredUnread: new Set(files.ignoredFolders),
+        partialUnread,
+        hiddenIgnoredFiles: NO_PATHS,
+        hiddenIgnoredFolders: NO_PATHS,
+        hideIgnored: false,
       }
-    : { folders, ignored: NO_PATHS, unread: NO_PATHS }
+    : {
+        folders,
+        ignored: NO_PATHS,
+        ignoredUnread: NO_PATHS,
+        partialUnread,
+        hiddenIgnoredFiles:
+          hideIgnored && files.ignored.length > 0 ? new Set(files.ignored) : NO_PATHS,
+        hiddenIgnoredFolders:
+          hideIgnored && files.ignoredFolders.length > 0 ? new Set(files.ignoredFolders) : NO_PATHS,
+        hideIgnored,
+      }
   cached[key] = index
   return index
 }
 
+const openedIndexes = new WeakMap<
+  RootTreeIndex,
+  { reads: Record<string, FolderRead>; folders: Map<string, Folder> }
+>()
+
 function applyReads(index: RootTreeIndex, reads: Record<string, FolderRead>): Map<string, Folder> {
-  if (index.unread.size === 0) return index.folders
+  if (index.ignoredUnread.size === 0 && index.partialUnread.size === 0) return index.folders
+  const cached = openedIndexes.get(index)
+  if (cached?.reads === reads) return cached.folders
   const opened = Object.entries(reads).flatMap(([folder, read]) =>
-    read.status === 'read' ? [[folder, read] as const] : [],
+    read.status === 'read'
+      ? [
+          [
+            folder,
+            filterFolderReadEntries(read, {
+              hideIgnored: index.hideIgnored,
+              ignored: index.hiddenIgnoredFiles,
+              ignoredFolders: index.hiddenIgnoredFolders,
+            }),
+          ] as const,
+        ]
+      : [],
   )
-  return opened.length === 0
-    ? index.folders
-    : withReads(index.folders, opened, (folder) => isUnread(index, folder))
+  const folders =
+    opened.length === 0
+      ? index.folders
+      : withReads(index.folders, opened, (folder) => isUnread(index, folder))
+  openedIndexes.set(index, { reads, folders })
+  return folders
 }
 
-async function readIgnored(rootPath: string, folder: string): Promise<void> {
-  const read = await readIgnoredFolder(rootPath, folder)
+async function readLazyFolder(
+  rootPath: string,
+  folder: string,
+  /** Explains a link out of the project, for a folder the user just opened. */
+  explain?: () => Promise<boolean>,
+): Promise<void> {
+  const read = await readProjectFolder(rootPath, folder)
   const name = nameOf(folder)
   if (read.status === 'failed') {
+    if (read.outside && (await explain?.())) return
     toast(i18n.t('files:tree.readFailed', { name, message: read.error }))
   } else if (read.status === 'read' && read.truncated) {
     const count = folderEntryCount(read)
@@ -130,8 +199,8 @@ async function readIgnored(rootPath: string, folder: string): Promise<void> {
   }
 }
 
-const rootKey = (rootPath: string): string => `${rootPath}\0`
-const entryKey = (rootPath: string, relPath: string): string => `${rootPath}\0${relPath}`
+const rootKey = multiRootKey
+const entryKey = multiRootEntryKey
 
 type MultiRow =
   | {
@@ -182,40 +251,57 @@ export function MultiRootFileTree({
 }) {
   const { t } = useTranslation(['files', 'common', 'composer'])
   const hideIgnored = useFilesStore((s) => s.hideIgnored)
-  const byProject = useFilesStore((s) => s.byProject)
-  const folderReads = useFilesStore((s) => s.folderReads)
+  const byProject = useFilesStore(
+    useShallow((s) => {
+      const scoped: Record<string, ProjectFiles | undefined> = {}
+      for (const root of roots) scoped[root.path] = s.byProject[root.path]
+      return scoped
+    }),
+  )
+  const folderReads = useFilesStore(
+    useShallow((s) => {
+      const scoped: Record<string, Record<string, FolderRead> | undefined> = {}
+      for (const root of roots) scoped[root.path] = s.folderReads[root.path]
+      return scoped
+    }),
+  )
   const terminal = useTerminalAllowed(projectPath)
   const composerTarget = useComposerTarget(panel)
 
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => {
-    const saved = columnOf(columnKey).expanded
-    if (saved.size > 0) return saved
-    // Expand the current cwd root (or primary root) by default on first open.
-    const current = roots.find((r) => sameRepoPath(r.path, projectPath)) ?? roots[0]
-    return current ? new Set([rootKey(current.path)]) : NO_PATHS
-  })
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() =>
+    initialMultiRootExpanded(columnOf(columnKey).expanded, projectPath, roots),
+  )
   const [selected, setSelected] = useState<string | null>(
     () => [...columnOf(columnKey).selected][0] ?? null,
   )
   const [revealed, setRevealed] = useState(() => columnOf(columnKey).revealed)
   const [scrollFolderKey, setScrollFolderKey] = useState<string | null>(null)
-  if (openPath !== revealed) {
-    setRevealed(openPath)
-    setScrollFolderKey(null)
-    if (openPath && !/^(?:\/|[a-z]:[\\/])/i.test(openPath)) {
-      const parsed = parseRootFileTabId(projectPath, openPath)
-      const key = entryKey(parsed.root, parsed.path)
-      setExpanded(
-        new Set([
-          ...expanded,
-          rootKey(parsed.root),
-          ...foldersAbove(parsed.path).map((folder) => entryKey(parsed.root, folder)),
-        ]),
-      )
-      setSelected(key)
-    }
+  const [revealTarget, setRevealTarget] = useState<{
+    kind: 'open' | 'folder' | null
+    seq: number
+  }>({ kind: null, seq: 0 })
+  const openTarget = useMemo(
+    () => resolveMultiRootOpenFile(projectPath, openPath, roots),
+    [projectPath, openPath, roots],
+  )
+  const openReveal = revealMultiRootOpenFile(
+    { expanded, selected, revealed, scrollFolderKey },
+    openPath,
+    openTarget,
+  )
+  let nextExpanded = expanded
+  let nextReveal = revealTarget
+  if (openReveal.changed) {
+    nextExpanded = openReveal.expanded
+    setRevealed(openReveal.revealed)
+    setScrollFolderKey(openReveal.scrollFolderKey)
+    if (openReveal.expanded !== expanded) setExpanded(openReveal.expanded)
+    if (openReveal.selected !== selected) setSelected(openReveal.selected)
+    nextReveal = openTarget
+      ? { kind: 'open', seq: nextReveal.seq + 1 }
+      : { kind: null, seq: nextReveal.seq }
   }
-  // 响应多根工作区内的文件夹定位请求：展开所属根目录与祖先目录、选中并滚动到该行。
+  // Reveal requested folder inside the matching workspace root, expanding root and ancestors.
   const revealRequest = useFilesStore((s) => s.revealedFolder[panel])
   const [treeRevealSeq, setTreeRevealSeq] = useState(() => columnOf(columnKey).treeRevealSeq)
   const revealTargetRoot = revealRequest
@@ -224,30 +310,33 @@ export function MultiRootFileTree({
   if (revealRequest && revealTargetRoot && revealRequest.seq > treeRevealSeq) {
     const targetKey = entryKey(revealTargetRoot.path, revealRequest.path)
     setTreeRevealSeq(revealRequest.seq)
-    setExpanded(
-      new Set([
-        ...expanded,
-        rootKey(revealTargetRoot.path),
-        ...foldersAbove(revealRequest.path).map((folder) =>
-          entryKey(revealTargetRoot.path, folder),
-        ),
-        targetKey,
-      ]),
-    )
+    nextExpanded = new Set([
+      ...nextExpanded,
+      rootKey(revealTargetRoot.path),
+      ...foldersAbove(revealRequest.path).map((folder) => entryKey(revealTargetRoot.path, folder)),
+      targetKey,
+    ])
+    setExpanded(nextExpanded)
     setSelected(targetKey)
     setScrollFolderKey(targetKey)
+    nextReveal = { kind: 'folder', seq: nextReveal.seq + 1 }
   }
   useEffect(() => {
+    if (openTarget && expanded.has(openTarget.rootKey) && !byProject[openTarget.rootPath]) {
+      void loadFiles(openTarget.rootPath)
+    }
     if (revealTargetRoot && !byProject[revealTargetRoot.path]) {
       void loadFiles(revealTargetRoot.path)
     }
-  }, [revealTargetRoot, byProject])
+  }, [openTarget, expanded, revealTargetRoot, byProject])
   const [collapseSeen, setCollapseSeen] = useState(collapsed)
   if (collapsed !== collapseSeen) {
     setCollapseSeen(collapsed)
     setExpanded(NO_PATHS)
     setScrollFolderKey(null)
+    if (nextReveal.kind === 'folder') nextReveal = { kind: null, seq: nextReveal.seq }
   }
+  if (nextReveal !== revealTarget) setRevealTarget(nextReveal)
 
   const [initialScroll] = useState(() => columnOf(columnKey).scroll)
   useEffect(() => {
@@ -260,6 +349,8 @@ export function MultiRootFileTree({
     })
   }, [columnKey, expanded, revealed, treeRevealSeq, selected])
 
+  // The folder the user opened last, not yet read; those opened again on their own explain nothing.
+  const clicked = useRef<string | null>(null)
   // Load files on demand when a root is expanded, and read ignored folders as they open.
   const pendingReads = useMemo(() => {
     const list: { rootPath: string; folder: string }[] = []
@@ -287,14 +378,31 @@ export function MultiRootFileTree({
     return list
   }, [roots, expanded, byProject, hideIgnored, folderReads])
 
-  const pendingKey = pendingReads.map((item) => `${item.rootPath}\0${item.folder}`).join('\n')
+  const pendingKey = useMemo(
+    () =>
+      pendingReads.length === 0
+        ? ''
+        : JSON.stringify(
+            pendingReads
+              .map((item) => [item.rootPath, item.folder] as const)
+              .sort(([ra, fa], [rb, fb]) =>
+                ra !== rb ? (ra < rb ? -1 : 1) : fa < fb ? -1 : fa > fb ? 1 : 0,
+              ),
+          ),
+    [pendingReads],
+  )
   useEffect(() => {
     if (!pendingKey) return
-    for (const item of pendingReads) {
-      void readIgnored(item.rootPath, item.folder)
+    for (const [rootPath, folder] of JSON.parse(pendingKey) as [string, string][]) {
+      const opened = clicked.current === entryKey(rootPath, folder)
+      if (opened) clicked.current = null
+      void readLazyFolder(
+        rootPath,
+        folder,
+        opened ? () => explainFolderLink(projectPath, rootPath, folder) : undefined,
+      )
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingKey])
+  }, [projectPath, pendingKey])
 
   const rows = useMemo<MultiRow[]>(() => {
     const out: MultiRow[] = []
@@ -314,13 +422,7 @@ export function MultiRootFileTree({
       const base = buildRootIndex(files, hideIgnored)
       const reads = folderReads[root.path] ?? NO_READS
       const index = applyReads(base, reads)
-      const prefix = rootKey(root.path)
-      const rootExpanded = new Set<string>()
-      for (const key of expanded) {
-        if (key.startsWith(prefix) && key.length > prefix.length) {
-          rootExpanded.add(key.slice(prefix.length))
-        }
-      }
+      const rootExpanded = collectRootExpandedFolders(expanded, root.path)
       for (const row of treeRows(index, rootExpanded)) {
         out.push({
           kind: 'entry',
@@ -332,7 +434,7 @@ export function MultiRootFileTree({
           depth: row.depth + 1,
           folder: row.folder,
           ...(row.externalSymlink && { externalSymlink: true }),
-          ignored: base.ignored.has(row.path) || insideAny(row.path, base.unread),
+          ignored: base.ignored.has(row.path) || insideAny(row.path, base.ignoredUnread),
           loading: row.folder && reads[row.path]?.status === 'loading',
         })
       }
@@ -349,6 +451,7 @@ export function MultiRootFileTree({
       const links = collectVisibleExternalSymlinks({
         externalSymlinks: files.externalSymlinks,
         ignoredFolders: files.ignoredFolders,
+        partialFolders: files.partialFolders,
         hideIgnored,
         folderReads: folderReads[root.path] ?? NO_READS,
       })
@@ -356,19 +459,32 @@ export function MultiRootFileTree({
     }
     return out
   }, [roots, expanded, byProject, hideIgnored, folderReads])
+  const truncatedRoots = useMemo(() => {
+    const names: string[] = []
+    for (const root of roots) {
+      if (byProject[root.path]?.truncated) names.push(root.label)
+    }
+    return names
+  }, [roots, byProject])
   const [externalNoticeOpen, setExternalNoticeOpen] = useState(false)
 
-  const openKey = useMemo(() => {
-    if (!openPath) return null
-    const parsed = parseRootFileTabId(projectPath, openPath)
-    return entryKey(parsed.root, parsed.path)
-  }, [openPath, projectPath])
-  const openIndex = openKey ? rows.findIndex((row) => row.key === openKey) : -1
-  const scrollFolderIndex =
-    scrollFolderKey === null ? -1 : rows.findIndex((row) => row.key === scrollFolderKey)
+  const openKey = openTarget?.entryKey ?? null
+  const scrollTarget = resolveMultiRootScrollTarget(rows, openKey, scrollFolderKey)
+  const scrollKey = nextReveal.kind === null ? null : `${nextReveal.kind}:${nextReveal.seq}`
+  const scrollTo =
+    nextReveal.kind === 'folder'
+      ? scrollTarget.scrollFolderIndex >= 0
+        ? scrollTarget.scrollFolderIndex
+        : null
+      : nextReveal.kind === 'open'
+        ? scrollTarget.openIndex >= 0
+          ? scrollTarget.openIndex
+          : null
+        : scrollTarget.scrollTo
 
   const toggleRoot = (root: WorkspaceRoot, open = !expanded.has(rootKey(root.path))) => {
     setScrollFolderKey(null)
+    setRevealTarget((prev) => (prev.kind === 'folder' ? { kind: null, seq: prev.seq } : prev))
     const key = rootKey(root.path)
     if (open && !byProject[root.path]) void loadFiles(root.path)
     setExpanded((current) => {
@@ -385,9 +501,14 @@ export function MultiRootFileTree({
     open = !expanded.has(entryKey(root.path, folder)),
   ) => {
     setScrollFolderKey(null)
+    setRevealTarget((prev) => (prev.kind === 'folder' ? { kind: null, seq: prev.seq } : prev))
     const key = entryKey(root.path, folder)
     const reads = folderReads[root.path] ?? NO_READS
-    if (open && reads[folder]?.status === 'failed') void readIgnored(root.path, folder)
+    if (open && reads[folder]?.status === 'failed') {
+      void readLazyFolder(root.path, folder, () =>
+        explainFolderLink(projectPath, root.path, folder),
+      )
+    } else if (open && reads[folder] === undefined) clicked.current = key
     setExpanded((current) => {
       const next = new Set(current)
       if (open) next.add(key)
@@ -470,9 +591,14 @@ export function MultiRootFileTree({
       }}
     >
       <ContextMenuTrigger className="kp-tree select-none" onContextMenu={onContextMenu}>
+        <TruncatedListNotice
+          truncated={truncatedRoots.length > 0}
+          truncatedRoots={truncatedRoots}
+        />
         <VirtualRows
           count={rows.length}
-          scrollTo={scrollFolderIndex >= 0 ? scrollFolderIndex : openIndex < 0 ? null : openIndex}
+          scrollTo={scrollTo}
+          scrollKey={scrollKey}
           className="kp-tree__rows"
           initialScroll={initialScroll}
           onScrollTop={(scroll) => {
@@ -492,9 +618,9 @@ export function MultiRootFileTree({
                 <button
                   key={row.key}
                   type="button"
-                  title={row.root.path}
                   tabIndex={tabIndex}
                   role="treeitem"
+                  data-kettu-slot="file-tree-row"
                   aria-level={1}
                   aria-selected={selected === row.key}
                   aria-expanded={open}
@@ -520,7 +646,7 @@ export function MultiRootFileTree({
                     )}
                   </span>
                   <span className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden">
-                    <span className="truncate text-primary">{row.root.name}</span>
+                    <TruncatedName text={row.root.name} className="truncate text-primary" />
                     {row.root.hint && (
                       <span className="shrink-0 truncate text-caption font-normal text-disabled">
                         {row.root.hint}
@@ -543,7 +669,9 @@ export function MultiRootFileTree({
                   onSelect={() => {
                     hover.clear()
                     setSelected(null)
-                    setExternalNoticeOpen(true)
+                    void explainFolderLink(projectPath, row.root.path, row.path).then(
+                      (explained) => !explained && setExternalNoticeOpen(true),
+                    )
                   }}
                 />
               )
@@ -556,9 +684,9 @@ export function MultiRootFileTree({
               <button
                 key={row.key}
                 type="button"
-                title={row.root.isPrimary ? row.path : `${row.root.label}/${row.path}`}
                 tabIndex={tabIndex}
                 role="treeitem"
+                data-kettu-slot="file-tree-row"
                 aria-level={row.depth + 1}
                 aria-selected={selected === row.key}
                 aria-expanded={row.folder ? open : undefined}
@@ -619,7 +747,7 @@ export function MultiRootFileTree({
                   className="size-4"
                 />
                 <span className="kp-node__name">
-                  <span>{nameOf(row.path)}</span>
+                  <TruncatedName text={nameOf(row.path)} />
                 </span>
                 {row.loading && <PaneSpinner />}
                 {change && <ChangeBadge status={change} />}
@@ -636,11 +764,13 @@ export function MultiRootFileTree({
       <ContextMenuContent className="min-w-56">
         {local && (
           <ContextMenuItem
-            onClick={() =>
-              showFileInManager(
+            onClick={() => {
+              const target = toLocalDesktopPath(
                 hostFilePath(menuRoot.path, menuRow?.kind === 'entry' ? menuRow.path : ''),
+                menuRoot.path,
               )
-            }
+              if (target) showFileInManager(target)
+            }}
           >
             <PaneIcon icon={FolderOpenIcon} size={16} />
             {t('preview.showIn', { name: fileManagerName() })}

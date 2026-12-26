@@ -14,6 +14,7 @@ import {
   type SshStep,
 } from '@shared/remote/hosts'
 import type { ControlClient } from './control'
+import { canConfirm, type ConfirmTerminal } from './questions'
 
 export interface HostCliTerminal {
   write(text: string): void
@@ -34,7 +35,7 @@ const FAILURES: Record<HostPairingFailure, string> = {
   other_account: 'The host is signed in to another Kettu account.',
   other_host: 'That pairing link belongs to a different host.',
   device_limit:
-    'Your Kettu plan has reached its device limit. Remove an unused device or upgrade your plan before adding another host.',
+    'Your Kettu account has reached its device limit. Remove an unused device before adding another host.',
   ssh_missing: 'No ssh command was found on this computer.',
   ssh_unreachable: 'Could not reach the SSH server.',
   ssh_auth: 'SSH authentication failed; load your key into ssh-agent or pass --identity.',
@@ -302,9 +303,18 @@ export function pairHostDiscovered(
   client: ControlClient,
   relayId: string,
   reverse: boolean,
-  terminal: HostCliTerminal,
+  terminal: HostCliTerminal & ConfirmTerminal,
   signal: AbortSignal,
 ): Promise<number> {
+  // Checked before the host hears of this computer, so no request is left waiting there.
+  if (!canConfirm(terminal)) {
+    client.close()
+    terminal.error(
+      'Pairing needs a person to compare a code. Run `kettu hosts pair` yourself in a terminal on this computer, ' +
+        'or add the computer from the Kettu app in Settings > Computers > Add computer.',
+    )
+    return Promise.resolve(1)
+  }
   return runHostPairing(
     client,
     terminal,

@@ -5,6 +5,7 @@ import {
   applyAgentOfficialDisabled,
   applyAgentProviderBindingPatch,
   applyAgentProviderToggle,
+  applyProviderModelAdd,
   applyProviderModelDelete,
   applyProviderModelToggle,
   applyProviderModelUpsert,
@@ -707,6 +708,9 @@ describe('pure state transform helpers', () => {
     expect(patched.bindings[1]!.terminal?.enabled).toBe(true)
     expect(patched.bindings[1]!.fastModel).toBe('fast-1')
 
+    // A provider the agent does not use stays off.
+    expect(applyAgentProviderBindingPatch(cfg, 'prov-c', { contextWindow: 1000 })).toBe(cfg)
+
     const disabledOfficial = applyAgentOfficialDisabled(patched, true)
     expect(disabledOfficial.officialDisabled).toBe(true)
     expect(applyAgentOfficialDisabled(disabledOfficial, false).officialDisabled).toBeUndefined()
@@ -724,9 +728,92 @@ describe('pure state transform helpers', () => {
     expect(upserted.map((m) => m.id)).toEqual(['m1', 'm2', 'm3'])
     expect(applyProviderModelDelete(upserted, 'm2').map((m) => m.id)).toEqual(['m1', 'm3'])
 
+    // Adding never replaces, and compares ids as written (#9767).
+    const added = applyProviderModelAdd(upserted, makeModel({ id: 'M3', name: 'New' }))
+    expect(added.map((m) => m.id)).toEqual(['m1', 'm2', 'm3', 'M3'])
+    expect(applyProviderModelAdd(added, makeModel({ id: 'm3', name: 'Over' }))).toEqual(added)
+
     const optimisticProvider = applyProviderPatchOptimistic(makeProvider(), {
       followPresetUpdates: true,
     })
     expect(optimisticProvider.followPresetUpdates).toBe(true)
+  })
+
+  it('settles all queued mutations even when post-success or rollback callbacks throw', async () => {
+    let latest = 'v0'
+    let throwOnNextStateChange = false
+    let throwOnNextPendingChange = false
+    const executed: string[] = []
+    const queue = new HostMutationQueue<string>({
+      getBaseline: () => latest,
+      onStateChange: (_host, _id, next) => {
+        if (throwOnNextStateChange) {
+          throwOnNextStateChange = false
+          throw new Error('projection listener boom')
+        }
+        latest = next
+      },
+      onPendingChange: () => {
+        if (throwOnNextPendingChange) {
+          throwOnNextPendingChange = false
+          throw new Error('pending listener boom')
+        }
+      },
+    })
+
+    const firstGate = createDeferred<string>()
+    const p1 = queue.enqueue('local', 'prov-1', {
+      execute: () => {
+        executed.push('first')
+        return firstGate.promise
+      },
+    })
+    const p2 = queue.enqueue('local', 'prov-1', {
+      execute: async (base) => {
+        executed.push(`second:${base}`)
+        return 'v2'
+      },
+    })
+
+    throwOnNextStateChange = true
+    firstGate.resolve('v1')
+    await expect(p1).resolves.toBe('v1')
+    await expect(p2).resolves.toBe('v2')
+    expect(latest).toBe('v2')
+    expect(executed).toEqual(['first', 'second:v1'])
+
+    // Callback failure during error rollback also settles the failed head and runs the next task.
+    const failGate = createDeferred<string>()
+    const p3 = queue.enqueue('local', 'prov-1', {
+      execute: () => {
+        executed.push('third')
+        return failGate.promise
+      },
+    })
+    const p4 = queue.enqueue('local', 'prov-1', {
+      execute: async (base) => {
+        executed.push(`fourth:${base}`)
+        return 'v4'
+      },
+    })
+
+    throwOnNextPendingChange = true
+    failGate.reject(new Error('rpc failed'))
+    await expect(p3).rejects.toThrow('rpc failed')
+    await expect(p4).resolves.toBe('v4')
+    expect(latest).toBe('v4')
+    expect(executed).toEqual(['first', 'second:v1', 'third', 'fourth:v2'])
+
+    // Callback failure during enqueue still starts draining and settles the mutation.
+    throwOnNextStateChange = true
+    const p5 = queue.enqueue('local', 'prov-1', {
+      execute: async (base) => {
+        executed.push(`fifth:${base}`)
+        return 'v5'
+      },
+    })
+    await expect(p5).resolves.toBe('v5')
+    expect(latest).toBe('v5')
+    expect(executed).toEqual(['first', 'second:v1', 'third', 'fourth:v2', 'fifth:v4'])
   })
 })

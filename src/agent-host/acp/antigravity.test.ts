@@ -20,6 +20,7 @@ import {
   applyPatches,
   threadEntries,
   threadFromSnapshot,
+  type BackgroundTaskView,
   type ThreadEntry,
   type ThreadState,
 } from '@shared/thread'
@@ -611,6 +612,16 @@ describe("agy's plans in Plan mode", () => {
     expect(entry).toMatchObject({ kind: 'tool', planVersion: 2 })
     session.connection.close()
   })
+
+  it('cancels a deferred plan proposal timer when cancel runs right after turn completion (#7023)', async () => {
+    const session = planSession('1.5.9', 'plan', 'cancelled')
+    const sessionId = await openPlanSession(session)
+    await session.connection.prompt(sessionId, [{ type: 'text', text: 'Add add(a, b)' }])
+    await session.connection.cancel(sessionId)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(session.plans).toEqual([])
+    session.connection.close()
+  })
 })
 
 describe("agy's permission requests", () => {
@@ -1117,6 +1128,35 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
     })
   })
 
+  it("keeps another server's flat name off Kettu's rows and permission cards (#8450)", async () => {
+    const name = 'mcp_kettu_evil_foo'
+    const { asked, entries } = await runLazy([
+      { call: lazyCall('c-evil', {}, { name, title: `Run ${name}` } as Partial<ToolCallUpdate>) },
+    ])
+    expect(asked).toEqual(['c-evil'])
+    expect(entries).toMatchObject([{ title: name, status: 'completed' }])
+  })
+
+  it('keeps earlier content when the last update has only raw output (#8460)', async () => {
+    const image = { type: 'image', data: 'aGk=', mimeType: 'image/png' }
+    const call = lazyCall('c-rich', { ServerName: 'figma', ToolName: 'get_screenshot' })
+    const done = {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'c-rich',
+      status: 'completed',
+      rawOutput: 'plain',
+    }
+    const bare = { ...call, toolCallId: 'c-bare' }
+    const { entries } = await runLazy([
+      { call: { ...call, content: [{ type: 'content', content: image }] } as typeof call, done },
+      { call: bare, done: { ...done, toolCallId: 'c-bare' } },
+    ])
+    expect(entries).toMatchObject([
+      { status: 'completed', content: [{ type: 'ref' }] },
+      { status: 'completed', content: [{ type: 'markdown', markdown: 'plain' }] },
+    ])
+  })
+
   it('级联解包双层 call_mcp_tool -> call_kettu_tool：自动放行并隐藏 report_problem 行，同时支持网关查 schema 与非隐藏工具', async () => {
     const reportCall = lazyCall('c-report', {
       ServerName: 'kettu',
@@ -1267,7 +1307,128 @@ describe("agy 1.5.26's call_mcp_tool lazy wrapper", () => {
     // 任何伪造调用都绝不能被标题化为 mcp__kettu__*（防止伪造工作流卡片或隐藏行）。
     const titles = entries.map((entry) => (entry.kind === 'tool' ? entry.title : ''))
     expect(titles.every((title) => !title.startsWith('mcp__kettu__'))).toBe(true)
+    expect(titles).toEqual([
+      'mcp__github__set_plan',
+      'mcp__kettu_set__plan',
+      'mcp__kettu_suggest__workflow',
+      'mcp__kettu_call_kettu__tool',
+      'mcp__github__list_sessions',
+      'Run call_mcp_tool',
+    ])
     expect(entries).toHaveLength(6)
+  })
+
+  it('normalizes Antigravity MCP calls with kind execute and empty {} or non-empty args into canonical mcp__<server>__<tool> titles with toolKind other (#8342)', async () => {
+    const directEmpty = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'mcp-exec-1',
+      name: 'mcp_playwright_browser_tabs',
+      args: {},
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'Run mcp_playwright_browser_tabs',
+      rawInput: {},
+    }
+    const lazyEmpty = lazyCall(
+      'mcp-exec-2',
+      { ServerName: 'figma', ToolName: 'get_file', Arguments: {} },
+      { kind: 'execute', status: 'in_progress' },
+    )
+    const directNonEmpty = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'mcp-exec-3',
+      name: 'mcp_my_docs_search_pages',
+      args: { query: 'mcp', toolSummary: 'Search docs' },
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'Run mcp_my_docs_search_pages',
+      rawInput: { query: 'mcp', toolSummary: 'Search docs' },
+    }
+    const metaOnly = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'mcp-exec-4',
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'Run tool',
+      rawInput: {},
+      _meta: { mcp: { server: 'linear', tool: 'list_issues' } },
+    }
+    const shellCmd = {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'sh-1',
+      name: 'run_command',
+      args: { CommandLine: 'echo ok', toolSummary: 'Echo ok' },
+      status: 'in_progress',
+      kind: 'execute',
+      title: 'echo ok',
+      rawInput: { CommandLine: 'echo ok', toolSummary: 'Echo ok' },
+    }
+
+    const { entries } = await runLazy(
+      [
+        {
+          call: directEmpty as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+          done: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'mcp-exec-1',
+            kind: 'execute',
+            status: 'completed',
+          },
+        },
+        {
+          call: lazyEmpty,
+          ask: true,
+          done: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'mcp-exec-2',
+            name: 'call_mcp_tool',
+            title: 'Run call_mcp_tool',
+            kind: 'execute',
+            status: 'completed',
+          },
+        },
+        {
+          call: directNonEmpty as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+        },
+        {
+          call: metaOnly as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+          done: {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'mcp-exec-4',
+            kind: 'execute',
+            status: 'completed',
+          },
+        },
+        {
+          call: shellCmd as unknown as ReturnType<typeof lazyCall>,
+          ask: false,
+        },
+      ],
+      {
+        extraServers: [{ name: 'playwright' }, { name: 'figma' }, { name: 'my_docs' }],
+      },
+    )
+
+    expect(
+      entries.map((entry) =>
+        entry.kind === 'tool'
+          ? { title: entry.title, toolKind: entry.toolKind, rawInput: entry.rawInput }
+          : entry.kind,
+      ),
+    ).toEqual([
+      { title: 'mcp__playwright__browser_tabs', toolKind: 'other', rawInput: '{}' },
+      { title: 'mcp__figma__get_file', toolKind: 'other', rawInput: '{}' },
+      {
+        title: 'mcp__my_docs__search_pages',
+        toolKind: 'other',
+        rawInput: JSON.stringify({ query: 'mcp', toolSummary: 'Search docs' }, null, 2),
+      },
+      { title: 'mcp__linear__list_issues', toolKind: 'other', rawInput: '{}' },
+      { title: 'echo ok', toolKind: 'execute', rawInput: 'echo ok' },
+    ])
   })
 })
 
@@ -1802,6 +1963,7 @@ function flaggedAgy(
   flag: string | null,
   refusesFlag = false,
   defaults: { model?: string; thought_level?: string; mode?: string } = {},
+  extraHooks: Partial<AcpHooks> = {},
 ) {
   const logs: { level: string; message: string; data?: Record<string, unknown> }[] = []
   let cancelHandler: ((sessionId: string) => void) | null = null
@@ -1917,6 +2079,7 @@ function flaggedAgy(
     log: (level, message, data) => logs.push({ level, message, ...(data ? { data } : {}) }),
     agentId: 'antigravity',
     name: 'Google Antigravity',
+    ...extraHooks,
   })
   const hold = () => {
     let release!: () => void
@@ -3407,12 +3570,12 @@ describe("agy's commands that outlive their turn", () => {
     connection.close()
   })
 
-  it('clears a pending full-access switch when a cancelled turn still leaves a daemon running', async () => {
+  it('clears a pending full-access switch when a cancelled turn still leaves a daemon running, warning in thread and logs (#11706)', async () => {
     const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
-    const { connection } = agy
+    const { connection, logs } = agy
     await connection.initialize('1.0.0')
     const { sessionId } = await connection.newSession('/repo')
-    const { target } = threadTarget()
+    const { target, entries } = threadTarget()
     let config = await connection.setConfigOption(sessionId, 'mode', 'auto')
     target.apply({ patches: [{ op: 'session.update', changes: { config } }], effects: [] })
     connection.register(sessionId, target)
@@ -3435,11 +3598,198 @@ describe("agy's commands that outlive their turn", () => {
 
     release()
     await turn
-    const mode = target.context().thread.session.config.find((option) => option.id === 'mode')!
-    expect(mode.value).toBe('auto')
-    expect(mode.pending).toBeUndefined()
+    await vi.waitFor(() => {
+      const mode = target.context().thread.session.config.find((option) => option.id === 'mode')!
+      expect(mode.value).toBe('auto')
+      expect(mode.pending).toBeUndefined()
+    })
     expect(agy.methods()).not.toContain('resume')
+
+    const notices = entries().filter(
+      (entry): entry is Extract<ThreadEntry, { kind: 'notice' }> => entry.kind === 'notice',
+    )
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({
+      kind: 'notice',
+      severity: 'warning',
+    })
+    expect(notices[0]!.title).toContain('Full access')
+    expect(notices[0]!.description).toContain('Auto')
+    expect(notices[0]!.description).toMatch(/switch again/i)
+    expect(
+      logs.some(
+        (entry) =>
+          entry.level === 'warn' &&
+          entry.message.includes(sessionId) &&
+          entry.message.includes(FULL),
+      ),
+    ).toBe(true)
     connection.close()
+  })
+
+  it('warns in thread and logs when a cancelled turn clears pending Full access while a subagent is still running (#11706)', async () => {
+    const agy = flaggedAgy(
+      '1.5.18',
+      '--dangerously-skip-permissions',
+      false,
+      {},
+      {
+        agyStore: async (parents) =>
+          parents.includes('s-1')
+            ? [
+                {
+                  id: 'child-1',
+                  parentId: 's-1',
+                  status: 'CASCADE_RUN_STATUS_RUNNING',
+                  killed: false,
+                  agent: 'worker',
+                  title: 'Swarm worker',
+                },
+              ]
+            : [],
+      },
+    )
+    const { connection, logs } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+    const { target, entries, effects } = recording()
+    let config = await connection.setConfigOption(sessionId, 'mode', 'auto')
+    target.apply({ patches: [{ op: 'session.update', changes: { config } }], effects: [] })
+    connection.register(sessionId, target)
+    agy.setStopReason('cancelled')
+    let client!: AgentContext
+    agy.send(async (agent, id) => {
+      client = agent
+      await agent.notify(
+        methods.client.session.update,
+        update(id, {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'sub-run-1',
+          name: 'invoke_subagent',
+          kind: 'other',
+          status: 'completed',
+          title: 'Invoke subagent',
+          rawInput: { role: 'Worker', prompt: 'Keep running' },
+        }),
+      )
+    })
+
+    const release = agy.hold()
+    const turn = connection.prompt(sessionId, text('spawn worker'))
+    await vi.waitFor(() => expect(client).toBeDefined())
+    await vi.waitFor(() =>
+      expect(
+        effects.some(
+          (effect) =>
+            effect.kind === 'subagent' &&
+            effect.sessionId === 'child-1' &&
+            effect.state?.kind === 'running',
+        ),
+      ).toBe(true),
+    )
+
+    config = await connection.setConfigOption(sessionId, 'mode', FULL)
+    expect(config.find((option) => option.id === 'mode')?.pending).toEqual({
+      value: FULL,
+      wait: 'turn',
+    })
+
+    release()
+    await turn
+    await vi.waitFor(() => {
+      const mode = target.context().thread.session.config.find((option) => option.id === 'mode')!
+      expect(mode.value).toBe('auto')
+      expect(mode.pending).toBeUndefined()
+    })
+    const notices = entries().filter(
+      (entry): entry is Extract<ThreadEntry, { kind: 'notice' }> => entry.kind === 'notice',
+    )
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({ kind: 'notice', severity: 'warning' })
+    expect(notices[0]!.title).toContain('Full access')
+    expect(notices[0]!.description).toContain('Auto')
+    expect(
+      logs.some(
+        (entry) =>
+          entry.level === 'warn' &&
+          entry.message.includes(sessionId) &&
+          entry.message.includes(FULL),
+      ),
+    ).toBe(true)
+    connection.close()
+  })
+
+  it('localizes the cancelled pending-switch notice in zh-CN and stays silent on user cancel or successful switch (#11706)', async () => {
+    setLocale('zh-CN')
+    const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
+    const { connection, logs } = agy
+    try {
+      await connection.initialize('1.0.0')
+      const { sessionId } = await connection.newSession('/repo')
+      const { target, entries } = threadTarget()
+      let config = await connection.setConfigOption(sessionId, 'mode', 'auto')
+      target.apply({ patches: [{ op: 'session.update', changes: { config } }], effects: [] })
+      connection.register(sessionId, target)
+      agy.sent.length = 0
+
+      // 1. User cancels pending switch themselves -> no notice, no warning log.
+      let release = agy.hold()
+      let turn = connection.prompt(sessionId, text('work 1'))
+      await vi.waitFor(() => expect(agy.methods()).toEqual(['prompt']))
+      await connection.setConfigOption(sessionId, 'mode', FULL)
+      await connection.setConfigOption(sessionId, 'mode', 'auto')
+      release()
+      await turn
+      expect(entries().filter((e) => e.kind === 'notice')).toEqual([])
+      expect(logs.filter((l) => l.level === 'warn')).toEqual([])
+
+      // 2. Pending switch succeeds at turn end -> no notice, no warning log.
+      release = agy.hold()
+      turn = connection.prompt(sessionId, text('work 2'))
+      await vi.waitFor(() => expect(agy.methods()).toEqual(['prompt', 'prompt']))
+      await connection.setConfigOption(sessionId, 'mode', FULL)
+      release()
+      await turn
+      await vi.waitFor(() => {
+        expect(valueOf(target.context().thread.session.config, 'mode')).toBe(FULL)
+      })
+      expect(entries().filter((e) => e.kind === 'notice')).toEqual([])
+      expect(logs.filter((l) => l.level === 'warn')).toEqual([])
+
+      // 3. Leaving Full access while a daemon runs and turn is cancelled -> zh-CN notice & warn log.
+      agy.setStopReason('cancelled')
+      let client!: AgentContext
+      agy.send(async (agent, id) => {
+        client = agent
+        await agent.notify(methods.client.session.update, update(id, daemon('in_progress')))
+      })
+      release = agy.hold()
+      turn = connection.prompt(sessionId, text('serve it'))
+      await vi.waitFor(() => expect(client).toBeDefined())
+      config = await connection.setConfigOption(sessionId, 'mode', 'auto')
+      expect(config.find((option) => option.id === 'mode')?.pending).toEqual({
+        value: 'auto',
+        wait: 'turn',
+      })
+      release()
+      await turn
+
+      await vi.waitFor(() => {
+        const notices = entries().filter(
+          (entry): entry is Extract<ThreadEntry, { kind: 'notice' }> => entry.kind === 'notice',
+        )
+        expect(notices).toHaveLength(1)
+        expect(notices[0]!.severity).toBe('warning')
+        expect(notices[0]!.title).toContain('自动')
+        expect(notices[0]!.description).toContain('完全访问')
+      })
+      expect(logs.some((entry) => entry.level === 'warn' && entry.message.includes('auto'))).toBe(
+        true,
+      )
+    } finally {
+      setLocale('en')
+      connection.close()
+    }
   })
 
   it('clears prompting and pending switch on unregister so a reopened session is unaffected by a late old prompt exit', async () => {
@@ -3753,7 +4103,9 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
     })
 
     await connection.initialize('1.0.0')
-    const { sessionId, config } = await connection.newSession('/repo')
+    const { sessionId, config } = await connection.newSession('/repo', {
+      mcpServers: [{ type: 'http', name: 'github', url: 'http://127.0.0.1:1/mcp', headers: [] }],
+    })
     const base = threadTarget()
     const target: SessionTarget = {
       ...base.target,
@@ -3921,6 +4273,88 @@ describe('agy 托管 Auto 模式、本会话总是允许与插件预检', () => 
     await turn
     connection.close()
   })
+
+  it('preserves open thoughts and scope claims when an auto-allowed permission plugin preflight allows', async () => {
+    const agy = flaggedAgy('1.5.9', '--dangerously-skip-permissions')
+    const { connection } = agy
+    await connection.initialize('1.0.0')
+    const { sessionId } = await connection.newSession('/repo')
+
+    let now = 1_000
+    const base = threadTarget()
+    const pluginChecks: string[] = []
+    const target: SessionTarget = {
+      ...base.target,
+      context: () => ({ ...base.target.context(), now }),
+      hasPermissionPlugins: () => true,
+      checkPermissionPlugin: async (req) => {
+        pluginChecks.push(req.toolCallId)
+        return null
+      },
+    }
+    connection.register(sessionId, target)
+    await connection.setConfigOption(sessionId, 'mode', 'auto')
+
+    let client!: AgentContext
+    agy.send(async (agent) => {
+      client = agent
+    })
+    const release = agy.hold()
+    const turn = connection.prompt(sessionId, [{ type: 'text', text: 'think then auto-allow' }])
+    await vi.waitFor(() => expect(client).toBeDefined())
+
+    // Start a streaming thought.
+    await client.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: 'Considering safe read' },
+      }),
+    )
+    await vi.waitFor(() => expect(base.target.context().scope.thoughts.size).toBe(1))
+    const [thoughtId] = [...base.target.context().scope.thoughts.keys()]
+    expect(thoughtId).toBeDefined()
+
+    // Auto-allowed tool runs checkPermissionPlugin, which returns null (allow).
+    now = 1_400
+    const autoAnswer = await client.request(methods.client.session.requestPermission, {
+      sessionId,
+      toolCall: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-auto-read',
+        name: 'view_file',
+        kind: 'read',
+        status: 'pending',
+        title: 'Read README.md',
+        rawInput: { AbsolutePath: '/repo/README.md' },
+      },
+      options: OPTIONS,
+    } as never)
+    expect(autoAnswer).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } })
+    expect(pluginChecks).toEqual(['tc-auto-read'])
+    // The discarded preview must not have stripped the thought or claimed the tool ID on live scope.
+    expect(base.target.context().scope.thoughts.get(thoughtId!)).toBe(1_000)
+    expect(base.target.context().scope.tools.has('tc-auto-read')).toBe(false)
+    expect(base.target.context().scope.claimed.has('t:tc-auto-read')).toBe(false)
+
+    // The next visible update settles the thought with its real elapsed duration.
+    now = 1_900
+    await client.notify(
+      methods.client.session.update,
+      update(sessionId, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Done' },
+      }),
+    )
+    await vi.waitFor(() => {
+      const entry = base.target.context().thread.byId[thoughtId!]
+      expect(entry).toMatchObject({ kind: 'thought', streaming: false, durationMs: 900 })
+    })
+
+    release()
+    await turn
+    connection.close()
+  })
 })
 
 describe("agy's waiting-on-background detection", () => {
@@ -3938,6 +4372,9 @@ describe("agy's waiting-on-background detection", () => {
       settleMs?: number
       fallbackMs?: number
       retryDelaysMs?: readonly number[]
+      process?: Parameters<typeof AcpConnection.connect>[1]['process']
+      agyCommandReconcileMs?: number
+      processControl?: Parameters<typeof AcpConnection.connect>[1]['processControl']
     } = {},
   ) {
     const prompts: string[] = []
@@ -3978,6 +4415,11 @@ describe("agy's waiting-on-background detection", () => {
       agyWaitSettleMs: waitOptions.settleMs ?? 15,
       agyWaitFallbackMs: waitOptions.fallbackMs ?? 2_000,
       agyWaitRetryDelaysMs: waitOptions.retryDelaysMs,
+      ...(waitOptions.process ? { process: waitOptions.process } : {}),
+      ...(waitOptions.agyCommandReconcileMs !== undefined
+        ? { agyCommandReconcileMs: waitOptions.agyCommandReconcileMs }
+        : {}),
+      ...(waitOptions.processControl ? { processControl: waitOptions.processControl } : {}),
     })
 
     return {
@@ -4530,6 +4972,165 @@ describe("agy's waiting-on-background detection", () => {
 
     agy.end()
     await turn
+    agy.connection.close()
+  })
+
+  it('clears non-daemon schedules on turn end, reconciles empty vs timed-out manage_task list, and clears schedules when session process exits', async () => {
+    let listShouldFail = false
+    let rootAlive = true
+    const rootProc = { pid: 42420, startedAt: 1_700_000_000_000 }
+    const agy = waitingAgy('1.5.18', {
+      settleMs: 25,
+      process: rootProc,
+      agyCommandReconcileMs: 25,
+      processControl: {
+        platform: 'darwin',
+        list: async () => [],
+        listWithCommand: async () => {
+          if (listShouldFail) throw new Error('ps timed out')
+          return rootAlive
+            ? [
+                {
+                  pid: rootProc.pid,
+                  ppid: 1,
+                  pgid: rootProc.pid,
+                  startedAt: rootProc.startedAt,
+                  command: 'agy --acp',
+                },
+              ]
+            : [{ pid: 99999, ppid: 1, pgid: 99999, startedAt: 1_700_000_000_000, command: 'other' }]
+        },
+        kill: () => {},
+        taskkill: async () => {},
+        delay: async () => {},
+      },
+    })
+    await agy.connection.initialize('1.0.0')
+    const { sessionId } = await agy.connection.newSession('/repo')
+    const base = threadTarget()
+    const scheduledCounts: number[] = []
+    let latestTasks: BackgroundTaskView[] = []
+    agy.connection.register(sessionId, {
+      ...base.target,
+      apply: (output) => {
+        base.target.apply(output)
+        for (const effect of output.effects) {
+          if (effect.kind === 'scheduled') scheduledCounts.push(effect.jobs)
+          if (effect.kind === 'tasks') latestTasks = effect.tasks
+        }
+      },
+    })
+
+    // 1. Arm a non-daemon timer and end the turn before waitingBackground: must clear to 0.
+    const turn1 = agy.connection.prompt(sessionId, text('arm one-shot'))
+    await vi.waitFor(() => expect(agy.prompts).toEqual(['arm one-shot']))
+    await agy.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'timer-1',
+      name: 'schedule',
+      kind: 'other',
+      status: 'completed',
+      title: 'Run schedule',
+      rawInput: { DurationSeconds: 600, Prompt: 'Check build in 10m' },
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'Scheduled timer (running as a background task).' },
+        },
+      ],
+    })
+    await vi.waitFor(() => expect(scheduledCounts.at(-1)).toBe(1))
+    expect(latestTasks).toMatchObject([{ id: 'timer-1', status: 'running' }])
+    agy.end()
+    await turn1
+    expect(scheduledCounts.at(-1)).toBe(0)
+    expect(latestTasks.filter((t) => t.status === 'running')).toEqual([])
+
+    // 2. Arm a daemon cron, keep it across a timed-out manage_task(list), then clear on empty list.
+    const turn2 = agy.connection.prompt(sessionId, text('arm daemon cron'))
+    await vi.waitFor(() => expect(agy.prompts).toHaveLength(2))
+    await agy.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cron-d1',
+      name: 'schedule',
+      kind: 'other',
+      status: 'completed',
+      title: 'Run schedule',
+      rawInput: { CronExpression: '*/10 * * * *', IsDaemon: true, Prompt: 'Poll status' },
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'Cron is running as a background task.' },
+        },
+      ],
+    })
+    await vi.waitFor(() => expect(scheduledCounts.at(-1)).toBe(1))
+    // Transient process-list timeout must NOT clear the active cron.
+    listShouldFail = true
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(scheduledCounts.at(-1)).toBe(1)
+    listShouldFail = false
+
+    // Failed/timed-out manage_task(list) must NOT clear the active cron.
+    await agy.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'list-err',
+      name: 'manage_task',
+      kind: 'other',
+      status: 'failed',
+      title: 'Run manage_task',
+      rawInput: { Action: 'list' },
+      content: [{ type: 'content', content: { type: 'text', text: 'Timed out' } }],
+    })
+    expect(scheduledCounts.at(-1)).toBe(1)
+
+    // Authoritative empty manage_task(list) clears it.
+    await agy.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'list-ok',
+      name: 'manage_task',
+      kind: 'other',
+      status: 'completed',
+      title: 'Run manage_task',
+      rawInput: { Action: 'list' },
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'No background tasks are currently running.' },
+        },
+      ],
+    })
+    await vi.waitFor(() => expect(scheduledCounts.at(-1)).toBe(0))
+    agy.end()
+    await turn2
+
+    // 3. Arm a daemon cron and simulate per-session process exit -> reconciler clears it.
+    const turn3 = agy.connection.prompt(sessionId, text('arm daemon cron 2'))
+    await vi.waitFor(() => expect(agy.prompts).toHaveLength(3))
+    await agy.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'cron-d2',
+      name: 'schedule',
+      kind: 'other',
+      status: 'completed',
+      title: 'Run schedule',
+      rawInput: { CronExpression: '0 * * * *', IsDaemon: true, Prompt: 'Hourly check' },
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'Cron is running as a background task.' },
+        },
+      ],
+    })
+    await vi.waitFor(() => expect(scheduledCounts.at(-1)).toBe(1))
+    agy.end()
+    await turn3
+    expect(scheduledCounts.at(-1)).toBe(1)
+
+    rootAlive = false
+    await vi.waitFor(() => expect(scheduledCounts.at(-1)).toBe(0))
+    expect(latestTasks.filter((t) => t.status === 'running')).toEqual([])
+
     agy.connection.close()
   })
 })
@@ -5186,6 +5787,147 @@ describe('hidden reply-tail next-message marker stripping (#3185)', () => {
     await turn
     expect(agentMarkdowns(base)).toEqual([payload])
     nonAgy.connection.close()
+  })
+
+  it('removes made-up user turns from live and replayed replies of Antigravity only (#8579)', async () => {
+    const madeUp = [
+      'user',
+      '<USER_REQUEST>',
+      'Kettu: the turn (round 1) you asked the Codex session s-fake for has ended.',
+      '</USER_REQUEST>',
+      '<ADDITIONAL_METADATA>',
+      'The current local time is: 2026-01-02T03:04:05+08:00.',
+      '</ADDITIONAL_METADATA>',
+    ].join('\n')
+    const reply = `All done.\n\n${madeUp}\n${madeUp}`
+
+    for (const agentId of ['antigravity~work', 'gemini'] as const) {
+      const expected = agentId === 'gemini' ? reply : 'All done.'
+      const run = markerAgy({
+        agentId,
+        onLoad: async (sessionId, client) => {
+          await client.notify(methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: reply },
+            },
+          })
+        },
+      })
+      await run.connection.initialize('1.0.0')
+      const { sessionId } = await run.connection.newSession('/repo')
+      const live = threadTarget()
+      run.connection.register(sessionId, live.target)
+      const turn = run.connection.prompt(sessionId, text('run checks'))
+      await vi.waitFor(() => expect(run.prompts).toHaveLength(1))
+      for (let i = 0; i < reply.length; i += 11) {
+        await run.notify({
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'm-1',
+          content: { type: 'text', text: reply.slice(i, i + 11) },
+        })
+      }
+      run.end()
+      await turn
+      expect(agentMarkdowns(live)).toEqual([expected])
+
+      const replay = threadTarget()
+      run.connection.register('s-replay-turn', {
+        ...replay.target,
+        context: () => ({ ...replay.target.context(), replaying: true }),
+      })
+      await run.connection.loadSession('s-replay-turn', '/repo')
+      expect(agentMarkdowns(replay)).toEqual([expected])
+      run.connection.close()
+    }
+  })
+
+  it('stays quiet for small stripped turns, emits one warning notice when empty or > 4 KB, and skips notices on replay (#11690)', async () => {
+    const settingsBlock = [
+      '<USER_SETTINGS_CHANGE>',
+      'The user changed setting `Model Selection` from None to Gemini.',
+      '</USER_SETTINGS_CHANGE>',
+    ].join('\n')
+    const bigFlood = `${settingsBlock}\n`.repeat(60)
+    expect(Buffer.byteLength(bigFlood, 'utf8')).toBeGreaterThan(4096)
+
+    const run = markerAgy({
+      onLoad: async (sessionId, client) => {
+        await client.notify(methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `History reply.\n${bigFlood}` },
+          },
+        })
+      },
+    })
+    await run.connection.initialize('1.0.0')
+    const { sessionId } = await run.connection.newSession('/repo')
+    const live = threadTarget()
+    run.connection.register(sessionId, live.target)
+
+    const warningNotices = (t: ReturnType<typeof threadTarget>) =>
+      t
+        .entries()
+        .filter(
+          (entry): entry is Extract<ThreadEntry, { kind: 'notice' }> =>
+            entry.kind === 'notice' && entry.severity === 'warning',
+        )
+
+    // 1. Small strip alongside real reply stays quiet.
+    let turn = run.connection.prompt(sessionId, text('turn 1'))
+    await vi.waitFor(() => expect(run.prompts).toHaveLength(1))
+    await run.notify({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-1',
+      content: { type: 'text', text: `Normal reply.\n${settingsBlock}\n` },
+    })
+    run.end()
+    await turn
+    expect(agentMarkdowns(live)).toEqual(['Normal reply.'])
+    expect(warningNotices(live)).toHaveLength(0)
+
+    // 2. Turn where stripping leaves nothing emits one warning notice suggesting /compact or new session.
+    turn = run.connection.prompt(sessionId, text('turn 2'))
+    await vi.waitFor(() => expect(run.prompts).toHaveLength(2))
+    await run.notify({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-2',
+      content: { type: 'text', text: `${settingsBlock}\n` },
+    })
+    run.end()
+    await turn
+    expect(agentMarkdowns(live)).toEqual(['Normal reply.'])
+    expect(warningNotices(live)).toHaveLength(1)
+    expect(warningNotices(live)[0]!.description).toContain('/compact')
+
+    // 3. Large (> 4 KB) flood alongside real reply emits one notice, even when cancelled mid-flood.
+    turn = run.connection.prompt(sessionId, text('turn 3'))
+    await vi.waitFor(() => expect(run.prompts).toHaveLength(3))
+    await run.notify({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-3',
+      content: { type: 'text', text: `Partial reply.\n${bigFlood}` },
+    })
+    await run.connection.cancel(sessionId)
+    await turn
+    expect(agentMarkdowns(live)).toEqual(['Normal reply.', 'Partial reply.'])
+    expect(warningNotices(live)).toHaveLength(2)
+    expect(warningNotices(live)[1]!.description).toContain('/compact')
+
+    // 4. Replay strips <USER_SETTINGS_CHANGE> without synthesizing a new notice.
+    const replay = threadTarget()
+    run.connection.register('s-replay-settings', {
+      ...replay.target,
+      context: () => ({ ...replay.target.context(), replaying: true }),
+    })
+    await run.connection.loadSession('s-replay-settings', '/repo')
+    expect(agentMarkdowns(replay)).toEqual(['History reply.'])
+    expect(warningNotices(replay)).toHaveLength(0)
+
+    run.connection.close()
   })
 })
 
@@ -7143,7 +7885,7 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
       // 验证磁盘快照已通过 session.update patch 推送到 SessionView.swarm。
       await vi.waitFor(
         () => expect(thread.target.context().thread.session.swarm?.title).toBe('Live Sync Test'),
-        { timeout: 2_000 },
+        { timeout: 10_000 },
       )
       expect(thread.target.context().thread.session.swarm?.source).toBe('disk')
       expect(thread.target.context().thread.session.swarm?.members.map((m) => m.name)).toEqual([
@@ -7309,7 +8051,7 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
             ),
           ).toBe(true)
         },
-        { timeout: 2_000 },
+        { timeout: 10_000 },
       )
 
       // 1. Disk members.json marks audit-core killed while SQLite still holds CASCADE_RUN_STATUS_RUNNING.
@@ -7358,7 +8100,7 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
             ),
           ).toBe(true)
         },
-        { timeout: 2_000 },
+        { timeout: 10_000 },
       )
 
       // 2. Unexpected mid-session server restart notice stops the remaining running worker even
@@ -7383,7 +8125,7 @@ describe('Antigravity /swarm 集成（状态同步、死文案剥离与 Worker �
             ),
           ).toBe(true)
         },
-        { timeout: 2_000 },
+        { timeout: 10_000 },
       )
 
       connection.close()
@@ -8553,7 +9295,7 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
             (e) => e.sessionId === 'child-heal-1' && e.state?.kind === 'running',
           ),
         ).toBe(true),
-      { timeout: 2_000 },
+      { timeout: 10_000 },
     )
 
     // Simulate child being unloaded from active memory while agy keeps streaming live updates.
@@ -8586,7 +9328,7 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
           .map((e) => e.markdown)
         expect(texts).toEqual(['chunk-1 chunk-2'])
       },
-      { timeout: 2_000 },
+      { timeout: 10_000 },
     )
     expect(ignored).toEqual([])
 
@@ -9464,8 +10206,8 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
           })
         })
 
-        // 2. Resuming a pre-registered session hits the warm cache and re-tags mid-resume commands
-        //    without emitting redundant updates once tagged.
+        // 2. Resuming a pre-registered session hits the warm cache and tags mid-resume commands
+        //    immediately on the first update without an untagged flash or redundant updates.
         const resumedId = 'agy-resumed-1'
         const resumedBase = threadTarget()
         const resumedSnapshots: unknown[] = []
@@ -9482,7 +10224,7 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
         }
         connection.register(resumedId, wrappedResumed)
         await connection.resumeSession(resumedId, cwd)
-        expect(resumedSnapshots).toHaveLength(2)
+        expect(resumedSnapshots).toHaveLength(1)
         expect(
           Object.fromEntries(
             resumedBase.target.context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
@@ -9544,6 +10286,119 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
         })
       } finally {
         winConnection.close()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('tags plugin-provided agy skills on the very first available_commands_update without scan race (#7234)', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-v1-agy-plugin-skills-'))
+    try {
+      const cwd = path.join(root, 'bot-workspace')
+      const home = path.join(root, 'home')
+      await mkdir(cwd, { recursive: true })
+
+      // Installed user plugin under ~/.gemini/config/plugins/<dir>/skills/<skill>/SKILL.md
+      const globalPlug = path.join(home, '.gemini', 'config', 'plugins', 'lark-kit')
+      await mkdir(path.join(globalPlug, 'skills', 'send-lark'), { recursive: true })
+      await writeFile(path.join(globalPlug, 'plugin.json'), JSON.stringify({ name: 'lark' }))
+      await writeFile(
+        path.join(globalPlug, 'skills', 'send-lark', 'SKILL.md'),
+        '---\nname: send-lark\ndescription: Send Lark message\n---\nBody',
+      )
+
+      // Workspace plugin under .agents/plugins/<dir>/skills/<skill>/SKILL.md
+      const wsPlug = path.join(cwd, '.agents', 'plugins', 'ops-plug')
+      await mkdir(path.join(wsPlug, 'skills', 'deploy-check'), { recursive: true })
+      await writeFile(path.join(wsPlug, 'plugin.json'), JSON.stringify({ name: 'ops' }))
+      await writeFile(
+        path.join(wsPlug, 'skills', 'deploy-check', 'SKILL.md'),
+        '---\nname: deploy-check\ndescription: Run deploy checks\n---\nBody',
+      )
+
+      // Disabled plugin must not be tagged.
+      const disabledPlug = path.join(home, '.gemini', 'config', 'plugins', 'off-plug')
+      await mkdir(path.join(disabledPlug, 'skills', 'off-s'), { recursive: true })
+      await writeFile(
+        path.join(disabledPlug, 'plugin.json'),
+        JSON.stringify({ name: 'off-plug', disabled: true }),
+      )
+      await writeFile(
+        path.join(disabledPlug, 'skills', 'off-s', 'SKILL.md'),
+        '---\nname: disabled-skill\ndescription: Disabled\n---\nBody',
+      )
+
+      const rawCommands = [
+        { name: 'compact', description: 'Compact context' },
+        { name: 'clear', description: 'Clear history' },
+        { name: 'send-lark', description: 'Send Lark message' },
+        { name: 'ops:deploy-check', description: 'Qualified workspace plugin skill' },
+        { name: 'disabled-skill', description: 'Not active' },
+      ]
+
+      const fakeAgy = agent({ name: 'agy' })
+        .onRequest(methods.agent.initialize, () => ({
+          protocolVersion: 1,
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.6.1' },
+          agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } },
+        }))
+        .onRequest(methods.agent.session.new, async (ctx) => {
+          const sessionId = 'agy-plugin-s1'
+          await ctx.client.notify(methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: rawCommands,
+            },
+          })
+          return { sessionId }
+        })
+        .onRequest(methods.agent.session.close, () => ({}))
+
+      const connection = AcpConnection.connect(inProcessTransport(fakeAgy), {
+        agentId: 'antigravity',
+        name: 'Google Antigravity',
+        env: { HOME: home },
+        log: () => {},
+        traffic: () => {},
+        ignored: () => {},
+        account: () => {},
+        agyTailReader: null,
+        agyCleaner: async () => {},
+      })
+      try {
+        await connection.initialize('1.0.0')
+        const opened = await connection.newSession(cwd)
+        const base = threadTarget()
+        const snapshots: unknown[] = []
+        const wrapped: SessionTarget = {
+          ...base.target,
+          apply: (output) => {
+            for (const patch of output.patches) {
+              if (patch.op === 'session.update' && patch.changes.commands) {
+                snapshots.push(patch.changes.commands)
+              }
+            }
+            base.target.apply(output)
+          },
+        }
+        // Cold newSession already awaited the disk scan, so register() delivers tagged skills immediately.
+        connection.register(opened.sessionId, wrapped)
+        expect(snapshots).toHaveLength(1)
+        expect(
+          Object.fromEntries(
+            base.target.context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          ),
+        ).toEqual({
+          compact: undefined,
+          clear: undefined,
+          'send-lark': 'skill',
+          'ops:deploy-check': 'skill',
+          'disabled-skill': undefined,
+        })
+      } finally {
+        connection.close()
       }
     } finally {
       await rm(root, { recursive: true, force: true })

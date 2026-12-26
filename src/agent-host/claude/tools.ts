@@ -2,6 +2,7 @@
 // the tool's name and input, then from its result.
 
 import path from 'node:path'
+import { crlfToLf, encodeOldEol } from '@shared/diff-hunks'
 import type { ContentRef, ToolContent, ToolEntry, ToolKind } from '@shared/thread'
 import { toLf } from '../session-updates'
 import type { ContentBlock, ToolResultBlock } from './sdk'
@@ -32,6 +33,17 @@ function asInput(input: unknown): Input {
 
 const text = (value: unknown): string | undefined =>
   typeof value === 'string' && value !== '' ? value : undefined
+
+function uniqueLocations(paths: (string | undefined)[]): ToolEntry['locations'] {
+  const out: ToolEntry['locations'] = []
+  const seen = new Set<string>()
+  for (const candidate of paths) {
+    if (!candidate || seen.has(candidate)) continue
+    seen.add(candidate)
+    out.push({ path: candidate })
+  }
+  return out
+}
 
 /** A path relative to the session's folder when it lies inside it. */
 export function displayPath(file: string, cwd: string): string {
@@ -128,22 +140,61 @@ export function toolView(name: string, raw: unknown, cwd: string): ToolView {
     case 'Write': {
       const content = text(input.content) ?? text(input.file_text) ?? ''
       return view(file ? `Write ${displayPath(file, cwd)}` : 'Write', 'edit', {
-        locations: file ? [{ path: file }] : [],
-        content: file ? [{ type: 'diff', path: file, oldText: null, newText: toLf(content) }] : [],
+        locations: uniqueLocations([text(input.file_path), text(input.path)]),
+        content: file
+          ? [
+              {
+                type: 'diff',
+                path: file,
+                oldText: null,
+                newText: crlfToLf(content),
+                beforeUnknown: true,
+              },
+            ]
+          : [],
       })
     }
     case 'Edit': {
-      const oldText = typeof input.old_string === 'string' ? toLf(input.old_string) : ''
-      const newText = typeof input.new_string === 'string' ? toLf(input.new_string) : ''
+      const rawOld = typeof input.old_string === 'string' ? input.old_string : ''
+      const oldText = crlfToLf(rawOld)
+      const newText = typeof input.new_string === 'string' ? crlfToLf(input.new_string) : ''
+      const oldEol = encodeOldEol(rawOld)
       return view(file ? `Edit ${displayPath(file, cwd)}` : 'Edit', 'edit', {
-        locations: file ? [{ path: file }] : [],
-        content: file ? [{ type: 'diff', path: file, oldText, newText }] : [],
+        locations: uniqueLocations([text(input.file_path), text(input.path)]),
+        content: file
+          ? [{ type: 'diff', path: file, oldText, newText, ...(oldEol ? { oldEol } : {}) }]
+          : [],
+      })
+    }
+    case 'MultiEdit': {
+      const edits = Array.isArray(input.edits) ? input.edits : []
+      const content: ToolContent[] = file
+        ? edits.flatMap((item): ToolContent[] => {
+            const edit = asInput(item)
+            if (typeof edit.old_string !== 'string' || typeof edit.new_string !== 'string') {
+              return []
+            }
+            const oldEol = encodeOldEol(edit.old_string)
+            return [
+              {
+                type: 'diff',
+                path: file,
+                oldText: crlfToLf(edit.old_string),
+                newText: crlfToLf(edit.new_string),
+                ...(oldEol ? { oldEol } : {}),
+              },
+            ]
+          })
+        : []
+      return view(file ? `Edit ${displayPath(file, cwd)}` : 'Edit', 'edit', {
+        locations: uniqueLocations([text(input.file_path), text(input.path)]),
+        content,
       })
     }
     case 'NotebookEdit': {
       const notebook = text(input.notebook_path)
       return view(notebook ? `Edit ${displayPath(notebook, cwd)}` : 'Edit notebook', 'edit', {
-        locations: notebook ? [{ path: notebook }] : [],
+        locations: uniqueLocations([notebook, text(input.file_path), text(input.path)]),
       })
     }
     case 'Glob': {
@@ -258,14 +309,33 @@ export function resultContent(
   }
   switch (name) {
     case 'Edit':
+    case 'MultiEdit':
     case 'NotebookEdit':
       return null
     case 'Write': {
       const original = shaped.originalFile
-      if (typeof original !== 'string') return null
-      return before.map((item) =>
-        item.type === 'diff' ? { ...item, oldText: toLf(original) } : item,
-      )
+      if (typeof original === 'string') {
+        const oldEol = encodeOldEol(original)
+        return before.map((item) => {
+          if (item.type !== 'diff') return item
+          const next = {
+            ...item,
+            oldText: crlfToLf(original),
+            ...(oldEol ? { oldEol } : {}),
+          }
+          delete next.beforeUnknown
+          return next
+        })
+      }
+      if (shaped.type === 'create') {
+        return before.map((item) => {
+          if (item.type !== 'diff') return item
+          const next = { ...item, oldText: null }
+          delete next.beforeUnknown
+          return next
+        })
+      }
+      return null
     }
     case 'ExitPlanMode':
     case 'EnterPlanMode':

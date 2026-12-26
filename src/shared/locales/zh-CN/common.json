@@ -1,5 +1,6 @@
 {
   "actions": {
+    "back": "返回",
     "cancel": "取消",
     "clear": "清除",
     "close": "关闭",
@@ -10,8 +11,22 @@
     "done": "完成",
     "hidePassword": "隐藏密码",
     "retry": "重试",
-    "showPassword": "显示密码"
+    "showPassword": "显示密码",
+    "undo": "撤销"
   },
+  "copyFailed": "这里不允许写剪贴板，没有复制。",
+  "clipboard": {
+    "pasteByKeys": "浏览器不让这个页面读取剪贴板，请按 {{keys}} 粘贴。",
+    "pasteByHolding": "浏览器不让这个页面读取剪贴板，请长按来粘贴。",
+    "noPictures": "浏览器不让这个页面复制图片，可以先保存。",
+    "savePicture": "保存图片"
+  },
+  "listFailed": {
+    "stale": "没能更新，列表可能不是最新的：{{error}}",
+    "retry": "重试"
+  },
+  "removedPlugin": "已移除的插件",
+  "somePlugin": "插件",
   "untitledSession": "未命名会话",
   "loading": "正在加载",
   "time": {
@@ -22,9 +37,11 @@
     "weeksShort": "{{count}} 周",
     "justNow": "刚刚",
     "yesterday": "昨天",
+    "yesterdayTitle": "昨天",
+    "yesterdayAt": "昨天 {{time}}",
     "onDate": "{{date}}",
-    "minAgo_other": "{{count}} 分钟前",
-    "hAgo_other": "{{count}} 小时前",
+    "minAgo": "{{count}} 分钟前",
+    "hAgo": "{{count}} 小时前",
     "daysAgo_other": "{{count}} 天前",
     "seconds": "{{s}} 秒",
     "secondsShort": "{{s}} 秒",
@@ -41,7 +58,9 @@
   "errors": {
     "hostRestarted": "Kettu 的后台进程已重启，请重试。",
     "hostOffline": "这台电脑没有连上，等它回来后再试。",
+    "hostUnknown": "无法确定这个会话属于哪台电脑。",
     "hostTimeout": "Kettu 没有及时得到响应，请重试。",
+    "sendUnsure": "Kettu 没有及时得到响应，还不确定消息有没有送达。",
     "terminalNotAllowed": "这台电脑不允许设备使用它的终端。",
     "windowRevoked": "当前窗口已断开连接，请重新加载窗口。后台运行中的任务不受影响。",
     "windowRevokedTitle": "当前窗口已断开连接",
@@ -73,6 +92,8 @@
     "tokens": "Token 用量",
     "usage": "用量",
     "unlimited": "无限制",
+    "resource_pack": "资源包",
+    "org_resource_pack": "组织资源包",
     "scoped": "{{window}} · {{scope}}"
   },
   "planWindowInText": {
@@ -87,6 +108,8 @@
     "budget": "每月预算",
     "usage": "用量",
     "unlimited": "无限制",
+    "resource_pack": "资源包",
+    "org_resource_pack": "组织资源包",
     "scoped": "{{scope}} {{window}}"
   },
   "planPool": {
@@ -146,9 +169,15 @@
   },
   "deepLink": {
     "sessionNotFound": "未在 Kettu 中找到该会话。",
+    "sessionAmbiguous": "多台电脑上都存在该 ID 的会话，请在链接中指定电脑。",
+    "artifactNotFound": "未在 Kettu 中找到该产物。",
+    "requestNotFound": "未在 Kettu 中找到该请求。",
     "projectNotFound": "该项目尚未在 Kettu 中注册。",
     "projectArchived": "该项目已在 Kettu 中归档。",
-    "projectAmbiguous": "匹配到多个已注册项目，请改用完整项目路径。"
+    "projectAmbiguous": "匹配到多个已注册项目，请改用完整项目路径。",
+    "hostUnavailable": "目标配对主机当前离线或不可用。",
+    "loadFailed": "加载数据失败，无法打开该链接。",
+    "timedOut": "等待 Kettu 数据加载超时。"
   },
   "unsaved": {
     "title": "要保存对「{{name}}」的更改吗？",
@@ -157,5 +186,13 @@
     "save": "保存",
     "saving": "保存中…",
     "indicator": "有未保存修改"
+  },
+  "dialog": {
+    "goes": "会去掉",
+    "stays": "会留下",
+    "deleted": "会删掉",
+    "cleared": "会清除",
+    "unaffected": "不受影响",
+    "listSep": "、"
   }
 }

@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
+import enSidebar from './locales/en/sidebar.json'
+import zhSidebar from './locales/zh-CN/sidebar.json'
 import { PortRequestError } from './port-rpc'
 import {
   aggregateProjectGroupStatus,
@@ -15,6 +17,8 @@ import {
   projectGroupCollapseKey,
   reorderProjectGroupIds,
   resolveProjectDropPlan,
+  resolveProjectGroupEmptyState,
+  restoreOrderByNeighbors,
   sanitizeProjectGroupId,
   validateProjectGroupName,
   type ProjectGroup,
@@ -181,6 +185,54 @@ describe('project-groups reordering & drag/drop planning', () => {
     expect(reorderProjectGroupIds(['g1', 'g2', 'g3'], 'g2', 'g1', 'after')).toBeNull()
     expect(reorderProjectGroupIds(['g1', 'g2', 'g3'], 'g1', 'g1', 'before')).toBeNull()
     expect(reorderProjectGroupIds(['g1', 'g2', 'g3'], 'missing', 'g1', 'before')).toBeNull()
+  })
+
+  it('restores a dissolved group near its previous neighbors without disturbing other edits', () => {
+    // Unchanged list: restores exact slot for first, middle, and last group.
+    expect(
+      restoreOrderByNeighbors(['g2', 'g3', 'g1-new'], 'g1-new', ['g1', 'g2', 'g3'], 'g1'),
+    ).toEqual(['g1-new', 'g2', 'g3'])
+    expect(
+      restoreOrderByNeighbors(['g1', 'g3', 'g2-new'], 'g2-new', ['g1', 'g2', 'g3'], 'g2'),
+    ).toEqual(['g1', 'g2-new', 'g3'])
+    expect(
+      restoreOrderByNeighbors(['g1', 'g2', 'g3-new'], 'g3-new', ['g1', 'g2', 'g3'], 'g3'),
+    ).toEqual(['g1', 'g2', 'g3-new'])
+
+    // Other groups reordered before undo: places next to surviving preceding neighbor, preserving user order.
+    expect(
+      restoreOrderByNeighbors(
+        ['g1', 'g4', 'g3', 'g2-new'],
+        'g2-new',
+        ['g1', 'g2', 'g3', 'g4'],
+        'g2',
+      ),
+    ).toEqual(['g1', 'g2-new', 'g4', 'g3'])
+
+    // Preceding neighbor deleted before undo: falls back to closest surviving following neighbor.
+    expect(
+      restoreOrderByNeighbors(['g3', 'g4', 'g2-new'], 'g2-new', ['g1', 'g2', 'g3', 'g4'], 'g2'),
+    ).toEqual(['g2-new', 'g3', 'g4'])
+
+    // New group added before undo: restores next to neighbor without disturbing the new group.
+    expect(
+      restoreOrderByNeighbors(['g1', 'g3', 'g5', 'g2-new'], 'g2-new', ['g1', 'g2', 'g3'], 'g2'),
+    ).toEqual(['g1', 'g2-new', 'g3', 'g5'])
+
+    // Works when restoredId is not yet in currentIds (e.g. restoring into pinnedProjectOrder).
+    expect(
+      restoreOrderByNeighbors(['p-a', 'p-b'], 'pg-new', ['p-a', 'pg-old', 'p-b'], 'pg-old'),
+    ).toEqual(['p-a', 'pg-new', 'p-b'])
+
+    // All prior neighbors removed: first item returns to start; last item stays at end.
+    expect(restoreOrderByNeighbors(['g5', 'g1-new'], 'g1-new', ['g1', 'g2'], 'g1')).toEqual([
+      'g1-new',
+      'g5',
+    ])
+    expect(restoreOrderByNeighbors(['g5', 'g2-new'], 'g2-new', ['g1', 'g2'], 'g2')).toEqual([
+      'g5',
+      'g2-new',
+    ])
   })
 
   it('resolves project drag/drop plans into groups, across groups, out to ungrouped, and within sections', () => {
@@ -697,5 +749,114 @@ describe('createProjectGroupFlow rollback & idempotent retry', () => {
     expect(h.assignProject).not.toHaveBeenCalled()
     expect(h.deleteGroup).not.toHaveBeenCalled()
     expect(flow.pendingGroup()).toBeNull()
+  })
+})
+
+describe('resolveProjectGroupEmptyState (#8075)', () => {
+  it('keeps drop target attributes and drag hint when project dragging is enabled', () => {
+    expect(
+      resolveProjectGroupEmptyState({
+        groupId: 'grp-1',
+        canDragProjects: true,
+        isDropInto: false,
+      }),
+    ).toEqual({
+      dropTargetId: 'grp-1',
+      dropState: undefined,
+      hintKey: 'projectGroup.emptyHint',
+    })
+
+    expect(
+      resolveProjectGroupEmptyState({
+        groupId: 'grp-1',
+        canDragProjects: true,
+        isDropInto: true,
+        away: false,
+      }),
+    ).toEqual({
+      dropTargetId: 'grp-1',
+      dropState: 'into',
+      hintKey: 'projectGroup.emptyHint',
+    })
+  })
+
+  it('omits drop target attributes and switches to non-drag hint when dragging is disabled', () => {
+    expect(
+      resolveProjectGroupEmptyState({
+        groupId: 'grp-1',
+        canDragProjects: false,
+        isDropInto: false,
+      }),
+    ).toEqual({
+      dropTargetId: undefined,
+      dropState: undefined,
+      hintKey: 'projectGroup.emptyHintNoDrag',
+    })
+
+    // Defensive: stale isDropInto must never expose data-drop or data-pg-empty-id without drag.
+    expect(
+      resolveProjectGroupEmptyState({
+        groupId: 'grp-1',
+        canDragProjects: false,
+        isDropInto: true,
+        away: false,
+      }),
+    ).toEqual({
+      dropTargetId: undefined,
+      dropState: undefined,
+      hintKey: 'projectGroup.emptyHintNoDrag',
+    })
+  })
+
+  it('omits drop target attributes and uses plain empty copy when the host is away', () => {
+    expect(
+      resolveProjectGroupEmptyState({
+        groupId: 'grp-1',
+        canDragProjects: false,
+        isDropInto: false,
+        away: true,
+      }),
+    ).toEqual({
+      dropTargetId: undefined,
+      dropState: undefined,
+      hintKey: 'projectGroup.empty',
+    })
+
+    // Defensive: away always disables dropping even if a caller passes canDragProjects=true.
+    expect(
+      resolveProjectGroupEmptyState({
+        groupId: 'grp-1',
+        canDragProjects: true,
+        isDropInto: true,
+        away: true,
+      }),
+    ).toEqual({
+      dropTargetId: undefined,
+      dropState: undefined,
+      hintKey: 'projectGroup.empty',
+    })
+  })
+
+  it('keeps en and zh-CN sidebar projectGroup empty-state locales complete and consistent', () => {
+    for (const locale of [enSidebar, zhSidebar]) {
+      const pg = locale.projectGroup
+      expect(pg.emptyHint.trim().length).toBeGreaterThan(0)
+      expect(pg.emptyHintNoDrag.trim().length).toBeGreaterThan(0)
+      expect(pg.empty.trim().length).toBeGreaterThan(0)
+      expect(pg.emptyHintNoDrag).not.toBe(pg.emptyHint)
+      expect(pg.empty).not.toBe(pg.emptyHint)
+      expect(pg.empty).not.toBe(pg.emptyHintNoDrag)
+      expect(pg.emptyHintNoDrag).toContain(locale.projectSort.manual)
+    }
+
+    // Key parity across en and zh-CN projectGroup namespaces (zh-CN omits CLDR `_one` plural).
+    const enKeys = Object.keys(enSidebar.projectGroup)
+      .filter((key) => !key.endsWith('_one'))
+      .sort()
+    const zhKeys = Object.keys(zhSidebar.projectGroup).sort()
+    expect(zhKeys).toEqual(enKeys)
+    expect(Object.keys(zhSidebar.projectGroup.menu).sort()).toEqual(
+      Object.keys(enSidebar.projectGroup.menu).sort(),
+    )
   })
 })

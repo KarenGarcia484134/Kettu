@@ -2,7 +2,8 @@
 // each turn carries, streaming into the thread, approvals, steering, forks, hidden sessions,
 // limits and sign-in.
 
-import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { appendFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
@@ -38,12 +39,14 @@ import {
   threadResponse,
   turn,
 } from '../testing/fake-app-server'
+import { FakeCodexCli } from '../testing/fake-codex-cli'
 import { SUGGEST_MARKER_PROMPT } from '../next-message'
 import { SIDE_INSTRUCTIONS } from '../side-chat'
 import { CodexConnection, parseCodexResumeProviderError, userInputs } from './connection'
 import type { Model } from './protocol'
 import {
   isSubagentNotification,
+  shouldWrapSubagentNotification,
   unwrapSubagentNotification,
   wrapSubagentNotification,
 } from './subagent-notification'
@@ -178,7 +181,7 @@ function threadTarget(
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 async function until(check: () => boolean): Promise<void> {
-  for (let i = 0; i < 200 && !check(); i++) await tick()
+  for (let i = 0; i < 10_000 && !check(); i++) await tick()
   if (!check()) throw new Error('timed out')
 }
 
@@ -326,6 +329,36 @@ describe('context estimates', () => {
     })
     expect(server.sent('mcpServerStatus/list')).toHaveLength(1)
   })
+
+  it('stops paginating mcpServerStatus/list on empty pages and deduplicates server names', async () => {
+    const { server, connection, logs } = await connect()
+    const connected = { runtimeStatus: 'connected', toolsError: null, authStatus: 'unsupported' }
+    let calls = 0
+    server.on('mcpServerStatus/list', ({ cursor }) => {
+      calls++
+      if (cursor === null) {
+        return {
+          nextCursor: 'p2',
+          data: [{ ...connected, name: 'files', tools: {} }],
+        }
+      }
+      if (cursor === 'p2') {
+        return {
+          nextCursor: 'p3',
+          data: [{ ...connected, name: 'files', tools: {} }],
+        }
+      }
+      return { nextCursor: `p${calls + 1}`, data: [] }
+    })
+    const { sessionId } = await connection.newSession('/repo')
+
+    expect(await connection.readContextEstimates(sessionId, '/repo')).toEqual({
+      skills: [],
+      mcpServers: [{ name: 'files', tokens: 0 }],
+    })
+    expect(calls).toBe(2)
+    expect(logs.some((entry) => entry.includes('Codex'))).toBe(true)
+  })
 })
 
 describe('sessions', () => {
@@ -367,7 +400,7 @@ describe('sessions', () => {
     })
   })
 
-  it('starts a thread with the default mode, the folder untrusted and Kettu’s MCP server', async () => {
+  it('starts a thread following Codex config by default, with the folder untrusted and Kettu’s MCP server', async () => {
     const { server, connection } = await connect()
     const opened = await connection.newSession('/project', {
       mcpServers: [
@@ -384,9 +417,6 @@ describe('sessions', () => {
     expect(opened.sessionId).toBe('thread-1')
     expect(server.sent('thread/start')[0]).toEqual({
       cwd: '/project',
-      approvalPolicy: 'on-request',
-      approvalsReviewer: 'auto_review',
-      sandbox: 'workspace-write',
       config: {
         projects: { '/project': { trust_level: 'untrusted' } },
         features: { default_mode_request_user_input: true, mcp_tool_list_changed: true },
@@ -437,9 +467,17 @@ describe('sessions', () => {
     })
     expect(opened.config.find((o) => o.id === 'mode')?.value).toBe('agent-full-access')
 
-    // Hidden probes never enter Full access even if fullAccess is passed.
+    // Hidden options probes follow local Codex config (ignoring fullAccess: true), while
+    // operational hidden tasks (titles, limits, etc.) always send safe explicit overrides.
     await connection.newSession('/project', { hidden: 'options', fullAccess: true })
-    expect(server.sent('thread/start')[1]).toMatchObject({
+    const optionsStart = server.sent('thread/start')[1]
+    expect(optionsStart).toMatchObject({ ephemeral: true })
+    expect(optionsStart).not.toHaveProperty('approvalPolicy')
+    expect(optionsStart).not.toHaveProperty('approvalsReviewer')
+    expect(optionsStart).not.toHaveProperty('sandbox')
+
+    await connection.newSession('/project', { hidden: 'titles', fullAccess: true })
+    expect(server.sent('thread/start')[2]).toMatchObject({
       approvalPolicy: 'on-request',
       approvalsReviewer: 'auto_review',
       sandbox: 'workspace-write',
@@ -715,12 +753,58 @@ describe('sessions', () => {
     await connection.newSession('/project', { skillRoots: ['/kettu/skills/pdf-1'] })
     await connection.newSession('/project', { hidden: 'options' })
     await connection.newSession('/project', { skillRoots: [] })
-    expect(server.sent('skills/extraRoots/set')).toEqual([
-      { extraRoots: ['/kettu/skills/pdf-1'] },
-      { extraRoots: [] },
-    ])
+    expect(server.sent('skills/extraRoots/set')).toEqual([{ extraRoots: ['/kettu/skills/pdf-1'] }])
     const methods = server.requests.map((request) => request.method)
     expect(methods.indexOf('skills/extraRoots/set')).toBeLessThan(methods.indexOf('thread/start'))
+  })
+
+  it('loads an open thread again before its next turn once another got skills it must not see', async () => {
+    const { server, connection } = await connect()
+    server.on('skills/extraRoots/set', () => ({}))
+    server.on('thread/unsubscribe', () => ({}))
+    const { sessionId } = await connection.newSession('/project', { skillRoots: ['/kettu/a'] })
+    connection.register(sessionId, threadTarget().target)
+    let turns = 0
+    server.on('turn/start', () => {
+      const id = `turn-${++turns}`
+      queueMicrotask(() =>
+        server.notify('turn/completed', { threadId: sessionId, turn: turn(id, 'completed') }),
+      )
+      return { turn: turn(id, 'inProgress') }
+    })
+    await connection.prompt(sessionId, [{ type: 'text', text: 'one' }])
+    expect(server.sent('thread/resume')).toHaveLength(0)
+    server.on('thread/start', () => threadResponse('other'))
+    await connection.newSession('/project', { skillRoots: ['/kettu/b'] })
+    await connection.prompt(sessionId, [{ type: 'text', text: 'two' }])
+    await connection.prompt(sessionId, [{ type: 'text', text: 'three' }])
+    expect(server.sent('thread/unsubscribe')).toEqual([{ threadId: sessionId }])
+    expect(server.sent('thread/resume')).toHaveLength(1)
+  })
+
+  it('leaves the user’s own servers and plugins out of a thread that asks for it, not the project’s', async () => {
+    const { server, connection } = await connect()
+    server.on('config/read', () => ({
+      config: {
+        mcp_servers: { mine: { command: 'mine' }, repo: { command: 'repo' } },
+        plugins: { 'notes@team': { enabled: true } },
+      },
+      layers: [
+        { name: { type: 'project' }, config: { mcp_servers: { repo: { command: 'repo' } } } },
+        {
+          name: { type: 'user' },
+          config: {
+            mcp_servers: { mine: { command: 'mine' } },
+            plugins: { 'notes@team': { enabled: true } },
+          },
+        },
+      ],
+    }))
+    await connection.newSession('/project', { leaveOwnOut: true, projectTrusted: true })
+    const sent = server.sent('thread/start')[0] as { config: Record<string, unknown> }
+    expect(sent.config.mcp_servers).toEqual({ mine: { command: 'mine', enabled: false } })
+    expect(sent.config.plugins).toEqual({ 'notes@team': { enabled: false } })
+    expect(sent.config.features).toMatchObject({ apps: false })
   })
 
   it('passes the Marketplace’s servers in the thread config, leaving out SSE, which Codex lacks', async () => {
@@ -796,7 +880,7 @@ describe('sessions', () => {
           url: 'https://kettu.example.com/mcp',
           headers: [],
         }),
-        library('docs', { ...stdio('docs.js'), env: [] }),
+        { ...library('docs', { ...stdio('docs.js'), env: [] }), toolsOff: ['write'] },
       ],
       parseMarketKeys({})!,
       'codex',
@@ -812,8 +896,9 @@ describe('sessions', () => {
       config: { mcp_servers: Record<string, Record<string, unknown>> }
     }
     const entries = sent.config.mcp_servers
-    for (const name of ['probe', 'remote', 'mydocs'])
-      expect(entries[name]).toEqual({ enabled: false })
+    // Only the copy of the same server is off; other servers of the same name stay.
+    expect(entries.mydocs).toEqual({ enabled: false })
+    for (const name of ['probe', 'remote']) expect(entries).not.toHaveProperty(name)
     expect(entries).not.toHaveProperty('remote-kettu')
     const live = Object.entries(entries).filter(([, entry]) => entry.enabled !== false)
     expect(live.map(([name]) => name).sort()).toEqual(['docs', 'probe-kettu', 'remote-kettu-2'])
@@ -1154,6 +1239,15 @@ describe('sessions', () => {
     expect(failure).toMatchObject({ kind: 'agent_error', code: -32600 })
     expect(failure.message).toContain('open in another Codex program')
     expect(failure.message).not.toContain('active writer')
+
+    // loadSession maps writer-lock failures cleanly before replaying history.
+    server.on('thread/resume', () => {
+      throw new FakeRpcError(-32600, 'failed to acquire writer lock for thread thread-9')
+    })
+    const loadFailure = await connection.loadSession('thread-9', '/project').catch((e) => e)
+    expect(loadFailure).toBeInstanceOf(AgentRequestError)
+    expect(loadFailure).toMatchObject({ kind: 'agent_error', code: -32600 })
+    expect(loadFailure.message).toContain('open in another Codex program')
   })
 
   it('sends the session’s settings with every turn, after a resume as well', async () => {
@@ -1372,7 +1466,7 @@ describe('sessions', () => {
     server.on('thread/delete', () => {
       throw new FakeRpcError(-32600, 'no rollout found for thread id thread-missing')
     })
-    await expect(connection.deleteSession('thread-missing')).resolves.toBeUndefined()
+    await expect(connection.deleteSession('thread-missing')).resolves.toBe('missing')
 
     // Transient closing state waits for thread/closed and retries.
     let closingRefused = false
@@ -1827,6 +1921,71 @@ describe('a turn', () => {
     await expect(expired).rejects.toMatchObject({ kind: 'auth_required' })
   })
 
+  it('reports a lost stream Codex retries, with its count and a cleaned error', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    const t = threadTarget()
+    connection.register('thread-1', t.target)
+    const prompted = connection.prompt('thread-1', [{ type: 'text', text: 'go' }])
+    await until(() => server.sent('turn/start').length === 1)
+    server.notify('turn/started', {
+      threadId: 'thread-1',
+      turn: turn('turn-1', 'inProgress'),
+    })
+    const retry = (turnId: string, message: string, additionalDetails: string | null) =>
+      server.notify('error', {
+        threadId: 'thread-1',
+        turnId,
+        willRetry: true,
+        error: { message, codexErrorInfo: null, additionalDetails },
+      })
+    retry('turn-1', 'Reconnecting... 2/5', 'stream disconnected: api_key=hunter2')
+    retry('turn-1', 'Reconnecting... waiting for network', null)
+    retry('turn-0', 'Reconnecting... 3/5', 'late')
+    server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-1', 'completed') })
+    await expect(prompted).resolves.toMatchObject({ stopReason: 'end_turn' })
+    expect(t.effects.filter((effect) => effect.kind === 'modelRetry')).toEqual([
+      {
+        kind: 'modelRetry',
+        attempt: 2,
+        maxAttempts: 5,
+        error: 'stream disconnected',
+        observedAt: 5_000,
+      },
+      { kind: 'modelRetry', error: 'Reconnecting... waiting for network', observedAt: 5_000 },
+    ])
+  })
+
+  it('reports a revoked sign-in as one, not as a lost connection it retries', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    const t = threadTarget()
+    connection.register('thread-1', t.target)
+    const prompted = connection.prompt('thread-1', [{ type: 'text', text: 'go' }])
+    await until(() => server.sent('turn/start').length === 1)
+    server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-1', 'inProgress') })
+    server.notify('error', {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      willRetry: true,
+      error: {
+        message: 'Reconnecting... 1/5',
+        codexErrorInfo: null,
+        additionalDetails: 'unexpected status 401 Unauthorized: token_revoked',
+      },
+    })
+    server.notify('turn/completed', {
+      threadId: 'thread-1',
+      turn: turn('turn-1', 'failed', {
+        message: 'stream disconnected before completion',
+        codexErrorInfo: null,
+        additionalDetails: null,
+      }),
+    })
+    await expect(prompted).rejects.toMatchObject({ kind: 'auth_required' })
+    expect(t.effects.filter((effect) => effect.kind === 'modelRetry')).toEqual([])
+  })
+
   it('interrupts the running turn, even one stopped before its id came', async () => {
     const { server, connection } = await connect()
     await connection.newSession('/project')
@@ -2130,6 +2289,36 @@ describe('approvals', () => {
       status: 'pending',
       description: 'Write a file',
     })
+  })
+
+  it('offers no rule Codex would keep for a command whose options can write', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    const t = threadTarget(() => ({ optionId: 'allow_once' }))
+    connection.register('thread-1', t.target)
+    const offered = async (command: string, prefix: string[]) => {
+      await server.request('item/commandExecution/requestApproval', {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        itemId: `exec-${t.requests.length}`,
+        command: `/bin/zsh -lc '${command}'`,
+        cwd: '/project',
+        proposedExecpolicyAmendment: prefix,
+      }).answer
+      return t.requests
+        .at(-1)!
+        .request.options.filter((option) => option.kind === 'allow_always')
+        .map((option) => option.id)
+    }
+    // Codex remembers the exact command for the session, and the prefix for later ones.
+    expect(await offered('git diff', ['git', 'diff'])).toEqual(['allow_for_session'])
+    expect(await offered('git log -3', ['git', 'log'])).toEqual(['allow_for_session'])
+    expect(await offered('git stash show --output=out.txt', ['git', 'stash', 'show'])).toEqual([])
+    expect(await offered('awk -f script.awk a', ['awk'])).toEqual([])
+    expect(await offered('git status', ['git', 'status'])).toEqual([
+      'allow_for_session',
+      'accept_execpolicy_amendment',
+    ])
   })
 
   it('offers the usual decisions when the request lists none, and cancels an unanswered one', async () => {
@@ -2790,6 +2979,48 @@ describe('a plan', () => {
     await tick()
     expect(t.entry('t:plan-1')).toMatchObject({ planVersion: 1, status: 'completed' })
     expect(t.requests).toHaveLength(0)
+  })
+
+  it('does not propose a plan when the user cancelled the turn or cancelled before the deferred prompt runs (#7023)', async () => {
+    // 1. User cancels while the turn runs, and Codex still finishes turn/completed with status completed.
+    const c1 = await connect()
+    await c1.connection.newSession('/project')
+    await c1.connection.setConfigOption('thread-1', 'collaboration_mode', 'plan')
+    const t1 = threadTarget(() => 'cancelled')
+    c1.connection.register('thread-1', t1.target)
+    const p1 = c1.connection.prompt('thread-1', [{ type: 'text', text: 'Plan it' }])
+    await until(() => c1.server.sent('turn/start').length === 1)
+    const at1 = { threadId: 'thread-1', turnId: 'turn-1' }
+    c1.server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-1') })
+    c1.server.notify('item/completed', {
+      ...at1,
+      item: { type: 'plan', id: 'plan-1', text: '# Plan\n1. Step\n' },
+    })
+    await c1.connection.cancel('thread-1')
+    c1.server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-1', 'completed') })
+    await p1
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(t1.requests).toHaveLength(0)
+
+    // 2. User cancels right after turn/completed before the deferred proposePlan timer executes.
+    const c2 = await connect()
+    await c2.connection.newSession('/project')
+    await c2.connection.setConfigOption('thread-1', 'collaboration_mode', 'plan')
+    const t2 = threadTarget(() => 'cancelled')
+    c2.connection.register('thread-1', t2.target)
+    const p2 = c2.connection.prompt('thread-1', [{ type: 'text', text: 'Plan it' }])
+    await until(() => c2.server.sent('turn/start').length === 1)
+    const at2 = { threadId: 'thread-1', turnId: 'turn-1' }
+    c2.server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-1') })
+    c2.server.notify('item/completed', {
+      ...at2,
+      item: { type: 'plan', id: 'plan-2', text: '# Plan\n1. Step\n' },
+    })
+    c2.server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-1', 'completed') })
+    await p2
+    await c2.connection.cancel('thread-1')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(t2.requests).toHaveLength(0)
   })
 })
 
@@ -4010,6 +4241,9 @@ describe('side questions', () => {
   })
 })
 
+/** What the threads of `threadResponse` run on. */
+const RAN = { model: 'gpt-6.1-sol', effort: 'medium' }
+
 describe('limits and subagents', () => {
   it('reports a subagent thread to its parent, with its turns, and stops it on its own', async () => {
     const { server, connection } = await connect()
@@ -4060,7 +4294,7 @@ describe('limits and subagents', () => {
         title: 'Look around',
         description: 'Look around',
       },
-      { kind: 'subagent', sessionId: 'child-1', canCancel: true, title: 'Scout' },
+      { kind: 'subagent', sessionId: 'child-1', canCancel: true, title: 'Scout', ...RAN },
       { kind: 'subagent', sessionId: 'child-1', state: { kind: 'running' } },
       {
         kind: 'subagent',
@@ -4075,6 +4309,54 @@ describe('limits and subagents', () => {
       },
     ])
     expect(parent.entry('t:call-1')).toMatchObject({ title: 'Start subagent', toolKind: 'other' })
+  })
+
+  it('counts each request once when Codex repeats a token usage report (#8586)', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/start', () => threadResponse('thread-1'))
+    let turnId = ''
+    server.on('turn/start', () => ({ turn: turn(turnId) }))
+    const opened = await connection.newSession('/project')
+    connection.register(opened.sessionId, threadTarget().target)
+    const report = (total: ReturnType<typeof usage>, last: ReturnType<typeof usage>): void =>
+      server.notify('thread/tokenUsage/updated', {
+        threadId: 'thread-1',
+        turnId,
+        tokenUsage: { total, last, modelContextWindow: 400_000 },
+      })
+    const run = async (id: string, status: 'completed' | 'interrupted', reports: () => void) => {
+      turnId = id
+      const prompt = connection.prompt(opened.sessionId, [{ type: 'text', text: 'Go' }])
+      await until(() => server.sent('turn/start').length > 0)
+      server.notify('turn/started', { threadId: 'thread-1', turn: turn(id) })
+      reports()
+      server.notify('turn/completed', { threadId: 'thread-1', turn: turn(id, status) })
+      return (await prompt).tokens
+    }
+
+    const first = usage(120, 100, 40, 20)
+    // Another request may use exactly as many tokens; only the running total tells it apart.
+    const second = usage(240, 200, 80, 40)
+    const compacted = { ...usage(30, 0, 0, 0), reasoningOutputTokens: 0 }
+    expect(
+      await run('turn-1', 'completed', () => {
+        report(first, first)
+        report(first, first)
+        report(second, first)
+        report(second, compacted)
+        report(second, first)
+      }),
+    ).toMatchObject({ total: 240, input: 120, output: 40, cacheRead: 80 })
+
+    // The next turn may open with a repeat of the last one's report.
+    const third = usage(290, 240, 80, 50)
+    expect(
+      await run('turn-2', 'interrupted', () => {
+        report(second, first)
+        report(third, usage(50, 40, 0, 10))
+        report(third, usage(50, 40, 0, 10))
+      }),
+    ).toMatchObject({ total: 50, input: 40, output: 10, cacheRead: 0 })
   })
 
   it('propagates Codex subagent model from thread/started and falls back to parent model on turn completion (#7580)', async () => {
@@ -4092,6 +4374,7 @@ describe('limits and subagents', () => {
         ...threadResponse('child-explicit').thread,
         parentThreadId: 'thread-parent',
         model: 'gpt-6.3-astra',
+        reasoningEffort: 'high',
         agentNickname: 'AstraWorker',
       },
     })
@@ -4138,6 +4421,10 @@ describe('limits and subagents', () => {
       () =>
         parent.effects.filter((e) => e.kind === 'subagent' && e.state?.kind === 'idle').length >= 2,
     )
+    // Its session shows them from its start on.
+    expect(
+      parent.effects.find((e) => e.kind === 'subagent' && e.sessionId === 'child-explicit'),
+    ).toMatchObject({ model: 'gpt-6.3-astra', effort: 'high' })
     const idleEffects = parent.effects.filter(
       (e) => e.kind === 'subagent' && e.state?.kind === 'idle',
     )
@@ -4171,7 +4458,7 @@ describe('limits and subagents', () => {
     const parent = threadTarget()
     connection.register('thread-1', parent.target)
     expect(parent.effects.filter((e) => e.kind === 'subagent')).toEqual([
-      { kind: 'subagent', sessionId: 'child-early', canCancel: true, title: 'EarlyScout' },
+      { kind: 'subagent', sessionId: 'child-early', canCancel: true, title: 'EarlyScout', ...RAN },
       { kind: 'subagent', sessionId: 'child-early', state: { kind: 'running' } },
     ])
 
@@ -4188,7 +4475,13 @@ describe('limits and subagents', () => {
     const reloaded = threadTarget()
     connection.register('thread-1', reloaded.target)
     expect(reloaded.effects.filter((e) => e.kind === 'subagent')).toEqual([
-      { kind: 'subagent', sessionId: 'child-after-unload', canCancel: true, title: 'reviewer' },
+      {
+        kind: 'subagent',
+        sessionId: 'child-after-unload',
+        canCancel: true,
+        title: 'reviewer',
+        ...RAN,
+      },
     ])
 
     // Explicitly closed parent drops subsequent child effects instead of leaking pending entries.
@@ -4236,7 +4529,7 @@ describe('limits and subagents', () => {
       const freshParent = threadTarget()
       connection.register('parent-later', freshParent.target)
       expect(freshParent.effects.filter((e) => e.kind === 'subagent')).toEqual([
-        { kind: 'subagent', sessionId: 'child-fresh', canCancel: true, title: 'Fresh' },
+        { kind: 'subagent', sessionId: 'child-fresh', canCancel: true, title: 'Fresh', ...RAN },
       ])
     } finally {
       spy.mockRestore()
@@ -4362,18 +4655,25 @@ describe('limits and subagents', () => {
 
     await until(() => parent.effects.filter((e) => e.kind === 'subagent').length >= 9)
     expect(parent.effects.filter((e) => e.kind === 'subagent')).toEqual([
-      { kind: 'subagent', sessionId: 'sub-name', canCancel: true, title: 'Audit OAuth' },
-      { kind: 'subagent', sessionId: 'sub-title', canCancel: true, title: 'Title field' },
-      { kind: 'subagent', sessionId: 'sub-spawn-nick', canCancel: true, title: 'Vega' },
-      { kind: 'subagent', sessionId: 'sub-spawn-role', canCancel: true, title: 'researcher' },
-      { kind: 'subagent', sessionId: 'sub-spawn-path', canCancel: true, title: 'checker' },
+      { kind: 'subagent', sessionId: 'sub-name', canCancel: true, title: 'Audit OAuth', ...RAN },
+      { kind: 'subagent', sessionId: 'sub-title', canCancel: true, title: 'Title field', ...RAN },
+      { kind: 'subagent', sessionId: 'sub-spawn-nick', canCancel: true, title: 'Vega', ...RAN },
+      {
+        kind: 'subagent',
+        sessionId: 'sub-spawn-role',
+        canCancel: true,
+        title: 'researcher',
+        ...RAN,
+      },
+      { kind: 'subagent', sessionId: 'sub-spawn-path', canCancel: true, title: 'checker', ...RAN },
       {
         kind: 'subagent',
         sessionId: 'sub-preview',
         canCancel: true,
         title: 'Check subagent title fallback',
+        ...RAN,
       },
-      { kind: 'subagent', sessionId: 'sub-kind', canCancel: true, title: 'review' },
+      { kind: 'subagent', sessionId: 'sub-kind', canCancel: true, title: 'review', ...RAN },
       {
         kind: 'subagent',
         sessionId: 'sub-name',
@@ -4519,12 +4819,14 @@ describe('limits and subagents', () => {
         sessionId: 'child-meta',
         canCancel: true,
         title: 'Scout',
+        ...RAN,
       },
       {
         kind: 'subagent',
         sessionId: 'child-user-msg',
         canCancel: true,
         title: 'Verify error boundaries',
+        ...RAN,
       },
     ])
 
@@ -4533,7 +4835,13 @@ describe('limits and subagents', () => {
       .effects.filter((e) => e.kind === 'subagent')
     expect(childMetaEffects).toEqual([
       { kind: 'subagent', sessionId: 'grandchild-1', canCancel: true, title: 'leaf' },
-      { kind: 'subagent', sessionId: 'grandchild-1', canCancel: true, title: 'Leaf Verifier' },
+      {
+        kind: 'subagent',
+        sessionId: 'grandchild-1',
+        canCancel: true,
+        title: 'Leaf Verifier',
+        ...RAN,
+      },
     ])
   })
 
@@ -4657,7 +4965,7 @@ describe('limits and subagents', () => {
 
     expect(parent.effects.filter((e) => e.kind === 'subagent')).toEqual([
       { kind: 'subagent', sessionId: 'child-legacy', canCancel: true },
-      { kind: 'subagent', sessionId: 'child-legacy', canCancel: true, title: 'debugger' },
+      { kind: 'subagent', sessionId: 'child-legacy', canCancel: true, title: 'debugger', ...RAN },
     ])
     // Only one thread/read (with includeTurns: true) was needed for child-legacy.
     expect(server.sent('thread/read').filter((r) => r.threadId === 'child-legacy')).toEqual([
@@ -4682,6 +4990,7 @@ describe('limits and subagents', () => {
         sessionId: 'child-direct',
         canCancel: true,
         title: 'Direct Resumed Child',
+        ...RAN,
       },
     ])
   })
@@ -4901,6 +5210,166 @@ describe('fast mode', () => {
     await connection.prompt(opened.sessionId, [{ type: 'text', text: '/fast' }])
     expect(t.thread().session.config.find((o) => o.id === 'fast-mode')?.value).toBe(false)
     expect(server.sent('turn/start')).toHaveLength(2)
+  })
+
+  it('supports /plan toggle, on/off, and /plan <task> with stripped prompt, attachments, steer, and cancellation (#7024)', async () => {
+    const { server, connection } = await connect()
+    const opened = await connection.newSession('/project')
+    const t = threadTarget(() => 'cancelled')
+    t.target.apply({
+      patches: [{ op: 'session.update', changes: { config: opened.config } }],
+      effects: [],
+    })
+    connection.register(opened.sessionId, t.target)
+    await until(() => t.thread().session.commands.some((c) => c.name === 'plan'))
+    expect(t.thread().session.commands.find((c) => c.name === 'plan')).toMatchObject({
+      name: 'plan',
+      inputHint: expect.any(String),
+    })
+
+    // 1. Standalone /plan toggles default -> plan -> default without starting a turn.
+    expect(
+      (await connection.prompt(opened.sessionId, [{ type: 'text', text: '/plan' }])).stopReason,
+    ).toBe('end_turn')
+    expect(server.sent('turn/start')).toEqual([])
+    expect(t.thread().session.config.find((o) => o.id === 'collaboration_mode')?.value).toBe('plan')
+
+    expect(
+      (await connection.prompt(opened.sessionId, [{ type: 'text', text: '/plan' }])).stopReason,
+    ).toBe('end_turn')
+    expect(server.sent('turn/start')).toEqual([])
+    expect(t.thread().session.config.find((o) => o.id === 'collaboration_mode')?.value).toBe(
+      'default',
+    )
+
+    // 2. Explicit /plan on and /plan off set collaboration_mode without starting a turn.
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/plan on' }])
+    expect(t.thread().session.config.find((o) => o.id === 'collaboration_mode')?.value).toBe('plan')
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/plan off' }])
+    expect(t.thread().session.config.find((o) => o.id === 'collaboration_mode')?.value).toBe(
+      'default',
+    )
+    expect(server.sent('turn/start')).toEqual([])
+
+    // 3. /plan <task description> enters plan mode, updates session config, strips /plan, calls
+    // sent(turnId), starts the turn in collaborationMode=plan, and triggers the plan proposal card.
+    const sentRefs: string[] = []
+    const planTurn1 = connection.prompt(
+      opened.sessionId,
+      [{ type: 'text', text: '/plan 请先制定重构方案\n保留兼容层' }],
+      (ref) => sentRefs.push(ref),
+    )
+    await until(() => server.sent('turn/start').length === 1)
+    expect(t.thread().session.config.find((o) => o.id === 'collaboration_mode')?.value).toBe('plan')
+    expect(sentRefs).toEqual(['turn-1'])
+    expect(server.sent('turn/start')[0]).toMatchObject({
+      collaborationMode: { mode: 'plan' },
+      input: [{ type: 'text', text: '请先制定重构方案\n保留兼容层', text_elements: [] }],
+    })
+    server.notify('turn/started', { threadId: opened.sessionId, turn: turn('turn-1') })
+    await tick()
+    // While a turn is running, /plan <task> queues as its own command instead of steering mid-turn.
+    expect(
+      await connection.steer(opened.sessionId, [{ type: 'text', text: '/plan 补充测试计划' }]),
+    ).toBe('promptRequired')
+    server.notify('item/started', {
+      threadId: opened.sessionId,
+      turnId: 'turn-1',
+      item: { type: 'plan', id: 'plan-1', text: '' },
+    })
+    server.notify('item/completed', {
+      threadId: opened.sessionId,
+      turnId: 'turn-1',
+      item: { type: 'plan', id: 'plan-1', text: '# Plan\n1. Refactor' },
+    })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    expect((await planTurn1).stopReason).toBe('end_turn')
+    await until(() => t.requests.length === 1)
+    expect(t.requests[0]!.request).toMatchObject({ plan: '# Plan\n1. Refactor' })
+
+    // 4. Sending /plan <task> while already in plan mode stays in plan mode (never toggles off)
+    // and preserves trailing image attachments.
+    const planTurn2 = connection.prompt(opened.sessionId, [
+      { type: 'text', text: '/plan 请按截图规划' },
+      { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+    ])
+    await until(() => server.sent('turn/start').length === 2)
+    expect(t.thread().session.config.find((o) => o.id === 'collaboration_mode')?.value).toBe('plan')
+    expect(server.sent('turn/start')[1]).toMatchObject({
+      collaborationMode: { mode: 'plan' },
+      input: [
+        { type: 'text', text: '请按截图规划', text_elements: [] },
+        { type: 'image', url: 'data:image/png;base64,AAAA' },
+      ],
+    })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-2', 'completed'),
+    })
+    await planTurn2
+
+    // 5. Bare /plan with a trailing image attachment enters plan mode and sends the image.
+    await connection.prompt(opened.sessionId, [{ type: 'text', text: '/plan off' }])
+    expect(t.thread().session.config.find((o) => o.id === 'collaboration_mode')?.value).toBe(
+      'default',
+    )
+    const planTurn3 = connection.prompt(opened.sessionId, [
+      { type: 'text', text: '/plan' },
+      { type: 'image', mimeType: 'image/png', data: 'BBBB' },
+    ])
+    await until(() => server.sent('turn/start').length === 3)
+    expect(t.thread().session.config.find((o) => o.id === 'collaboration_mode')?.value).toBe('plan')
+    expect(server.sent('turn/start')[2]).toMatchObject({
+      collaborationMode: { mode: 'plan' },
+      input: [{ type: 'image', url: 'data:image/png;base64,BBBB' }],
+    })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-3', 'completed'),
+    })
+    await planTurn3
+  })
+
+  it('cancels /plan <task> cleanly while listModels is pending without mutating collaboration_mode (#7024)', async () => {
+    const { server, connection } = await connect()
+    const opened = await connection.newSession('/project')
+    const t = threadTarget()
+    t.target.apply({
+      patches: [{ op: 'session.update', changes: { config: opened.config } }],
+      effects: [],
+    })
+    connection.register(opened.sessionId, t.target)
+    await until(() => t.thread().session.commands.some((c) => c.name === 'plan'))
+
+    let releaseModels: (() => void) | null = null
+    let modelsEntered!: () => void
+    const entered = new Promise<void>((resolve) => {
+      modelsEntered = resolve
+    })
+    server.on('model/list', async () => {
+      modelsEntered()
+      await new Promise<void>((resolve) => {
+        releaseModels = resolve
+      })
+      return { data: FAKE_MODELS, nextCursor: null }
+    })
+    server.notify('account/updated', { authMode: 'chatgpt', planType: 'plus' })
+    await entered
+
+    const pendingPlan = connection.prompt(opened.sessionId, [
+      { type: 'text', text: '/plan 制定迁移方案' },
+    ])
+    await tick()
+    await connection.cancel(opened.sessionId)
+    releaseModels!()
+    expect((await pendingPlan).stopReason).toBe('cancelled')
+    expect(server.sent('turn/start')).toEqual([])
+    expect(t.thread().session.config.find((o) => o.id === 'collaboration_mode')?.value).toBe(
+      'default',
+    )
   })
 
   it('replies cleanly for /fast on a model without fast support without sending it to the model', async () => {
@@ -5528,6 +5997,68 @@ describe('speed tiers (Fast and Ultrafast)', () => {
         title: metadataWarning,
       }),
     ])
+  })
+
+  it('gives each thread the window of its model, and tells once when Codex uses another (#9916)', async () => {
+    const { server, connection } = await connect({ run: new FakeCodexCli().run })
+    const launch = (model: string, tokens: number) => ({
+      providerLaunch: {
+        env: {},
+        codexThreadConfig: {
+          modelProvider: 'kettu_example',
+          model,
+          config: { model_provider: 'kettu_example', model, model_context_window: tokens },
+          window: { tokens, guessed: false },
+        },
+      },
+    })
+    const catalogOf = (method: string) =>
+      (server.sent(method).at(-1)!.config as Record<string, unknown>).model_catalog_json as string
+    const windowIn = async (file: string, slug: string) => {
+      const { models } = JSON.parse(await readFile(file, 'utf8')) as {
+        models: { slug: string; context_window: number }[]
+      }
+      return models.find((model) => model.slug === slug)?.context_window
+    }
+
+    const { sessionId } = await connection.newSession('/project', launch('glm-5.4', 1_000_000))
+    const first = catalogOf('thread/start')
+    await connection.newSession('/project', launch('gpt-5.5', 500_000))
+    expect(await windowIn(first, 'glm-5.4')).toBe(1_000_000)
+    expect(await windowIn(catalogOf('thread/start'), 'gpt-5.5')).toBe(500_000)
+    await connection.newSession('/project')
+    expect(server.sent('thread/start').at(-1)!.config).not.toHaveProperty('model_catalog_json')
+    await connection.forkSession(sessionId, '/project', launch('glm-5.4', 1_000_000))
+    expect(catalogOf('thread/fork')).toBe(first)
+
+    const view = threadTarget()
+    connection.register(sessionId, view.target)
+    const report = (modelContextWindow: number) => {
+      const last = usage(11, 10, 0, 1)
+      const params = {
+        threadId: sessionId,
+        turnId: 't',
+        tokenUsage: { total: last, last, modelContextWindow },
+      }
+      server.notify('thread/tokenUsage/updated', params)
+      return until(() => view.thread().session.usage?.size === modelContextWindow)
+    }
+    const notices = () => view.entries().filter((entry) => entry.kind === 'notice')
+    await report(950_000)
+    expect(notices()).toEqual([])
+    await report(258_400)
+    await until(() => notices().length > 0)
+    await report(950_000)
+    await report(258_400)
+    await tick()
+    expect(notices()).toEqual([expect.objectContaining({ severity: 'warning' })])
+
+    await connection.closeSession(sessionId)
+    await connection.resumeSession(sessionId, '/project', launch('glm-5.4', 600_000))
+    expect(await windowIn(catalogOf('thread/resume'), 'glm-5.4')).toBe(600_000)
+    const last = catalogOf('thread/resume')
+    connection.close()
+    await until(() => !existsSync(last))
   })
 
   it('resets serviceTier to default on thread/start and thread/resume when launching with a third-party provider', async () => {
@@ -6580,6 +7111,205 @@ describe('speed tiers (Fast and Ultrafast)', () => {
     })
     await officialTurn
   })
+
+  it('removes closed and unregistered threads while preserving unloaded ones so live rateLimits attribution stays accurate', async () => {
+    const { server, connection, accounts, balances, codexCredits } = await connect()
+    server.on('account/read', () => ({
+      account: { type: 'chatgpt', email: 'user@example.com', planType: 'plus' },
+      requiresOpenaiAuth: true,
+    }))
+    await connection.readAuthStatus()
+
+    let seq = 0
+    server.on('thread/start', (params) => {
+      const id = `thread-11566-${++seq}`
+      const modelProvider = (params.modelProvider as string | undefined) ?? 'openai'
+      return {
+        ...threadResponse(id),
+        modelProvider,
+        thread: { ...threadResponse(id).thread, modelProvider },
+      }
+    })
+    const threadsMap = (connection as unknown as { threads: Map<string, unknown> }).threads
+
+    // 1. Open and close an official session; its thread record must be dropped.
+    const official = await connection.newSession('/project')
+    const officialTarget = threadTarget()
+    connection.register(official.sessionId, officialTarget.target)
+    expect(threadsMap.has(official.sessionId)).toBe(true)
+    connection.unregister(official.sessionId, officialTarget.target)
+    await connection.closeSession(official.sessionId)
+    expect(threadsMap.has(official.sessionId)).toBe(false)
+
+    // 2. Open a custom-provider session and unload it: record stays for recovery and keeps
+    // threadless third-party rateLimits pushes ignored while targets is empty.
+    const custom = await connection.newSession('/project', {
+      providerLaunch: {
+        env: {},
+        codexThreadConfig: {
+          modelProvider: 'kettu_relay',
+          model: 'gpt-5-relay',
+          config: { model_provider: 'kettu_relay' },
+        },
+      },
+    })
+    const customTarget = threadTarget()
+    connection.register(custom.sessionId, customTarget.target)
+    connection.unregister(custom.sessionId, customTarget.target, { unload: true })
+    expect(threadsMap.has(custom.sessionId)).toBe(true)
+
+    server.notify('account/rateLimits/updated', {
+      rateLimits: {
+        limitId: 'codex',
+        limitName: null,
+        planType: 'enterprise',
+        primary: { usedPercent: 92, windowDurationMins: 300, resetsAt: 1_798_761_600 },
+        secondary: null,
+        credits: { hasCredits: true, unlimited: false, balance: '88.00' },
+      },
+    })
+    await tick()
+    expect(accounts.at(-1)?.label).toBe('ChatGPT Plus')
+    expect(balances).toEqual([])
+    expect(codexCredits).toEqual([])
+
+    // 3. Server-side thread/closed drops an unloaded idle thread record.
+    server.notify('thread/closed', { threadId: custom.sessionId })
+    await until(() => !threadsMap.has(custom.sessionId))
+
+    // 4. Open another custom-provider session and unregister it without unload (no closeSession).
+    const custom2 = await connection.newSession('/project', {
+      providerLaunch: {
+        env: {},
+        codexThreadConfig: {
+          modelProvider: 'kettu_relay',
+          model: 'gpt-5-relay',
+          config: { model_provider: 'kettu_relay' },
+        },
+      },
+    })
+    const custom2Target = threadTarget()
+    connection.register(custom2.sessionId, custom2Target.target)
+    expect(threadsMap.has(custom2.sessionId)).toBe(true)
+    connection.unregister(custom2.sessionId, custom2Target.target)
+    expect(threadsMap.has(custom2.sessionId)).toBe(false)
+
+    // With no custom-provider threads left, threadless official rateLimits updates apply again.
+    server.notify('account/rateLimits/updated', {
+      rateLimits: {
+        limitId: 'codex',
+        limitName: null,
+        planType: 'plus',
+        primary: { usedPercent: 18, windowDurationMins: 300, resetsAt: 1_798_761_600 },
+        secondary: null,
+        credits: { hasCredits: true, unlimited: false, balance: '15.00' },
+      },
+    })
+    await until(() => codexCredits.length === 1)
+    expect(balances).toEqual([[{ label: 'Balance', amount: 15, currency: 'credits' }]])
+    expect(codexCredits).toEqual(['available'])
+
+    // 5. Direct closeSession (without prior unregister) also removes the thread record.
+    const direct = await connection.newSession('/project')
+    expect(threadsMap.has(direct.sessionId)).toBe(true)
+    await connection.closeSession(direct.sessionId)
+    expect(threadsMap.has(direct.sessionId)).toBe(false)
+
+    // 6. collectWithUsage drops the thread record on finish while preserving model reporting and
+    // letting removeHidden unsubscribe it.
+    const hidden = await connection.newSession('/project', { hidden: 'titles' })
+    const collectRun = connection.collectWithUsage(hidden.sessionId, 'Summarize')
+    await until(() => server.sent('turn/start').length === 1)
+    server.notify('item/completed', {
+      threadId: hidden.sessionId,
+      turnId: 'turn-1',
+      item: { type: 'agentMessage', id: 'm-collect', text: 'Summary', phase: null },
+    })
+    server.notify('turn/completed', {
+      threadId: hidden.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    const collected = await collectRun
+    expect(collected.model).toBe('gpt-6.1-sol')
+    expect(threadsMap.has(hidden.sessionId)).toBe(false)
+    await connection.removeHidden(hidden.sessionId, () => {})
+    expect(server.sent('thread/unsubscribe')).toContainEqual({ threadId: hidden.sessionId })
+    expect(server.sent('thread/delete')).not.toContainEqual({ threadId: hidden.sessionId })
+  })
+
+  it('unsubscribes unprompted and deletes prompted sessions when removeHidden follows unregister, while ignoring prior-run threads', async () => {
+    const { server, connection } = await connect()
+    let seq = 0
+    server.on('thread/start', () => threadResponse(`thread-prep-${++seq}`))
+
+    const internal = connection as unknown as {
+      threads: Map<string, unknown>
+      pending: Map<string, unknown>
+      suggestions: Map<string, unknown>
+    }
+
+    // 1. Unprompted prepared session: unregister clears threads/pending/suggestions, and
+    // removeHidden still sends thread/unsubscribe (and not thread/delete).
+    const unprompted = await connection.newSession('/project')
+    server.notify('item/started', {
+      threadId: unprompted.sessionId,
+      turnId: 't-early',
+      item: { type: 'agentMessage', id: 'm-early', text: 'buffered', phase: null },
+    })
+    await until(() => internal.pending.has(unprompted.sessionId))
+    internal.suggestions.set(unprompted.sessionId, {})
+
+    connection.unregister(unprompted.sessionId)
+    expect(internal.threads.has(unprompted.sessionId)).toBe(false)
+    expect(internal.pending.has(unprompted.sessionId)).toBe(false)
+    expect(internal.suggestions.has(unprompted.sessionId)).toBe(false)
+
+    await connection.removeHidden(unprompted.sessionId, () => {})
+    expect(server.sent('thread/unsubscribe')).toEqual([{ threadId: unprompted.sessionId }])
+    expect(server.sent('thread/delete')).toEqual([])
+
+    // 2. Prompted non-hidden session: unregister clears state, and removeHidden still sends thread/delete.
+    const prompted = await connection.newSession('/project')
+    const promptedTarget = threadTarget()
+    connection.register(prompted.sessionId, promptedTarget.target)
+    const run = connection.prompt(prompted.sessionId, [{ type: 'text', text: 'hello' }])
+    await until(() => server.sent('turn/start').length === 1)
+    server.notify('item/completed', {
+      threadId: prompted.sessionId,
+      turnId: 'turn-1',
+      item: { type: 'agentMessage', id: 'm-1', text: 'done', phase: null },
+    })
+    server.notify('turn/completed', {
+      threadId: prompted.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await run
+    internal.suggestions.set(prompted.sessionId, {})
+
+    connection.unregister(prompted.sessionId, promptedTarget.target)
+    expect(internal.threads.has(prompted.sessionId)).toBe(false)
+    expect(internal.pending.has(prompted.sessionId)).toBe(false)
+    expect(internal.suggestions.has(prompted.sessionId)).toBe(false)
+
+    await connection.removeHidden(prompted.sessionId, () => {})
+    expect(server.sent('thread/delete')).toEqual([{ threadId: prompted.sessionId }])
+    expect(server.sent('thread/unsubscribe')).toEqual([{ threadId: unprompted.sessionId }])
+
+    // 3. Thread from a previous run (never opened in this connection) is left untouched.
+    connection.unregister('thread-from-earlier-run')
+    await connection.removeHidden('thread-from-earlier-run', () => {})
+    expect(server.sent('thread/unsubscribe')).toEqual([{ threadId: unprompted.sessionId }])
+    expect(server.sent('thread/delete')).toEqual([{ threadId: prompted.sessionId }])
+
+    // 4. unregister followed by closeSession still unsubscribes on app-server.
+    const directClose = await connection.newSession('/project')
+    const directTarget = threadTarget()
+    connection.register(directClose.sessionId, directTarget.target)
+    connection.unregister(directClose.sessionId, directTarget.target)
+    expect(internal.threads.has(directClose.sessionId)).toBe(false)
+    await connection.closeSession(directClose.sessionId)
+    expect(server.sent('thread/unsubscribe')).toContainEqual({ threadId: directClose.sessionId })
+  })
 })
 
 describe('inter-session notifications', () => {
@@ -6648,9 +7378,69 @@ describe('inter-session notifications', () => {
     expect(unwrapSubagentNotification(startedInput[0]!.text)).toBe(reportText)
     server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-2', 'completed') })
     await interTurn
+
+    // Explicit notification kind wraps both turn/start and turn/steer; active send_message
+    // directives stay unwrapped as authoritative user-turn inputs while still skipping local slash
+    // command interception (#8045).
+    const directiveStartText = '/compact implement round-2 follow-up without losing authority'
+    const directiveTurn = connection.prompt(
+      'thread-1',
+      [{ type: 'text', text: directiveStartText }],
+      undefined,
+      { interSession: true, interSessionKind: 'directive' },
+    )
+    await until(() => server.sent('turn/start').length === 3)
+    const directiveStartedInput = (server.sent('turn/start')[2] as { input: { text: string }[] })
+      .input
+    expect(directiveStartedInput).toEqual([
+      {
+        type: 'text',
+        text: directiveStartText,
+        text_elements: [],
+      },
+    ])
+    expect(isSubagentNotification(directiveStartedInput[0]!.text)).toBe(false)
+    server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-3') })
+    await tick()
+
+    const directiveSteerText = '/status also fix edge case with </subagent_notification> literal'
+    expect(
+      await connection.steer('thread-1', [{ type: 'text', text: directiveSteerText }], {
+        interSession: true,
+        interSessionKind: 'directive',
+      }),
+    ).toBe('injected')
+    const directiveSteeredInput = (server.sent('turn/steer')[2] as { input: { text: string }[] })
+      .input
+    expect(directiveSteeredInput).toEqual([
+      {
+        type: 'text',
+        text: directiveSteerText,
+        text_elements: [],
+      },
+    ])
+    expect(isSubagentNotification(directiveSteeredInput[0]!.text)).toBe(false)
+
+    const notifSteerText = 'Kettu: the turn (round 1) you asked child-1 for ended.'
+    expect(
+      await connection.steer('thread-1', [{ type: 'text', text: notifSteerText }], {
+        interSession: true,
+        interSessionKind: 'notification',
+      }),
+    ).toBe('injected')
+    const notifSteeredInput = (server.sent('turn/steer')[3] as { input: { text: string }[] }).input
+    expect(notifSteeredInput).toEqual([
+      {
+        type: 'text',
+        text: `<subagent_notification>\n${notifSteerText}\n</subagent_notification>`,
+        text_elements: [],
+      },
+    ])
+    server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-3', 'completed') })
+    await directiveTurn
   })
 
-  it('wraps multi-block inter-session inputs cleanly and preserves round-trip edge cases', () => {
+  it('wraps multi-block inter-session notifications cleanly while keeping directive blocks unwrapped', () => {
     const nested = '<subagent_notification>already tagged</subagent_notification>'
     const wrappedNested = wrapSubagentNotification(nested)
     expect(isSubagentNotification(wrappedNested)).toBe(true)
@@ -6660,15 +7450,21 @@ describe('inter-session notifications', () => {
     ).toBe('UPPER')
     expect(isSubagentNotification('<subagent_notification>   ')).toBe(false)
     expect(wrapSubagentNotification('')).toBe('')
+    expect(shouldWrapSubagentNotification({ interSession: true })).toBe(true)
+    expect(
+      shouldWrapSubagentNotification({ interSession: true, interSessionKind: 'notification' }),
+    ).toBe(true)
+    expect(
+      shouldWrapSubagentNotification({ interSession: true, interSessionKind: 'directive' }),
+    ).toBe(false)
 
-    const inputs = userInputs(
-      [
-        { type: 'text', text: 'From child 1' },
-        { type: 'image', mimeType: 'image/png', data: 'AAAA' },
-        { type: 'resource_link', uri: 'file:///repo/a.ts', name: 'a.ts' },
-      ],
-      { interSession: true },
-    )
+    const blocks = [
+      { type: 'text', text: 'From child 1' },
+      { type: 'image', mimeType: 'image/png', data: 'AAAA' },
+      { type: 'resource_link', uri: 'file:///repo/a.ts', name: 'a.ts' },
+    ] as const
+
+    const inputs = userInputs(blocks, { interSession: true })
     expect(inputs).toEqual([
       {
         type: 'text',
@@ -6681,6 +7477,16 @@ describe('inter-session notifications', () => {
         text: '<subagent_notification>\n[@a.ts](file:///repo/a.ts)\n</subagent_notification>',
         text_elements: [],
       },
+    ])
+
+    expect(userInputs(blocks, { interSession: true, interSessionKind: 'notification' })).toEqual(
+      inputs,
+    )
+
+    expect(userInputs(blocks, { interSession: true, interSessionKind: 'directive' })).toEqual([
+      { type: 'text', text: 'From child 1', text_elements: [] },
+      { type: 'image', url: 'data:image/png;base64,AAAA' },
+      { type: 'text', text: '[@a.ts](file:///repo/a.ts)', text_elements: [] },
     ])
   })
 
@@ -8799,6 +9605,777 @@ describe('hidden reply-tail next-message marker stripping for Codex (#7560)', ()
     server.notify('turn/completed', { threadId: sideThreadId, turn: turn('turn-1', 'completed') })
     const sideResult = await sidePromise
     expect(sideResult.text).toBe('It is in foo.ts.')
+    connection.close()
+  })
+})
+
+describe('Follow Codex local config inheritance and permission enforcement (#7378)', () => {
+  it('omits permission overrides on thread/start and turn/start when following Codex config and reflects resolved mode', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/start', (params) =>
+      threadResponse('thread-follow-full', {
+        cwd: params.cwd as string,
+        approvalPolicy: 'never',
+        approvalsReviewer: 'user',
+        sandbox: { type: 'dangerFullAccess' },
+      }),
+    )
+
+    const opened = await connection.newSession('/project')
+    const startParams = server.sent('thread/start')[0]
+    expect(startParams).not.toHaveProperty('approvalPolicy')
+    expect(startParams).not.toHaveProperty('approvalsReviewer')
+    expect(startParams).not.toHaveProperty('sandbox')
+    expect(opened.config.find((o) => o.id === 'mode')?.value).toBe('agent-full-access')
+
+    const t = threadTarget()
+    connection.register('thread-follow-full', t.target)
+    const turnDone = connection.prompt('thread-follow-full', [{ type: 'text', text: 'hello' }])
+    await until(() => server.sent('turn/start').length === 1)
+    const turnParams = server.sent('turn/start')[0]
+    expect(turnParams).not.toHaveProperty('approvalPolicy')
+    expect(turnParams).not.toHaveProperty('approvalsReviewer')
+    expect(turnParams).not.toHaveProperty('sandboxPolicy')
+
+    server.notify('turn/started', { threadId: 'thread-follow-full', turn: turn('turn-1') })
+    server.notify('turn/completed', {
+      threadId: 'thread-follow-full',
+      turn: turn('turn-1', 'completed'),
+    })
+    await turnDone
+
+    const status = await connection.prompt('thread-follow-full', [
+      { type: 'text', text: '/status' },
+    ])
+    expect(status.stopReason).toBe('end_turn')
+    const statusText = t
+      .entries()
+      .flatMap((entry) => (entry.kind === 'agent' ? [entry.markdown] : []))
+      .join('\n')
+    expect(statusText).toContain('**Approval:** never')
+    expect(statusText).toContain('**Sandbox:** danger-full-access')
+  })
+
+  it('preserves local workspaceWrite flags when augmenting additionalDirectories while following Codex config', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/start', (params) =>
+      threadResponse('thread-follow-net', {
+        cwd: params.cwd as string,
+        approvalPolicy: 'untrusted',
+        approvalsReviewer: 'user',
+        sandbox: {
+          type: 'workspaceWrite',
+          writableRoots: ['/project'],
+          networkAccess: true,
+          excludeTmpdirEnvVar: true,
+          excludeSlashTmp: false,
+        },
+      }),
+    )
+
+    const opened = await connection.newSession('/project', {
+      additionalDirectories: ['/extra-dir'],
+    })
+    expect(opened.config.find((o) => o.id === 'mode')?.value).toBe('workspace-write')
+    const startParams = server.sent('thread/start')[0]
+    expect(startParams).not.toHaveProperty('approvalPolicy')
+    expect(startParams).not.toHaveProperty('approvalsReviewer')
+    expect(startParams).not.toHaveProperty('sandbox')
+
+    const t = threadTarget()
+    connection.register('thread-follow-net', t.target)
+    const turnDone = connection.prompt('thread-follow-net', [{ type: 'text', text: 'check' }])
+    await until(() => server.sent('turn/start').length === 1)
+    const turnParams = server.sent('turn/start')[0]
+    expect(turnParams).not.toHaveProperty('approvalPolicy')
+    expect(turnParams).not.toHaveProperty('approvalsReviewer')
+    expect(turnParams?.sandboxPolicy).toEqual({
+      type: 'workspaceWrite',
+      writableRoots: ['/project', '/extra-dir'],
+      networkAccess: true,
+      excludeTmpdirEnvVar: true,
+      excludeSlashTmp: false,
+    })
+
+    server.notify('turn/started', { threadId: 'thread-follow-net', turn: turn('turn-1') })
+    server.notify('turn/completed', {
+      threadId: 'thread-follow-net',
+      turn: turn('turn-1', 'completed'),
+    })
+    await turnDone
+  })
+
+  it('keeps omitting overrides across resume/fork when following Codex config and sends explicit overrides after setConfigOption', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/start', (params) =>
+      threadResponse('thread-follow', {
+        cwd: params.cwd as string,
+        approvalPolicy: 'untrusted',
+        approvalsReviewer: 'user',
+        sandbox: { type: 'readOnly', networkAccess: false },
+      }),
+    )
+    server.on('thread/resume', (params) =>
+      threadResponse(params.threadId as string, {
+        approvalPolicy: 'never',
+        approvalsReviewer: 'user',
+        sandbox: { type: 'dangerFullAccess' },
+      }),
+    )
+    server.on('thread/fork', () =>
+      threadResponse('thread-fork-follow', {
+        approvalPolicy: 'never',
+        approvalsReviewer: 'user',
+        sandbox: { type: 'dangerFullAccess' },
+      }),
+    )
+
+    const opened = await connection.newSession('/project')
+    expect(opened.config.find((o) => o.id === 'mode')?.value).toBe('read-only')
+
+    // Warm resume keeps following local config and updates resolved mode.
+    const resumed = await connection.resumeSession('thread-follow', '/project')
+    expect(server.sent('thread/resume')[0]).not.toHaveProperty('approvalPolicy')
+    expect(server.sent('thread/resume')[0]).not.toHaveProperty('approvalsReviewer')
+    expect(server.sent('thread/resume')[0]).not.toHaveProperty('sandbox')
+    expect(resumed.config.find((o) => o.id === 'mode')?.value).toBe('agent-full-access')
+
+    // Fork without explicit mode also omits overrides.
+    const forked = await connection.forkSession('thread-follow', '/project')
+    expect(server.sent('thread/fork')[0]).not.toHaveProperty('approvalPolicy')
+    expect(server.sent('thread/fork')[0]).not.toHaveProperty('approvalsReviewer')
+    expect(server.sent('thread/fork')[0]).not.toHaveProperty('sandbox')
+    expect(forked.config.find((o) => o.id === 'mode')?.value).toBe('agent-full-access')
+
+    // Switching mode mid-session disables follow-config and sends explicit overrides on turn/start.
+    const updated = await connection.setConfigOption('thread-follow', 'mode', 'read-only')
+    expect(updated.find((o) => o.id === 'mode')?.value).toBe('read-only')
+    expect(server.sent('thread/settings/update').at(-1)).toMatchObject({
+      threadId: 'thread-follow',
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+    })
+
+    const t = threadTarget()
+    connection.register('thread-follow', t.target)
+    const turnDone = connection.prompt('thread-follow', [{ type: 'text', text: 'after switch' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).toMatchObject({
+      threadId: 'thread-follow',
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+    })
+    server.notify('turn/started', { threadId: 'thread-follow', turn: turn('turn-1') })
+    server.notify('turn/completed', {
+      threadId: 'thread-follow',
+      turn: turn('turn-1', 'completed'),
+    })
+    await turnDone
+  })
+
+  it('sends explicit overrides for explicit initialMode and enforces strict ceilings on start, resume, fork, and turn', async () => {
+    const { server, connection } = await connect()
+    // Simulate a permissive local config.toml (dangerFullAccess + never) whenever overrides are omitted.
+    const sandboxFromParam = (
+      param: unknown,
+    ):
+      | { type: 'readOnly'; networkAccess: boolean }
+      | {
+          type: 'workspaceWrite'
+          writableRoots: string[]
+          networkAccess: boolean
+          excludeTmpdirEnvVar: boolean
+          excludeSlashTmp: boolean
+        }
+      | { type: 'dangerFullAccess' } =>
+      param === 'read-only'
+        ? { type: 'readOnly', networkAccess: false }
+        : param === 'workspace-write'
+          ? {
+              type: 'workspaceWrite',
+              writableRoots: [],
+              networkAccess: false,
+              excludeTmpdirEnvVar: false,
+              excludeSlashTmp: false,
+            }
+          : { type: 'dangerFullAccess' }
+    server.on('thread/start', (params) => {
+      const id = `thread-strict-${server.sent('thread/start').length}`
+      return threadResponse(id, {
+        cwd: params.cwd as string,
+        approvalPolicy: (params.approvalPolicy as 'on-request' | 'never') ?? 'never',
+        approvalsReviewer: (params.approvalsReviewer as 'user' | 'auto_review') ?? 'user',
+        sandbox: sandboxFromParam(params.sandbox),
+      })
+    })
+    server.on('thread/resume', (params) =>
+      threadResponse(params.threadId as string, {
+        approvalPolicy: (params.approvalPolicy as 'on-request' | 'never') ?? 'never',
+        approvalsReviewer: (params.approvalsReviewer as 'user' | 'auto_review') ?? 'user',
+        sandbox: sandboxFromParam(params.sandbox),
+      }),
+    )
+    server.on('thread/fork', (params) =>
+      threadResponse('thread-strict-fork', {
+        approvalPolicy: (params.approvalPolicy as 'on-request' | 'never') ?? 'never',
+        approvalsReviewer: (params.approvalsReviewer as 'user' | 'auto_review') ?? 'user',
+        sandbox: sandboxFromParam(params.sandbox),
+      }),
+    )
+
+    // 1. Explicit Kettu start mode ('read-only') always overrides permissive local config.
+    const explicitReadOnly = await connection.newSession('/project', { initialMode: 'read-only' })
+    expect(server.sent('thread/start')[0]).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+    expect(explicitReadOnly.config.find((o) => o.id === 'mode')?.value).toBe('read-only')
+
+    const t = threadTarget()
+    connection.register(explicitReadOnly.sessionId, t.target)
+    const turnDone = connection.prompt(explicitReadOnly.sessionId, [{ type: 'text', text: 'hi' }])
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+    })
+    server.notify('turn/started', { threadId: explicitReadOnly.sessionId, turn: turn('turn-1') })
+    server.notify('turn/completed', {
+      threadId: explicitReadOnly.sessionId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await turnDone
+
+    // 2. Enforced workflow ceiling ('accept-edits') clamps attempted escalation (agent-full-access / fullAccess).
+    const clampedTier = await connection.newSession('/project', {
+      enforcePermissions: true,
+      enforcedPermissionMode: 'accept-edits',
+      initialMode: 'agent-full-access',
+      fullAccess: true,
+    })
+    expect(server.sent('thread/start')[1]).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'workspace-write',
+    })
+    expect(clampedTier.config.find((o) => o.id === 'mode')?.value).toBe('workspace-write')
+
+    // 3. Scope-gated enforcement (no enforcedPermissionMode) fails closed to read-only when omitted
+    // and clamps explicit escalation to workspace-write.
+    await connection.newSession('/project', {
+      enforcePermissions: true,
+      fullAccess: true,
+    })
+    expect(server.sent('thread/start')[2]).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+    await connection.newSession('/project', {
+      enforcePermissions: true,
+      initialMode: 'agent-full-access',
+    })
+    expect(server.sent('thread/start')[3]).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'workspace-write',
+    })
+
+    // 4. Resume and fork under enforcePermissions also send explicit clamped overrides.
+    await connection.resumeSession('thread-ext', '/project', {
+      enforcePermissions: true,
+      enforcedPermissionMode: 'ask',
+      fullAccess: true,
+    })
+    expect(server.sent('thread/resume')[0]).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'read-only',
+    })
+
+    await connection.forkSession('thread-ext', '/project', {
+      enforcePermissions: true,
+      enforcedPermissionMode: 'accept-edits',
+      fullAccess: true,
+    })
+    expect(server.sent('thread/fork')[0]).toMatchObject({
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandbox: 'workspace-write',
+    })
+  })
+
+  it('disables default_mode_request_user_input when disableDefaultModeRequestUserInput is set while keeping top-level sessions enabled (#8042)', async () => {
+    const { server, connection } = await connect()
+
+    // 1. Delegated child sessions explicitly turn off `default_mode_request_user_input` across
+    //    start, resume, and fork while keeping `mcp_tool_list_changed` enabled.
+    const child = await connection.newSession('/project', {
+      disableDefaultModeRequestUserInput: true,
+    })
+    await connection.resumeSession('thread-child', '/project', {
+      disableDefaultModeRequestUserInput: true,
+    })
+    await connection.forkSession(child.sessionId, '/project', {
+      disableDefaultModeRequestUserInput: true,
+    })
+    for (const method of ['thread/start', 'thread/resume', 'thread/fork']) {
+      expect(server.sent(method)[0]).toMatchObject({
+        config: {
+          features: {
+            default_mode_request_user_input: false,
+            mcp_tool_list_changed: true,
+          },
+        },
+      })
+    }
+
+    // 2. Top-level interactive sessions (option omitted/false) keep `default_mode_request_user_input: true`.
+    const topLevel = await connection.newSession('/project', {})
+    await connection.resumeSession('thread-top', '/project', {})
+    await connection.forkSession(topLevel.sessionId, '/project', {})
+    for (const method of ['thread/start', 'thread/resume', 'thread/fork']) {
+      expect(server.sent(method)[1]).toMatchObject({
+        config: {
+          features: {
+            default_mode_request_user_input: true,
+            mcp_tool_list_changed: true,
+          },
+        },
+      })
+    }
+  })
+
+  it('resolves defaultMode from config/read while ignoring untrusted project layers', async () => {
+    const { server, connection } = await connect()
+    server.on('config/read', () => ({
+      config: {
+        sandbox_mode: 'danger-full-access',
+        approval_policy: 'never',
+      },
+      layers: [
+        {
+          name: { type: 'user', file: '/home/.codex/config.toml' },
+          config: {
+            sandbox_mode: 'read-only',
+            approval_policy: 'on-request',
+            approvals_reviewer: 'user',
+          },
+        },
+        {
+          name: { type: 'project', dotCodexFolder: '/project/.codex' },
+          config: {
+            sandbox_mode: 'danger-full-access',
+            approval_policy: 'never',
+          },
+        },
+      ],
+    }))
+    await expect(connection.defaultMode('/project')).resolves.toBe('read-only')
+
+    server.on('config/read', () => ({
+      config: {
+        sandbox_mode: 'danger-full-access',
+        approval_policy: 'never',
+      },
+      layers: [
+        {
+          name: { type: 'user', file: '/home/.codex/config.toml' },
+          config: {
+            sandbox_mode: 'danger-full-access',
+            approval_policy: 'never',
+          },
+        },
+      ],
+    }))
+    await expect(connection.defaultMode('/project')).resolves.toBe('agent-full-access')
+
+    for (const approval_policy of [undefined, 'on-request', 'untrusted', 'on-failure'] as const) {
+      server.on('config/read', () => ({
+        config: {
+          sandbox_mode: 'danger-full-access',
+          ...(approval_policy ? { approval_policy } : {}),
+        },
+        layers: [
+          {
+            name: { type: 'user', file: '/home/.codex/config.toml' },
+            config: {
+              sandbox_mode: 'danger-full-access',
+              ...(approval_policy ? { approval_policy } : {}),
+            },
+          },
+        ],
+      }))
+      await expect(connection.defaultMode('/project')).resolves.toBe('danger-full-access-ask')
+    }
+  })
+
+  it('displays dangerFullAccess + on-request as danger-full-access-ask, omits first-turn overrides, and still asks the user for approval (#8544)', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/start', (params) =>
+      threadResponse('thread-follow-full-ask', {
+        cwd: params.cwd as string,
+        approvalPolicy: 'on-request',
+        approvalsReviewer: 'user',
+        sandbox: { type: 'dangerFullAccess' },
+      }),
+    )
+
+    const opened = await connection.newSession('/project')
+    const startParams = server.sent('thread/start')[0]
+    expect(startParams).not.toHaveProperty('approvalPolicy')
+    expect(startParams).not.toHaveProperty('approvalsReviewer')
+    expect(startParams).not.toHaveProperty('sandbox')
+
+    const modeOption = opened.config.find((o) => o.id === 'mode')
+    expect(modeOption?.value).toBe('danger-full-access-ask')
+    expect(modeOption?.choices?.map((c) => c.value)).toEqual([
+      'read-only',
+      'workspace-write',
+      'agent',
+      'danger-full-access-ask',
+      'agent-full-access',
+    ])
+    const askChoice = modeOption?.choices?.find((c) => c.value === 'danger-full-access-ask')
+    expect(askChoice?.name).toBe('Full access (on request)')
+    expect(askChoice?.description).toBe('Any file or network; ask when approval is needed')
+
+    const t = threadTarget(() => ({ optionId: 'allow_once' }))
+    connection.register('thread-follow-full-ask', t.target)
+    const turnDone = connection.prompt('thread-follow-full-ask', [{ type: 'text', text: 'check' }])
+    await until(() => server.sent('turn/start').length === 1)
+    const turnParams = server.sent('turn/start')[0]
+    expect(turnParams).not.toHaveProperty('approvalPolicy')
+    expect(turnParams).not.toHaveProperty('approvalsReviewer')
+    expect(turnParams).not.toHaveProperty('sandboxPolicy')
+
+    server.notify('turn/started', { threadId: 'thread-follow-full-ask', turn: turn('turn-1') })
+    const cmdApproval = server.request('item/commandExecution/requestApproval', {
+      threadId: 'thread-follow-full-ask',
+      turnId: 'turn-1',
+      itemId: 'cmd-1',
+      command: 'rm -rf /tmp/demo',
+      cwd: '/project',
+    })
+    expect(await cmdApproval.answer).toEqual({ decision: 'accept' })
+    expect(t.requests).toHaveLength(1)
+
+    server.notify('turn/completed', {
+      threadId: 'thread-follow-full-ask',
+      turn: turn('turn-1', 'completed'),
+    })
+    await turnDone
+
+    const status = await connection.prompt('thread-follow-full-ask', [
+      { type: 'text', text: '/status' },
+    ])
+    expect(status.stopReason).toBe('end_turn')
+    const statusText = t
+      .entries()
+      .flatMap((entry) => (entry.kind === 'agent' ? [entry.markdown] : []))
+      .join('\n')
+    expect(statusText).toContain('**Approval:** on-request')
+    expect(statusText).toContain('**Sandbox:** danger-full-access')
+
+    // Switching explicitly to workspace-write disables Follow Codex, sends explicit overrides,
+    // and removes the follow-only danger-full-access-ask menu entry.
+    const switched = await connection.setConfigOption(
+      'thread-follow-full-ask',
+      'mode',
+      'workspace-write',
+    )
+    const switchedMode = switched.find((o) => o.id === 'mode')
+    expect(switchedMode?.value).toBe('workspace-write')
+    expect(switchedMode?.choices?.map((c) => c.value)).toEqual([
+      'read-only',
+      'workspace-write',
+      'agent',
+      'agent-full-access',
+    ])
+    expect(server.sent('thread/settings/update').at(-1)).toMatchObject({
+      threadId: 'thread-follow-full-ask',
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'workspaceWrite' },
+    })
+  })
+
+  it('syncs model changes via thread/settings/update, honors initialModel on thread/start, and preserves known model on warm resume (#7200)', async () => {
+    const { server, connection } = await connect()
+    const opened = await connection.newSession('/project')
+    expect(server.sent('thread/settings/update')).toHaveLength(0)
+
+    // 1. Switching model immediately pushes thread/settings/update without breaking Follow Codex.
+    const switched = await connection.setConfigOption(opened.sessionId, 'model', 'gpt-5.6-luna')
+    expect(switched.find((o) => o.id === 'model')?.value).toBe('gpt-5.6-luna')
+    expect(server.sent('thread/settings/update')).toHaveLength(1)
+    expect(server.sent('thread/settings/update')[0]).toMatchObject({
+      threadId: opened.sessionId,
+      model: 'gpt-5.6-luna',
+      collaborationMode: {
+        mode: 'default',
+        settings: { model: 'gpt-5.6-luna' },
+      },
+    })
+    expect(server.sent('thread/settings/update')[0]).not.toHaveProperty('approvalPolicy')
+    expect(server.sent('thread/settings/update')[0]).not.toHaveProperty('sandboxPolicy')
+
+    // 2. Setting the same model again is a no-op and sends no redundant update.
+    await connection.setConfigOption(opened.sessionId, 'model', 'gpt-5.6-luna')
+    expect(server.sent('thread/settings/update')).toHaveLength(1)
+
+    // 3. Warm resume carries the switched model to thread/resume; cold resume omits model.
+    await connection.resumeSession(opened.sessionId, '/project')
+    expect(server.sent('thread/resume')[0]).toMatchObject({
+      threadId: opened.sessionId,
+      model: 'gpt-5.6-luna',
+    })
+    await connection.resumeSession('thread-cold-unseen', '/project')
+    expect(server.sent('thread/resume')[1]).toMatchObject({
+      threadId: 'thread-cold-unseen',
+    })
+    expect(server.sent('thread/resume')[1]).not.toHaveProperty('model')
+
+    // 4. newSession honors explicit initialModel on thread/start.
+    await connection.newSession('/project', { initialModel: 'gpt-5.6-luna' })
+    expect(server.sent('thread/start').at(-1)).toMatchObject({
+      cwd: '/project',
+      model: 'gpt-5.6-luna',
+    })
+
+    // 5. After cancelling a turn mid-compaction and switching back to gpt-6.1-sol, both
+    //    thread/settings/update and the next turn/start use the newly selected model.
+    const firstTurn = connection.prompt(opened.sessionId, [{ type: 'text', text: 'first' }])
+    await until(() => server.sent('turn/start').length === 1)
+    server.notify('turn/started', { threadId: opened.sessionId, turn: turn('turn-1') })
+    server.notify('item/started', {
+      threadId: opened.sessionId,
+      turnId: 'turn-1',
+      item: { type: 'contextCompaction', id: 'cmp-1' },
+    })
+    await connection.cancel(opened.sessionId)
+    expect(server.sent('turn/interrupt').at(-1)).toEqual({
+      threadId: opened.sessionId,
+      turnId: 'turn-1',
+    })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-1', 'interrupted'),
+    })
+    expect((await firstTurn).stopReason).toBe('cancelled')
+
+    await connection.setConfigOption(opened.sessionId, 'model', 'gpt-6.1-sol')
+    expect(server.sent('thread/settings/update').at(-1)).toMatchObject({
+      threadId: opened.sessionId,
+      model: 'gpt-6.1-sol',
+      collaborationMode: {
+        mode: 'default',
+        settings: { model: 'gpt-6.1-sol' },
+      },
+    })
+    const secondTurn = connection.prompt(opened.sessionId, [{ type: 'text', text: 'continue' }])
+    await until(() => server.sent('turn/start').length === 2)
+    expect(server.sent('turn/start')[1]).toMatchObject({
+      threadId: opened.sessionId,
+      model: 'gpt-6.1-sol',
+      collaborationMode: {
+        mode: 'default',
+        settings: { model: 'gpt-6.1-sol' },
+      },
+    })
+    server.notify('turn/completed', {
+      threadId: opened.sessionId,
+      turn: turn('turn-2', 'completed'),
+    })
+    await secondTurn
+  })
+
+  it('does not deadlock setConfigOption(model) when an approval request blocks thread/settings/update (#7200)', async () => {
+    const { server, connection } = await connect()
+    const opened = await connection.newSession('/project')
+    let releaseApproval!: (answer: PermissionAnswer) => void
+    const target = threadTarget()
+    target.target.requestPermission = () =>
+      new Promise<PermissionAnswer>((resolve) => {
+        releaseApproval = resolve
+      })
+    connection.register(opened.sessionId, target.target)
+
+    let releaseUpdate!: () => void
+    server.on(
+      'thread/settings/update',
+      () =>
+        new Promise<Record<string, never>>((resolve) => {
+          releaseUpdate = () => resolve({})
+        }),
+    )
+
+    const approvalPromise = server.request('item/commandExecution/requestApproval', {
+      threadId: opened.sessionId,
+      turnId: 'turn-1',
+      itemId: 'cmd-1',
+      command: 'echo hi',
+      cwd: '/project',
+    })
+    await until(() => typeof releaseApproval === 'function')
+
+    const updated = await connection.setConfigOption(opened.sessionId, 'model', 'gpt-5.6-luna')
+    expect(updated.find((o) => o.id === 'model')?.value).toBe('gpt-5.6-luna')
+    await until(() => server.sent('thread/settings/update').length === 1)
+
+    releaseUpdate()
+    releaseApproval({ optionId: 'allow_once' })
+    await approvalPromise
+  })
+})
+
+describe('the workspace of a ChatGPT sign-in', () => {
+  it('tells two workspaces of one email apart and one workspace on two computers alike', async () => {
+    const folder = async (accountId: string | null, tokenEmail = 'me@example.com') => {
+      const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-codex-workspace-'))
+      const claims = Buffer.from(JSON.stringify({ email: tokenEmail })).toString('base64url')
+      if (accountId) {
+        await writeFile(
+          path.join(dir, 'auth.json'),
+          JSON.stringify({ tokens: { id_token: `h.${claims}.s`, account_id: accountId } }),
+        )
+      }
+      return dir
+    }
+    const read = async (dir: string, email = 'me@example.com') => {
+      try {
+        const server = new FakeAppServer()
+        server.on('initialize', () => ({ userAgent: 'kettu/0.180.0', codexHome: dir }))
+        server.on('account/read', () => ({
+          account: { type: 'chatgpt', email, planType: 'team' },
+          requiresOpenaiAuth: true,
+        }))
+        const h = hooks()
+        const connection = new CodexConnection(server.transport, h.value, {
+          spec: SPEC,
+          env: { HOME: '/home' },
+          platform: 'darwin',
+        })
+        await connection.initialize('1.2.3')
+        await until(() => h.accounts.length > 0)
+        return h.accounts[0]!
+      } finally {
+        await rm(dir, { recursive: true, force: true })
+      }
+    }
+    const first = await read(await folder('workspace-one'))
+    const again = await read(await folder('workspace-one'), 'Me@Example.com')
+    const second = await read(await folder('workspace-two'))
+    const colleague = await read(
+      await folder('workspace-one', 'you@example.com'),
+      'you@example.com',
+    )
+    expect(first.id).toMatch(/^[0-9a-f]{64}$/)
+    expect(again.id).toBe(first.id)
+    expect(new Set([first.id, second.id, colleague.id]).size).toBe(3)
+
+    // Without a sign-in file, or with one of another account, only the email tells the account.
+    expect((await read(await folder(null))).id).toBeUndefined()
+    expect((await read(await folder('workspace-one', 'old@example.com'))).id).toBeUndefined()
+  })
+})
+
+describe('leading <thinking> streaming with Codex marker stripping and turn abort (#10978)', () => {
+  it('splits split-chunk leading <thinking> into thought while preserving trailing kettu-next markers and flushing on abort', async () => {
+    const { server, connection } = await connect()
+    server.on('thread/start', (params) =>
+      threadResponse('thr-think', { cwd: params.cwd as string }),
+    )
+    let turnSeq = 0
+    server.on('turn/start', () => ({ turn: turn(`t${++turnSeq}`, 'inProgress') }))
+    await connection.newSession('/project')
+    const t = threadTarget()
+    connection.register('thr-think', t.target)
+
+    // 1. Streaming leading <thinking> + visible reply + trailing suggestion marker.
+    const turn1 = connection.prompt('thr-think', [{ type: 'text', text: 'check it' }])
+    await until(() => server.sent('turn/start').length === 1)
+    server.notify('turn/started', { threadId: 'thr-think', turn: turn('t1', 'inProgress') })
+    server.notify('item/started', {
+      threadId: 'thr-think',
+      turnId: 't1',
+      item: { type: 'agentMessage', id: 'm1', text: '', phase: 'final_answer' },
+    })
+    for (const delta of [
+      '<thin',
+      'king>**Checking ',
+      'repo**</thin',
+      'king>\n\nAll good.',
+      '\n<!--ket',
+      'tu-next: Run tests-->',
+    ]) {
+      server.notify('item/agentMessage/delta', {
+        threadId: 'thr-think',
+        turnId: 't1',
+        itemId: 'm1',
+        delta,
+      })
+      await tick()
+      const agents = t.entries().filter((e) => e.kind === 'agent')
+      for (const a of agents) {
+        expect(a.markdown).not.toContain('<thin')
+        expect(a.markdown).not.toContain('</thin')
+        expect(a.markdown).not.toContain('kettu-next')
+      }
+    }
+    server.notify('item/completed', {
+      threadId: 'thr-think',
+      turnId: 't1',
+      item: {
+        type: 'agentMessage',
+        id: 'm1',
+        text: '<thinking>**Checking repo**</thinking>\n\nAll good.\n<!--kettu-next: Run tests-->',
+        phase: 'final_answer',
+      },
+    })
+    server.notify('turn/completed', { threadId: 'thr-think', turn: turn('t1', 'completed') })
+    const res1 = await turn1
+    expect(res1.markerSuggestion).toEqual({ text: 'Run tests', status: 'hit' })
+    expect(
+      t.entries().map((e) => ({
+        kind: e.kind,
+        markdown: 'markdown' in e ? e.markdown : null,
+        streaming: 'streaming' in e ? e.streaming : null,
+      })),
+    ).toEqual([
+      { kind: 'thought', markdown: '**Checking repo**', streaming: false },
+      { kind: 'agent', markdown: 'All good.', streaming: false },
+    ])
+
+    // 2. Turn interrupted before item/completed flushes buffered leading <thinking> without losing content.
+    const turn2 = connection.prompt('thr-think', [{ type: 'text', text: 'aborted turn' }])
+    await until(() => server.sent('turn/start').length === 2)
+    server.notify('turn/started', { threadId: 'thr-think', turn: turn('t2', 'inProgress') })
+    server.notify('item/started', {
+      threadId: 'thr-think',
+      turnId: 't2',
+      item: { type: 'agentMessage', id: 'm2', text: '', phase: 'commentary' },
+    })
+    server.notify('item/agentMessage/delta', {
+      threadId: 'thr-think',
+      turnId: 't2',
+      itemId: 'm2',
+      delta: '<thinking>Halfway through</thin',
+    })
+    await tick()
+    server.notify('turn/completed', { threadId: 'thr-think', turn: turn('t2', 'interrupted') })
+    await turn2
+    const last = t.entries().at(-1)
+    expect(last).toMatchObject({
+      kind: 'thought',
+      markdown: 'Halfway through</thin',
+      streaming: false,
+    })
+
     connection.close()
   })
 })

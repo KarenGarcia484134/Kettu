@@ -8,6 +8,7 @@ import { constants as fsConstants } from 'node:fs'
 import { access, chmod, mkdtemp, rm, rmdir, type FileHandle } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { failureDetail, failureWords } from '../agent-host/download-failure'
 import {
   buildRangeHeaders,
   DAEMON_RESUME_DIR_NAME,
@@ -141,6 +142,10 @@ class CorruptPartError extends PackageDownloadError {
     super(message)
     this.name = 'CorruptPartError'
   }
+}
+
+function hostOf(url: string): string {
+  return URL.parse(url)?.host ?? url
 }
 
 function errorMessage(error: unknown): string {
@@ -325,12 +330,33 @@ export function defaultDaemonResumeDir(options?: {
     : path.join(tmpDir, RESUME_CACHE_DIR_NAME)
 }
 
+/** Active in-process downloads per resolved `resumeDir`, preventing concurrent `rmdir` races. */
+const activeResumeDirUsers = new Map<string, number>()
+/** In-flight `rmdir` cleanups per resolved `resumeDir` so a new download waits before recreating it. */
+const pendingResumeDirCleanup = new Map<string, Promise<void>>()
+
+function acquireResumeDirUser(resumeDir: string): string {
+  const key = path.resolve(resumeDir)
+  activeResumeDirUsers.set(key, (activeResumeDirUsers.get(key) ?? 0) + 1)
+  return key
+}
+
+function releaseResumeDirUser(key: string): number {
+  const next = (activeResumeDirUsers.get(key) ?? 1) - 1
+  if (next <= 0) {
+    activeResumeDirUsers.delete(key)
+    return 0
+  }
+  activeResumeDirUsers.set(key, next)
+  return next
+}
+
 async function resolvePrivateResumeDir(options: {
   tmpRoot: string
   explicitTmpDir?: string
   explicitResumeDir?: string
   onLog?: (message: string) => void
-}): Promise<{ dir: string; ephemeral: boolean }> {
+}): Promise<{ dir: string; ephemeral: boolean; lockKey: string | null }> {
   const candidates: string[] = []
   if (options.explicitResumeDir) {
     candidates.push(options.explicitResumeDir)
@@ -349,14 +375,23 @@ async function resolvePrivateResumeDir(options: {
   }
 
   for (const candidate of candidates) {
+    const lockKey = acquireResumeDirUser(candidate)
+    let holdLock = true
     try {
+      const pending = pendingResumeDirCleanup.get(lockKey)
+      if (pending) await pending
       await ensurePrivateResumeDir(candidate)
       await access(candidate, fsConstants.R_OK | fsConstants.W_OK | fsConstants.X_OK)
-      return { dir: candidate, ephemeral: false }
+      holdLock = false
+      return { dir: candidate, ephemeral: false, lockKey }
     } catch (error) {
       options.onLog?.(
         `Refusing unsafe or inaccessible resume directory ${candidate} (${errorMessage(error)}); using isolated fallback`,
       )
+    } finally {
+      if (holdLock) {
+        releaseResumeDirUser(lockKey)
+      }
     }
   }
 
@@ -365,7 +400,7 @@ async function resolvePrivateResumeDir(options: {
     await chmod(fallback, 0o700)
   }
   await ensurePrivateResumeDir(fallback)
-  return { dir: fallback, ephemeral: true }
+  return { dir: fallback, ephemeral: true, lockKey: null }
 }
 
 async function currentResumeState(
@@ -469,9 +504,11 @@ async function downloadFromSingleSource(
     let stallTimer: ReturnType<typeof setTimeout> | null = null
     let slowTimer: ReturnType<typeof setTimeout> | null = null
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
+    let answer: Response | undefined
     let handle: PackagePartHandle | null = null
     let activeMeta: PartResumeMeta | null = existing.meta
     let wroteBytes = existing.offset
+    let touchedPart = false
 
     const clearTimers = (): void => {
       if (connectTimer) {
@@ -500,6 +537,7 @@ async function downloadFromSingleSource(
         headers,
         signal: attemptAbort.signal,
       })
+      answer = response
 
       if (connectTimer) {
         clearTimeout(connectTimer)
@@ -556,9 +594,11 @@ async function downloadFromSingleSource(
 
       if (isAppend) {
         handle = await openPartHandle(partPath, 'append', wrapPartHandle)
+        touchedPart = true
         await handle.truncate(resumedFrom)
       } else {
         handle = await openPartHandle(partPath, 'truncate', wrapPartHandle)
+        touchedPart = true
       }
 
       activeMeta = {
@@ -757,7 +797,7 @@ async function downloadFromSingleSource(
           await removePartEntry(partPath, metaPath).catch(() => {})
         } else if (wroteBytes > 0 && activeMeta) {
           await writePartMeta(metaPath, { ...activeMeta, updatedAt: now() }).catch(() => {})
-        } else if (wroteBytes === 0) {
+        } else if (touchedPart && wroteBytes === 0) {
           await removePartEntry(partPath, metaPath).catch(() => {})
         }
       }
@@ -772,7 +812,12 @@ async function downloadFromSingleSource(
       ) {
         throw error
       }
-      throw new PackageDownloadError(`Could not download ${url}: ${errorMessage(error)}`)
+      const failure = failureWords(error, url, answer)
+      if (!failure.network) {
+        throw new PackageDownloadError(`Could not download ${url}: ${failure.log}`)
+      }
+      onLog?.(failureDetail(error))
+      throw new PackageDownloadError(`Could not download from ${hostOf(url)}: ${failure.log}`)
     } finally {
       clearTimers()
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
@@ -921,7 +966,7 @@ export async function downloadVerifiedPackage(
         if (options.signal?.aborted) throw options.signal.reason
         if (error instanceof UnsafeResumePathError) throw error
         const detail = errorMessage(error)
-        failures.push(detail)
+        failures.push(detail.replace(/\.$/, ''))
         if (error instanceof SlowSourceError) {
           slowFallbacks.push({ source: current.source, allowSlowFallback: false })
         }
@@ -944,9 +989,20 @@ export async function downloadVerifiedPackage(
   } finally {
     if (resolvedResume.ephemeral) {
       await rm(resumeDir, { recursive: true, force: true }).catch(() => {})
-    } else {
-      // Only succeeds if resumeDir is completely empty (preserves any valid partial `.part`).
-      await rmdir(resumeDir).catch(() => {})
+    } else if (resolvedResume.lockKey) {
+      const key = resolvedResume.lockKey
+      if (releaseResumeDirUser(key) === 0) {
+        // Only remove an empty resumeDir once no other in-process download uses it.
+        const cleanup = rmdir(resumeDir)
+          .catch(() => {})
+          .finally(() => {
+            if (pendingResumeDirCleanup.get(key) === cleanup) {
+              pendingResumeDirCleanup.delete(key)
+            }
+          })
+        pendingResumeDirCleanup.set(key, cleanup)
+        await cleanup
+      }
     }
   }
 }

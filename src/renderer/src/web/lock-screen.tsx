@@ -20,11 +20,13 @@ import {
   AlertDialogTitle,
 } from '@renderer/components/ui/alert-dialog'
 import { Button } from '@renderer/components/ui/button'
+import { DialogLedger } from '@renderer/components/ui/dialog-parts'
 import { Input } from '@renderer/components/ui/input'
 import { ProtectedSurface } from '@renderer/components/ui/protected-surface'
 import { Spinner } from '@renderer/components/ui/spinner'
 import { WebLockError, type WebLockManager } from './lock'
 import { RefreshCacheFooter } from './refresh-cache-action'
+import { clearBeat, setBeatInterval } from '@renderer/lib/beat'
 
 /**
  * Full-screen browser lock gate shown before the web client boots or immediately after locking.
@@ -37,7 +39,7 @@ export function WebLockScreen({
   lockManager: WebLockManager
   onUnlocked(): void
 }) {
-  const { t } = useTranslation('web')
+  const { t } = useTranslation(['web', 'common'])
   const [password, setPassword] = useState('')
   const [showPassword, setShowPassword] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -59,10 +61,10 @@ export function WebLockScreen({
 
   useEffect(() => {
     if (cooldownMs <= 0) return
-    const timer = window.setInterval(() => {
+    const timer = setBeatInterval(() => {
       setCooldownMs((prev) => Math.max(0, prev - 1000))
     }, 1000)
-    return () => window.clearInterval(timer)
+    return () => clearBeat(timer)
   }, [cooldownMs])
 
   useEffect(() => {
@@ -128,7 +130,7 @@ export function WebLockScreen({
   return (
     <ProtectedSurface surface="secret-entry" elevated>
       <main className="flex min-h-dvh items-center justify-center bg-app px-5 py-10 text-primary">
-        <div className="flex w-full max-w-sm flex-col gap-6">
+        <div className="flex w-full max-w-[calc(24rem*var(--ui-scale))] flex-col gap-6">
           <div className="flex flex-col items-start gap-4">
             <div className="flex items-center gap-3">
               <BrandIcon size={44} />
@@ -203,12 +205,29 @@ export function WebLockScreen({
           <RefreshCacheFooter />
         </div>
 
-        <AlertDialog open={confirmClear} onOpenChange={setConfirmClear}>
+        <AlertDialog protected surface="confirm" open={confirmClear} onOpenChange={setConfirmClear}>
           <AlertDialogContent>
             <AlertDialogHeader>
               <AlertDialogTitle>{t('lock.resetDialog.title')}</AlertDialogTitle>
               <AlertDialogDescription>{t('lock.resetDialog.description')}</AlertDialogDescription>
             </AlertDialogHeader>
+            <DialogLedger
+              rows={[
+                {
+                  label: t('common:dialog.cleared'),
+                  tone: 'gone',
+                  items: [
+                    t('lock.resetDialog.goesLock'),
+                    t('lock.resetDialog.goesPaired'),
+                    t('lock.resetDialog.goesSettings'),
+                  ],
+                },
+                {
+                  label: t('common:dialog.unaffected'),
+                  items: [t('lock.resetDialog.staysHost')],
+                },
+              ]}
+            />
             <AlertDialogFooter>
               <AlertDialogCancel disabled={clearing}>{t('pair.cancel')}</AlertDialogCancel>
               <AlertDialogAction

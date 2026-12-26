@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "types": ["node"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "skipLibCheck": true
+  },
+  "files": [
+    "index.d.ts",
+    "testing.d.ts",
+    "checks.mjs",
+    "testing.mjs",
+    "testing-computer.mjs",
+    "testing-sessions.mjs",
+    "testing.test.mjs"
+  ]
+}

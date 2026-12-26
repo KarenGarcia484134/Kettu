@@ -6,36 +6,14 @@ import {
   type GenUiHostTheme,
   type GenUiState,
 } from '@shared/genui'
+import { readFrameTheme, THEME_COLOR_TOKENS } from '@renderer/lib/frame-theme'
+import { watchFrameTheme } from '@renderer/lib/watch-frame-theme'
+import { lazyPart } from '@renderer/components/lazy-part'
 
-const THEME_TOKEN_NAMES = [
-  '--bg-app',
-  '--bg-surface',
-  '--bg-subtle',
-  '--bg-code-block',
-  '--bg-hover',
-  '--bg-raised',
-  '--border-default',
-  '--border-subtle',
-  '--border-strong',
-  '--text-primary',
-  '--text-secondary',
-  '--text-tertiary',
-  '--focus',
-  '--primary-from',
-  '--primary-hover-from',
-  '--primary-foreground',
-  '--success',
-  '--success-tint',
-  '--warning',
-  '--warning-tint',
-  '--danger',
-  '--danger-tint',
-  '--danger-border',
-  '--attention',
-  '--attention-dot',
-  '--merged',
-  '--agent-teal',
-] as const
+/** Loaded in a browser alone. */
+const GenUiShellFrame = lazyPart(() =>
+  import('./genui-shell-frame').then((module) => ({ default: module.GenUiShellFrame })),
+)
 
 interface DesktopGenUiBridge {
   openFrame(html: string): Promise<string>
@@ -52,24 +30,13 @@ function isDesktopClient(): boolean {
   return window.kettu?.client === 'desktop'
 }
 
+function hasFrameShell(): boolean {
+  return typeof window !== 'undefined' && window.kettu?.frameShell === true
+}
+
 function readHostTheme(): GenUiHostTheme {
-  if (typeof window === 'undefined' || typeof document === 'undefined') {
-    return { mode: 'light', vars: {} }
-  }
-  const root = document.documentElement
-  const attr = root.getAttribute('data-theme')
-  const mode: 'light' | 'dark' =
-    attr === 'dark' ||
-    (attr !== 'light' && window.matchMedia?.('(prefers-color-scheme: dark)').matches)
-      ? 'dark'
-      : 'light'
-  const style = window.getComputedStyle(root)
-  const vars: Record<string, string> = {}
-  for (const name of THEME_TOKEN_NAMES) {
-    const val = style.getPropertyValue(name).trim()
-    if (val) vars[name] = val
-  }
-  return { mode, vars }
+  const { mode, tokens } = readFrameTheme(THEME_COLOR_TOKENS)
+  return { mode, vars: tokens }
 }
 
 export interface GenUiHtmlFrameProps {
@@ -96,7 +63,9 @@ export interface GenUiHtmlFrameProps {
  * On desktop Electron, the assembled HTML is registered with main under a per-frame isolated
  * `kettu-genui://` origin URL (never `srcDoc`) so the subframe guard stays intact and the document
  * receives its own offline CSP header instead of inheriting the packaged window's `script-src 'self'`.
- * On web / SSR clients without Electron IPC, it falls back to `srcDoc`.
+ * A web client writes it into the empty document plugins' own pages are shown in, which has a policy
+ * of its own too. Where its server or the browser has none, or the card was stopped, the card's
+ * markup is shown without its script.
  */
 export const GenUiHtmlFrame = memo(function GenUiHtmlFrame({
   title,
@@ -120,6 +89,9 @@ export const GenUiHtmlFrame = memo(function GenUiHtmlFrame({
   const desktopGenUi = getDesktopGenUiBridge()
   // Never fall back to `srcDoc` on desktop Electron, which would trigger the main subframe guard.
   const useIsolatedSrc = desktopGenUi !== null || isDesktopClient()
+
+  const [stopped, setStopped] = useState<string | null>(null)
+  const useShell = !useIsolatedSrc && hasFrameShell() && stopped !== html
 
   const [initialSnapshot] = useState(() => ({
     state,
@@ -204,19 +176,12 @@ export const GenUiHtmlFrame = memo(function GenUiHtmlFrame({
 
   // Sync Kettu theme changes live into the iframe without reloading it.
   useEffect(() => {
-    if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return
-    const pushTheme = () => {
+    return watchFrameTheme(() => {
       iframeRef.current?.contentWindow?.postMessage(
         { channel: 'kettu-genui-host', token, type: 'theme', theme: readHostTheme() },
         '*',
       )
-    }
-    const observer = new MutationObserver(pushTheme)
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme', 'class', 'style'],
     })
-    return () => observer.disconnect()
   }, [token])
 
   // Receive validated bridge messages from this iframe instance only.
@@ -319,13 +284,29 @@ export const GenUiHtmlFrame = memo(function GenUiHtmlFrame({
     )
   }
 
+  if (useShell && srcDoc !== undefined) {
+    return (
+      <div className="ks-genui-html-wrap" style={{ minHeight: `${frameHeight}px` }}>
+        <GenUiShellFrame
+          key={html}
+          card={srcDoc}
+          title={title}
+          height={frameHeight}
+          frameRef={iframeRef}
+          onLoad={handleLoad}
+          onStop={() => setStopped(html)}
+        />
+      </div>
+    )
+  }
+
   return (
     <div className="ks-genui-html-wrap">
       <iframe
         ref={iframeRef}
         title={title}
         className="ks-genui-html-frame"
-        sandbox="allow-scripts"
+        sandbox=""
         allow=""
         referrerPolicy="no-referrer"
         srcDoc={srcDoc}

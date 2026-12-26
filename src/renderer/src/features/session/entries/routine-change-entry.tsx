@@ -12,7 +12,8 @@ import {
 import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
-import { WORKING_RUNS } from '@shared/routines'
+import { isHeldBack } from '@shared/routine-hold'
+import { WORKING_RUNS, type RoutineHold } from '@shared/routines'
 import type { RoutineAction, RoutineCardFields, RoutineChangeEntry as Entry } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { PermissionRequest } from '@renderer/components/affect/permission-request'
@@ -29,6 +30,7 @@ import { agentName } from '@renderer/stores/agents'
 import { useBotsStore } from '@renderer/stores/bots'
 import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
 import { openRoutine } from '@renderer/stores/view'
+import { useLevelName } from '@renderer/features/session/composer/level-name'
 import { useEntry, useEntryAnimation } from '../use-thread'
 import { revealWaiting } from './helpers'
 import { useSessionHost } from './session-host'
@@ -103,6 +105,7 @@ const FIELDS: Record<RoutineAction, readonly Field[]> = {
 
 /** Words for a Routine's settings, in the window's language, for the session's host. */
 function useWords(hostId: string | null) {
+  const levelName = useLevelName()
   const { t } = useTranslation('session')
   const { t: tr } = useTranslation('routines')
   const projects = useProjectsStore((s) => s.projects)
@@ -131,7 +134,11 @@ function useWords(hostId: string | null) {
         return findProjectForPath(projects, path)?.name ?? basename(routine.projectPath)
       }
       case 'agent':
-        return [agentName(routine.agentId, hostId), routine.model, routine.effort]
+        return [
+          agentName(routine.agentId, hostId),
+          routine.model,
+          routine.effort && levelName(routine.effort),
+        ]
           .filter(Boolean)
           .join(' · ')
       case 'scope':
@@ -281,7 +288,27 @@ function RoutineRows({ entry, hostId }: { entry: Entry; hostId: string | null })
         </div>
       )}
       {note && <p className="ks-routine-rows__note">{note}</p>}
+      {entry.hold && <HoldNote action={entry.action} hold={entry.hold} />}
     </div>
+  )
+}
+
+/** That someone outside asks, and how far the runs go for it, whatever the rows above say. */
+function HoldNote({ action, hold }: { action: RoutineAction; hold: RoutineHold }) {
+  const { t, i18n } = useTranslation('session')
+  if (!isHeldBack(hold) || (!hold.outside && action === 'delete')) return null
+  return (
+    <p className="ks-routine-rows__note">
+      {[
+        hold.outside && t('routineChange.outside'),
+        action !== 'delete' &&
+          t(`routineChange.${action === 'run' ? 'heldRun' : 'held'}_${hold.level}`),
+        action === 'run' && t('routineChange.heldOnce'),
+        (action === 'create' || action === 'update') && t('routineChange.heldOwn'),
+      ]
+        .filter(Boolean)
+        .join(i18n.language.startsWith('zh') ? '' : ' ')}
+    </p>
   )
 }
 

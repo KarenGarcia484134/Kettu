@@ -1,6 +1,9 @@
 // Themes: the file and package format, the tokens a theme may set, and the checks every file
 // passes before anything of it reaches a page.
 
+import type { ComponentId } from './theme-components/catalog'
+import { parseThemeLayout, type ThemeLayout } from './theme-components/layout'
+import type { ThemeComponentNote, ThemeComponentProblem } from './theme-components/files'
 import {
   findNodeAtLocation,
   parse as parseJsonc,
@@ -10,6 +13,7 @@ import {
   type ParseError,
 } from 'jsonc-parser'
 import contrastPairs from './contrast-pairs.json'
+import { readLocales as readListingLocales, type ListingManifestProblem } from './listing-manifest'
 import { NOTIFICATION_SOUND_SCENARIOS, type NotificationSoundScenario } from './notification-sounds'
 import { lineAtOffset, normalizePackageAssetPath, type ThemeAssetKind } from './theme-paths'
 import { THEME_VALUE_TOKENS, type ThemeTokenSpec } from './theme-tokens'
@@ -131,6 +135,11 @@ export const THEME_TOKENS = [
   'diff-add-word',
   'diff-del',
   'diff-del-word',
+  'diff-mod',
+  'diff-mod-word',
+  'diff-mod-accent',
+  'diff-gone',
+  'diff-gone-word',
   'code-success',
   'code-danger',
   'code-inline',
@@ -199,7 +208,10 @@ export const THEME_TOKENS = [
   'button-destructive-fg',
   'switch-off',
   'scrollbar-thumb-hover',
+  'scrollbar-thumb-active',
   'scrollbar-track',
+  'scrollbar-track-hover',
+  'scrollbar-track-active',
   'subagent-bg',
   'subagent-border',
   'subagent-done',
@@ -220,6 +232,95 @@ export const THEME_TOKENS = [
   'status-dot-idle',
   'status-dot-live',
   'status-dot-unread',
+  // Embedded renderers: terminal search & scrollbar, Mermaid diagrams, diff overrides, document canvas.
+  'terminal-selection-inactive',
+  'terminal-scrollbar',
+  'terminal-scrollbar-hover',
+  'terminal-scrollbar-active',
+  'terminal-match',
+  'terminal-match-fg',
+  'terminal-match-active',
+  'terminal-match-active-fg',
+  'diagram-node-bg',
+  'diagram-node-border',
+  'diagram-primary-bg',
+  'diagram-primary-border',
+  'diagram-primary-ink',
+  'diagram-cluster-bg',
+  'diagram-edge',
+  'diagram-label-bg',
+  'diff-bg',
+  'diff-modified',
+  'diff-gutter-fg',
+  'diff-separator-bg',
+  'diff-selection-bg',
+  'canvas',
+  'canvas-ink',
+  'comment-mark',
+  // Menu bar tray panel.
+  'tray-tile-bg',
+  'tray-ink',
+  'tray-accent',
+  'tray-fox',
+  'tray-pos',
+  'tray-danger',
+  'tray-warn-ink',
+  // Artifact kinds.
+  'kind-web',
+  'kind-canvas',
+  'kind-document',
+  'kind-slides',
+  'kind-sheet',
+  'kind-diagram',
+  // The colors of a diagram artifact's nodes, lanes and edges.
+  'diagram-gray-fill',
+  'diagram-gray-line',
+  'diagram-blue-fill',
+  'diagram-blue-line',
+  'diagram-green-fill',
+  'diagram-green-line',
+  'diagram-amber-fill',
+  'diagram-amber-line',
+  'diagram-red-fill',
+  'diagram-red-line',
+  'diagram-violet-fill',
+  'diagram-violet-line',
+  // Bot avatar palettes.
+  'bot-avatar-fox-paper',
+  'bot-avatar-slate-paper',
+  'bot-avatar-sage-paper',
+  'bot-avatar-indigo-paper',
+  'bot-avatar-amber-paper',
+  'bot-avatar-rose-paper',
+  'bot-avatar-cyan-paper',
+  'bot-avatar-plum-paper',
+  // Agent accent dots.
+  'agent-teal',
+  'agent-violet',
+  'agent-amber',
+  'agent-rose',
+  'agent-green',
+  'agent-slate',
+  // Project icons and folder icon.
+  'project-icon-red',
+  'project-icon-orange',
+  'project-icon-yellow',
+  'project-icon-green',
+  'project-icon-blue',
+  'project-icon-purple',
+  'project-icon-pink',
+  'project-icon-slate',
+  'project-folder-tab',
+  'project-folder-body',
+  // Panes, onboarding, composer effort and semantic fills.
+  'pane-agent',
+  'pane-asks',
+  'pane-you',
+  'onboarding-sky-top',
+  'onboarding-sky-low',
+  'composer-ultra-text',
+  'destructive-foreground',
+  'on-fill',
 ] as const
 export type ThemeToken = (typeof THEME_TOKENS)[number]
 
@@ -309,6 +410,9 @@ const THEME_FALLBACKS: readonly (readonly [ThemeToken, ThemeToken])[] = [
   ['button-destructive-fg', 'bg-surface'],
   ['switch-off', 'track'],
   ['scrollbar-thumb-hover', 'scrollbar-thumb'],
+  ['scrollbar-thumb-active', 'scrollbar-thumb-hover'],
+  ['scrollbar-track-hover', 'bg-hover'],
+  ['scrollbar-track-active', 'bg-selected'],
   ['subagent-bg', 'bg-surface'],
   ['subagent-border', 'border-subtle'],
   ['subagent-done', 'success'],
@@ -326,7 +430,94 @@ const THEME_FALLBACKS: readonly (readonly [ThemeToken, ThemeToken])[] = [
   ['status-dot-idle', 'border-strong'],
   ['status-dot-live', 'success'],
   ['status-dot-unread', 'control-on'],
+  // Plan limits and usage meters follow semantic palette tokens when omitted.
+  ['limit-ok', 'info'],
+  ['limit-warn', 'warning'],
+  ['limit-bad', 'danger'],
+  ['usage-green', 'success'],
+  ['usage-blue', 'info'],
+  ['usage-orange', 'attention-dot'],
+  ['usage-red', 'danger'],
+  // Embedded renderers: terminal, diagrams, and diffs.
+  ['terminal-background', 'bg-app'],
+  ['terminal-foreground', 'text-primary'],
+  ['terminal-match-fg', 'text-primary'],
+  ['terminal-match-active', 'control-on'],
+  ['terminal-match-active-fg', 'terminal-background'],
+  ['diagram-node-bg', 'bg-surface'],
+  ['diagram-node-border', 'border-default'],
+  ['diagram-primary-ink', 'text-primary'],
+  ['diagram-cluster-bg', 'bg-subtle'],
+  ['diagram-edge', 'border-strong'],
+  ['diagram-label-bg', 'bg-app'],
+  ['syntax-comment', 'text-tertiary'],
+  ['diff-bg', 'bg-code-block'],
+  ['diff-modified', 'control-on'],
+  ['diff-mod-accent', 'diff-modified'],
+  ['diff-gutter-fg', 'syntax-comment'],
+  ['diff-separator-bg', 'bg-subtle'],
+  ['diff-selection-bg', 'selection'],
+  // Menu bar tray panel.
+  ['tray-ink', 'text-primary'],
+  ['tray-accent', 'control-on'],
+  ['tray-fox', 'send'],
+  ['tray-pos', 'success'],
+  ['tray-danger', 'danger'],
+  ['tray-warn-ink', 'warning'],
+  // Artifact kinds.
+  ['kind-web', 'ansi-cyan'],
+  ['kind-canvas', 'ansi-magenta'],
+  ['kind-document', 'ansi-blue'],
+  ['kind-slides', 'attention'],
+  ['kind-sheet', 'success'],
+  ['kind-diagram', 'ansi-red'],
+  // Bot avatar palettes.
+  ['bot-avatar-fox-paper', 'attention-dot'],
+  ['bot-avatar-slate-paper', 'text-tertiary'],
+  ['bot-avatar-sage-paper', 'ansi-green'],
+  ['bot-avatar-indigo-paper', 'ansi-blue'],
+  ['bot-avatar-amber-paper', 'ansi-yellow'],
+  ['bot-avatar-rose-paper', 'ansi-red'],
+  ['bot-avatar-cyan-paper', 'ansi-cyan'],
+  ['bot-avatar-plum-paper', 'ansi-magenta'],
+  // Agent accent dots.
+  ['agent-teal', 'ansi-cyan'],
+  ['agent-violet', 'ansi-magenta'],
+  ['agent-amber', 'warning'],
+  ['agent-rose', 'danger'],
+  ['agent-green', 'success'],
+  ['agent-slate', 'text-tertiary'],
+  // Project icons and folder icon.
+  ['project-icon-red', 'ansi-red'],
+  ['project-icon-orange', 'attention-dot'],
+  ['project-icon-yellow', 'ansi-yellow'],
+  ['project-icon-green', 'ansi-green'],
+  ['project-icon-blue', 'ansi-blue'],
+  ['project-icon-purple', 'ansi-magenta'],
+  ['project-icon-pink', 'ansi-bright-magenta'],
+  ['project-icon-slate', 'text-tertiary'],
+  ['project-folder-tab', 'ansi-blue'],
+  // Panes, composer effort and semantic fills.
+  ['pane-agent', 'send'],
+  ['pane-asks', 'merged'],
+  ['pane-you', 'info'],
+  ['composer-ultra-text', 'ansi-magenta'],
+  ['destructive-foreground', 'bg-surface'],
 ]
+
+const TOAST_SURFACE_FALLBACKS: readonly (readonly [ThemeToken, ThemeToken])[] = [
+  ['toast', 'bg-surface'],
+  ['toast-foreground', 'text-primary'],
+  ['toast-success', 'success'],
+  ['toast-warning', 'warning'],
+  ['toast-info', 'info'],
+  ['toast-muted', 'text-tertiary'],
+]
+
+const hasColorValue = (colors: ThemeColors, token: ThemeToken): boolean => {
+  const value = colors[token]
+  return typeof value === 'string' && value.trim() !== ''
+}
 
 /**
  * The tokens a theme's variant leaves out that take another from its palette, each with the
@@ -334,11 +525,25 @@ const THEME_FALLBACKS: readonly (readonly [ThemeToken, ThemeToken])[] = [
  */
 export function themeFallbacks(colors: ThemeColors): [ThemeToken, ThemeToken][] {
   const taken = new Set<ThemeToken>()
-  return THEME_FALLBACKS.flatMap(([token, from]) => {
-    if (colors[token] !== undefined || (colors[from] === undefined && !taken.has(from))) return []
+  const base = THEME_FALLBACKS.flatMap(([token, from]) => {
+    if (hasColorValue(colors, token) || (!hasColorValue(colors, from) && !taken.has(from))) {
+      return []
+    }
     taken.add(token)
-    return [[token, from]]
+    return [[token, from] as [ThemeToken, ThemeToken]]
   })
+  // Derive toast-* from the theme's surface palette only when the theme sets bg-surface and
+  // leaves `toast` unset, so custom dark toasts and minimal themes never mix opposite polarities.
+  if (!hasColorValue(colors, 'toast') && hasColorValue(colors, 'bg-surface')) {
+    for (const [token, from] of TOAST_SURFACE_FALLBACKS) {
+      if (hasColorValue(colors, token) || (!hasColorValue(colors, from) && !taken.has(from))) {
+        continue
+      }
+      taken.add(token)
+      base.push([token, from])
+    }
+  }
+  return base
 }
 
 /** The tokens a theme's tile draws, which the catalog's index carries for each theme. */
@@ -354,6 +559,13 @@ export const PREVIEW_TOKENS = [
   'primary-from',
   'primary-to',
   'primary-foreground',
+] as const satisfies readonly ThemeToken[]
+
+/** What a listing's summary gives besides, for its picture: the accent, the text and the code. */
+export const LISTING_PREVIEW_TOKENS = [
+  'send',
+  'text-primary',
+  'bg-code-block',
 ] as const satisfies readonly ThemeToken[]
 
 /**
@@ -639,8 +851,12 @@ export interface Theme {
   version?: string
   license?: string
   description?: string
-  /** Package-relative preview image path under `assets/`. */
+  /** Package-relative preview image path under `assets/`; read as the image of the theme's own mode. */
   preview?: string
+  /** Name and description by language: `{ "zh-CN": { "name": "…", "description": "…" } }`. */
+  locales?: Record<string, { name?: string; description?: string }>
+  /** Package-relative preview images under `assets/`, one per color mode. */
+  previews?: Partial<Record<ThemeMode, string>>
   /** Shared by both variants; a role left out keeps the built-in theme's face. */
   fonts?: ThemeFonts
   tokens?: ThemeValueTokens
@@ -650,6 +866,10 @@ export interface Theme {
   sounds?: ThemeSounds
   /** Declarative user-facing theme options (format 2). */
   options?: ThemeOption[]
+  /** How groups of the interface are arranged; the user's own arrangement wins. */
+  layout?: ThemeLayout
+  /** The oldest Kettu this theme works with. */
+  minKettuVersion?: string
   light?: ThemeVariant
   dark?: ThemeVariant
 }
@@ -660,6 +880,19 @@ export function themePinnedMode(theme: Theme | null): ThemeMode | null {
   if (theme.light && !theme.dark) return 'light'
   if (theme.dark && !theme.light) return 'dark'
   return null
+}
+
+/**
+ * The package preview image to show for `mode`: that mode's `previews` entry, a single-mode
+ * theme's own image, then the older single `preview`; null when the theme ships none, so the
+ * caller renders the real interface instead.
+ */
+export function themePreviewAsset(theme: Theme | null, mode: ThemeMode): string | null {
+  if (!theme) return null
+  const own = themePinnedMode(theme)
+  return (
+    theme.previews?.[mode] ?? (own ? theme.previews?.[own] : undefined) ?? theme.preview ?? null
+  )
 }
 
 /** The variant for `mode`, falling back to the single variant a single-mode theme defines. */
@@ -732,6 +965,8 @@ export type ThemeFileError =
   | ({ code: 'not-theme' } & ThemeErrorLocation)
   | ({ code: 'not-package' } & ThemeErrorLocation)
   | ({ code: 'newer-format' } & ThemeErrorLocation)
+  // `version`: the Kettu the theme asks for.
+  | ({ code: 'newer-kettu'; version: string } & ThemeErrorLocation)
   | ({ code: 'reserved-name' } & ThemeErrorLocation)
   | ({ code: 'missing-variant'; variant: ThemeMode } & ThemeErrorLocation)
   // `path` names the field, such as `version` or `dark.code`.
@@ -747,6 +982,7 @@ export type ThemeFileError =
   | ({ code: 'css-import' } & ThemeErrorLocation)
   | ({ code: 'css-at-rule'; rule: string } & ThemeErrorLocation)
   | ({ code: 'css-url' } & ThemeErrorLocation)
+  /** Only from hosts before 0.1.98, which refused text in `content`. */
   | ({ code: 'css-content' } & ThemeErrorLocation)
 
 export interface ThemeAssetRef {
@@ -806,8 +1042,16 @@ export interface InstalledTheme {
   plugin?: { id: string; title: string }
   /** True when this theme package includes a validated `theme.css`. */
   hasCss?: boolean
+  /** Parts of the interface this theme draws with its own templates. */
+  components?: ComponentId[]
+  /** Components that do not read, so Kettu draws them itself. */
+  componentProblems?: ThemeComponentProblem[]
+  /** What its author should put right in components that Kettu draws all the same. */
+  componentNotes?: ThemeComponentNote[]
   /** Validated relative paths of assets in `assets/`. */
   assets?: string[]
+  /** How often its files changed on disk since Kettu first read them; clients then read them anew. */
+  edits?: number
 }
 
 export type ThemeLoadFailure =
@@ -944,7 +1188,16 @@ const POSITION_KEYWORDS = new Set([
 ])
 const POSITION_PERCENT = /^([+-]?(?:\d+(?:\.\d*)?|\.\d+))%\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+))%$/
 
-const TOP_KEYS_V1 = new Set(['kettuTheme', 'name', 'author', 'version', 'fonts', 'light', 'dark'])
+const TOP_KEYS_V1 = new Set([
+  'kettuTheme',
+  'name',
+  'author',
+  'version',
+  'locales',
+  'fonts',
+  'light',
+  'dark',
+])
 const TOP_KEYS_V2 = new Set([
   'kettuTheme',
   'name',
@@ -953,6 +1206,8 @@ const TOP_KEYS_V2 = new Set([
   'license',
   'description',
   'preview',
+  'locales',
+  'previews',
   'fonts',
   'tokens',
   'backgrounds',
@@ -960,9 +1215,12 @@ const TOP_KEYS_V2 = new Set([
   'icons',
   'sounds',
   'options',
+  'layout',
+  'minKettuVersion',
   'light',
   'dark',
 ])
+const KETTU_VERSION = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/
 const OPTION_BASE_KEYS = new Set([
   'id',
   'type',
@@ -1452,6 +1710,36 @@ export function parseThemeFile(source: string, options: ParseThemeOptions = {}):
       if (preview === null) return fail({ code: 'invalid-field', path: 'preview' }, ['preview'])
       theme.preview = preview
     }
+    if (raw['previews'] !== undefined) {
+      const rawPreviews = raw['previews']
+      if (!isRecord(rawPreviews)) {
+        return fail({ code: 'invalid-field', path: 'previews' }, ['previews'])
+      }
+      const previews: Partial<Record<ThemeMode, string>> = {}
+      for (const key of Object.keys(rawPreviews)) {
+        if (!(THEME_MODES as readonly string[]).includes(key)) {
+          ignore(`previews.${key}`)
+          continue
+        }
+        const mode = key as ThemeMode
+        const asset = trackAsset(rawPreviews[mode], IMAGE_KINDS, `previews.${mode}`, [
+          'previews',
+          mode,
+        ])
+        if (asset === null) {
+          return fail({ code: 'invalid-field', path: `previews.${mode}` }, ['previews', mode])
+        }
+        previews[mode] = asset
+      }
+      if (previews.light || previews.dark) theme.previews = previews
+    }
+  }
+  if (raw['locales'] !== undefined) {
+    // A locale that does not read is ignored like an unknown key: it only names the theme.
+    const read: ListingManifestProblem[] = []
+    const locales = readListingLocales(raw['locales'], read)
+    if (read.length > 0) ignore('locales')
+    if (Object.keys(locales).length > 0) theme.locales = locales
   }
 
   const parseValueTokens = (
@@ -2484,8 +2772,60 @@ export function parseThemeFile(source: string, options: ParseThemeOptions = {}):
 
     if (parsedOptions.length > 0) theme.options = parsedOptions
   }
+  if (isV2 && raw['layout'] !== undefined) {
+    const layout = parseThemeLayout(raw['layout'], ignore)
+    if (Object.keys(layout).length > 0) theme.layout = layout
+  }
+  if (isV2 && raw['minKettuVersion'] !== undefined) {
+    const wanted = raw['minKettuVersion']
+    if (typeof wanted === 'string' && KETTU_VERSION.test(wanted)) theme.minKettuVersion = wanted
+    else ignore('minKettuVersion')
+  }
 
   return { ok: true, theme, ignored, assetRefs }
+}
+
+/**
+ * Reads and checks a standalone single-file theme JSON manifest, rejecting manifests that
+ * reference external package assets under `assets/`.
+ */
+export function parseStandaloneThemeFile(
+  source: string,
+  options: ParseThemeOptions = {},
+): ThemeFileResult {
+  const result = parseThemeFile(source, options)
+  if (!result.ok) return result
+  if (result.assetRefs.length > 0) {
+    const first = result.assetRefs[0]!
+    return {
+      ok: false,
+      error: {
+        code: 'missing-asset',
+        asset: first.asset,
+        file: options.file ?? 'theme.json',
+        line: first.line,
+      },
+    }
+  }
+  return result
+}
+
+/** Whether a parsed theme manifest references any external package assets under `assets/`. */
+export function themeHasAssetRefs(theme: Theme): boolean {
+  const parsed = parseThemeFile(serializeThemeManifest({ ...theme, format: THEME_FORMAT }))
+  return parsed.ok && parsed.assetRefs.length > 0
+}
+
+/**
+ * Whether an installed theme requires full package export (folder or `.zip`) instead of a
+ * standalone single-file `.json`, because it ships `theme.css`, package assets, or asset refs.
+ */
+export function themeNeedsPackageExport(
+  installed: Pick<InstalledTheme, 'theme' | 'hasCss' | 'assets'>,
+): boolean {
+  if (installed.hasCss) return true
+  if (installed.assets && installed.assets.length > 0) return true
+  return themeHasAssetRefs(installed.theme)
 }
 
 /** A color in sRGB, each channel from 0 to 1. */

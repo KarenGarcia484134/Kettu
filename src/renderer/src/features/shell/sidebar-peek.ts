@@ -4,6 +4,7 @@ import {
   isEventInsideProtectedContainers,
   isNodeInsideProtectedContainers,
 } from '@renderer/lib/protected-surface'
+import { useCompletedSelection } from '@renderer/stores/completed-selection'
 import { useOverlayStore } from '@renderer/stores/overlays'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
 import { useViewStore } from '@renderer/stores/view'
@@ -110,6 +111,7 @@ export function useSidebarPeek(frame: RefObject<HTMLElement | null>): void {
     const regions = [
       root?.querySelector('.ui-as-app > .ui-as-side'),
       root?.querySelector('.ui-as-corner__tools'),
+      root?.querySelector('.ui-as-corner > .kettu-side-head-actions'),
     ].filter((element): element is Element => !!element)
     const enter = (event: Event): void => {
       if ((event as PointerEvent).pointerType === 'touch') return
@@ -183,6 +185,8 @@ export function useSidebarPeek(frame: RefObject<HTMLElement | null>): void {
 
     // Before the page's own handlers, so Escape that closes a menu or dialog leaves the sidebar.
     const escape = (event: KeyboardEvent): void => {
+      // Escape first ends selecting in Activity's Completed section.
+      if (useCompletedSelection.getState().active) return
       if (event.key === 'Escape' && useViewStore.getState().sidebarPeek === 'open' && !held())
         hide()
     }

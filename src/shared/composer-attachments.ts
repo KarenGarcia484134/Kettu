@@ -1,4 +1,7 @@
-// Pure helpers for picking the visible composer attachment to remove on empty-box Backspace.
+// Pure helpers for selecting, then removing, the last visible composer attachment on empty-box Backspace
+// and checking composer attachment capacity before restoring queued attachments.
+
+import { ATTACHMENT_LIMIT } from './attachments'
 
 export interface KeyedAttachment {
   key: string
@@ -43,8 +46,8 @@ export function lastVisibleComposerAttachment<T extends KeyedAttachment>(
 }
 
 /**
- * Picks the last visible attachment to remove when Backspace is pressed in an empty prompt box,
- * or returns null when the key must not delete an attachment.
+ * Picks the last visible attachment a Backspace in an empty prompt box is about, or returns null
+ * when the key must not touch an attachment.
  */
 export function resolveEmptyBackspaceAttachment<T extends KeyedAttachment>({
   event,
@@ -66,6 +69,59 @@ export function resolveEmptyBackspaceAttachment<T extends KeyedAttachment>({
   if (text.length !== 0) return null
   if (selection !== null && (selection.from !== 0 || selection.to !== 0)) return null
   return lastVisibleComposerAttachment(attachments, hidden)
+}
+
+export type BackspaceAttachmentStep<T> =
+  /** The first press selects the attachment; a second one on it removes it. */
+  | { kind: 'select' | 'remove'; attachment: T }
+  /** A held key's repeats, which neither remove an attachment nor drop the selection. */
+  | { kind: 'hold' }
+  /** Any other key, which drops the selection and does what it always does. */
+  | { kind: 'clear' }
+
+/** What a key pressed in the prompt box does to its attachments, `selected` being the picked one. */
+export function backspaceAttachmentStep<T extends KeyedAttachment>(
+  input: EmptyBackspaceAttachmentInput<T> & { selected: string | null },
+): BackspaceAttachmentStep<T> {
+  const { event, selected } = input
+  if (selected !== null && event.key === 'Backspace' && event.repeat) return { kind: 'hold' }
+  const attachment = resolveEmptyBackspaceAttachment(input)
+  if (!attachment) return { kind: 'clear' }
+  return { kind: attachment.key === selected ? 'remove' : 'select', attachment }
+}
+
+/**
+ * Lets one press of Backspace or Delete in the attachment row remove one attachment, however long
+ * it is held. Removing moves the focus, to the next attachment or to the text, so the repeats of
+ * that press are held off wherever they arrive.
+ */
+export class AttachmentRemovalKey {
+  private held: string | null = null
+
+  /** What a key does in the row: `hold` for a repeat, null for a key that removes nothing. */
+  press(event: Pick<BackspaceAttachmentKey, 'key' | 'repeat'>): 'remove' | 'hold' | null {
+    if (event.key !== 'Backspace' && event.key !== 'Delete') return null
+    if (event.repeat) return 'hold'
+    this.held = event.key
+    return 'remove'
+  }
+
+  /** Whether a key that reached the text is still the press that removed an attachment. */
+  holds(event: Pick<BackspaceAttachmentKey, 'key' | 'repeat'>): boolean {
+    if (!event.repeat) this.held = null
+    return this.held !== null && this.held === event.key
+  }
+}
+
+/** Puts a removed item back at its old place, or at the end of a list that got shorter since. */
+export function putBackAt<T extends KeyedAttachment>(
+  items: readonly T[],
+  item: T,
+  index: number,
+): T[] {
+  if (items.some((other) => other.key === item.key)) return [...items]
+  const at = Math.min(Math.max(0, index), items.length)
+  return [...items.slice(0, at), item, ...items.slice(at)]
 }
 
 const HOST_PATH_PREFIX = 'kettu-host:'
@@ -216,4 +272,20 @@ export function resolveVisibleAttachmentHiddenKeys(
   attachmentsDisabled: boolean,
 ): ReadonlySet<string> | undefined {
   return attachmentsDisabled ? undefined : hidden
+}
+
+/**
+ * Returns how many queued attachments would exceed `limit` when merged into a draft that already
+ * holds `existingCount` attachments. Returns 0 when the queued message carries no attachments or
+ * all of them fit within `limit`.
+ */
+export function queuedAttachmentOverflow(
+  existingCount: number,
+  incomingCount: number,
+  limit = ATTACHMENT_LIMIT,
+): number {
+  if (incomingCount <= 0) return 0
+  const safeExisting = Math.max(0, existingCount)
+  const total = safeExisting + incomingCount
+  return total > limit ? total - limit : 0
 }

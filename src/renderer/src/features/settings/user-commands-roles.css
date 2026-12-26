@@ -1,5 +1,22 @@
 /* User-authored Commands & Roles controls in Settings > Agents */
 
+.k-user-cr-row {
+  display: flex;
+  flex-direction: column;
+}
+.k-user-cr__tile {
+  display: inline-grid;
+  place-items: center;
+  width: calc(30px * var(--ui-scale));
+  height: calc(30px * var(--ui-scale));
+  border-radius: calc(var(--radius) * 5 / 3);
+  background: var(--chip);
+  color: var(--muted);
+  flex: none;
+}
+.k-user-cr__expand {
+  padding: 0 14px 12px;
+}
 .k-user-cr {
   display: flex;
   flex-direction: column;
@@ -25,7 +42,7 @@
   justify-content: space-between;
   gap: calc(10px * var(--spacing-scale));
   padding: 8px 10px;
-  font-size: calc(12.5px * var(--type-scale-small));
+  font-size: calc(12.5px * var(--type-scale-small) * var(--ui-scale));
 }
 .k-user-cr__item + .k-user-cr__item {
   border-top: calc(var(--border-width) * 0.5) solid var(--border-subtle);

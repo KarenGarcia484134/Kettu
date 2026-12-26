@@ -8,7 +8,12 @@ import path from 'node:path'
 import { parse as parseToml } from '@decimalturn/toml-patch'
 import type { AgentProviderBinding, AgentProvidersConfig } from '@shared/agent-providers'
 import type { Platform } from '@shared/platform'
-import type { ProviderAuthKind, ProviderEndpoints, ProviderProtocol } from '@shared/providers'
+import {
+  freeProviderName,
+  type ProviderAuthKind,
+  type ProviderEndpoints,
+  type ProviderProtocol,
+} from '@shared/providers'
 import type { AgentId, HarnessId } from '@shared/thread'
 import { resolveCodexHome } from '../codex/originator'
 import { getEnv, type Env } from '../find-command'
@@ -16,9 +21,10 @@ import { isObject, readSettings } from '../settings-file'
 import {
   hostLabelOf,
   matchPresetByEndpoint,
-  matchesEndpointMap,
+  matchExistingProvider,
   parseAnthropicCustomHeaders,
 } from './backup'
+import { importedClaudeWindow } from './model-facts'
 import type { ProviderLibraryPort, ProviderPresetHint } from './port'
 
 const OFFICIAL_ANTHROPIC_URL = 'https://api.anthropic.com'
@@ -195,6 +201,7 @@ export async function migrateLegacyAgentApiKeys(params: {
     port.listProviders().catch(() => []),
   ])
   const knownProviders = [...existingProviders]
+  const readKey = (providerId: string) => port.readProviderKey(providerId)
 
   for (const agent of candidates) {
     try {
@@ -227,17 +234,15 @@ export async function migrateLegacyAgentApiKeys(params: {
         const fastModel =
           nonEmpty(env.ANTHROPIC_SMALL_FAST_MODEL) ?? nonEmpty(env.ANTHROPIC_DEFAULT_HAIKU_MODEL)
         const subagentModel = nonEmpty(env.CLAUDE_CODE_SUBAGENT_MODEL)
-        const contextWindow =
-          positiveInt(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS) ??
-          positiveInt(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW)
+        const contextWindow = importedClaudeWindow(env, model)
 
         const endpoints: ProviderEndpoints = { anthropic: baseUrl }
-        const existing = knownProviders.find((item) => matchesEndpointMap(baseUrl, item.endpoints))
+        const existing = await matchExistingProvider(baseUrl, rawKey, knownProviders, readKey)
         const guessed = guessProviderName(baseUrl, 'Anthropic API', presets)
         const provider =
           existing ??
           (await port.importProvider({
-            name: guessed.name,
+            name: freeProviderName(guessed.name, knownProviders),
             ...(guessed.presetId ? { presetId: guessed.presetId } : {}),
             endpoints,
             key: rawKey,
@@ -261,7 +266,6 @@ export async function migrateLegacyAgentApiKeys(params: {
             mainModel: model,
             ...(fastModel && fastModel !== model ? { fastModel } : {}),
             ...(subagentModel && subagentModel !== model ? { subagentModel } : {}),
-            ...(contextWindow ? { contextWindow } : {}),
           }
           migrated.push({
             agentId: agent.agentId,
@@ -299,12 +303,12 @@ export async function migrateLegacyAgentApiKeys(params: {
         const model = tomlInfo.model ?? DEFAULT_CODEX_MODEL
         const authKind: ProviderAuthKind = tomlInfo.authKind ?? 'bearer'
         const endpoints: ProviderEndpoints = { [protocol]: baseUrl }
-        const existing = knownProviders.find((item) => matchesEndpointMap(baseUrl, item.endpoints))
+        const existing = await matchExistingProvider(baseUrl, rawKey, knownProviders, readKey)
         const guessed = guessProviderName(baseUrl, 'OpenAI', presets)
         const provider =
           existing ??
           (await port.importProvider({
-            name: guessed.name,
+            name: freeProviderName(guessed.name, knownProviders),
             ...(guessed.presetId ? { presetId: guessed.presetId } : {}),
             endpoints,
             key: rawKey,
@@ -325,7 +329,6 @@ export async function migrateLegacyAgentApiKeys(params: {
           const binding: AgentProviderBinding = {
             providerId: provider.id,
             mainModel: model,
-            ...(tomlInfo.contextWindow ? { contextWindow: tomlInfo.contextWindow } : {}),
           }
           migrated.push({
             agentId: agent.agentId,

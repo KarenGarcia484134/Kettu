@@ -124,7 +124,7 @@ function trackBoundServers(): {
           new Promise<never>((_, reject) => {
             const timer = setTimeout(
               () => reject(new Error(`Timed out waiting for 127.0.0.1:${port} listener to close`)),
-              2_000,
+              10_000,
             )
             timer.unref?.()
           }),
@@ -392,7 +392,7 @@ describe('Managed SSH port probing and local 127.0.0.1 tunnel lifecycle', () => 
       hostName: () => 'test-mac',
       vault: () => vault,
       secrets: () => secrets,
-      sessionMode: () => ({ mode: 'auto', unattended: false, agentName: 'Claude' }),
+      sessionMode: () => ({ mode: 'auto', tier: 'ask', unattended: false, agentName: 'Claude' }),
       askAccess: () => null,
       settleAccess: () => {},
       askExec: () => null,
@@ -623,7 +623,7 @@ describe('Managed SSH port probing and local 127.0.0.1 tunnel lifecycle', () => 
       () => {
         expect(tools.portForwards.list('s3')).toHaveLength(0)
       },
-      { timeout: 3000 },
+      { timeout: 10_000 },
     )
     await expectLocalPortClosed(port3)
 

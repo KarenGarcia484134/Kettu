@@ -1,5 +1,6 @@
 // The four figures under the plan limits: tokens, requests, the estimated cost and what came from
-// the prompt cache, whatever the metric, each set against the period before.
+// the prompt cache, whatever the metric, each set against the period before. Pointing at a chart
+// reads it in the card's top line.
 
 import { useMemo, useState, type PointerEvent, type ReactNode } from 'react'
 import {
@@ -10,39 +11,45 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { Trans } from '@renderer/components/trans'
-import type { UsageScope } from '@shared/usage'
+import type { TokenParts, UsageScope } from '@shared/usage'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
+import { known, plain } from '@renderer/features/theme-components/data'
+import { ThemePart } from '@renderer/features/theme-components/theme-part'
 import { useTokenUnit } from '@renderer/hooks/use-token-unit'
-import { clockTime, percent, tokens, usd } from '@renderer/lib/format'
+import { clockTime, exactTurnCost, percent, tokens, usd } from '@renderer/lib/format'
 import type { UsagePage as PageData } from '@renderer/stores/usage'
-import { ChartTip, TipRow } from './chart'
+import { useBarReading } from './bar-reading'
+import { Bars } from './bars'
 import { Count } from './count'
 import {
   addDays,
   change,
+  costBefore,
   dayTotals,
   figures,
   fromCache,
+  hourBars,
   metricKind,
   metricValue,
-  tokenParts,
   trend,
   type AgentFilter,
   type DayTotal,
   type Metric,
   type TokenPart,
 } from './model'
-import { COMPOSITION, PART_COLOR, rectIn, topRounded } from './plot'
+import { COMPOSITION, PART_COLOR } from './plot'
 import { changePercent, dayText, sharePercent, usePeriodText, useRangeText } from './text'
 
-/** The days the small bars show for a one-day range, whose trend is by hour: the week to it. */
+/** The days the bars show for a one-day range, whose trend is by hour: the week to it. */
 const WEEK = 7
-const BARS_WIDTH = 96
-const BARS_HEIGHT = 30
 
-/** One day's totals per hour, the hour starts they were summed over, and whether clocks change. */
+/**
+ * One day's totals per hour, or a plan window's per hour or part of a day, the starts they were
+ * summed over, and whether clocks change.
+ */
 export interface HourTotals {
+  unit: 'hour' | 'day'
   totals: DayTotal[]
   starts: number[]
   zoned: boolean
@@ -59,10 +66,10 @@ export function FigureCards({
   onMetricChange,
 }: {
   page: PageData
-  /** The page's days for the agents the filter keeps. */
+  /** The page's days, or a plan window's own periods, for the agents the filter keeps. */
   days: DayTotal[]
   hours: HourTotals | null
-  /** The end of the hour under way, for a one-day range. */
+  /** The end of the period under way in `hours`. */
   begun: number
   agent: AgentFilter
   scope: UsageScope
@@ -90,63 +97,82 @@ export function FigureCards({
     return null
   }, [compare, days, page.sameTime, agent])
 
-  // The small bars: the week up to a one-day range, else the trend's periods.
+  // The bars: a plan window's periods so far, the week up to a one-day range, else the trend's.
+  const window = page.filters.range.kind === 'window' ? hours : null
   const week = useMemo(
     () =>
-      hours
+      hours && !window
         ? days.filter((d) => d.day >= addDays(range.from, 1 - WEEK) && d.day <= range.from)
         : null,
-    [hours, days, range.from],
+    [hours, window, days, range.from],
   )
   const periods = useMemo(() => {
     const of = (metric: Metric) =>
-      week
-        ? week.map((d) => ({
-            from: d.day,
-            to: addDays(d.day, 1),
-            total: metricValue(d.parts, metric, scope) ?? 0,
-          }))
-        : trend(days, range, page.firstDay, metric, scope).bars
+      window
+        ? hourBars(window.totals, window.starts, metric, scope).filter((bar) => bar.from < begun)
+        : week
+          ? week.map((d) => ({
+              from: d.day,
+              to: addDays(d.day, 1),
+              total: metricValue(d.parts, metric, scope) ?? 0,
+            }))
+          : trend(days, range, page.firstDay, metric, scope).bars
     return { tokens: of('tokens'), requests: of('requests'), cost: of('cost') }
-  }, [week, days, range, page.firstDay, scope])
-  const unit = week ? 'day' : trend(days, range, page.firstDay).unit
-  const labels = usePeriodText(unit, periods.tokens).long
-  const caption = t(`figures.bars.${unit}`, {
-    count: periods.tokens.length,
-  })
+  }, [window, begun, week, days, range, page.firstDay, scope])
+  const unit = window ? window.unit : week ? 'day' : trend(days, range, page.firstDay).unit
+  const labels = usePeriodText(unit, periods.tokens, window?.zoned)
 
   const used = facts.activeDays > 0
   const requests = metricValue(facts.parts, 'requests', scope) ?? 0
   const cost = facts.parts.cost
-  const per = hours ? 'hour' : 'day'
-  const perPeriod = (value: number) => (span.activeDays > 0 ? value / span.activeDays : null)
+  const per = hours?.unit ?? 'day'
+  const perPeriod = (value: number) => (span.activePeriods > 0 ? value / span.activePeriods : null)
   const unpriced = facts.parts.unpricedTokens
   const cache = fromCache(facts.parts)
 
-  /** The line that sets a figure against the period before, or says since when it counts. */
-  const versus = (current: number, previous: number | null): Versus | null => {
+  /**
+   * The line that sets a figure against the period before, or says since when it counts; `unknown`
+   * says why it cannot be compared, in short for the card and in full.
+   */
+  const versus = (
+    current: number,
+    previous: number | null,
+    unknown: { line: string; text: string } | null = null,
+  ): Versus | null => {
     if (compare.kind === 'since') {
-      return { line: t('figures.since', { date: dayText(compare.from) }), when: null }
+      const text = t('figures.since', { date: dayText(compare.from) })
+      return { line: text, text, when: null }
     }
-    if (previous === null) return null
-    const shift = change(current, previous)
+    if (previous === null || compare.kind === 'none') return null
+    const shift = unknown === null ? change(current, previous) : null
+    // Something was used, but this figure of it is 0: there is no share to give.
+    if (shift === null && unknown === null && before && before.tokens > 0) return null
     const sameTime = compare.kind === 'sameTime'
     const days = Math.round((compare.range.to - compare.range.from) / 86_400_000)
+    const none =
+      unknown?.line ?? t(sameTime ? 'figures.noneYesterday' : 'figures.noneBefore', { count: days })
+    const when = sameTime
+      ? t('figures.yesterdayUntil', { time: clockTime(compare.range.to) })
+      : rangeText(compare.range.from, compare.range.to)
+    const key = sameTime ? 'figures.vsYesterday' : 'figures.vsBefore'
     return {
+      text:
+        shift === null
+          ? (unknown?.text ?? none)
+          : plain(t(key, { change: changePercent(shift), count: days })),
       line:
         shift === null ? (
-          t(sameTime ? 'figures.noneYesterday' : 'figures.noneBefore', { count: days })
+          none
         ) : (
           <Trans
             t={t}
-            i18nKey={sameTime ? 'figures.vsYesterday' : 'figures.vsBefore'}
+            i18nKey={key}
             values={{ change: changePercent(shift), count: days }}
             components={{ b: <b /> }}
           />
         ),
-      when: sameTime
-        ? t('figures.yesterdayUntil', { time: clockTime(compare.range.to) })
-        : rangeText(compare.range.from, compare.range.to),
+      short: shift === null ? undefined : changePercent(shift),
+      when: unknown ? `${unknown.text} · ${when}` : when,
     }
   }
   const tokenChange = versus(facts.tokens, before?.tokens ?? null)
@@ -154,184 +180,356 @@ export function FigureCards({
     requests,
     before ? (metricValue(before.parts, 'requests', scope) ?? 0) : null,
   )
-  const costChange = cost === null ? null : versus(cost, before ? (before.parts.cost ?? 0) : null)
+  const priced = before && costBefore(before)
+  const costChange =
+    cost === null
+      ? null
+      : versus(
+          cost,
+          before ? (before.parts.cost ?? 0) : null,
+          priced === 'unpriced' || priced === 'partly'
+            ? {
+                line: t(`figures.costBefore.${priced}Short`),
+                text: t(`figures.costBefore.${priced}`),
+              }
+            : null,
+        )
 
   const average = perPeriod(facts.tokens)
   const requestAverage = perPeriod(requests)
+
+  // What came from the cache, as the words under its name say it.
+  const cacheText =
+    cache.share === null
+      ? null
+      : facts.parts.cacheSaved > 0
+        ? t('figures.saved', { cost: usd(facts.parts.cacheSaved) })
+        : t(cache.read > 0 ? 'figures.savedNone' : 'figures.cacheNone')
+
+  /** The figures as fields, for a theme that draws them itself. */
+  const draw = () => {
+    const none = t('figures.none')
+    const figure = (
+      id: Metric,
+      label: string,
+      value: string | null,
+      versus: Versus | null,
+      detail: string,
+    ) => ({
+      id,
+      label,
+      ...known({ value, change: versus?.short, against: versus?.text }),
+      detail,
+      selected: metric === id,
+      choice: true,
+      series: periods[id].map((period) => period.total),
+      bars: shares(periods[id].map((period) => period.total)),
+    })
+    const all = COMPOSITION.reduce((sum, part) => sum + facts.parts[part], 0)
+    return {
+      data: {
+        metric,
+        figures: [
+          figure(
+            'tokens',
+            t('figures.tokens'),
+            used ? formatCount(facts.tokens) : null,
+            tokenChange,
+            average === null
+              ? none
+              : plain(
+                  t(`figures.tokensPer.${per}`, {
+                    value: formatCount(average),
+                    active: span.activePeriods,
+                    count: span.periods,
+                  }),
+                ),
+          ),
+          figure(
+            'requests',
+            t(`metrics.${requestKind}`),
+            used ? formatCount(requests) : null,
+            requestChange,
+            requestAverage === null || requests <= 0
+              ? none
+              : plain(
+                  t(`figures.requestsPer.${requestKind}.${per}`, {
+                    value: formatCount(
+                      requestAverage < 10 ? requestAverage : Math.round(requestAverage),
+                    ),
+                    tokens: formatCount(facts.tokens / requests),
+                  }),
+                ),
+          ),
+          figure(
+            'cost',
+            t('figures.cost'),
+            cost === null ? null : usd(cost),
+            costChange,
+            cost === null
+              ? used
+                ? t('figures.noPrice')
+                : none
+              : [
+                  requests > 0 &&
+                    plain(t(`figures.costPer.${requestKind}`, { value: usd(cost / requests) })),
+                  unpriced > 0 && t('figures.unpricedShort', { tokens: formatCount(unpriced) }),
+                ]
+                  .filter(Boolean)
+                  .join(' · '),
+          ),
+          {
+            id: 'cache',
+            label: t('figures.cache'),
+            ...known({
+              value: cache.share === null ? null : percent(cache.share),
+              against: cacheText,
+            }),
+            detail:
+              cache.share === null
+                ? none
+                : plain(
+                    t('figures.cacheParts', {
+                      read: formatCount(facts.parts.cacheRead),
+                      written: formatCount(facts.parts.cacheWrite),
+                    }),
+                  ),
+            selected: false,
+            choice: false,
+            series: [],
+            bars: [],
+          },
+        ],
+        kinds: COMPOSITION.filter((part) => facts.parts[part] > 0).map((part) => ({
+          id: part,
+          label: t(`figures.parts.${part}`),
+          value: formatCount(facts.parts[part]),
+          percent: (facts.parts[part] / all) * 100,
+          color: PART_COLOR[part],
+        })),
+      },
+      actions: {
+        tokens: () => onMetricChange('tokens'),
+        requests: () => onMetricChange('requests'),
+        cost: () => onMetricChange('cost'),
+      },
+      root: {
+        render: (
+          <section
+            data-kettu-slot="usage-chart"
+            className="k-u-span-12"
+            aria-label={t('figures.label')}
+          />
+        ),
+      },
+    }
+  }
+
   return (
-    <section className="k-u-card k-u-figs k-u-span-12" aria-label={t('figures.label')}>
-      <Figure
-        icon={Activity01Icon}
-        label={t('figures.tokens')}
-        caption={caption}
-        selected={metric === 'tokens'}
-        onSelect={() => onMetricChange('tokens')}
-        value={used ? <Count value={facts.tokens} /> : null}
-        side={
-          <MiniBars
-            values={periods.tokens.map((p) => p.total)}
-            labels={labels}
-            format={formatCount}
-          />
-        }
-        change={tokenChange}
-        second={
-          average === null ? (
-            t('figures.none')
-          ) : (
-            <Trans
-              t={t}
-              i18nKey={`figures.tokensPer.${per}`}
-              values={{
-                value: formatCount(average),
-                active: span.activeDays,
-                count: span.days,
-              }}
-              components={{ b: <b /> }}
-            />
-          )
-        }
-      />
-      <Figure
-        icon={ArrowUpRight01Icon}
-        label={t(`metrics.${requestKind}`)}
-        caption={caption}
-        selected={metric === 'requests'}
-        onSelect={() => onMetricChange('requests')}
-        value={used ? <Count value={requests} /> : null}
-        side={
-          <MiniBars
-            values={periods.requests.map((p) => p.total)}
-            labels={labels}
-            format={formatCount}
-          />
-        }
-        change={requestChange}
-        second={
-          requestAverage === null || requests <= 0 ? (
-            t('figures.none')
-          ) : (
-            <Trans
-              t={t}
-              i18nKey={`figures.requestsPer.${requestKind}.${per}`}
-              values={{
-                value: formatCount(requestAverage),
-                tokens: formatCount(facts.tokens / requests),
-              }}
-              components={{ b: <b /> }}
-            />
-          )
-        }
-      />
-      <Figure
-        icon={Coins01Icon}
-        label={t('figures.cost')}
-        caption={caption}
-        selected={metric === 'cost'}
-        onSelect={() => onMetricChange('cost')}
-        value={cost === null ? null : usd(cost)}
-        side={<MiniBars values={periods.cost.map((p) => p.total)} labels={labels} format={usd} />}
-        change={costChange}
-        second={
-          cost === null ? (
-            used ? (
-              t('figures.noPrice')
-            ) : (
+    <ThemePart id="usage.totals" draw={draw}>
+      <section
+        data-kettu-slot="usage-chart"
+        className="k-u-figs k-u-span-12"
+        aria-label={t('figures.label')}
+      >
+        <BarFigure
+          icon={Activity01Icon}
+          label={t('figures.tokens')}
+          selected={metric === 'tokens'}
+          onSelect={() => onMetricChange('tokens')}
+          value={used ? <Count value={facts.tokens} /> : null}
+          values={periods.tokens.map((p) => p.total)}
+          labels={labels}
+          format={formatCount}
+          versus={tokenChange}
+          detail={
+            average === null ? (
               t('figures.none')
+            ) : (
+              <Trans
+                t={t}
+                i18nKey={`figures.tokensPer.${per}`}
+                values={{
+                  value: formatCount(average),
+                  active: span.activePeriods,
+                  count: span.periods,
+                }}
+                components={{ b: <b /> }}
+              />
             )
-          ) : (
-            <>
-              {requests > 0 && (
-                <Trans
-                  t={t}
-                  i18nKey={`figures.costPer.${requestKind}`}
-                  values={{ value: usd(cost / requests) }}
-                  components={{ b: <b /> }}
-                />
-              )}
-              {unpriced > 0 && (
-                <>
-                  {requests > 0 && ' · '}
-                  <Tooltip>
-                    <TooltipTrigger render={<span className="k-u-fig__hint" />}>
-                      {t('figures.unpricedShort', { tokens: formatCount(unpriced) })}
-                    </TooltipTrigger>
-                    <TooltipContent className="max-w-72">
-                      {t('figures.unpriced', { tokens: formatCount(unpriced) })}
-                    </TooltipContent>
-                  </Tooltip>
-                </>
-              )}
-            </>
-          )
-        }
-      />
-      <Figure
-        icon={DatabaseIcon}
-        label={t('figures.cache')}
-        caption={t('figures.mix')}
-        value={cache.share === null ? null : percent(cache.share)}
-        side={<Composition parts={facts.parts} />}
-        first={
-          cache.share === null ? null : facts.parts.cacheSaved > 0 ? (
-            <Trans
-              t={t}
-              i18nKey="figures.saved"
-              values={{ cost: usd(facts.parts.cacheSaved) }}
-              components={{ ok: <span className="k-u-fig__saved" /> }}
-            />
-          ) : (
-            t(cache.read > 0 ? 'figures.savedNone' : 'figures.cacheNone')
-          )
-        }
-        second={
-          cache.share === null ? (
-            t('figures.none')
-          ) : (
-            <Trans
-              t={t}
-              i18nKey="figures.cacheParts"
-              values={{
-                read: formatCount(facts.parts.cacheRead),
-                written: formatCount(facts.parts.cacheWrite),
-              }}
-              components={{ b: <b /> }}
-            />
-          )
-        }
-      />
-    </section>
+          }
+        />
+        <BarFigure
+          icon={ArrowUpRight01Icon}
+          label={t(`metrics.${requestKind}`)}
+          selected={metric === 'requests'}
+          onSelect={() => onMetricChange('requests')}
+          value={used ? <Count value={requests} /> : null}
+          values={periods.requests.map((p) => p.total)}
+          labels={labels}
+          format={formatCount}
+          versus={requestChange}
+          detail={
+            requestAverage === null || requests <= 0 ? (
+              t('figures.none')
+            ) : (
+              <Trans
+                t={t}
+                i18nKey={`figures.requestsPer.${requestKind}.${per}`}
+                values={{
+                  value: formatCount(
+                    requestAverage < 10 ? requestAverage : Math.round(requestAverage),
+                  ),
+                  tokens: formatCount(facts.tokens / requests),
+                }}
+                components={{ b: <b /> }}
+              />
+            )
+          }
+        />
+        <BarFigure
+          icon={Coins01Icon}
+          label={t('figures.cost')}
+          selected={metric === 'cost'}
+          onSelect={() => onMetricChange('cost')}
+          value={
+            cost === null ? null : (
+              <Tooltip>
+                <TooltipTrigger render={<span className="tabular-nums" />}>
+                  {usd(cost)}
+                </TooltipTrigger>
+                <TooltipContent>{exactTurnCost(cost)}</TooltipContent>
+              </Tooltip>
+            )
+          }
+          values={periods.cost.map((p) => p.total)}
+          labels={labels}
+          format={usd}
+          versus={costChange}
+          detail={
+            cost === null ? (
+              used ? (
+                t('figures.noPrice')
+              ) : (
+                t('figures.none')
+              )
+            ) : (
+              <>
+                {requests > 0 && (
+                  <Trans
+                    t={t}
+                    i18nKey={`figures.costPer.${requestKind}`}
+                    values={{ value: usd(cost / requests) }}
+                    components={{ b: <b /> }}
+                  />
+                )}
+                {unpriced > 0 && (
+                  <>
+                    {requests > 0 && ' · '}
+                    <Tooltip>
+                      <TooltipTrigger render={<span className="k-u-fig__hint" />}>
+                        {t('figures.unpricedShort', { tokens: formatCount(unpriced) })}
+                      </TooltipTrigger>
+                      <TooltipContent className="max-w-72">
+                        {t('figures.unpriced', { tokens: formatCount(unpriced) })}
+                      </TooltipContent>
+                    </Tooltip>
+                  </>
+                )}
+              </>
+            )
+          }
+        />
+        <CompositionFigure
+          icon={DatabaseIcon}
+          label={t('figures.cache')}
+          value={cache.share === null ? null : percent(cache.share)}
+          parts={facts.parts}
+          versus={
+            cacheText === null
+              ? null
+              : facts.parts.cacheSaved > 0
+                ? {
+                    text: cacheText,
+                    line: <span className="k-u-fig__saved">{cacheText}</span>,
+                    when: t('figures.savedAt'),
+                  }
+                : { text: cacheText, line: cacheText, when: null }
+          }
+          detail={
+            cache.share === null ? (
+              t('figures.none')
+            ) : (
+              <Trans
+                t={t}
+                i18nKey="figures.cacheParts"
+                values={{
+                  read: formatCount(facts.parts.cacheRead),
+                  written: formatCount(facts.parts.cacheWrite),
+                }}
+                components={{ b: <b /> }}
+              />
+            )
+          }
+        />
+      </section>
+    </ThemePart>
   )
 }
 
-/** A line that sets a figure against the period before, and that period for its tooltip. */
-type Versus = { line: ReactNode; when: string | null }
+/** Each value against the highest of them, 0 to 1. */
+function shares(values: readonly number[]): number[] {
+  const top = Math.max(...values, 0)
+  return values.map((value) => (top > 0 ? value / top : 0))
+}
 
-/** A figure's cell: its name and the bars' period, the value beside the bars, two lines under. */
+/** What a figure's top line says against the period before, and what its tooltip adds. */
+interface Versus {
+  line: ReactNode
+  /** The same in words alone. */
+  text: string
+  /** The change alone, for a card too narrow for the whole line. */
+  short?: string
+  when: string | null
+}
+
+/** What is under the pointer, in place of the comparison. */
+interface Reading {
+  color?: string
+  label: string
+  /** The label for a narrow card. */
+  short?: string
+  value: string
+}
+
+interface FigureProps {
+  icon: Parameters<typeof Icon>[0]['icon']
+  label: string
+  value: ReactNode
+  versus: Versus | null
+  detail: ReactNode
+  selected?: boolean
+  onSelect?: () => void
+}
+
+/** A figure's card: its name and the comparison, the value, a chart across the card, one line. */
 function Figure({
   icon,
   label,
-  caption,
   value,
-  side,
-  change,
-  first,
-  second,
+  versus,
+  reading,
+  chart,
+  detail,
   selected,
   onSelect,
-}: {
-  icon: Parameters<typeof Icon>[0]['icon']
-  label: string
-  caption: string
-  value: ReactNode
-  side: ReactNode
-  /** The first line when it sets the figure against the period before. */
-  change?: Versus | null
-  first?: ReactNode
-  second: ReactNode
-  selected?: boolean
-  onSelect?: () => void
-}) {
+}: FigureProps & { reading: Reading | null; chart: ReactNode }) {
+  const line = versus && (
+    <>
+      <span data-long={versus.short !== undefined || undefined}>{versus.line}</span>
+      {versus.short !== undefined && <b data-short="">{versus.short}</b>}
+    </>
+  )
   const inner = (
     <>
       <span className="k-u-fig__top">
@@ -339,27 +537,30 @@ function Figure({
           <Icon icon={icon} size={13} />
           {label}
         </span>
-        <span className="k-u-fig__cap">{caption}</span>
+        <span className="k-u-fig__cap" data-reading={reading !== null || undefined}>
+          {versus?.when ? (
+            <Tooltip>
+              <TooltipTrigger render={<span className="k-u-fig__vs" />}>{line}</TooltipTrigger>
+              <TooltipContent>{versus.when}</TooltipContent>
+            </Tooltip>
+          ) : (
+            <span className="k-u-fig__vs">{line}</span>
+          )}
+          {reading && (
+            <span aria-hidden className="k-u-fig__read">
+              {reading.color && <i style={{ background: reading.color }} />}
+              <span data-long={reading.short !== undefined || undefined}>{reading.label}</span>
+              {reading.short !== undefined && <span data-short="">{reading.short}</span>}
+              <b className="k-num">{reading.value}</b>
+            </span>
+          )}
+        </span>
       </span>
-      <span className="k-u-fig__mid">
-        <strong className="k-num" data-none={value === null || undefined}>
-          {value ?? '—'}
-        </strong>
-        {side}
-      </span>
-      <span className="k-u-fig__line">
-        {change?.when ? (
-          <Tooltip>
-            <TooltipTrigger render={<span />}>{change.line}</TooltipTrigger>
-            <TooltipContent>{change.when}</TooltipContent>
-          </Tooltip>
-        ) : change ? (
-          change.line
-        ) : (
-          first
-        )}
-      </span>
-      <span className="k-u-fig__line">{second}</span>
+      <strong className="k-u-fig__value k-num" data-none={value === null || undefined}>
+        {value ?? '—'}
+      </strong>
+      <span className="k-u-fig__chart">{chart}</span>
+      <span className="k-u-fig__line">{detail}</span>
     </>
   )
   if (onSelect) {
@@ -372,103 +573,99 @@ function Figure({
   return <div className="k-u-fig">{inner}</div>
 }
 
-/** A figure's small bars, the last one darker, each telling its period and amount on hover. */
-function MiniBars({
+/** A figure over its bars, one a period, each read in the card's top line. */
+function BarFigure({
   values,
   labels,
   format,
-}: {
+  ...figure
+}: FigureProps & {
   values: readonly number[]
-  labels: readonly string[]
+  labels: { short: readonly string[]; long: readonly string[] }
   format: (value: number) => string
 }) {
   const { t } = useTranslation('usage')
-  const [tip, setTip] = useState<{ index: number; at: DOMRect } | null>(null)
-  const n = values.length
-  if (n === 0) return <span className="k-u-minibars" />
-  const max = Math.max(...values)
-  const slot = BARS_WIDTH / n
-  const gap = n > 40 ? 0.5 : n > 14 ? 1 : 3
-  const width = Math.max(1.5, Math.min(slot - gap, 10))
-  const bar = (i: number) => {
-    const h = values[i]! > 0 && max > 0 ? Math.max(2, (values[i]! / max) * (BARS_HEIGHT - 2)) : 0
-    return { x: i * slot + (slot - width) / 2, y: BARS_HEIGHT - h, h }
-  }
-  const point = (event: PointerEvent<SVGSVGElement>) => {
-    const box = event.currentTarget.getBoundingClientRect()
-    const index = Math.min(
-      n - 1,
-      Math.max(0, Math.floor(((event.clientX - box.left) / box.width) * n)),
-    )
-    const { x, y } = bar(index)
-    setTip({ index, at: rectIn(event.currentTarget, x, Math.min(y, BARS_HEIGHT - 2), width, 0) })
-  }
+  const bars = useBarReading(values.length)
+  const { at } = bars
   return (
-    <>
-      <svg
-        aria-hidden
-        className="k-u-minibars"
-        width={BARS_WIDTH}
-        height={BARS_HEIGHT}
-        viewBox={`0 0 ${BARS_WIDTH} ${BARS_HEIGHT}`}
-        onPointerMove={point}
-        onPointerLeave={() => setTip(null)}
-      >
-        {values.map((_, i) => {
-          const { x, y, h } = bar(i)
-          return h > 0 ? (
-            <path
-              key={i}
-              d={topRounded(x, y, width, h, Math.min(2, width / 2))}
-              data-last={i === n - 1 || undefined}
-              data-on={tip?.index === i || undefined}
-            />
-          ) : null
-        })}
-      </svg>
-      <ChartTip at={tip?.at ?? null}>
-        {tip && (
-          <TipRow
-            label={labels[tip.index]}
-            value={values[tip.index]! > 0 ? format(values[tip.index]!) : t('figures.none')}
-          />
-        )}
-      </ChartTip>
-    </>
+    <Figure
+      {...figure}
+      reading={
+        at === null
+          ? null
+          : {
+              label: labels.long[at]!,
+              short: labels.short[at]!,
+              value: values[at]! > 0 ? format(values[at]!) : t('figures.none'),
+            }
+      }
+      chart={values.length > 0 && <Bars values={values} reading={bars} />}
+    />
   )
 }
 
-/** What the tokens are made of, as one bar of its kinds, each telling its share on hover. */
-function Composition({ parts }: { parts: Parameters<typeof tokenParts>[0] }) {
+/** What came from the cache, over what the tokens are made of: one bar of its kinds. */
+function CompositionFigure({ parts, ...figure }: FigureProps & { parts: TokenParts }) {
   const { t } = useTranslation('usage')
   const tokenUnit = useTokenUnit()
-  const [tip, setTip] = useState<{ part: TokenPart; at: DOMRect } | null>(null)
+  const [on, setOn] = useState<TokenPart | null>(null)
   const total = COMPOSITION.reduce((sum, part) => sum + parts[part], 0)
-  if (total <= 0) return <span className="k-u-mix" />
-  const shares = new Map(tokenParts(parts, total).map((p) => [p.part, p]))
-  const shown = COMPOSITION.filter((part) => (shares.get(part)?.tokens ?? 0) > 0)
+  const shown = COMPOSITION.filter((part) => parts[part] > 0)
+  const read = on !== null && parts[on] > 0 ? on : null
+  /** The kind nearest the pointer, since most are slivers beside the cache's. */
+  const point = (event: PointerEvent<HTMLSpanElement>) => {
+    const x = event.clientX
+    let nearest: TokenPart | null = null
+    let least = Infinity
+    event.currentTarget.querySelectorAll('.k-u-mix > i').forEach((slice, i) => {
+      const box = slice.getBoundingClientRect()
+      const away = Math.max(box.left - x, x - box.right, 0)
+      if (away < least) {
+        least = away
+        nearest = shown[i] ?? null
+      }
+    })
+    setOn(nearest)
+  }
   return (
-    <>
-      <span aria-hidden className="k-u-mix" onPointerLeave={() => setTip(null)}>
-        {shown.map((part) => (
-          <i
-            key={part}
-            style={{ flexGrow: parts[part] / total, background: PART_COLOR[part] }}
-            onPointerEnter={(event) =>
-              setTip({ part, at: event.currentTarget.getBoundingClientRect() })
+    <Figure
+      {...figure}
+      reading={
+        read === null
+          ? null
+          : {
+              color: PART_COLOR[read],
+              label: t(`figures.parts.${read}`),
+              value: `${tokens(parts[read], tokenUnit)} · ${sharePercent(parts[read] / total)}`,
             }
-          />
-        ))}
-      </span>
-      <ChartTip at={tip?.at ?? null}>
-        {tip && (
-          <TipRow
-            color={PART_COLOR[tip.part]}
-            label={t(`parts.${tip.part}`)}
-            value={`${tokens(parts[tip.part], tokenUnit)} · ${sharePercent(parts[tip.part] / total)}`}
-          />
-        )}
-      </ChartTip>
-    </>
+      }
+      chart={
+        <span
+          aria-hidden
+          className="k-u-mixbox"
+          data-reading={read !== null || undefined}
+          onPointerMove={point}
+          onPointerLeave={() => setOn(null)}
+        >
+          <span className="k-u-mix__key">
+            {shown.map((part) => (
+              <span key={part} data-on={part === read || undefined}>
+                <i style={{ background: PART_COLOR[part] }} />
+                {t(`figures.parts.${part}`)}
+              </span>
+            ))}
+          </span>
+          <span className="k-u-mix">
+            {shown.map((part) => (
+              <i
+                key={part}
+                data-on={part === read || undefined}
+                style={{ flexGrow: parts[part] / total, background: PART_COLOR[part] }}
+              />
+            ))}
+          </span>
+        </span>
+      }
+    />
   )
 }

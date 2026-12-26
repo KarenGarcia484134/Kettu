@@ -1,5 +1,3 @@
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { agent, methods } from '@agentclientprotocol/sdk/unstable'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -21,13 +19,10 @@ import { setLocale } from '../i18n'
 import type { PluginHooks } from '../plugin-runtime/hooks'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import {
-  SessionManager,
-  type SessionEvents,
-  type SessionManagerDeps,
-  type SessionTimings,
-} from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents, SessionManagerDeps, SessionTimings } from './deps'
 import { JsonFile, parseSessionsFile, returnedFile, type SessionsFile } from '../storage'
+import { tempFolder } from '../testing/temp'
 
 const AGY_HEALTHY_CONFIG = (): ConfigOption[] => [
   {
@@ -65,18 +60,21 @@ const POISONED_M535_ERROR =
   'failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found'
 
 let dir: string
-let managers: SessionManager[] = []
+let managers: Array<{ sessions: SessionManager; activeTurns: () => number }> = []
 let connections: AcpConnection[] = []
 
 beforeEach(async () => {
-  dir = await mkdtemp(path.join(tmpdir(), 'kettu-agy-poison-retry-'))
+  dir = await tempFolder('kettu-agy-poison-retry-')
   managers = []
   connections = []
   setLocale('en')
 })
 
 afterEach(async () => {
-  for (const sessions of managers.splice(0)) {
+  for (const { sessions, activeTurns } of managers.splice(0)) {
+    // Shutdown leaves a running turn as it is, and one still going after the flush would write to
+    // the state folder as it is removed.
+    await vi.waitFor(() => expect(activeTurns()).toBe(0), { timeout: 10_000 })
     sessions.shutdown()
     await sessions.flush()
   }
@@ -84,7 +82,6 @@ afterEach(async () => {
     connection.close()
   }
   setLocale('en')
-  await rm(dir, { recursive: true, force: true })
 })
 
 interface HarnessOptions {
@@ -273,6 +270,13 @@ function createHarness(options: HarnessOptions) {
     ? {
         wants: (event) => event === 'session.beforeSend',
         mentions: async () => [],
+        rewrite: async (_session, { text }) => ({
+          held: null,
+          text,
+          by: [],
+          attached: [],
+          asked: new Set(),
+        }),
         attachments: async () => options.pluginAttachments!(),
         emit: () => {},
       }
@@ -380,7 +384,7 @@ function createHarness(options: HarnessOptions) {
   }
 
   const sessions = new SessionManager(deps)
-  managers.push(sessions)
+  managers.push({ sessions, activeTurns: () => agents.hooks.activeTurnSessions!(agentId) })
 
   return {
     sessions,

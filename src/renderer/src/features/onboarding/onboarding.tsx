@@ -2,7 +2,7 @@
 // signing in for the account, and the agents found on this computer. Loaded only while it shows.
 
 import './onboarding.css'
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion, useIsPresent } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
@@ -22,6 +22,7 @@ import {
   InformationCircleIcon,
   Link01Icon,
   Notification01Icon,
+  RefreshIcon,
   SecurityCheckIcon,
   SquareLock02Icon,
   UserCircleIcon,
@@ -43,16 +44,25 @@ import { toast } from '@renderer/components/ui/toast'
 import { AgentGuide } from '@renderer/features/session/new-session/agent-guide'
 import { useGuideStatuses } from '@renderer/features/session/new-session/guide-statuses'
 import { agentLine } from '@renderer/features/session/new-session/picker'
+import { startAgain } from '@renderer/features/session/new-session/start-again'
 import { agentNeed } from '@renderer/features/session/new-session/start-options'
 import { SelfHostedMark } from '@renderer/features/settings/cloud-section'
-import { Language } from '@renderer/features/settings/sections'
+import { Language } from '@renderer/features/settings/general-controls'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
 import { errorMessage } from '@renderer/lib/host'
-import { hasBand } from '@renderer/lib/platform'
+import { hasCaptionButtons } from '@renderer/lib/platform'
+import { resolveAgentSourceStatus } from '@shared/agent-availability'
 import { cancelSignIn, signIn, useAccountStore } from '@renderer/stores/account'
 import { OnboardingStar } from '@renderer/features/github-star/star-prompts'
-import { menuAgents, useAgentsStore } from '@renderer/stores/agents'
+import { OnboardingMigrationStrip } from '@renderer/features/migration/onboarding-migration-strip'
+import { useHostModelProviders } from '@renderer/stores/agent-providers'
+import { useAgentsStore } from '@renderer/stores/agents'
 import { prefersReducedMotion, useSettingsStore } from '@renderer/stores/settings'
+import {
+  loadOnboardingAgents,
+  resolveOnboardingAgentsStep,
+  selectOnboardingAgents,
+} from './agents-step'
 import { AgentsStage, BrowserStage, CloudDiagram, FoxStage, NoAgentsStage } from './stage'
 
 type Choice = 'account' | 'self-hosted'
@@ -95,9 +105,10 @@ export default function Onboarding() {
 
   return (
     <motion.div
+      data-kettu-region="onboarding"
       className="kob app-region-drag"
       // Windows and Linux draw their window controls over the page's top band.
-      data-band={hasBand ? '' : undefined}
+      data-band={hasCaptionButtons ? '' : undefined}
       role="dialog"
       aria-modal="true"
       aria-label={t('label')}
@@ -113,6 +124,7 @@ export default function Onboarding() {
         <motion.div
           key={step}
           className="kob-step"
+          data-onboarding-step={step}
           {...RISE}
           exit={{ opacity: 0, transition: { duration: 0.15 } }}
         >
@@ -124,8 +136,12 @@ export default function Onboarding() {
               onBack={() => go('welcome')}
               onContinue={() => {
                 if (!choice) return
-                save({ cloud: { enabled: choice === 'account' } })
-                go(choice === 'account' ? 'sign-in' : 'agents')
+                const next: OnboardingStep = choice === 'account' ? 'sign-in' : 'agents'
+                setStep(next)
+                save({
+                  cloud: { enabled: choice === 'account' },
+                  onboarding: { step: next },
+                })
               }}
             />
           )}
@@ -216,7 +232,7 @@ function Welcome({ onStart }: { onStart: () => void }) {
       <h1 className="kob-title">{t('welcome.title')}</h1>
       <p className="kob-lead">{t('welcome.lead')}</p>
       <div className="kob-cta">
-        <Button size="lg" autoFocus onClick={onStart}>
+        <Button size="lg" autoFocus onClick={onStart} data-testid="onboarding-start">
           {t('welcome.start')}
           <Icon icon={ArrowRight01Icon} size={14} />
         </Button>
@@ -225,6 +241,7 @@ function Welcome({ onStart }: { onStart: () => void }) {
         <Icon icon={SecurityCheckIcon} size={13} />
         {t('welcome.fine')}
       </p>
+      <OnboardingMigrationStrip />
     </Split>
   )
 }
@@ -321,7 +338,12 @@ function Choose({
         <footer className="kob-card__foot">
           <BackButton onClick={onBack} />
           <span className="grow" />
-          <Button size="lg" disabled={choice === null} onClick={onContinue}>
+          <Button
+            size="lg"
+            disabled={choice === null}
+            onClick={onContinue}
+            data-testid="onboarding-continue"
+          >
             {t('continue')}
           </Button>
         </footer>
@@ -352,7 +374,12 @@ function Option({
   note: [IconData, string]
 }) {
   return (
-    <Radio.Root value={value} render={<div />} className="kob-opt">
+    <Radio.Root
+      value={value}
+      render={<div />}
+      className="kob-opt"
+      data-testid={`onboarding-choice-${value}`}
+    >
       <span className="kob-opt__dot" aria-hidden />
       <span className="kob-opt__head">
         <span className="kob-opt__hero">{hero}</span>
@@ -426,14 +453,7 @@ function SignIn({
               </span>
             )}
             <span className="kob-account__who">
-              <b>
-                {account.name ?? account.email}
-                {plan && (
-                  <span className="kob-badge" data-tone="quiet">
-                    {plan.name}
-                  </span>
-                )}
-              </b>
+              <b>{account.name ?? account.email}</b>
               {account.name && <small>{account.email}</small>}
             </span>
           </div>
@@ -581,42 +601,95 @@ function Agents({
   onFinish: () => void
 }) {
   const { t } = useTranslation('onboarding')
-  const agents = useAgentsStore(
-    useShallow((s) =>
-      s.loaded ? menuAgents(s.order, s.byId).filter((a) => a.id !== 'fake-agent') : null,
-    ),
+  const present = useIsPresent()
+  const { loaded, loadStatus, loadError } = useAgentsStore(
+    useShallow((s) => ({
+      loaded: s.loaded,
+      loadStatus: s.loadStatus,
+      loadError: s.loadError,
+    })),
+  )
+  const visibleAgents = useAgentsStore(useShallow(selectOnboardingAgents))
+  const { phase, agents, started, error, canSkip, canStart } = resolveOnboardingAgentsStep(
+    loaded,
+    loadStatus,
+    loadError,
+    visibleAgents,
   )
   const guide = useGuideStatuses()
-  const none = agents !== null && agents.length === 0
+
+  useEffect(() => {
+    if (!present) return
+    void loadOnboardingAgents(useAgentsStore)
+  }, [present])
+
+  const retry = () => {
+    void loadOnboardingAgents(useAgentsStore)
+  }
+
+  const failed = agents.filter((agent) => agent.state === 'failed')
+  const only = agents.length === 1 ? agents[0] : null
+  const title =
+    phase === 'empty'
+      ? t('agents.noneTitle')
+      : phase === 'failed'
+        ? t('agents.failedTitle')
+        : phase === 'unstarted'
+          ? t(only ? 'agents.unstartedTitle' : 'agents.unstartedTitleAll', { agent: only?.name })
+          : t(started ? 'agents.title' : 'agents.foundTitle')
+  const lead =
+    phase === 'empty'
+      ? t('agents.noneLead')
+      : phase === 'failed'
+        ? t('agents.failedLead')
+        : phase === 'unstarted'
+          ? t(only ? 'agents.unstartedLead' : 'agents.unstartedLeadAll')
+          : t('agents.lead')
 
   return (
     <Split
       head={<Steps at={at} count={count} />}
-      stage={none ? <NoAgentsStage /> : <AgentsStage agents={agents ?? []} />}
+      stage={phase === 'empty' ? <NoAgentsStage /> : <AgentsStage agents={agents} />}
       foot={
         <>
           <BackButton onClick={onBack} />
           <span className="grow" />
-          {none && (
-            <Button variant="outline" size="lg" onClick={onFinish}>
+          {canSkip && (
+            <Button variant="outline" size="lg" onClick={onFinish} data-testid="onboarding-skip">
               {t('agents.skip')}
             </Button>
           )}
-          <Button size="lg" disabled={!agents || none} onClick={onFinish}>
+          <Button size="lg" disabled={!canStart} onClick={onFinish} data-testid="onboarding-finish">
             {t('agents.start')}
             <Icon icon={ArrowRight01Icon} size={14} />
           </Button>
         </>
       }
     >
-      <h1 className="kob-title">{none ? t('agents.noneTitle') : t('agents.title')}</h1>
-      <p className="kob-lead">{none ? t('agents.noneLead') : t('agents.lead')}</p>
-      {agents === null ? (
+      <h1 className="kob-title">{title}</h1>
+      <p className="kob-lead">{lead}</p>
+      {phase === 'loading' ? (
         <p className="kob-fine" role="status">
           <RingSpinner />
           {t('agents.loading')}
         </p>
-      ) : none ? (
+      ) : phase === 'failed' ? (
+        <>
+          <div className="kob-notice" role="alert">
+            <Icon icon={Alert02Icon} size={16} />
+            <span>
+              <b>{t('agents.failed')}</b>
+              <p>{error ?? t('agents.failedHint')}</p>
+            </span>
+          </div>
+          <div className="kob-cta">
+            <Button size="lg" onClick={retry}>
+              <Icon icon={RefreshIcon} size={14} />
+              {t('agents.retry')}
+            </Button>
+          </div>
+        </>
+      ) : phase === 'empty' ? (
         <div className="kob-guide">{guide && <AgentGuide statuses={guide} bare />}</div>
       ) : (
         <>
@@ -625,11 +698,43 @@ function Agents({
               <AgentRow key={status.id} status={status} />
             ))}
           </ul>
-          <p className="kob-fine">
-            <Icon icon={CheckmarkCircle02Icon} size={13} />
-            {t('agents.note')}
-          </p>
-          <OnboardingStar />
+          {phase === 'unstarted' ? (
+            <>
+              <div className="kob-notice" role="alert">
+                <Icon icon={Alert02Icon} size={16} />
+                <span>
+                  {failed.map((status) => (
+                    <p key={status.id} className="line-clamp-4" title={status.detail ?? undefined}>
+                      {!only && <b>{status.name}</b>}
+                      {status.detail ?? t('agents.unstartedHint')}
+                    </p>
+                  ))}
+                </span>
+              </div>
+              <div className="kob-cta">
+                <Button
+                  size="lg"
+                  onClick={() =>
+                    void startAgain(
+                      null,
+                      failed.map((agent) => agent.id),
+                    )
+                  }
+                >
+                  <Icon icon={RefreshIcon} size={14} />
+                  {t('agents.retry')}
+                </Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="kob-fine">
+                <Icon icon={CheckmarkCircle02Icon} size={13} />
+                {t('agents.note')}
+              </p>
+              <OnboardingStar />
+            </>
+          )}
         </>
       )}
     </Split>
@@ -638,9 +743,13 @@ function Agents({
 
 function AgentRow({ status }: { status: AgentStatus }) {
   const { t } = useTranslation('onboarding')
-  const ready = agentNeed(status) === null
+  const localProviders = useHostModelProviders(null)
+  const need = agentNeed(status)
+  const ready =
+    (need === null || need === 'sign-in') &&
+    resolveAgentSourceStatus(status, localProviders) === 'ready'
   const view = useLimitView()
-  const line = agentLine(status, undefined, undefined, view)
+  const line = agentLine(status, undefined, undefined, view, localProviders)
   return (
     <li className="kob-agent">
       <span className="kob-agent__tile">

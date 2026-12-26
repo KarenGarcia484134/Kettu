@@ -4,6 +4,7 @@
 
 import type { AgentUpdate } from '@shared/agent-host'
 import type { Platform } from '@shared/platform'
+import { hostFetch } from './network'
 import {
   npmFailure,
   programFailure,
@@ -15,6 +16,7 @@ import {
   type ProgramRun,
 } from './adapter-install'
 import type { Env } from './find-command'
+import { downloadError, downloadFailure } from './download-failure'
 import { t } from './i18n'
 import type { Fetch } from './proxy-fetch'
 import { readLimited } from './registry'
@@ -70,7 +72,8 @@ function parseJson(text: string): unknown {
 
 /** Why `npm view` failed, in the user's terms where Kettu knows them. */
 function viewFailure(run: NpmRun, parsed: unknown): string {
-  const error = isObject(parsed) && isObject(parsed.error) ? parsed.error : null
+  const root = Array.isArray(parsed) && parsed.length === 1 ? parsed[0] : parsed
+  const error = isObject(root) && isObject(root.error) ? root.error : null
   const code = typeof error?.code === 'string' ? error.code : ''
   if (OFFLINE.test(code) || OFFLINE.test(run.output.toString())) return t('agent.update.offline')
   if (typeof error?.summary === 'string' && error.summary !== '') return error.summary
@@ -113,6 +116,27 @@ function sizeOf(row: unknown): { unpackedSize?: number } {
 }
 
 /**
+ * Picks the newest valid version entry from `npm view ... --json` output. npm 11 prints a single
+ * match as an object (or bare version string when no other requested field exists); npm 12+ and
+ * multi-version matches print a JSON array.
+ */
+function latestManifest(
+  value: unknown,
+): { version: string; manifest: Record<string, unknown> | null } | null {
+  const candidates = Array.isArray(value) ? value : [value]
+  let best: { version: string; manifest: Record<string, unknown> | null } | null = null
+  for (const item of candidates) {
+    const manifest = isObject(item) ? item : null
+    const version = manifest ? manifest.version : item
+    if (!isVersion(version)) continue
+    if (!best || compareVersions(version, best.version) >= 0) {
+      best = { version, manifest }
+    }
+  }
+  return best
+}
+
+/**
  * The adapter version npm's `latest` tag, or the one given, names, and the newest CLI its
  * dependency range allows, which a fresh install takes; for a package that is the CLI itself, its
  * own version. Rejects with a reason the user can read.
@@ -123,52 +147,47 @@ export async function fetchLatest(options: LatestOptions): Promise<LatestFound> 
     throw new Error(t('agent.update.noVersion', { package: options.package }))
   }
   const spec = options.tag ? `${options.package}@${options.tag}` : options.package
-  const manifest = await view(options, [spec, 'version', 'dependencies', SIZE_FIELD])
-  // With several fields npm prints an object; a version without the others prints the version.
-  const version = isObject(manifest) ? manifest.version : manifest
-  if (!isVersion(version))
-    throw new Error(t('agent.update.noVersion', { package: options.package }))
+  const raw = await view(options, [spec, 'version', 'dependencies', SIZE_FIELD])
+  const selected = latestManifest(raw)
+  if (!selected) throw new Error(t('agent.update.noVersion', { package: options.package }))
+  const { version, manifest } = selected
   const size = sizeOf(manifest)
   const { cli } = options
   if (cli?.package === options.package) {
     return { adapterVersion: version, cliVersion: version, ...size }
   }
-  const dependencies = isObject(manifest) ? manifest.dependencies : undefined
+  const dependencies = manifest ? manifest.dependencies : undefined
   const range = cli && isObject(dependencies) ? dependencies[cli.package] : undefined
   if (!cli || typeof range !== 'string' || !RANGE.test(range)) {
     return { adapterVersion: version, cliVersion: null, ...size }
   }
-  // One matching version prints its field as a string, several as an array.
+  // npm 11 prints one match as a string; npm 12+ and multi-version matches print an array.
   const value = await view(options, [`${cli.package}@${range}`, cli.field])
   return { adapterVersion: version, cliVersion: highestVersion(value), ...size }
 }
 
 /**
  * The newest version in `range`, and the CLI it names in its own field when `cli` names the
- * package itself. npm prints one version's fields as an object, several versions as an array.
+ * package itself. npm 11 prints one version's fields as an object; npm 12+ and multi-version
+ * matches print an array.
  */
 async function fetchInRange(options: LatestOptions, range: string): Promise<LatestFound> {
   if (!RANGE.test(range)) throw new Error(t('agent.update.noVersion', { package: options.package }))
   const own = options.cli?.package === options.package ? options.cli.field : null
   const fields = own ? ['version', own, SIZE_FIELD] : ['version', SIZE_FIELD]
   const value = await view(options, [`${options.package}@${range}`, ...fields])
-  const rows = (Array.isArray(value) ? value : [value]).flatMap((row: unknown) =>
-    isObject(row)
-      ? [{ version: row.version, cli: own ? row[own] : undefined, size: sizeOf(row) }]
-      : [{ version: row, cli: undefined, size: {} }],
-  )
-  let best: { version: string; cli: unknown; size: { unpackedSize?: number } } | null = null
-  for (const row of rows) {
-    if (!isVersion(row.version)) continue
-    if (!best || compareVersions(row.version, best.version) > 0) {
-      best = { version: row.version, cli: row.cli, size: row.size }
-    }
-  }
-  if (!best) throw new Error(t('agent.update.noVersion', { package: options.package }))
+  const selected = latestManifest(value)
+  if (!selected) throw new Error(t('agent.update.noVersion', { package: options.package }))
+  const cli =
+    own === 'version'
+      ? selected.version
+      : own && selected.manifest
+        ? selected.manifest[own]
+        : undefined
   return {
-    adapterVersion: best.version,
-    cliVersion: typeof best.cli === 'string' && isVersion(best.cli) ? best.cli : null,
-    ...best.size,
+    adapterVersion: selected.version,
+    cliVersion: typeof cli === 'string' && isVersion(cli) ? cli : null,
+    ...sizeOf(selected.manifest),
   }
 }
 
@@ -239,6 +258,13 @@ export interface ProgramLatestOptions {
   fetch?: Fetch
 }
 
+/** The error for a vendor's address that did not say which version is the newest. */
+export function lookupFailed(name: string, error: unknown, url: string, answer?: Response): Error {
+  const failure = downloadFailure(error, url, answer)
+  const reason = failure.message
+  return downloadError(t('agent.update.lookupFailed', { name, reason }), failure, error)
+}
+
 /**
  * Reads a vendor's official release version endpoint over HTTPS, trying fallback URLs in order.
  * Rejects with a user-readable reason when none returns a valid semantic version.
@@ -252,12 +278,13 @@ export async function fetchProgramLatest(options: ProgramLatestOptions): Promise
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
     let response: Response
     try {
-      response = await (options.fetch ?? fetch)(url, { signal, redirect: 'follow' })
-    } catch {
-      if (options.signal?.aborted) throw new Error(t('agent.update.stopped'))
-      lastError = timeout.aborted
-        ? new Error(t('agent.update.timeout', { seconds: String(options.timeoutMs / 1000) }))
-        : new Error(t('agent.update.offline'))
+      response = await (options.fetch ?? hostFetch)(url, { signal, redirect: 'follow' })
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw new Error(t('agent.update.stopped'), { cause: error })
+      }
+      const reason: unknown = timeout.aborted ? timeout.reason : error
+      lastError = lookupFailed(options.name, reason, url)
       continue
     }
     if (!response.ok) {
@@ -270,11 +297,12 @@ export async function fetchProgramLatest(options: ProgramLatestOptions): Promise
     let body: string | null
     try {
       body = await readLimited(response, MAX_VERSION_BYTES)
-    } catch {
-      if (options.signal?.aborted) throw new Error(t('agent.update.stopped'))
-      lastError = timeout.aborted
-        ? new Error(t('agent.update.timeout', { seconds: String(options.timeoutMs / 1000) }))
-        : new Error(t('agent.update.offline'))
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw new Error(t('agent.update.stopped'), { cause: error })
+      }
+      const reason: unknown = timeout.aborted ? timeout.reason : error
+      lastError = lookupFailed(options.name, reason, url, response)
       continue
     }
     const version = body === null ? null : normalizeVersion(options.parse(body))

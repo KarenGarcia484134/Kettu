@@ -1,33 +1,52 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown01Icon, Clock01Icon, Globe02Icon } from '@hugeicons/core-free-icons'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowDown01Icon,
+  ArrowLeft01Icon,
+  ArrowRight01Icon,
+  Globe02Icon,
+} from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { ArtifactChanges } from '@shared/artifact-changes'
+import type { CommentBatch } from '@shared/artifact-comments'
+import { selectHistoryVersion } from '@shared/artifact-compare'
 import type { VersionSummary } from '@shared/artifacts'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
+import { identityOf } from '@renderer/features/account/model'
+import { useAccountStore } from '@renderer/stores/account'
+import { useSettingsStore } from '@renderer/stores/settings'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { longAgo } from '@renderer/lib/format'
 import { BoundedMap } from '@renderer/lib/bounded-map'
 import { host } from '@renderer/lib/host'
+import { pageGlide } from '@renderer/lib/row-glide'
 import { useNow } from '@renderer/lib/use-now'
 import { setViewerState } from '@renderer/stores/artifact-viewer'
 import { hostOfSession, useSessionsStore } from '@renderer/stores/sessions'
 import { artifactSharing, useArtifactRecord } from './artifact-host'
-import { changeLine } from './change-words'
+import { changeLine, changesLabel } from './change-words'
+import { walks } from './change-walk'
+import type { ChangeWalk } from './use-change-walk'
 import { CardHead } from './tool-parts'
 import { useAuthor, versionNote } from './use-versions'
+
+const glideVersions = pageGlide('.k-vt-ver', '[aria-current]')
 
 /** The most rows whose changes are read. */
 const READ_ROWS = 40
 
-/** What a version changed against the one before, read once per artifact and version. */
+/** What a version range changed between `from` and `to`, read once per artifact and pair. */
 const changesRead = new BoundedMap<string, Promise<ArtifactChanges | null>>(64)
 
-function changesOf(id: string, version: number): Promise<ArtifactChanges | null> {
-  const key = `${id}:${version}`
+function changesOf(
+  id: string,
+  version: number,
+  from = version - 1,
+): Promise<ArtifactChanges | null> {
+  const key = `${id}:${from}:${version}`
   let read = changesRead.get(key)
   if (!read) {
-    read = host('artifacts.changes', { id, from: version - 1, to: version }).then(
+    read = host('artifacts.changes', { id, from, to: version }).then(
       ({ changes }) => changes,
       () => null,
     )
@@ -36,13 +55,33 @@ function changesOf(id: string, version: number): Promise<ArtifactChanges | null>
   return read
 }
 
-/** A row: one version, or a run of the user's own edits folded into one. */
-type Row = { kind: 'one'; version: VersionSummary } | { kind: 'run'; versions: VersionSummary[] }
+/** A row: one version, a run of user edits, or all versions written for one comment batch. */
+type Row =
+  | { kind: 'one'; version: VersionSummary }
+  | { kind: 'run'; versions: VersionSummary[] }
+  | { kind: 'batch'; batchId: string; batch: CommentBatch | null; versions: VersionSummary[] }
 
-function rowsOf(versions: readonly VersionSummary[]): Row[] {
+function historyRowsOf(
+  versions: readonly VersionSummary[],
+  batches?: readonly CommentBatch[],
+): Row[] {
+  const batchById = new Map((batches ?? []).map((b) => [b.id, b]))
   const rows: Row[] = []
   for (const v of versions) {
     const last = rows.at(-1)
+    if (v.batchId) {
+      if (last?.kind === 'batch' && last.batchId === v.batchId) {
+        rows[rows.length - 1] = { ...last, versions: [...last.versions, v] }
+        continue
+      }
+      rows.push({
+        kind: 'batch',
+        batchId: v.batchId,
+        batch: batchById.get(v.batchId) ?? null,
+        versions: [v],
+      })
+      continue
+    }
     const mine = v.author === null && v.note === null
     if (mine && last) {
       const lastMine =
@@ -62,19 +101,24 @@ function rowsOf(versions: readonly VersionSummary[]): Row[] {
 /**
  * The History card: every version, newest first, with who wrote it, its note, when, and what it
  * changed; the latest and the published one marked, and a run of the user's own edits folded.
- * A click shows that version in place; the arrow keys walk them.
+ * A click shows that version in place; the arrow keys walk them. Under the version whose changes the
+ * viewer walks it says what they are and goes through them one by one.
  */
 export function VersionHistory({
   id,
   versions,
+  batches,
   error,
   shown,
   published,
   changes,
+  walk,
+  onStep,
   onPick,
 }: {
   id: string
   versions: VersionSummary[] | null
+  batches?: readonly CommentBatch[]
   error: string | null
   /** The version on screen, or null for the latest. */
   shown: number | null
@@ -82,14 +126,20 @@ export function VersionHistory({
   published: number | null
   /** Whether the host compares versions. */
   changes: boolean
+  walk: ChangeWalk | null
+  onStep: (direction: 1 | -1) => void
   onPick: (version: number) => void
 }) {
   const { t } = useTranslation('artifacts')
   const head = versions?.[0]?.version ?? null
   const on = shown ?? head
-  const rows = useMemo(() => (versions ? rowsOf(versions) : []), [versions])
+  const rows = useMemo(
+    () => (versions ? historyRowsOf(versions, batches) : []),
+    [versions, batches],
+  )
   const [open, setOpen] = useState<ReadonlySet<number>>(new Set())
   const list = useRef<HTMLDivElement>(null)
+  useEffect(() => glideVersions(list.current), [])
 
   useEffect(() => {
     list.current
@@ -109,16 +159,12 @@ export function VersionHistory({
     )
   }
 
-  const sub = versions
-    ? [
-        t('history.count', { count: versions.length }),
-        ...(published !== null ? [t('history.published')] : []),
-      ].join(' · ')
-    : undefined
-
   return (
     <aside aria-label={t('history.title')} className="k-av-side k-vt-card">
-      <CardHead icon={Clock01Icon} title={t('history.title')} sub={sub} />
+      <CardHead
+        title={t('history.title')}
+        count={versions ? t('history.count', { count: versions.length }) : undefined}
+      />
       <div ref={list} role="list" className="k-vt-list k-vt-hist" onKeyDown={onKeyDown}>
         {error && !versions && <p className="k-av-error k-vt-pad">{error}</p>}
         {!versions && !error && (
@@ -131,16 +177,86 @@ export function VersionHistory({
         {rows.map((row, i) => {
           if (row.kind === 'one') {
             return (
-              <VersionRow
-                key={row.version.version}
-                id={id}
-                version={row.version}
-                current={row.version.version === head}
-                published={row.version.version === published}
-                on={row.version.version === on}
-                changes={changes && i < READ_ROWS}
-                onPick={onPick}
-              />
+              <Fragment key={row.version.version}>
+                <VersionRow
+                  id={id}
+                  version={row.version}
+                  current={row.version.version === head}
+                  published={row.version.version === published}
+                  on={row.version.version === on}
+                  changes={changes && i < READ_ROWS && walk?.range.to !== row.version.version}
+                  onPick={onPick}
+                />
+                {walk?.range.to === row.version.version && (
+                  <ChangeSteps walk={walk} onStep={onStep} />
+                )}
+              </Fragment>
+            )
+          }
+          if (row.kind === 'batch') {
+            const first = row.versions[0]!
+            const oldest = row.versions.at(-1)!
+            const expanded = open.has(first.version)
+            const inside = row.versions.some((v) => v.version === on)
+            const count = row.batch?.items.length ?? row.versions.length
+            const title = row.batch?.note?.trim() || t('history.addressedComments', { count })
+            const fromVersion = row.batch?.beforeVersion ?? Math.max(1, oldest.version - 1)
+            const range =
+              row.versions.length > 1 ? `v${oldest.version}–v${first.version}` : undefined
+            return (
+              <div
+                key={`batch-${row.batchId}-${first.version}`}
+                role="listitem"
+                className="k-vt-run"
+              >
+                <VersionRow
+                  id={id}
+                  version={first}
+                  title={title}
+                  current={first.version === head}
+                  published={row.versions.some((v) => v.version === published)}
+                  on={first.version === on || (!expanded && inside)}
+                  changes={changes && i < READ_ROWS && walk?.range.to !== first.version}
+                  fromVersion={fromVersion}
+                  range={range}
+                  onPick={onPick}
+                />
+                {walk?.range.to === first.version && <ChangeSteps walk={walk} onStep={onStep} />}
+                {row.versions.length > 1 && (
+                  <button
+                    type="button"
+                    aria-expanded={expanded}
+                    className="k-vt-run__toggle"
+                    onClick={() =>
+                      setOpen((was) => {
+                        const next = new Set(was)
+                        if (next.has(first.version)) next.delete(first.version)
+                        else next.add(first.version)
+                        return next
+                      })
+                    }
+                  >
+                    <Icon icon={ArrowDown01Icon} size={12} />
+                    {expanded
+                      ? t('history.foldBatch')
+                      : t('history.showBatch', { count: row.versions.length })}
+                  </button>
+                )}
+                {expanded &&
+                  row.versions.map((v) => (
+                    <VersionRow
+                      key={v.version}
+                      id={id}
+                      version={v}
+                      nested
+                      current={v.version === head}
+                      published={v.version === published}
+                      on={v.version === on}
+                      changes={changes}
+                      onPick={onPick}
+                    />
+                  ))}
+              </div>
             )
           }
           const first = row.versions[0]!
@@ -200,6 +316,51 @@ export function VersionHistory({
   )
 }
 
+/** What changed, and the way through its places: one by one, or to the only one. */
+function ChangeSteps({ walk, onStep }: { walk: ChangeWalk; onStep: (direction: 1 | -1) => void }) {
+  const { t } = useTranslation('artifacts')
+  const { range, changes, places, at } = walk
+  const said = changesLabel(changes)
+  return (
+    <div role="group" aria-label={t('history.changed')} className="k-vt-steps">
+      <span className="k-vt-steps__said">
+        {range.since ? t('sheet.changedSince', { changes: said, version: range.from }) : said}
+      </span>
+      {walks(places) ? (
+        <>
+          <button
+            type="button"
+            className="k-vt-steps__btn"
+            aria-label={t('sheet.previousChange')}
+            title={t('sheet.previousChange')}
+            onClick={() => onStep(-1)}
+          >
+            <Icon icon={ArrowLeft01Icon} size={16} />
+          </button>
+          <span className="k-vt-steps__at" aria-live="polite">
+            {t('sheet.changeAt', { number: at === null ? '–' : at + 1, count: places.length })}
+          </span>
+          <button
+            type="button"
+            className="k-vt-steps__btn"
+            aria-label={t('sheet.nextChange')}
+            title={t('sheet.nextChange')}
+            onClick={() => onStep(1)}
+          >
+            <Icon icon={ArrowRight01Icon} size={16} />
+          </button>
+        </>
+      ) : (
+        places.length === 1 && (
+          <button type="button" className="k-vt-steps__btn" data-text="" onClick={() => onStep(1)}>
+            {t('history.goToChange')}
+          </button>
+        )
+      )}
+    </div>
+  )
+}
+
 function VersionRow({
   id,
   version,
@@ -208,6 +369,7 @@ function VersionRow({
   published,
   on,
   changes,
+  fromVersion,
   nested = false,
   range,
   onPick,
@@ -219,27 +381,32 @@ function VersionRow({
   published: boolean
   on: boolean
   changes: boolean
+  fromVersion?: number
   nested?: boolean
   range?: string
   onPick: (version: number) => void
 }) {
   const { t } = useTranslation('artifacts')
   const now = useNow()
-  const author = useAuthor()
+  const author = useAuthor(id)
+  const accountStatus = useAccountStore((s) => s.status)
+  const hideAccount = useSettingsStore((s) => s.settings.privacy.hideAccount)
+  const identity = useMemo(() => identityOf(accountStatus), [accountStatus])
   const session = useSessionsStore((s) =>
     version.author === null ? null : (s.byId[version.author] ?? null),
   )
   const [line, setLine] = useState<string | null>(null)
+  const compareFrom = fromVersion ?? version.version - 1
   useEffect(() => {
-    if (!changes || version.version < 2) return
+    if (!changes || version.version < 2 || compareFrom >= version.version) return
     let live = true
-    void changesOf(id, version.version).then((found) => {
+    void changesOf(id, version.version, compareFrom).then((found) => {
       if (live) setLine(found ? changeLine(found) : null)
     })
     return () => {
       live = false
     }
-  }, [id, version.version, changes])
+  }, [id, version.version, compareFrom, changes])
 
   return (
     <button
@@ -255,7 +422,16 @@ function VersionRow({
         {session ? (
           <AgentMark agent={session.agentId} size={16} hostId={hostOfSession(session)} />
         ) : version.author === null ? (
-          <span className="k-vt-you" />
+          identity.avatar && !hideAccount ? (
+            <img
+              src={identity.avatar}
+              alt=""
+              draggable={false}
+              className="size-4 rounded-full object-cover"
+            />
+          ) : (
+            <span className="k-vt-you" />
+          )
         ) : (
           <span className="k-vt-unknown" />
         )}
@@ -290,15 +466,21 @@ function VersionRow({
 export function HistoryCard({
   id,
   versions,
+  batches,
   error,
   shown,
   head,
+  walk,
+  onStep,
 }: {
   id: string
   versions: VersionSummary[] | null
+  batches?: readonly CommentBatch[]
   error: string | null
   shown: number | null
   head: number | null
+  walk: ChangeWalk | null
+  onStep: (direction: 1 | -1) => void
 }) {
   const changes = useArtifactRecord(id, 'changes')
   const published = artifactSharing(id).useSharingStore(
@@ -308,11 +490,14 @@ export function HistoryCard({
     <VersionHistory
       id={id}
       versions={versions}
+      batches={batches}
       error={error}
       shown={shown}
       published={published}
       changes={changes}
-      onPick={(version) => setViewerState(id, { version: version === head ? null : version })}
+      walk={walk}
+      onStep={onStep}
+      onPick={(version) => setViewerState(id, selectHistoryVersion(version, head))}
     />
   )
 }

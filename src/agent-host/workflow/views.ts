@@ -20,6 +20,7 @@ import {
 import type { AgentId, TaskDeliveryEntry } from '@shared/thread'
 import { collectStepRoundSessions } from '@shared/workflow-step-rows'
 import { currentLocale } from '../i18n'
+import { keptWorktrees } from './branch-worktrees'
 import { arrowKey, stepOf } from './graph'
 import type { LaneRecord, RoundRecord, TaskRecord } from './model'
 
@@ -45,6 +46,12 @@ function latestRound(task: TaskRecord, stepId: string): RoundRecord | undefined 
   return task.rounds.findLast((round) => round.stepId === stepId)
 }
 
+/** Whether the agent of the step that ends the task is resolving the merge the end waits on. */
+function agentMerges(task: TaskRecord): boolean {
+  const round = task.rounds.find((r) => r.id === task.ending?.roundId)
+  return task.ending?.byAgent === true && round !== undefined && WORKING.has(round.state)
+}
+
 function stepState(task: TaskRecord, stepId: string): StepState {
   const waiting = task.waiting.find((w) => w.stepId === stepId)
   const round = latestRound(task, stepId)
@@ -55,7 +62,7 @@ function stepState(task: TaskRecord, stepId: string): StepState {
     return 'waiting'
   }
   if (!round) return 'not_reached'
-  if (task.ending?.roundId === round.id) {
+  if (task.ending?.roundId === round.id && !agentMerges(task)) {
     return task.ending.conflicts.length > 0 || task.ending.error !== null ? 'error' : 'done'
   }
   switch (round.state) {
@@ -64,7 +71,11 @@ function stepState(task: TaskRecord, stepId: string): StepState {
     case 'starting':
     case 'working':
     case 'picking':
-      return round.pausedByCircuitBreaker || round.asking || round.limited || round.awaitingUser
+      return round.pausedByCircuitBreaker ||
+        round.asking ||
+        round.limited ||
+        round.awaitingUser ||
+        round.question !== undefined
         ? 'needs_you'
         : 'running'
     case 'reviewing':
@@ -95,13 +106,23 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
       stepId: focusStepId,
       reason: tripped.kind,
       rounds: tripped.rounds,
+      ...(tripped.effectiveRounds !== undefined
+        ? { effectiveRounds: tripped.effectiveRounds }
+        : {}),
+      ...(tripped.stoppedRounds !== undefined ? { stoppedRounds: tripped.stoppedRounds } : {}),
       elapsedMs: tripped.elapsedMs,
       limit: tripped.limit,
       maxRounds: task.circuitBreaker.maxRounds,
       maxDurationMinutes: task.circuitBreaker.maxDurationMinutes,
     })
   }
+  const endMerge =
+    task.ending !== null &&
+    (task.ending.conflicts.length > 0 || task.ending.error !== null) &&
+    !agentMerges(task)
   for (const round of task.rounds) {
+    // The merge its end waits on is what this round needs now.
+    if (endMerge && round.id === task.ending!.roundId) continue
     if (round.state === 'person') {
       needs.push({ kind: 'person', stepId: round.stepId, roundId: round.id })
     } else if (round.state === 'reviewing') {
@@ -115,8 +136,17 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
         detail: round.stuck.detail,
       })
     } else if (WORKING.has(round.state) && round.limited) {
-      needs.push({ kind: 'blocked', stepId: round.stepId, reason: { ...round.limited } })
-    } else if (WORKING.has(round.state) && round.asking && round.sessionId) {
+      needs.push({
+        kind: 'blocked',
+        stepId: round.stepId,
+        reason: {
+          ...round.limited,
+          ...(round.limited.continuePaused
+            ? { continuePaused: { ...round.limited.continuePaused } }
+            : {}),
+        },
+      })
+    } else if (WORKING.has(round.state) && (round.asking || round.question) && round.sessionId) {
       needs.push({
         kind: 'asking',
         stepId: round.stepId,
@@ -125,6 +155,7 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
         ...(round.hostId ? { hostId: round.hostId } : {}),
         ...(round.hostName ? { hostName: round.hostName } : {}),
         ...(round.projectPath !== undefined ? { projectPath: round.projectPath } : {}),
+        ...(round.question ? { question: round.question } : {}),
       })
     }
   }
@@ -133,7 +164,7 @@ export function needsOf(task: TaskRecord): TaskNeed[] {
       needs.push({ kind: 'blocked', stepId: waiting.stepId, reason: waiting.blocked })
     }
   }
-  if (task.ending && (task.ending.conflicts.length > 0 || task.ending.error !== null)) {
+  if (task.ending && endMerge) {
     const round = task.rounds.find((r) => r.id === task.ending!.roundId)
     needs.push({
       kind: 'end_merge',
@@ -165,6 +196,7 @@ export function summaryOf(task: TaskRecord): TaskSummary {
       mode: stepModeOf(step),
       ...(generatedTitle ? { generatedTitle } : {}),
       state: stepState(task, step.id),
+      ...(task.status === 'running' && last?.question ? { question: last.question } : {}),
       rounds: rounds.length,
       agentId: last?.by?.agentId ?? latestWithSession?.agentId ?? null,
       sessionId: effectiveSessionId,
@@ -196,7 +228,7 @@ export function summaryOf(task: TaskRecord): TaskSummary {
     steps,
     at: started.length > 0 ? Math.max(...started) + 1 : null,
     needsYou: needs.length > 0,
-    needKinds: [...new Set(needs.map((need) => need.kind))],
+    needKinds: [...new Set(needs.map((need) => ('question' in need ? 'question' : need.kind)))],
     error: needs.some((need) => need.kind === 'stuck' || need.kind === 'end_merge'),
     running:
       task.circuitBreaker?.tripped == null &&
@@ -205,6 +237,7 @@ export function summaryOf(task: TaskRecord): TaskSummary {
           (WORKING.has(round.state) &&
             !round.limited &&
             !round.awaitingUser &&
+            !round.question &&
             !round.pausedByCircuitBreaker) ||
           round.state === 'queued',
       ),
@@ -212,8 +245,17 @@ export function summaryOf(task: TaskRecord): TaskSummary {
     worktreePath: main?.worktree?.path ?? null,
     agents,
     pinnedAt: task.pinnedAt,
+    ...(task.pinnedAt !== null
+      ? {
+          pinScope:
+            task.pinScope === 'project' || task.pinScope === 'sidebar'
+              ? task.pinScope
+              : ('global' as const),
+        }
+      : {}),
     archivedAt: task.archivedAt,
     unread: task.unread,
+    ...(task.manualUnread ? { manualUnread: true as const } : {}),
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
     endedAt: task.endedAt,
@@ -245,12 +287,14 @@ function roundView(task: TaskRecord, round: RoundRecord): RoundView {
     deliverables: (round.deliverables ?? []).map((item) => ({ ...item })),
     sentBack: round.sentBack ? structuredClone(round.sentBack) : null,
     stuck: round.stuck ? { ...round.stuck } : null,
-    asking: round.asking,
-    ...(round.awaitingUser ? { awaitingUser: true } : {}),
+    asking: round.asking || round.question !== undefined,
+    ...(round.awaitingUser || round.question ? { awaitingUser: true } : {}),
+    ...(round.question ? { question: round.question } : {}),
     ...(round.pausedByCircuitBreaker ? { pausedByCircuitBreaker: true } : {}),
     ...(round.userInput ? { userInput: structuredClone(round.userInput) } : {}),
     ...(round.generatedTitle !== undefined ? { generatedTitle: round.generatedTitle } : {}),
     ...(round.titleLocked ? { titleLocked: true } : {}),
+    ...(round.missingTools?.length ? { missingTools: [...round.missingTools] } : {}),
     merge: round.merge
       ? {
           branches: round.merge.lanes.map((id) => laneOf(task, id)?.worktree?.branch ?? id),
@@ -347,6 +391,7 @@ export function deliverablesOf(
 
 export function viewOf(task: TaskRecord, pullRequests: readonly string[] = []): TaskView {
   const pins = structuredClone(task.pins)
+  const kept = keptWorktrees(task)
   return {
     ...summaryOf(task),
     text: task.text,
@@ -377,6 +422,10 @@ export function viewOf(task: TaskRecord, pullRequests: readonly string[] = []): 
       ? { circuitBreaker: task.circuitBreaker ? structuredClone(task.circuitBreaker) : null }
       : {}),
     deliverables: deliverablesOf(task, pullRequests),
+    ...(kept.length > 0 ? { keptWorktrees: kept } : {}),
+    ...(task.pendingRemoteStops?.length
+      ? { pendingRemoteStops: task.pendingRemoteStops.map((s) => ({ ...s })) }
+      : {}),
   }
 }
 

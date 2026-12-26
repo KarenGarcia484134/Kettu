@@ -2,7 +2,7 @@
 // island both offer.
 
 import type { AgentStatus, ProgramMethod } from './agent-host'
-import type { AgentId } from './thread'
+import type { AgentId, HarnessId } from './thread'
 
 /** One harness's update on offer, as the card and its popover name it. */
 export interface AgentUpdateOffer {
@@ -17,6 +17,53 @@ export interface AgentUpdateOffer {
   method: ProgramMethod | null
   /** Kettu's package the update installs; `versions` when `from` and `to` are its own. */
   package: { name: string; versions: boolean } | null
+  /** Where the user's program that the command updates is; null when Kettu updates its package. */
+  path?: string | null
+}
+
+/**
+ * Whether the agent's update is listed at all. One turned off in Settings has none to show, unless
+ * its update runs now or was already asked for (`requested`: installing, queued or waiting). With
+ * the host's checks off none is either, but one the user started stays, failed ones too.
+ */
+export function listsUpdate(status: AgentStatus, requested: boolean): boolean {
+  const update = status.task?.kind === 'update' ? status.task.state : null
+  if (requested || update === 'running') return true
+  if (status.disabled) return false
+  return !status.updateChecksOff || update === 'failed'
+}
+
+/**
+ * The harnesses whose updates are listed, once each, through one of their agents. A computer has
+ * one program per harness, which all its agents run, so its default agent need not be on: the
+ * agent an update was asked for (`requested`) comes first, then the default one, then the first
+ * that is on. Every entry point, list, notice and count of updates goes by this.
+ */
+export function updateAgents(
+  statuses: Iterable<AgentStatus>,
+  requested: (status: AgentStatus) => boolean = () => false,
+  lists: (status: AgentStatus, requested: boolean) => boolean = listsUpdate,
+): AgentStatus[] {
+  const chosen = new Map<HarnessId, { status: AgentStatus; rank: number }>()
+  for (const status of statuses) {
+    if (status.registered === false) continue
+    const asked = requested(status)
+    if (!lists(status, asked)) continue
+    const rank = asked ? 0 : status.disabled ? 3 : status.isDefault ? 1 : 2
+    const known = chosen.get(status.harnessId)
+    if (!known || rank < known.rank) chosen.set(status.harnessId, { status, rank })
+  }
+  return [...chosen.values()].map(({ status }) => status)
+}
+
+/**
+ * The version on offer that the user skipped on that computer, or null. Its host clears
+ * `updateSkipped` once a newer one is out. With the checks off the host sets it for every update,
+ * skipped or not, so what a check by hand found then counts as no skip.
+ */
+export function skippedAgentVersion(status: AgentStatus): string | null {
+  if (!status.updateSkipped || status.updateChecksOff) return null
+  return updateOffer(status)?.to ?? status.cli?.newerVersion ?? null
 }
 
 /** The update a harness offers through this agent, or null when it is up to date. */
@@ -31,6 +78,7 @@ export function updateOffer(status: AgentStatus): AgentUpdateOffer | null {
       command: cli.update.command,
       method: cli.method,
       package: null,
+      path: cli.installed?.path ?? null,
     }
   }
   const { update } = status
@@ -44,6 +92,7 @@ export function updateOffer(status: AgentStatus): AgentUpdateOffer | null {
       command: null,
       method: null,
       package: null,
+      path: null,
     }
   }
   if (!update || !status.package) return null
@@ -58,5 +107,6 @@ export function updateOffer(status: AgentStatus): AgentUpdateOffer | null {
     command: null,
     method: null,
     package: { name: status.package.name, versions: !agent },
+    path: null,
   }
 }

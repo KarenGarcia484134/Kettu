@@ -1,5 +1,4 @@
 // 细粒度合并引擎与本地增量快照回滚：
-// - 标量偏好字段按 Lamport 逻辑时钟 + 更新时间戳 + 设备 ID 确定性 LWW 合并；
 // - 集合条目按稳定 itemId 合并，支持 90 天 TTL 删除墓碑防复活与并发编辑双副本保留；
 // - 应用远端变更前自动原子落盘最近 N 份本地增量快照，支持一键回滚还原。
 
@@ -18,10 +17,13 @@ import {
 } from '@shared/config-sync'
 import { writeFileAtomic } from '../json-file'
 import { describeError } from '../log'
+import { differingHostKeys } from './ssh-bookmarks'
 
 const BACKUP_FILE_MODE = 0o600
 const BACKUP_INDEX_VERSION = 1
 const SNAPSHOT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
+/** The files `createBackup` makes. */
+const MADE_SNAPSHOT_RE = /^(snap_\d+_[0-9a-f]{8})\.json$/
 
 /** 对任意 JSON 可序列化值生成确定性的规范化字符串（键按字典序稳定排序），用于校验和比对。 */
 export function canonicalJson(value: unknown): string {
@@ -42,83 +44,55 @@ export function computeSyncChecksum(value: unknown): string {
   return createHash('sha256').update(canonicalJson(value)).digest('hex')
 }
 
-/** 单个标量偏好字段的 LWW 版本记录。 */
-export interface ScalarFieldRecord {
-  value: unknown
+type SyncedItem = Record<string, unknown>
+
+const without =
+  (...fields: string[]) =>
+  (item: SyncedItem): SyncedItem =>
+    Object.fromEntries(Object.entries(item).filter(([key]) => !fields.includes(key)))
+
+/** What earlier versions drop from an item before they send it back, the latest addition first. */
+const LATER_FIELDS: Readonly<Record<string, readonly ((item: SyncedItem) => SyncedItem)[]>> = {
+  model_provider: [
+    without('modelEdits'),
+    (item) =>
+      Array.isArray(item.models)
+        ? { ...item, models: item.models.map(without('priceCleared')) }
+        : item,
+    without('endpointsModified', 'routeId'),
+  ],
+  provider_key: [without('addresses')],
+  routine: [without('hold'), without('keepAllRunSessions')],
+}
+
+/** The item as each earlier version that knows less of it keeps it, the earliest version last. */
+export function earlierForms(value: unknown): unknown[] {
+  if (typeof value !== 'object' || value === null) return []
+  const steps = LATER_FIELDS[(value as { kind?: string }).kind ?? ''] ?? []
+  let form = value as SyncedItem
+  return steps.map((step) => (form = step(form)))
+}
+
+/** The item as an earlier version keeps it, so what it only left out is no change of the user's. */
+export function withoutLaterFields(value: unknown): unknown {
+  return earlierForms(value).at(-1) ?? value
+}
+
+/** The clocks a synced record carries. */
+export interface SyncClock {
   lamport: number
   updatedAt: number
   deviceId: string
-  deleted?: boolean
 }
-
-export type ScalarFieldMap = Record<string, ScalarFieldRecord>
 
 /**
  * 比较两个 LWW 版本时钟，返回正数表示 a 更新、负数表示 b 更新、0 表示完全一致。
  * 优先级：Lamport 逻辑时钟 > 更新时间戳 > 设备 ID 字典序（保证全端收敛确定性）。
  */
-export function compareLwwClock(
-  a: Pick<ScalarFieldRecord, 'lamport' | 'updatedAt' | 'deviceId'>,
-  b: Pick<ScalarFieldRecord, 'lamport' | 'updatedAt' | 'deviceId'>,
-): number {
+export function compareLwwClock(a: SyncClock, b: SyncClock): number {
   if (a.lamport !== b.lamport) return a.lamport - b.lamport
   if (a.updatedAt !== b.updatedAt) return a.updatedAt - b.updatedAt
   return a.deviceId.localeCompare(b.deviceId)
-}
-
-export interface MergeScalarFieldsResult {
-  merged: ScalarFieldMap
-  changedKeys: string[]
-  nextLamport: number
-}
-
-/** 对标量设置字段映射执行逐字段确定性 LWW 合并。 */
-export function mergeScalarFields(
-  local: ScalarFieldMap,
-  remote: ScalarFieldMap,
-  currentLamport = 0,
-): MergeScalarFieldsResult {
-  const merged: ScalarFieldMap = {}
-  const changedKeys: string[] = []
-  let maxLamport = currentLamport
-
-  const allKeys = new Set([...Object.keys(local), ...Object.keys(remote)])
-  for (const key of allKeys) {
-    const l = local[key]
-    const r = remote[key]
-    if (l) maxLamport = Math.max(maxLamport, l.lamport)
-    if (r) maxLamport = Math.max(maxLamport, r.lamport)
-
-    if (l && !r) {
-      merged[key] = structuredClone(l)
-      continue
-    }
-    if (!l && r) {
-      merged[key] = structuredClone(r)
-      changedKeys.push(key)
-      continue
-    }
-    if (l && r) {
-      const cmp = compareLwwClock(r, l)
-      if (cmp > 0) {
-        merged[key] = structuredClone(r)
-        if (
-          computeSyncChecksum(l.value) !== computeSyncChecksum(r.value) ||
-          l.deleted !== r.deleted
-        ) {
-          changedKeys.push(key)
-        }
-      } else {
-        merged[key] = structuredClone(l)
-      }
-    }
-  }
-
-  return {
-    merged,
-    changedKeys,
-    nextLamport: maxLamport,
-  }
 }
 
 /** 单个集合条目的本地/远端同步状态记录（含公共祖先基线与 90 天删除墓碑）。 */
@@ -268,13 +242,10 @@ export function mergeCollectionItem<T = unknown>(
     const tombActive = isActiveTombstone(tomb, now)
 
     if (tombActive) {
-      // 若存活侧相对公共祖先并未修改，或墓碑时钟更新且存活侧不是明确的新建/并发改动，则墓碑胜出防止复活
-      const liveUnchangedSinceBase =
-        live.checksum !== null &&
-        (live.checksum === tomb.baseChecksum || live.checksum === live.baseChecksum)
-      const tombIsNewer = compareLwwClock(tomb, live) > 0
-
-      if (liveUnchangedSinceBase || (tombIsNewer && live.baseChecksum === null)) {
+      // The deletion only wins over the very content it deleted. A live item without a common
+      // ancestor was never part of that deletion, whatever the clocks say, and neither was one
+      // when the deletion does not tell what it deleted.
+      if (live.checksum !== null && live.checksum === tomb.baseChecksum) {
         return {
           winner: tomb === r ? 'remote' : 'local',
           record: {
@@ -341,7 +312,10 @@ export function mergeCollectionItem<T = unknown>(
   const localModified = l.baseChecksum !== null ? l.checksum !== l.baseChecksum : true
   const remoteModified = l.baseChecksum !== null ? r.checksum !== l.baseChecksum : true
 
-  if (!localModified && remoteModified) {
+  // Only the user can tell which of two host keys is the right one.
+  const hostKeysDiffer = remoteModified && differingHostKeys(l.value, r.value) !== null
+
+  if (!localModified && remoteModified && !hostKeysDiffer) {
     return {
       winner: 'remote',
       record: {
@@ -358,6 +332,37 @@ export function mergeCollectionItem<T = unknown>(
       winner: 'local',
       record: structuredClone(l),
       conflict: null,
+    }
+  }
+
+  // One side is an earlier-version form of the other (it only omits fields added later):
+  // keep whichever side carries the newer fields, and fall through to conflict handling
+  // when both sides hold distinct edits to newer fields.
+  if (l.value !== null && r.value !== null) {
+    const localChecksum = l.checksum ?? computeSyncChecksum(l.value)
+    const remoteChecksum = r.checksum ?? computeSyncChecksum(r.value)
+    const remoteIsEarlierForm = earlierForms(l.value).some(
+      (form) => computeSyncChecksum(form) === remoteChecksum,
+    )
+    const localIsEarlierForm = earlierForms(r.value).some(
+      (form) => computeSyncChecksum(form) === localChecksum,
+    )
+    if (remoteIsEarlierForm && !localIsEarlierForm) {
+      return {
+        winner: 'local',
+        record: {
+          ...structuredClone(l),
+          lamport: Math.max(l.lamport, r.lamport) + 1,
+        },
+        conflict: null,
+      }
+    }
+    if (localIsEarlierForm && !remoteIsEarlierForm) {
+      return {
+        winner: 'remote',
+        record: { ...structuredClone(r), baseChecksum: r.checksum },
+        conflict: null,
+      }
     }
   }
 
@@ -476,7 +481,7 @@ function parseOptionalDomains(value: unknown): SyncOptionalDomains | null {
 
 function parseBackupSnapshot(value: unknown): SyncBackupSnapshot | null {
   if (!isRecord(value)) return null
-  const { id, createdAt, reason, domains, optionalDomains, itemCount, sizeBytes } = value
+  const { id, createdAt, reason, domains, optionalDomains, itemCount, sizeBytes, automatic } = value
   if (typeof id !== 'string' || !isValidSnapshotId(id)) return null
   if (typeof createdAt !== 'number' || !Number.isFinite(createdAt)) return null
   if (typeof reason !== 'string') return null
@@ -499,6 +504,7 @@ function parseBackupSnapshot(value: unknown): SyncBackupSnapshot | null {
     ...(parsedOptional ? { optionalDomains: parsedOptional } : {}),
     itemCount,
     sizeBytes,
+    ...(automatic === true ? { automatic } : {}),
   }
 }
 
@@ -548,7 +554,8 @@ function parseIndexFile(value: unknown): ParsedIndexResult {
 
 /**
  * 本地落盘前增量快照与一键回滚存储：
- * 每次把远端同步变更写入本机前先原子保存一份快照，按时间保留最近 `maxBackups` 份（默认 10 份）。
+ * 每次把远端同步变更写入本机前先原子保存一份快照，按时间保留最近 `maxBackups` 份（默认 10 份）；
+ * 自动同步产生的快照单独计数，不会顶掉手动同步前的快照。
  */
 export class SyncBackupStore<TState = Record<string, unknown>> {
   private readonly indexPath: string
@@ -685,6 +692,7 @@ export class SyncBackupStore<TState = Record<string, unknown>> {
     optionalDomains?: SyncOptionalDomains
     itemCount: number
     state: TState
+    automatic?: boolean
     now?: number
   }): Promise<SyncBackupSnapshot> {
     return this.enqueueWrite(async () => {
@@ -704,6 +712,7 @@ export class SyncBackupStore<TState = Record<string, unknown>> {
           ...(params.optionalDomains ? { optionalDomains: { ...params.optionalDomains } } : {}),
           itemCount: params.itemCount,
           sizeBytes: 0,
+          ...(params.automatic ? { automatic: true as const } : {}),
         },
         state: structuredClone(params.state),
       }
@@ -720,13 +729,9 @@ export class SyncBackupStore<TState = Record<string, unknown>> {
 
       const existedBefore = existing.some((item) => item.id === id)
       const updated = [snapshot, ...existing.filter((item) => item.id !== id)]
-      const limit = Number.isFinite(this.maxBackups)
-        ? Math.max(1, Math.floor(this.maxBackups))
-        : this.maxBackups === Infinity
-          ? updated.length
-          : SYNC_MAX_BACKUPS
-      const kept = updated.slice(0, limit)
-      const evicted = updated.slice(kept.length)
+      const ofKind = updated.filter((item) => item.automatic === snapshot.automatic)
+      const evicted = new Set(ofKind.slice(this.limit(updated.length)))
+      const kept = updated.filter((item) => !evicted.has(item))
 
       try {
         await this.writeIndex(kept)
@@ -742,6 +747,39 @@ export class SyncBackupStore<TState = Record<string, unknown>> {
       }
       return snapshot
     })
+  }
+
+  /**
+   * Keeps the latest snapshots of each kind and deletes the files of all others, also of those the
+   * index lost sight of. Returns how many it deleted.
+   */
+  async prune(): Promise<number> {
+    return this.enqueueWrite(async () => {
+      const all = await this.readIndex()
+      const kept = [true, undefined].flatMap((automatic) =>
+        all.filter((item) => item.automatic === automatic).slice(0, this.limit(all.length)),
+      )
+      const keptIds = new Set(kept.map(({ id }) => id))
+      if (keptIds.size < all.length) {
+        await this.writeIndex(all.filter(({ id }) => keptIds.has(id)))
+      }
+      const names = await this.io.readdir(this.backupDir).catch(() => [])
+      let deleted = 0
+      for (const entry of names) {
+        const id = MADE_SNAPSHOT_RE.exec(entry.name)?.[1]
+        if (!id || !entry.isFile() || keptIds.has(id)) continue
+        await this.io.rm(this.snapshotPath(id), { force: true }).then(
+          () => (deleted += 1),
+          () => undefined,
+        )
+      }
+      return deleted
+    })
+  }
+
+  private limit(count: number): number {
+    if (Number.isFinite(this.maxBackups)) return Math.max(1, Math.floor(this.maxBackups))
+    return this.maxBackups === Infinity ? count : SYNC_MAX_BACKUPS
   }
 
   /** 按时间倒序列出所有可用的本地回滚快照。 */

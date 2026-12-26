@@ -48,7 +48,23 @@
     "move_other": "Moved {{count}} files",
     "moveNamed": "Moved {{names}}",
     "moveMore": "Moved {{names}} and {{more}} more",
+    "done": "{{done}} done",
     "failed": "{{failed}} failed"
+  },
+  "drawing": {
+    "make": "Generate image",
+    "making": "Generating image",
+    "made_one": "Generated {{count}} image",
+    "made_other": "Generated {{count}} images",
+    "makingMany_one": "Generating {{count}} image",
+    "makingMany_other": "Generating {{count}} images",
+    "ready_one": "{{count}} ready",
+    "ready_other": "{{count}} ready",
+    "failedCount_one": "{{count}} not made",
+    "failedCount_other": "{{count}} not made",
+    "failed": "This image was not made",
+    "own": "built into {{agent}}",
+    "size": "{{width}} × {{height}}"
   },
   "turnCollapse": {
     "messages_one": "{{count}} message",
@@ -69,8 +85,13 @@
     "lineUnnamed": "Still running background tasks",
     "lineUnnamedReports": "Still running background tasks · reports back when they finish",
     "dockRunning": "{{work}} running",
+    "dockScheduled_one": "{{count}} scheduled task",
+    "dockScheduled_other": "{{count}} scheduled tasks",
     "dockUnnamed": "Background tasks running",
     "reportsBack": "Reports back when done",
+    "nextAt": "Next {{time}}",
+    "nextIn": "Next in {{left}}",
+    "waitingForTime": "Waiting for trigger time",
     "summaryUnnamed": "Background tasks",
     "subagents_one": "{{count}} sub-agent",
     "subagents_other": "{{count}} sub-agents",
@@ -78,13 +99,27 @@
     "commands_other": "{{count}} commands",
     "monitors_one": "{{count}} monitor",
     "monitors_other": "{{count}} monitors",
+    "workflows_one": "{{count}} workflow",
+    "workflows_other": "{{count}} workflows",
     "scheduled_one": "{{count}} scheduled task",
     "scheduled_other": "{{count}} scheduled tasks",
     "timerLeft": "timer ({{left}} left)",
     "cronExpr": "scheduled ({{cron}})",
     "listSeparator": ", ",
     "both": "{{subagents}} and {{commands}}",
-    "openBoard": "Open board"
+    "openBoard": "Open board",
+    "openTasks": "Open tasks",
+    "openInBoard": "Show {{title}} on the board",
+    "longest": "longest",
+    "longRunning": "Running for a while",
+    "kind": {
+      "subagent": "Sub-agent",
+      "command": "Command",
+      "workflow": "Workflow",
+      "monitor": "Monitor",
+      "timer": "Timer",
+      "cron": "Scheduled"
+    }
   },
   "tool": {
     "verb": {
@@ -101,11 +136,18 @@
       "move": "Moved",
       "run": "Ran"
     },
+    "filesMore_one": "{{name}} and {{count}} more file",
+    "filesMore_other": "{{name}} and {{count}} more files",
+    "openFile": "Open {{path}}",
     "runInTerminal": "Run in terminal",
     "copyCommand": "Copy command",
     "showAll": "Show all",
     "showFullDiff": "Show full diff",
-    "mcp": "{{server}}: {{tool}}"
+    "mcp": "{{server}}: {{tool}}",
+    "hookFailed": "Hook failed",
+    "hookName": "{{event}} hook",
+    "hookNameMatcher": "{{event}} hook ({{matcher}})",
+    "hookOrigin": "This hook comes from the agent’s own settings, not from Kettu."
   },
   "kettuTool": {
     "read_kettu_guide": "Read Kettu guide",
@@ -122,7 +164,7 @@
     "create_artifact_from_type": "Create artifact from type",
     "read_comments": "Read comments",
     "reply_comment": "Reply to comment",
-    "resolve_comment": "Resolve comment",
+    "resolve_comment": "Mark comment changed",
     "read_artifact_data": "Read artifact data",
     "write_artifact_data": "Write artifact data",
     "list_targets": "List computers and projects",
@@ -136,9 +178,11 @@
     "start_session": "Start session",
     "read_session_history": "Read session history",
     "send_message": "Send message",
+    "switch_session_agent": "Switch session agent",
     "stop_session": "Stop session",
     "request_decision": "Ask to pick an option",
     "post_inbox": "Post to Overview",
+    "save_card": "Make a card",
     "request_file_access": "Request file access",
     "set_plan": "Update plan",
     "report_problem": "Draft problem report",
@@ -216,7 +260,13 @@
     "list_extensions": "List extensions",
     "install_extension": "Install extension",
     "switch_extension": "Switch extensions",
+    "create_plugin": "Start plugin",
+    "reload_plugin": "Reload plugin",
+    "check_plugin": "Check plugin",
     "list_workflows": "List workflows",
+    "get_workflow": "Inspect workflow",
+    "list_tasks": "List workflow tasks",
+    "get_task": "Inspect workflow task",
     "suggest_workflow": "Suggest workflow",
     "revoke_workflow_suggestion": "Revoke workflow suggestion",
     "create_workflow": "Create workflow",
@@ -287,6 +337,11 @@
     "swarm_wait": "Wait for Swarm updates"
   },
   "permission": {
+    "untrusted": {
+      "why": "There is no “Always allow” because {{agent}} does not trust this folder yet.",
+      "show": "Show folder request",
+      "trust": "Trust folder"
+    },
     "outsideScope": "Outside this routine's permissions: {{level}}.",
     "autoReview": {
       "escalated": "Auto review · Escalated",
@@ -458,6 +513,7 @@
   "projectMcp": {
     "where": "Declared in the project’s .mcp.json. Once used, they run on this computer as you.",
     "whereFiles": "From the project’s {{files}}. Once used, they run on this computer as you; until then this session works without them.",
+    "selfRunSingle": "{{agent}} runs {{names}} itself once used, so Kettu shows no calls or tool changes for it.",
     "selfRun_one": "{{agent}} runs {{names}} itself once used, so Kettu shows no calls or tool changes for it.",
     "selfRun_other": "{{agent}} runs {{names}} itself once used, so Kettu shows no calls or tool changes for them.",
     "everything": "What this project runs or changes",
@@ -483,10 +539,33 @@
       "timeout": "Not answered"
     },
     "notice": "<b>{{agent}}</b> runs this project’s {{names}} with its first message; nothing holds them back. From {{files}}.",
+    "instructions": {
+      "where": "{{files}} is not loaded. Trust this folder and new sessions here load its instructions by themselves; until then this session works without them.",
+      "trust": "Trust folder",
+      "skip": "Don’t trust",
+      "answer": {
+        "use": "Folder trusted",
+        "skip": "Not trusted, project instructions not loaded",
+        "timeout": "Not answered, project instructions not loaded. The session asks again when it next starts"
+      }
+    },
+    "folderTrust": {
+      "title": "Trust this folder for <b>{{agent}}</b>?",
+      "where": "Once trusted, {{agent}} follows your own permission settings here and loads this folder’s settings, hooks and servers. Until then it asks before every command and loads none of them. You are asked again when this folder’s {{agent}} config changes.",
+      "loads": "What this folder loads or runs",
+      "answer": {
+        "use": "Folder trusted",
+        "skip": "Folder not trusted",
+        "timeout": "Not answered, folder not trusted"
+      }
+    },
     "skippedBanner": {
       "messageSettings": "Project config was skipped for this folder — project skills and settings are not loaded",
       "messageMcp": "Project MCP config was skipped for this folder — project MCP servers are not loaded",
       "messageBoth": "Project config was skipped for this folder — project skills and MCP servers are not loaded",
+      "messageInstructions": "Project instructions are not loaded because this folder is not trusted",
+      "messageInstructionsMcp": "Project instructions and MCP servers are not loaded because they were skipped for this folder",
+      "messageFolderTrust": "This folder is not trusted, so the agent asks before every command and does not load the folder’s settings, hooks and servers",
       "filesTooltip": "{{message}} ({{files}})",
       "allowReload": "Allow & reload",
       "reloading": "Reloading…",
@@ -750,6 +829,8 @@
   },
   "subagent": {
     "fallbackTitle": "Sub-agent",
+    "thinking_one": "thinking, about {{tokens}} token (estimate)",
+    "thinking_other": "thinking, about {{tokens}} tokens (estimate)",
     "tools_one": "{{count}} tool",
     "tools_other": "{{count}} tools"
   },
@@ -770,19 +851,17 @@
     "triggerChild": "{{title}} ({{count}} sessions in group)",
     "triggerParent_one": "{{count}} sub-session in this group",
     "triggerParent_other": "{{count}} sub-sessions in this group",
-    "triggerParentActive_one": "{{status}} ({{count}} sub-session in this group)",
-    "triggerParentActive_other": "{{status}} ({{count}} sub-sessions in this group)",
     "subSessionCount_one": "{{count}} sub-session",
     "subSessionCount_other": "{{count}} sub-sessions",
     "subagentCount_one": "{{count}} sub-agent",
     "subagentCount_other": "{{count}} sub-agents",
-    "memberCount_one": "{{count}} session",
-    "memberCount_other": "{{count}} sessions",
     "parentBadge": "Parent",
     "currentBadge": "Current",
     "activity": {
       "waiting": "{{count}} waiting",
       "running": "{{count}} running",
+      "subagentsRunning_one": "{{count}} sub-agent running",
+      "subagentsRunning_other": "{{count}} sub-agents running",
       "active": "{{count}} active",
       "background": "{{count}} in background",
       "error": "{{count}} failed"
@@ -831,6 +910,8 @@
       "unavailableShort": "No data",
       "noTokensShort": "No tokens",
       "noCostShort": "No cost",
+      "contextShort": "{{percent}}% context",
+      "rowContext": "Context: {{used}} of {{size}} tokens",
       "tokensUnavailable": "Tokens unavailable",
       "costUnavailable": "Cost unavailable",
       "rowCostEstimated": "{{cost}} (estimated from built-in price list)",
@@ -867,6 +948,11 @@
     "commandFromYours": "From Yours",
     "showSent": "Show what was sent",
     "hideSent": "Hide what was sent",
+    "changed": "Changed by {{plugins}}",
+    "showChanges": "Show what changed",
+    "hideChanges": "Hide what changed",
+    "changesLabel": "What you wrote, with what was taken out and added",
+    "sendOriginal": "Send as I wrote it",
     "attached": "Added by {{plugin}}",
     "attachedItems": "Added by {{plugin}}: {{items}}",
     "showAttached": "Show what was added",
@@ -883,6 +969,9 @@
       "too_large": "the message already holds as much as plugins may add"
     }
   },
+  "pluginApproval": {
+    "text": "<plugin>{{plugin}}</plugin> approved <b>{{request}}</b> by its rules"
+  },
   "pluginDenial": {
     "text": "<b>{{plugin}}</b> denied <b>{{request}}</b>: {{reason}}"
   },
@@ -897,6 +986,8 @@
       "elicitationBare": "waits for an answer",
       "open": "Open {{title}}"
     },
+    "workStall_one": "is still running, with no activity for {{count}} minute",
+    "workStall_other": "is still running, with no activity for {{count}} minutes",
     "resumed": {
       "cut": "The computer was cut off; Kettu asked this work to continue from where it stopped",
       "background": "The computer was cut off while background work ran; Kettu asked this work to check it and continue",
@@ -978,6 +1069,11 @@
   "compaction": {
     "inProgress": "Compacting context…",
     "completed": "Context compacted",
+    "completedIdle": "Context compacted automatically while idle",
+    "inProgressIdle": "Compacting context automatically while idle…",
+    "failedIdle": "Couldn't compact the context automatically while idle",
+    "cancelledIdle": "Automatic compaction while idle cancelled",
+    "completedByUser": "Context compacted at your request",
     "failed": "Couldn't compact the context",
     "cancelled": "Compaction cancelled",
     "summary": "Summary"
@@ -1016,6 +1112,7 @@
     "label": "Plan: step {{step}} of {{total}}, {{content}}",
     "labelDone": "Plan: all {{total}} steps done",
     "title": "Plan",
+    "updated": "Updated {{ago}}",
     "count": "{{step}}/{{total}}",
     "openSubagent": "Open sub-session {{title}}",
     "subagentStatus": {
@@ -1044,6 +1141,7 @@
     "copyMessage": "Copy message",
     "label": "Message actions",
     "edit": "Edit from here",
+    "editSteered": "Can't edit a steered message. Edit the one that started this turn.",
     "editShort": "Edit"
   },
   "editFrom": {
@@ -1061,7 +1159,9 @@
     "cacheExpired": "Prompt cache expired · {{tokens}} tokens sent again",
     "cacheExpiredOnly": "Prompt cache expired",
     "confirm": "Edit",
-    "failed": "Could not edit from here: {{error}}"
+    "failed": "Could not edit from here: {{error}}",
+    "noRoom_one": "Remove {{count}} attachment from the composer to edit this message. A message takes {{max}} at most.",
+    "noRoom_other": "Remove {{count}} attachments from the composer to edit this message. A message takes {{max}} at most."
   },
   "replyFooter": {
     "copyReply": "Copy reply",
@@ -1110,8 +1210,8 @@
     "undone": "Undone",
     "alreadyUndone": "This turn’s file changes were already undone",
     "undoBusy": "Wait until the session finishes running to undo",
-    "review": "Review",
-    "reviewRepo": "Review changes in {{repo}}",
+    "review": "View diff",
+    "reviewRepo": "View diff in {{repo}}",
     "commit": "Commit and open PR",
     "commitShort": "Commit",
     "commitRepo": "Commit changes in {{repo}}",
@@ -1135,6 +1235,7 @@
     "notGranted": "Not granted",
     "cwdOnlyHint": "{{agent}} can only access the primary working directory (cwd). Additional external folders are not granted to its sandbox.",
     "acpDependsHint": "Additional folder access depends on whether {{agent}}’s ACP adapter declares support.",
+    "outsideSessionHint": "Running on {{host}} (outside {{workspace}})",
     "openIn": {
       "fileManagerAction": "Open in {{name}}",
       "appAction": "Open in {{name}}",
@@ -1180,8 +1281,8 @@
   },
   "undoTurn": {
     "title": "Undo turn changes",
-    "description": "Review the affected files and the reverse changes to be applied. If any file conflicts with later edits, nothing will be written.",
-    "confirm": "Undo changes",
+    "description": "Review the affected files and reverse changes. If anything conflicts with later edits, no files are changed.",
+    "confirm": "Undo",
     "applying": "Undoing…",
     "recheck": "Re-check",
     "applied_one": "Undid changes in {{count}} file",
@@ -1246,24 +1347,14 @@
     "undo": "Undo",
     "comments_one": "{{count}} comment · {{text}}",
     "comments_other": "{{count}} comments · {{text}}",
-    "more_one": "{{count}} more",
-    "more_other": "{{count}} more",
-    "header_one": "{{count}} queued",
-    "header_other": "{{count}} queued",
-    "headerNote": "Sent top to bottom after this turn",
-    "headerPaused": "Paused · resume to send them top to bottom",
-    "next": "Next",
-    "hide": "Hide",
-    "removeAll": "Remove all",
-    "removeAllAsk_one": "Remove {{count}} queued message?",
-    "removeAllAsk_other": "Remove all {{count}} queued messages?",
-    "removeAllNote": "This can't be undone",
-    "above_one": "{{count}} more above",
-    "above_other": "{{count}} more above",
-    "below_one": "{{count}} more below",
-    "below_other": "{{count}} more below",
-    "commentsTag_one": "{{count}} comment",
-    "commentsTag_other": "{{count}} comments"
+    "artifactComments_one": "{{count}} comment · {{title}}",
+    "artifactComments_other": "{{count}} comments · {{title}}",
+    "count_one": "{{count}} queued",
+    "count_other": "{{count}} queued"
+  },
+  "commentBatch": {
+    "count_one": "{{count}} comment",
+    "count_other": "{{count}} comments"
   },
   "interSessionQueue": {
     "label": "Waiting tasks: {{count}}",
@@ -1293,9 +1384,16 @@
     "loading": "Loading the conversation…"
   },
   "failed": {
+    "checkProviderKey": "Check API key",
+    "startOver": "Continue in a new conversation",
+    "startOverHint": "The agent starts a new conversation and is given the saved one. Try Retry first: it keeps the agent’s own context.",
     "reportProblem": "Report a problem",
     "install": "Install…",
-    "installing": "Installing…"
+    "installing": "Installing…",
+    "accessStale": "macOS file access for Kettu went stale. Restart Kettu to restore it.",
+    "restartKettu": "Restart Kettu",
+    "accessMissing": "macOS blocked this location. Turn on Full Disk Access for Kettu, then retry.",
+    "openPrivacySettings": "Open Privacy Settings"
   },
   "pending": {
     "back": "Back",
@@ -1328,8 +1426,16 @@
     "noProject": "No project",
     "searchProjects": "Search projects…",
     "searchProjectsLabel": "Search projects",
+    "searchProjectsOrBots": "Search projects or Bots…",
+    "searchProjectsOrBotsLabel": "Search projects or Bots",
+    "botsGroup": "Bots",
+    "moreBots": "More Bots…",
+    "botTarget": "Bot: {{name}}",
+    "botOnHost": "Bot: {{name}} on {{host}}",
+    "pinned": "Pinned",
     "recent": "Recent",
     "noMatchingProjects": "No matching projects",
+    "noMatchingTargets": "No matching projects or Bots",
     "greeting": {
       "hello": {
         "morning": "Good morning",
@@ -1353,6 +1459,8 @@
     "branchHint": "The session starts on this branch",
     "commitHint": "The session starts at this commit",
     "missingLine": "This project's folder is missing. Choose another project.",
+    "recheck": "Recheck",
+    "rechecking": "Checking…",
     "chooseProjectFirst": "Choose a project first",
     "chooseAgentFirst": "Choose an agent first",
     "noAgent": "No agent to start with. Add one, or turn one on, to begin.",
@@ -1433,8 +1541,14 @@
       "attachScopeNotice": "Temporarily attached for this session only — does not change sidebar project settings.",
       "up": "Up one folder",
       "location": "Location",
+      "editPath": "Edit path",
       "list": "Folders in {{folder}}",
       "folders": "Folders",
+      "places": "Places",
+      "home": "Home",
+      "root": "Root",
+      "matches": "Matches",
+      "complete": "Complete",
       "goIn": "Go in",
       "goUp": "Go up",
       "empty": "No folders here.",
@@ -1572,6 +1686,7 @@
       "chatHint": "One agent, one conversation",
       "heading": "Workflows",
       "unreadableHint": "Its file doesn't read",
+      "libraryUnread": "Could not read the workflow library: {{error}}",
       "blocked": {
         "approval": "Needs approval",
         "changed": "Changed, needs approval",
@@ -1613,7 +1728,7 @@
       "viewList": "List",
       "expandBlueprint": "Expand full blueprint",
       "expandShort": "Expand",
-      "expandedSubtitle": "{{steps}} steps · {{agents}} agents · {{pauses}} manual gates — click any agent step to pin its model or host",
+      "expandedSubtitle": "{{steps}} steps · {{agents}} agents · {{pauses}} manual gates. Click any step to pin its model or computer.",
       "selectStepToConfigure": "Select an agent step on the canvas to configure its model or host.",
       "humanPauseDesc": "Workflow pauses here for your review & confirmation",
       "parallelBadge": "Parallel",
@@ -1624,6 +1739,9 @@
       "defaultModelShort": "Default model",
       "pinnedStepTooltip": "Pinned to a dedicated agent & model",
       "inspectorStepTitle": "Step {{index}} · {{title}}",
+      "speedNotOffered": "This model or account doesn’t offer {{speed}}. The step runs at Standard speed.",
+      "speedOlderFast": "Kettu on that computer is too old for {{speed}} in a workflow. The step runs at Fast speed.",
+      "speedOlderStandard": "Kettu on that computer is too old for {{speed}} in a workflow. The step runs at Standard speed.",
       "stepFollowOption": "Follow task",
       "stepPinOption": "Pin specific",
       "stepFollowCurrentLabel": "Follows the current task model:",
@@ -1655,14 +1773,9 @@
       "aiPrefParallel": "Allow parallel & cross-host steps",
       "libraryGroup": "My workflows",
       "libraryMeta": "My workflow · {{count}} steps",
-      "marketGroup": "Marketplace workflows",
-      "marketGroupHint": "Click to preview blueprint",
-      "marketAutoAddMeta": "Marketplace · {{handle}} · Auto-adds on start",
-      "marketSignedOut": "Sign in to your Kettu account to browse and pick Marketplace templates.",
-      "marketEmpty": "No more matching Marketplace workflow templates.",
-      "pickerSearch": "Search my workflows or Marketplace templates…",
+      "pickerSearch": "Search approved workflows",
       "pickerFooter": "Select any template to preview its execution blueprint",
-      "browseMarketplace": "Marketplace →",
+      "browseMarketplace": "Find in Marketplace",
       "editSchema": "Edit",
       "reviewBadge": "Review",
       "crossReviewBadge": "Cross-check",
@@ -1670,7 +1783,7 @@
       "autoNode": "Auto model",
       "nodeClickHint": "Click any agent step to pin a specific model or computer",
       "toolsLabel": "Tools",
-      "needsApprovalHint": "This workflow is pending approval or changed. Approve it to start.",
+      "needsApprovalHint": "This workflow isn’t approved, or a new version is waiting for approval. Review its flow on its page and approve it there.",
       "approveNow": "Approve",
       "approvedToast": "Approved \"{{name}}\"",
       "stepStrategyLabel": "Step \"{{step}}\" model:",
@@ -1684,8 +1797,6 @@
       "executionSettingsHint": "Optional overrides for this run — defaults work out of the box.",
       "autoTrayLabel": "Auto",
       "autoTrayHint": "Agents pick the best model for each step automatically. Click to adjust.",
-      "autoApproveNotice": "Approves automatically when started",
-      "autoInstallNotice": "Installs & approves automatically when started",
       "aiPlanTitle": "Plan a workflow in place",
       "aiPlanInputPlaceholder": "Describe the steps you want (e.g. brief input, collaborative design, parallel build & test, final review)…",
       "aiPlanButton": "Plan workflow",
@@ -1702,6 +1813,27 @@
         "input": "Input",
         "collab": "Collab",
         "review": "Review"
+      },
+      "approveOnPage": "Review and approve",
+      "roles": {
+        "title": "Some roles are missing",
+        "ready": "Every missing role has a replacement. Press Start to go on.",
+        "hint": "A role gives the instructions and an agent does the work. Choose another role, or use no role and choose an agent. This changes this run only, not the workflow.",
+        "edit": "Edit workflow",
+        "choose": "Choose a role",
+        "chooseFor": "Replace the role {{role}}",
+        "none": "No role, choose an agent",
+        "noneChosen": "No role",
+        "chooseAgent": "Choose an agent",
+        "chooseAgentPerStep": "Select each step to choose its agent",
+        "sameName": "There is an agent called {{agent}}. If the workflow meant that agent, use no role and choose it.",
+        "unchecked": "Can’t confirm the roles on {{host}}",
+        "why": {
+          "offline": "It is offline.",
+          "unsupported": "Its version of Kettu is too old to check.",
+          "failed": "It couldn’t be reached."
+        },
+        "startAnyway": "You can still start: press Start again."
       }
     }
   },
@@ -1739,6 +1871,7 @@
     "credentialsClearedHint": "Cleared {{agent}}'s expired local credentials. Choose a sign-in method below to sign in again."
   },
   "takeover": {
+    "ownSignIn": "on its own sign-in",
     "title": "{{agent}} took over",
     "carried_one": "{{agent}} took over · with the earlier turn",
     "carried_other": "{{agent}} took over · with {{count}} earlier turns",
@@ -1756,6 +1889,11 @@
   "view": {
     "couldntOpen": "Couldn't open this session",
     "hostSilent": "The agent host did not answer.",
+    "sessionNotFound": "Session not found",
+    "sessionNotFoundOnHost": "This session could not be found on {{host}}. It may have been deleted, or the computer may still be syncing.",
+    "sessionNotFoundBody": "This session could not be found. It may have been deleted, or its computer may still be syncing.",
+    "hostUnknownTitle": "Couldn't tell which computer owns this session",
+    "hostUnknownBody": "Kettu will not fall back to this computer to avoid opening the wrong session. Reconnect the paired computer and try again.",
     "stopped": "{{agent}} stopped",
     "couldNotContinue": "{{agent}} could not continue this session.",
     "signInToContinue": "Sign in to {{agent}} to continue",
@@ -1769,6 +1907,7 @@
     "agentRemoved": "{{agent}} was removed",
     "agentTurnedOff": "{{agent}} is turned off",
     "openAgent": "Open agent",
+    "botMovedComposer": "This Bot has moved to another computer. The chat stays here and can only be read.",
     "archivedComposer": "This session is archived and no longer takes messages.",
     "archivedProjectComposer": "This session's project ({{project}}) is archived and no longer takes messages.",
     "restore": "Restore",
@@ -1783,6 +1922,7 @@
       "titleCrash": "Interrupted when Kettu exited unexpectedly",
       "note": "Review where it left off, then continue",
       "noteWaiting": "It was waiting for your input",
+      "noteScheduled": "Its loop or timer is paused until you continue",
       "continue": "Continue",
       "continuing": "Continuing…",
       "dismiss": "Dismiss"
@@ -1804,12 +1944,28 @@
     "plannedWithLimit": "Will continue automatically at {{time}} after limit resets · {{limit}} limit",
     "off": "Won't continue automatically",
     "cancel": "Cancel auto-continue",
-    "cancelFailed": "Couldn't cancel auto-continue"
+    "cancelFailed": "Couldn't cancel auto-continue",
+    "coldCacheTitle": "Resets at {{time}}, but won’t continue automatically",
+    "coldCacheTitleWithLimit": "Resets at {{time}} · {{limit}} limit, but won’t continue automatically",
+    "coldCacheTitleReset": "Limit reset time has passed — auto-continue was paused",
+    "coldCacheTitleResetWithLimit": "{{limit}} limit reset time has passed — auto-continue was paused",
+    "coldCacheTitleNoTime": "Auto-continue paused (prompt cache will expire)",
+    "coldCacheDetail": "Context is ~{{tokens}} tokens and the prompt cache will expire before then, so auto-continue is paused to avoid a costly cold-cache rewrite. Continue manually after reset, or switch agents, compact context, or start a new session.",
+    "coldCacheDetailNoTokens": "Context is large and the prompt cache will expire before then, so auto-continue is paused to avoid a costly cold-cache rewrite. Continue manually after reset, or switch agents, compact context, or start a new session.",
+    "coldCacheDetailReset": "Context is ~{{tokens}} tokens and the prompt cache expired while waiting, so auto-continue was paused to avoid a costly cold-cache rewrite. Continue manually now, or switch agents, compact context, or start a new session.",
+    "coldCacheDetailResetNoTokens": "Context is large and the prompt cache expired while waiting, so auto-continue was paused to avoid a costly cold-cache rewrite. Continue manually now, or switch agents, compact context, or start a new session."
+  },
+  "continueTurn": {
+    "continue": "Continue",
+    "nowPlanned": "Continue now · continues automatically at {{time}}",
+    "message": "Continue"
   },
   "protocolConversion": {
     "useAnotherProvider": "Use another provider"
   },
   "limitReached": {
+    "otherModels": "Other models' limit is used up; this model still works",
+    "mute": "Don't remind me this period",
     "title": "{{limit}} limit reached",
     "resets": "Resets {{time}}",
     "note": "Another agent can carry on in this session.",
@@ -1830,6 +1986,8 @@
     "gapFailed": "Couldn't load more messages",
     "tokens_one": "{{tokens}} token",
     "tokens_other": "{{tokens}} tokens",
+    "thinkingTokens_one": "about {{tokens}} token (estimate)",
+    "thinkingTokens_other": "about {{tokens}} tokens (estimate)",
     "phase": {
       "thinking": "Thinking",
       "execute_one": "Running a command",
@@ -1850,6 +2008,8 @@
       "working": "Working"
     },
     "modelWait": {
+      "preparing": "Preparing the next step",
+      "silentFor": "no new output for <time/>",
       "retrying": "Waiting for model response · retry {{attempt}}",
       "retryingOf": "Waiting for model response · retry {{attempt}}/{{max}}",
       "waitedPrefix": "idle ",
@@ -1857,6 +2017,10 @@
     },
     "resume": "Resume",
     "continuePrompt": "Continue",
+    "emptyReply": {
+      "title": "The agent returned nothing.",
+      "hostTooOld": "Kettu on that computer is too old to send it again. Update it there."
+    },
     "outOfCredit": {
       "details": "Details",
       "copy": "Copy the message"
@@ -1918,7 +2082,9 @@
       "copyPrompt": "Copy prompt",
       "copiedPrompt": "Prompt copied",
       "filter": "Filter messages",
-      "filterCount": "{{matched}}/{{total}}",
+      "totalTurns_one": "{{count}} turn",
+      "totalTurns_other": "{{count}} turns",
+      "filterCount": "{{matched}} / {{total}}",
       "noMatch": "No messages match “{{query}}”",
       "running": "Running",
       "loading": "Loading",
@@ -1929,13 +2095,34 @@
       "labelWith": "Jump to latest, {{state}}",
       "tooltipWith": "{{state}} · Jump to latest",
       "failed": "Stopped with an error"
-    }
+    },
+    "openWorkflow": "Open workflow",
+    "undoWorkflow": "Undo",
+    "workflowRemoved": "Removed from your library."
   },
   "routine": {
     "link": "Open the routine {{name}}",
     "sent": "Sent by {{name}} · Run now",
     "due": "Sent by {{name}} · due {{when}}",
     "catchUp": "Sent by {{name}} · Catch-up for {{when}}"
+  },
+  "threadRef": {
+    "copyId": "Copy ID",
+    "copied": "Copied the ID",
+    "copiedLink": "Copied the link",
+    "archived": "Archived",
+    "offline": "Computer offline",
+    "gone": "Not in this window’s list; it may be archived or deleted.",
+    "state": {
+      "waiting": "Waiting for you",
+      "queued": "Queued",
+      "running": "Running",
+      "background": "Still running in background",
+      "interrupted": "Interrupted by restart",
+      "failed": "Failed",
+      "done": "Done",
+      "idle": "Idle"
+    }
   },
   "link": {
     "title": "Open link?",
@@ -1979,6 +2166,15 @@
     "wrap": "Wrap lines",
     "showMore_one": "Show {{count}} more line",
     "showMore_other": "Show {{count}} more lines",
+    "lineCut_one": "{{chars}} more character in this line · Show",
+    "lineCut_other": "{{chars}} more characters in this line · Show",
+    "find": {
+      "label": "Find in this block",
+      "placeholder": "Find…",
+      "previous": "Previous match (Shift+Enter)",
+      "next": "Next match (Enter)",
+      "close": "Close (Esc)"
+    },
     "showLess": "Show fewer lines",
     "view": "View",
     "preview": "Preview",
@@ -1995,6 +2191,7 @@
     "copyMarkdown": "Copy as Markdown",
     "downloadCsv": "Download CSV",
     "expandTable": "Expand table",
+    "foldedColumns": "Folded below each row",
     "tableDialogTitle": "Table",
     "filterTable": "Filter rows…",
     "tableFilteredCount": "{{shown}} / {{total}}",
@@ -2006,6 +2203,7 @@
     "columns_other": "{{count}} columns"
   },
   "command": {
+    "copied": "Copied",
     "run": "Run",
     "more": "More ways to run",
     "runNote": "In a new terminal; {{agent}} follows the output",
@@ -2019,6 +2217,7 @@
     "runAgain": "Run again",
     "state": {
       "running": "Running",
+      "held": "Not started: the shell may be asking something",
       "password": "Waiting for your password",
       "ended": "Ended",
       "shellExited": "Shell exited with code {{code}}",
@@ -2037,6 +2236,11 @@
     "openImageMore_one": "Open image {{name}} and {{count}} more",
     "openImageMore_other": "Open image {{name}} and {{count}} more",
     "moreBadge": "+{{count}}",
+    "addToComposer": "Add to composer",
+    "addFailed": "Couldn't add the image. {{message}}",
+    "pictureGone": "Its file is no longer there.",
+    "pictureUnread": "Its file couldn't be read.",
+    "noComposer": "This session can't take an image right now.",
     "pixels": "{{width}} × {{height}}",
     "retryFile": "Retry {{name}}",
     "notFound": "Not found at {{path}}.",
@@ -2050,6 +2254,7 @@
     "inProject": "written to the project folder",
     "download": "Download",
     "play": "Play {{name}}",
+    "playFailed": "Couldn't play the video. {{message}}",
     "speed": "Playback speed {{rate}}×",
     "rate": "{{rate}}×",
     "openLarger": "Open larger",
@@ -2079,6 +2284,7 @@
     "positionOf": "{{number}} of {{count}}",
     "saved": "Saved",
     "copyFailed": "Couldn't copy the image.",
+    "playFailed": "Couldn't play the video.",
     "saveFailed": "Couldn't save the file.",
     "showFailed": "Couldn't show the file.",
     "unavailable": "This image can't be shown",
@@ -2104,6 +2310,11 @@
     "answeredOne": "Answered",
     "skipped": "Skipped",
     "secret": "Hidden",
+    "ended": {
+      "cancelled": "You cancelled this question",
+      "interrupted": "Interrupted: the agent or Kettu stopped before an answer",
+      "replaced": "Replaced by a new message"
+    },
     "secretHint": "Hidden as you type, and not kept in the conversation",
     "hint": {
       "one": "Pick one",
@@ -2117,6 +2328,10 @@
     "typing": "Type your answer",
     "separator": ", ",
     "of": "{{agent}} · question {{number}} of {{count}}",
+    "round_one": "{{count}} question for you",
+    "round_other": "{{count}} questions for you",
+    "roundHint": "Answer any of them, then send them together",
+    "recommended": "Recommended",
     "otherTell": "Something else? Tell {{agent}}",
     "reviewStep": "Review",
     "reviewAction": "Review",
@@ -2150,6 +2365,7 @@
     "keepPlanning": "Keep planning, and tell {{agent}} what to change…",
     "sendNote": "Send note",
     "keepPlanningButton": "Keep planning",
+    "stop": "Stop",
     "startBuilding": "Start building",
     "implement": "Implement",
     "approved": "Plan approved",
@@ -2161,7 +2377,6 @@
     "modeChanged": "Mode changed from <b>{{from}}</b> to <b>{{mode}}</b>",
     "copy": "Copy the plan",
     "copied": "Plan copied",
-    "copyFailed": "Couldn't copy the plan",
     "showWhole": "Show the whole plan",
     "finishedBuild": "{{agent}} finished planning. Start building, or keep planning with a note.",
     "finishedImplement": "{{agent}} finished planning. Implement it, or keep planning with a note."
@@ -2215,12 +2430,14 @@
       "output": "Output",
       "content": "Content",
       "result": "Result",
-      "changes": "Changes"
+      "changes": "Changes",
+      "details": "Details"
     },
     "exitCode": "Exit code {{code}}",
     "earlierLines_one": "{{count}} earlier line",
     "earlierLines_other": "{{count}} earlier lines",
-    "noOutput": "No output"
+    "noOutput": "No output",
+    "waitingForOutput": "Waiting for output…"
   },
   "access": {
     "action": {
@@ -2234,6 +2451,7 @@
       "app": "use an app",
       "projectMcp": "start MCP servers",
       "projectSettings": "use this project’s own settings",
+      "projectInstructions": "load this folder’s instructions",
       "projectHooks": "run commands this project sets to run automatically",
       "projectEnv": "use environment variables this project sets",
       "projectHooksEnv": "run commands and use environment variables this project sets"
@@ -2244,6 +2462,9 @@
     "local": "Local",
     "new": "New worktree",
     "newTrigger": "Worktree · <name>{{branch}}</name>",
+    "existingTrigger": "Worktree · <name>{{branch}}</name>",
+    "existingBadge": "Existing",
+    "existingHint": "This new session shares the selected worktree with its existing sessions. Any agent and model can be chosen.",
     "newMultiTrigger_one": "New worktree · {{count}} repo",
     "newMultiTrigger_other": "New worktree · {{count}} repos",
     "reposHeading": "Worktree repositories",
@@ -2272,6 +2493,8 @@
     "showLog": "Show log",
     "localRunningWarning_one": "1 session is running in this folder. Switching branches changes its files.",
     "localRunningWarning_other": "{{count}} sessions are running in this folder. Switching branches changes their files.",
+    "folderRunningWarning_one": "1 session is running in this folder. Working together edits the same files.",
+    "folderRunningWarning_other": "{{count}} sessions are running in this folder. Working together edits the same files.",
     "basedOn": "Based on",
     "auto": "Auto",
     "autoHint": "named from your message",
@@ -2314,6 +2537,8 @@
     "failedTitle": "Couldn't prepare the worktree",
     "failedCopy": "Copying the local files failed.",
     "failedSetup": "The setup command exited with code {{code}}.",
+    "failedTimedOut": "Setup ran over {{minutes}} minutes and was stopped",
+    "changeLimit": "Change time limit",
     "failedStopped": "The setup command was stopped before it finished.",
     "failedWaits": "Your first message waits until the worktree is ready.",
     "retry": "Retry",
@@ -2379,7 +2604,7 @@
       "modeAll": "All allowed models",
       "modePool": "Selected models",
       "modePoolCount": "Selected ({{count}})",
-      "allHint": "Auto may pick any model from agents allowed in Settings › Agents.",
+      "allHint": "Auto may pick any model from agents allowed in Settings › Workflows.",
       "removeCandidate": "Remove {{agent}} · {{model}}",
       "emptyWarning": "No models selected. Auto steps will pause until at least one candidate is added or you switch back to all allowed models.",
       "noneUsableWarning": "None of the selected candidates are currently usable. Enable an agent or allow Auto in Settings, or adjust this pool.",
@@ -2549,6 +2774,7 @@
       "approved": "“{{name}}” is approved",
       "changed": "“{{name}}” changed since you approved it",
       "removed": "“{{name}}” is no longer in the library",
+      "unknown": "Could not check the status of “{{name}}”",
       "refused": "The workflow wasn't saved",
       "refusedHint": "{{agent}} can fix these and save it again.",
       "approveHint": "Nothing can use it until you approve it in the Marketplace.",
@@ -2557,6 +2783,7 @@
     },
     "check": {
       "report": "Report · {{outcome}}",
+      "asks": "Waiting for you",
       "reportPlain": "Report",
       "pick": "Pick · {{steps}}",
       "accepted": "Accepted",
@@ -2571,6 +2798,7 @@
           "document": "It wrote the document it hands in during this step",
           "deliverables": "The files it hands over are there",
           "committed": "Its changes are committed",
+          "allowed_paths": "Its changes stay within the allowed paths",
           "merged": "The merge is committed",
           "picks": "Its picks hold"
         },
@@ -2592,6 +2820,7 @@
         "pick": "Next, {{agent}} picks who does {{steps}}.",
         "endDone": "The task is done.",
         "endDropped": "The task ends as dropped.",
+        "user": "Reply here and the step goes on.",
         "retryReport": "{{agent}} fixes this and reports again.",
         "retryPick": "{{agent}} picks again.",
         "stop": "This step is closed; stopped reporting.",
@@ -2622,6 +2851,20 @@
     }
   },
   "marketPublish": {
+    "auto": {
+      "note": "Full access, done without asking",
+      "handle": "Publisher name set to @{{handle}}, which cannot be changed later",
+      "item": "Open the listing",
+      "page": "Open the publish page",
+      "published": "Open Publish"
+    },
+    "ready": {
+      "title": "Ready — take a look",
+      "version": "{{name}} {{version}} is ready — take a look",
+      "text": "The agent filled in the listing. Open its publish page to see it as everyone will, change what you like, and publish it from there.",
+      "old": "This card is from an older version of Kettu. Find it in Marketplace › Publish.",
+      "look": "Take a look"
+    },
     "kind": {
       "skill": "Skill",
       "plugin": "Plugin",
@@ -2629,9 +2872,11 @@
       "agent-plugin": "Plugin",
       "workflow": "Workflow",
       "theme": "Theme",
-      "avatar-pack": "Bot avatar pack"
+      "avatar-pack": "Bot avatar pack",
+      "card": "Card"
     },
     "visibility": {
+      "link": "Anyone with the link",
       "public": "Everyone",
       "private": "Only me",
       "unlisted": "Unlisted"
@@ -2658,7 +2903,8 @@
       "roles": "Roles",
       "workflows": "Workflows",
       "themes": "Themes",
-      "templates": "Templates"
+      "templates": "Templates",
+      "native": "Its own program"
     },
     "workflowGroup": {
       "steps": "Steps",
@@ -2668,6 +2914,8 @@
     },
     "stepsBy": "Steps run by",
     "worksWith": "Works with",
+    "minKettu": "Requires",
+    "minKettuWorkflowParallel": "Kettu {{version}} or later (sets limits.parallel; older versions cannot read it)",
     "runs": "Runs",
     "changes": "Changes",
     "change": {
@@ -2785,140 +3033,83 @@
     "reviewNoticePublic": "Public listings go through automated safety checks and background review before appearing in Discover.",
     "reviewNoticePrivate": "Only me listings go live for your own computers right away after basic format, secret and hard-malicious checks; switching to public later triggers review."
   },
-  "sideChat": {
+  "side": {
     "title": "Side chat",
-    "note": {
-      "claude": "Not in the conversation · no tools",
-      "codex": "Not in the conversation · read only, no approvals",
-      "fork": "Not in the conversation · temporary fork, removed after",
-      "hidden": "Not in the conversation · temporary session, removed after",
-      "other": "Answered by {{agent}} · temporary session"
+    "new": "New side chat",
+    "name": "Name",
+    "asked": "You:",
+    "deleted": "Deleted “{{name}}”",
+    "sumUp": "Summarize",
+    "summingUp": "Summing up",
+    "sumUpNote": "Goes into the main chat’s composer, never sent by itself",
+    "more": "More",
+    "rename": "Rename",
+    "keep": "Turn into a session",
+    "delete": "Delete",
+    "hide": "Hide",
+    "waiting": "Needs you",
+    "replying": "Replying",
+    "answered": "Answered: {{name}}",
+    "exportOld": "Export the earlier side chat…",
+    "blank": "It knows everything in the main chat, and asking here does not interrupt it.",
+    "suggest": {
+      "progress": "Where are we now?",
+      "files": "Which files changed?",
+      "missed": "What did we miss?"
     },
-    "empty": {
-      "title": "Ask {{agent}}",
-      "claudeSees": "Sees this session's whole conversation so far, the running turn included; only the reply still being written is missing",
-      "codexSees": "Sees the whole conversation so far, the finished parts of the running turn included",
-      "noInterrupt": "Does not interrupt it, and nothing enters the conversation",
-      "claudeTools": "No tools; to read files or run commands, ask in the main conversation",
-      "codexTools": "Can read files and run read-only commands; changes nothing and asks for no approval",
-      "claudeCost": "Uses this session's plan and its prompt cache; Claude Code does not report side chat usage, so the Usage page leaves it out",
-      "codexCost": "Uses this session's plan and shares its prompt cache",
-      "forkHow": "{{agent}} forks this session to answer, and Kettu removes the fork after",
-      "forkSees": "Sees the whole conversation so far; a tool call still running may be missing",
-      "forkCost": "Shares part of the session's prompt cache; the fork takes a few seconds to open",
-      "hiddenHow": "{{agent}} has no side question or fork of its own: Kettu opens a temporary session to answer and removes it after",
-      "hiddenCarried": "It gets the whole conversation when it fits the model's window, else the first request and the latest turns, and says which",
-      "hiddenCost": "It shares no cache with the session: the first question pays for that conversation in full and takes a few seconds; follow-ups get cheaper"
+    "cost": "{{agent}} cannot read the main chat’s cache. The first question reads about {{tokens}} tokens again; follow-ups do not.",
+    "costUnknown": "{{agent}} cannot read the main chat’s cache. The first question reads the whole chat again; follow-ups do not.",
+    "old": {
+      "title": "Update Kettu on that computer",
+      "body": "The Kettu it runs has no side chats like this one yet."
     },
-    "pick": {
-      "title": "{{agent}} cannot side chat yet",
-      "why": "Its temporary sessions are not removed cleanly and would stay in its own history. Another agent can answer, given this session's conversation.",
-      "before": "Answer with",
-      "after": "",
-      "cost": "Uses {{agent}}'s plan; it carries the whole conversation when it fits, else the first request and the latest turns.",
-      "ask": "Ask with {{agent}}",
-      "none": "No agent on this computer can answer side questions.",
-      "change": "Answer with another agent"
+    "none": {
+      "title": "{{agent}} has no side chat",
+      "body": "Its conversation lives in its own service, so Kettu cannot branch from it."
     },
-    "answering": "Answering…",
-    "stop": "Stop",
-    "stopped": "Stopped",
-    "retry": "Retry",
-    "quote": "Quote in composer",
-    "copy": "Copy",
-    "copied": "Copied",
-    "saw": {
-      "agent": "Saw the whole conversation · {{agent}}'s own side question",
-      "fork": "Saw the whole conversation · a temporary fork",
-      "agentCompacted": "Saw the conversation as the agent holds it · {{agent}}'s own side question",
-      "forkCompacted": "Saw the conversation as the agent holds it · a temporary fork",
-      "compacted_one": "The agent compacted its context: the first turn is only in its summary",
-      "compacted_other": "The agent compacted its context: the first {{count}} turns are only in its summary",
-      "compactedNone": "The agent compacted its context and nothing came after it",
-      "copyAfter_one": "Saw everything since the compaction, 1 turn · about {{tokens}}k tokens · temporary session",
-      "copyAfter_other": "Saw everything since the compaction, {{count}} turns · about {{tokens}}k tokens · temporary session",
-      "none": "The session has no conversation yet",
-      "copyAll_one": "Saw the whole conversation, 1 turn · about {{tokens}}k tokens · temporary session",
-      "copyAll_other": "Saw the whole conversation, {{count}} turns · about {{tokens}}k tokens · temporary session",
-      "copyPart_one": "Saw the first request and the latest turn, of {{total}} · about {{tokens}}k tokens · temporary session",
-      "copyPart_other": "Saw the first request and the latest {{count}} of {{total}} turns · about {{tokens}}k tokens · temporary session",
-      "fellBackAgent": "{{agent}}'s own side question was not available, so a temporary session answered",
-      "fellBackFork": "{{agent}} could not fork the session, so a temporary session answered"
+    "apart": {
+      "title": "{{agent}} cannot branch a side chat",
+      "body": "Ask in a session of its own instead. It gets this chat as text, and the main chat runs on.",
+      "bodyTokens": "Ask in a session of its own instead. It gets this chat as text, about {{tokens}} tokens, and the main chat runs on.",
+      "open": "Open a session"
     },
+    "access": {
+      "title": "Side chat",
+      "read": "Read only",
+      "readNote": "Reads, searches, runs safe commands",
+      "cannotHold": "{{agent}} cannot be held to reading",
+      "follow": "Match main chat",
+      "followNote": "Now: {{mode}}"
+    },
+    "placeholder": {
+      "first": "Ask anything",
+      "more": "Ask a follow-up",
+      "running": "Queue a message · Esc to hide"
+    },
+    "model": {
+      "label": "Model: {{model}}",
+      "same": "It runs the main chat’s model, so it can read its cache.",
+      "keepToChange": "Turn into a session to change it"
+    },
+    "read": "Main chat read up to {{time}}",
+    "readOn_one": "Main chat moved on by {{count}} turn, read up to {{time}}",
+    "readOn_other": "Main chat moved on by {{count}} turns, read up to {{time}}",
+    "bringBack": "Use in main chat",
+    "openMark": "Open the side chat “{{name}}”",
+    "heldBack": "Read only",
+    "held": "This side chat only reads",
+    "allow": "Let it edit",
+    "allowed": "It may edit now. Ask it again."
+  },
+  "sideChat": {
     "step": {
       "read": "Read {{title}}",
       "search": "Searched {{title}}",
       "run": "Ran {{title}}",
       "other": "{{title}}"
     },
-    "placeholder": {
-      "first": "Ask a question…",
-      "more": "Ask a follow-up…",
-      "runningQueue": "Queue a follow-up…",
-      "runningSteer": "Guide this turn…"
-    },
-    "hint": {
-      "keys": "{{send}} asks · Esc back to the conversation",
-      "runningQueue": "{{queue}} queues · Esc back to the conversation",
-      "runningSteer": "{{queue}} queues · {{steer}} guides",
-      "close": "{{keys}} hides"
-    },
-    "queue": {
-      "label": "Queued side questions: {{count}}",
-      "header_one": "{{count}} queued",
-      "header_other": "{{count}} queued",
-      "headerNote": "Sent after this reply",
-      "edit": "Edit in side chat",
-      "removedToast": "Removed queued question"
-    },
-    "steerFallbackQueued": "Could not guide this turn; queued to send next",
-    "clear": "Clear",
-    "cleared": "Side chat cleared",
-    "undo": "Undo",
-    "send": "Ask",
-    "quoted": "Quoted passage",
-    "removeQuote": "Remove the quote",
-    "images": {
-      "add": "Add image",
-      "list": "Attached images",
-      "remove": "Remove {{name}}",
-      "dropTitle": "Drop images to attach",
-      "dropHint": "Up to {{count}} images",
-      "limit": "At most {{max}} images per side question",
-      "onlyImages": "Side chat supports image attachments only",
-      "unsupported": "{{agent}} does not support image input in side chat",
-      "unsupportedHint": "{{agent}} does not support image input. Remove the image to ask.",
-      "count_one": "1 image",
-      "count_other": "{{count}} images"
-    },
-    "seconds": "{{n}} s",
-    "by": "Answered by {{agent}}",
-    "controls": {
-      "followSession": "Follow current session",
-      "followSessionShort": "Follow session",
-      "followSessionValue": "Follow session ({{value}})",
-      "agentDefault": "Agent default",
-      "model": "Model",
-      "modelAria": "Side chat model: {{value}}",
-      "modelFollowTip": "Model: {{model}} (following current session)",
-      "modelOverrideTip": "Model: {{agent}} · {{model}}",
-      "modelCrossAgentTip": "{{agent}} · {{model}} (temporary session)",
-      "moreModels": "More models",
-      "otherAgents": "Other agents",
-      "otherAgentsNote": "Temporary session",
-      "effort": "Reasoning effort",
-      "effortAria": "Reasoning effort: {{value}}",
-      "effortAuto": "Auto",
-      "effortFollowTip": "Reasoning effort: {{value}} (following current session)",
-      "effortOverrideTip": "Reasoning effort: {{value}}",
-      "fast": "Fast",
-      "fastOffBadge": "Standard",
-      "fastAria": "Fast mode",
-      "fastOnTip": "Fast mode: On",
-      "fastOffTip": "Fast mode: Off",
-      "fastFollowOnTip": "Fast mode: On (following current session)",
-      "fastFollowOffTip": "Fast mode: Off (following current session)"
-    }
+    "answering": "Answering…",
+    "stopped": "Stopped"
   },
   "genui": {
     "waiting": "Awaiting confirmation",
@@ -3015,6 +3206,17 @@
     "row": "{{what}}: {{from}} → {{to}}"
   },
   "routineChange": {
+    "outside": "This request came from outside Kettu.",
+    "held_read": "Its runs may only read, whatever the permissions above say.",
+    "held_write": "Its runs may read and edit files, and no more.",
+    "held_commands": "Its runs may read, edit and run commands, and no more.",
+    "held_full": "Its runs may do what the permissions above say.",
+    "heldRun_read": "This run may only read, whatever the permissions above say.",
+    "heldRun_write": "This run may read and edit files, and no more.",
+    "heldRun_commands": "This run may read, edit and run commands, and no more.",
+    "heldRun_full": "This run may do what the permissions above say.",
+    "heldOwn": "To set this yourself, change the routine on its page.",
+    "heldOnce": "It changes nothing for later runs.",
     "title_create": "New routine",
     "title_update": "Change routine",
     "title_delete": "Delete routine",
@@ -3143,6 +3345,7 @@
     "undoLabel": "Undo the change to {{name}}"
   },
   "extensionChange": {
+    "installsAs": "Installs as",
     "title_install_plugin": "Install plugin",
     "title_install_skill": "Install skill",
     "title_install_theme": "Install theme",
@@ -3260,7 +3463,6 @@
     "empty": "No branches yet. Send a message or edit an earlier prompt to explore branches.",
     "loading": "Loading branches…",
     "switching": "Switching…",
-    "retry": "Retry",
     "loadFailed": "Could not load branches: {{error}}",
     "switchFailed": "Could not switch branch: {{error}}",
     "blockedRunning": "Switching branches is disabled while the agent is running.",
@@ -3339,7 +3541,15 @@
       "settledAbortedCanary": "Aborted rollout after canary",
       "settledDenied": "SSH command cancelled",
       "settledTimeout": "SSH command approval timed out",
-      "settledCancelled": "SSH command interrupted"
+      "settledCancelled": "SSH command interrupted",
+      "rowOk_one": "Succeeded on {{count}} server",
+      "rowOk_other": "Succeeded on {{count}} servers",
+      "rowPartial": "{{succeeded}} succeeded, {{failed}} failed",
+      "rowSkipped": "{{succeeded}} succeeded, {{failed}} failed, {{skipped}} skipped",
+      "ran_one": "Ran {{count}} SSH command on {{servers}}",
+      "ran_other": "Ran {{count}} SSH commands on {{servers}}",
+      "servers_one": "{{count}} server",
+      "servers_other": "{{count}} servers"
     },
     "canary": {
       "cardLabel": "SSH canary verification",
@@ -3410,17 +3620,29 @@
     "cancel": "Cancel",
     "sentAuto": "Sent back to <b>{{place}}</b> · {{time}}",
     "sentReport": "Result sent back to <b>{{place}}</b> · {{time}}",
+    "sentRoutine": "Result of <b>{{routine}}</b> sent to <b>{{place}}</b> · {{time}}",
     "sentGroup": "Sent to <b>{{place}}</b> · {{time}}",
     "sentOwner": "Sent to <b>{{place}}</b> · You sent it at {{time}}",
     "sentEdited": "Sent to <b>{{place}}</b> · You changed and sent it at {{time}}",
     "kept": "Kept in Kettu, not sent to <b>{{place}}</b>",
+    "keptEmpty": "The agent returned nothing, so nothing was sent to <b>{{place}}</b>",
     "failed": "Could not send it to <b>{{place}}</b>",
+    "files_one": "with {{count}} file",
+    "files_other": "with {{count}} files",
+    "filesNotSent_one": "{{count}} file not sent",
+    "filesNotSent_other": "{{count}} files not sent",
+    "fileProblem": {
+      "unsupported": "This channel cannot send files yet",
+      "missing": "Not found, will not be sent",
+      "changed": "Changed since, will not be sent"
+    },
     "ask": "{{sender}}: {{text}}"
   },
   "channelSource": {
     "direct": "From {{channel}} · {{time}}",
     "group": "From {{channel}} · {{chat}} · {{time}}",
-    "quoted": "Replying to {{author}}: {{text}}"
+    "quoted": "Replying to {{author}}: {{text}}",
+    "asks": "Asks you first"
   },
   "headerOverflow": {
     "trigger_one": "1 more session detail",
@@ -3526,6 +3748,176 @@
     "toast": {
       "switchModelPrefilled": "Switched to Coordinator and prefilled model switch request for @{{name}} — review and send",
       "killPrefilled": "Switched to Coordinator and prefilled safe removal request for @{{name}} — review and send"
+    }
+  },
+  "external": {
+    "said": "You wrote this in the {{name}} app",
+    "proactive": "{{name}} wrote on its own",
+    "handed": "Handed over by {{name}}",
+    "handedSession": "Handed over by \"{{title}}\"",
+    "asks": "{{name}} needs your approval",
+    "answerThere": {
+      "muse": "Answer in Muse",
+      "cue": "Answer in Manus",
+      "dots": "Answer in ChatGPT"
+    },
+    "subtask": {
+      "running": "Subtask running",
+      "success": "Subtask finished",
+      "error": "Subtask failed"
+    }
+  },
+  "cards": {
+    "less": "Show less",
+    "expand": "Show",
+    "same": "no change",
+    "moreRows_one": "{{count}} more row",
+    "moreRows_other": "{{count}} more rows",
+    "moreItems_one": "{{count}} more",
+    "moreItems_other": "{{count}} more",
+    "copyValue": "Copy {{name}}",
+    "copy": "Copy",
+    "copied": "Copied",
+    "enlarge": "Enlarge",
+    "enlarged": "Enlarged",
+    "showTable": "Show the numbers",
+    "showChart": "Show the chart",
+    "suggested": "Suggested",
+    "before": "Before",
+    "after": "After",
+    "swipe": "Drag to compare",
+    "listSeparator": ", ",
+    "passed": "Not answered",
+    "checks": {
+      "bad": "Failed",
+      "warn": "Check",
+      "ok": "Passed",
+      "wait": "Not run",
+      "count_one": "{{count}} check",
+      "count_other": "{{count}} checks",
+      "more_one": "{{count}} more passed",
+      "more_other": "{{count}} more passed"
+    },
+    "choice": {
+      "hint": "Or reply below in your own words",
+      "pickOne": "Pick one",
+      "pickSome": "Pick some",
+      "useOne": "Use \"{{option}}\"",
+      "useMany_one": "Do this {{count}}",
+      "useMany_other": "Do these {{count}}"
+    },
+    "ask": {
+      "many": "Pick any",
+      "write": "Your answer",
+      "other": "Other…",
+      "open_one": "{{count}} is still open; I will decide it",
+      "open_other": "{{count}} are still open; I will decide them",
+      "suggested": "My suggestions are picked; change any",
+      "submit": "Go with these",
+      "youDecide": "You decide"
+    },
+    "files": {
+      "title_one": "{{count}} file changed",
+      "title_other": "{{count}} files changed",
+      "more_one": "{{count}} more file",
+      "more_other": "{{count}} more files"
+    },
+    "gallery": {
+      "count_one": "{{count}} picture",
+      "count_other": "{{count}} pictures"
+    },
+    "time": {
+      "minutes_one": "{{count}} min",
+      "minutes_other": "{{count}} min",
+      "hours_one": "{{count}} h",
+      "hours_other": "{{count}} h",
+      "both": "{{hours}} h {{minutes}} min",
+      "agenda_one": "{{count}} entry, {{span}}",
+      "agenda_other": "{{count}} entries, {{span}}",
+      "down": "Down for {{span}}",
+      "total": "{{span}} in total",
+      "free": "{{span}} free",
+      "left": "{{span}} left",
+      "clash": "Overlaps the one before"
+    },
+    "todo": {
+      "title_one": "{{count}} thing for you to do",
+      "title_other": "{{count}} things for you to do",
+      "hint": "Tick what is done and I will go on",
+      "submit": "All done",
+      "goOn_one": "{{count}} done",
+      "goOn_other": "{{count}} done",
+      "said": "Done: {{items}}",
+      "all_one": "{{count}} done",
+      "all_other": "All {{count}} done",
+      "some_one": "{{count}} done",
+      "some_other": "{{count}} done"
+    },
+    "draft": {
+      "to": "To",
+      "cc": "Cc",
+      "subject": "Subject",
+      "body": "Text",
+      "edit": "Edit the text",
+      "tones": "Shorter, More formal, Say it another way",
+      "send": "Send",
+      "use": "Use this",
+      "saySend": "Send it",
+      "sayUse": "Use this draft",
+      "sayEdited": "Use my edited version:",
+      "sayChange": "Change the draft: {{how}}",
+      "sent": "Sent",
+      "used": "Used"
+    },
+    "form": {
+      "on": "On",
+      "off": "Off",
+      "submit": "Work it out with these",
+      "reset": "Reset",
+      "said": "Work it out with these values:",
+      "more": "{{by}} more than before",
+      "less": "{{by}} less than before",
+      "same": "Same as before",
+      "decrease": "Decrease {{name}}",
+      "increase": "Increase {{name}}"
+    },
+    "app": {
+      "name": "App",
+      "drawing": "Drawing…",
+      "failed": "This app cannot be shown"
+    },
+    "own": {
+      "save": "Save as a card",
+      "saveText": "Agents draw it by themselves when something like this comes up, each time with new contents.",
+      "waits": "Keep it, and agents draw it when something like this comes up.",
+      "failed": "This card could not be drawn.",
+      "keep": "Keep",
+      "drop": "Not now",
+      "fix": "Have it fixed",
+      "name": "Name",
+      "when": "When it helps",
+      "told": "What agents read: {{use}}",
+      "columns": "Columns of its table",
+      "here": "Kept on this computer only. You can publish it later.",
+      "where": "Kept on {{host}} only. You can publish it later.",
+      "kept": "Kept {{name}}",
+      "yours": "Your card",
+      "change": "Change it",
+      "publish": "Publish to the Marketplace",
+      "turnOff": "Turn off",
+      "turnOn": "Turn on",
+      "turnedOff": "{{name}} is off",
+      "saySave": "Save “{{title}}” as a card, so that the next one like it is drawn from a table.",
+      "sayChange": "Change my card {{name}} ({{card}}): ",
+      "sayFix": "The card {{name}} could not be drawn. {{reason}} Please fix it."
+    },
+    "market": {
+      "said": "From the card {{card}}: {{text}}",
+      "missing": "This is meant for the card {{card}}, which this computer does not have.",
+      "install": "Install",
+      "installing": "Installing…",
+      "gone": "The Marketplace has no card {{card}}",
+      "show": "Show the card"
     }
   }
 }

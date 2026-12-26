@@ -23,6 +23,7 @@ import {
   AtIcon,
   Attachment01Icon,
   Cancel01Icon,
+  Comment01Icon,
   Copy01Icon,
   CursorRectangleSelection01Icon,
   QuoteDownIcon,
@@ -39,6 +40,7 @@ import { Glyph } from '@renderer/features/shell/glyph'
 import { createShellResizeDeferrer } from '@renderer/features/shell/shell-resize'
 import { usePane } from '@renderer/features/split/pane-context'
 import { eventOriginTarget } from '@renderer/lib/affect-popover'
+import { copyOrTell } from '@renderer/lib/clipboard'
 import { mediumAgo } from '@renderer/lib/format'
 import { useNow } from '@renderer/lib/use-now'
 import { useBackLayer } from '@renderer/stores/back-layers'
@@ -49,6 +51,11 @@ import {
   type StashedPrompt,
 } from '@renderer/stores/prompt-stash'
 import { browserAnnotationLabel } from './browser-annotations'
+import { rowGlide } from '@renderer/lib/row-glide'
+import { glideTrayRows } from '../tray-glide'
+import { useBoxText, type StashDraft } from './use-prompt-box'
+
+const glideStash = rowGlide('.ks-stash-item')
 
 const COPY_FEEDBACK_MS = 1_500
 const MIN_LIST_HEIGHT = 112
@@ -69,6 +76,9 @@ function entryFallbackLabel(entry: StashedPrompt, t: Translate): string {
   }
   if (entry.artifacts.length > 0) {
     return t('stash.artifactsOnly', { count: entry.artifacts.length })
+  }
+  if ((entry.comments?.length ?? 0) > 0) {
+    return t('stash.commentsOnly', { count: entry.comments!.length })
   }
   return t('stash.elementsOnly', { count: entry.browserAnnotations.length })
 }
@@ -98,6 +108,13 @@ function entryTags(entry: StashedPrompt, t: Translate): StashMetaTag[] {
       label: t('stash.tagQuotes', { count: entry.quotes.length }),
     })
   }
+  if ((entry.comments?.length ?? 0) > 0) {
+    tags.push({
+      key: 'comments',
+      icon: Comment01Icon,
+      label: t('stash.tagComments', { count: entry.comments!.length }),
+    })
+  }
   if (entry.artifacts.length > 0) {
     tags.push({
       key: 'artifacts',
@@ -119,7 +136,7 @@ function entryTags(entry: StashedPrompt, t: Translate): StashMetaTag[] {
 
 export interface StashTraySectionProps {
   items: readonly StashedPrompt[]
-  hasDraft: boolean
+  draft: StashDraft
   disabled?: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -135,7 +152,7 @@ export interface StashTraySectionProps {
  */
 export function StashTraySection({
   items,
-  hasDraft,
+  draft,
   disabled = false,
   open,
   onOpenChange,
@@ -145,6 +162,7 @@ export function StashTraySection({
   maxListHeight = null,
 }: StashTraySectionProps) {
   const { t } = useTranslation(['composer', 'common'])
+  const hasDraft = useBoxText(draft, draft.holds)
   const n = items.length
   const root = useRef<HTMLDivElement>(null)
   const [confirmClear, setConfirmClear] = useState(false)
@@ -431,6 +449,7 @@ function StashList({
     setFade((prev) => (prev === next ? prev : next))
   }
   useLayoutEffect(measureFade)
+  useLayoutEffect(() => glideStash(scroller.current), [])
 
   const rows = () =>
     Array.from(scroller.current?.querySelectorAll<HTMLElement>('.ks-stash-item') ?? [])
@@ -472,17 +491,14 @@ function StashList({
 
   const copyEntry = (entry: StashedPrompt) => {
     const payload = formatStashedPromptFullText(entry) || entryFallbackLabel(entry, t)
-    if (!payload || typeof navigator === 'undefined' || !navigator.clipboard) return
-    void navigator.clipboard
-      .writeText(payload)
-      .then(() => {
-        setCopiedId(entry.id)
-        if (copyTimer.current) window.clearTimeout(copyTimer.current)
-        copyTimer.current = window.setTimeout(() => {
-          setCopiedId((prev) => (prev === entry.id ? null : prev))
-        }, COPY_FEEDBACK_MS)
-      })
-      .catch(() => {})
+    if (!payload) return
+    void copyOrTell(payload, () => {
+      setCopiedId(entry.id)
+      if (copyTimer.current) window.clearTimeout(copyTimer.current)
+      copyTimer.current = window.setTimeout(() => {
+        setCopiedId((prev) => (prev === entry.id ? null : prev))
+      }, COPY_FEEDBACK_MS)
+    })
   }
 
   return (
@@ -599,7 +615,7 @@ function StashList({
 export interface PromptStashTrayProps {
   scopeKey: string
   items: readonly StashedPrompt[]
-  hasDraft: boolean
+  draft: StashDraft
   disabled?: boolean
   onRestore: (id: string) => void
   onRemove: (id: string) => void
@@ -613,7 +629,7 @@ export interface PromptStashTrayProps {
 export function PromptStashTray({
   scopeKey,
   items,
-  hasDraft,
+  draft,
   disabled = false,
   onRestore,
   onRemove,
@@ -665,6 +681,7 @@ export function PromptStashTray({
   )
 
   useBackLayer(open, close)
+  useLayoutEffect(() => glideTrayRows(stack.current), [hasItems])
 
   // Listen for targeted Alt+Shift+S toggle or restore-close events scoped to this composer/pane.
   useEffect(
@@ -772,7 +789,7 @@ export function PromptStashTray({
       <div ref={stack} className="ks-tray__stack">
         <StashTraySection
           items={items}
-          hasDraft={hasDraft}
+          draft={draft}
           disabled={disabled}
           open={open}
           onOpenChange={onOpenChange}

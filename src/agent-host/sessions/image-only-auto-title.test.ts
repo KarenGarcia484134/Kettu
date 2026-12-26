@@ -10,7 +10,8 @@ import type { OwnTitles, SessionOptions, SessionTarget } from '../connection'
 import { Diagnostics } from '../diagnostics'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import { SessionManager, type SessionEvents } from '../sessions'
+import { SessionManager } from '../sessions'
+import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 
 const INLINE_IMAGE_PROMPT: UserContent[] = [
@@ -45,6 +46,7 @@ describe('image-only first message session auto-titling (#7728)', () => {
   let tmpDir: string
   let projectDir: string
   const managers: SessionManager[] = []
+  const attachmentStores: Attachments[] = []
 
   beforeEach(async () => {
     tmpDir = await mkdtemp(path.join(tmpdir(), 'kettu-image-only-title-'))
@@ -57,6 +59,8 @@ describe('image-only first message session auto-titling (#7728)', () => {
       manager.shutdown()
       await manager.flush()
     }
+    // Their records are written half a second after an attachment is added.
+    await Promise.all(attachmentStores.splice(0).map((store) => store.flush()))
     await rm(tmpDir, { recursive: true, force: true })
   })
 
@@ -613,6 +617,7 @@ describe('image-only first message session auto-titling (#7728)', () => {
       userDataPath: path.join(tmpDir, 'user-data'),
       log: () => {},
     })
+    attachmentStores.push(attachments)
     await attachments.load()
     const pngBytes = Buffer.from(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==',

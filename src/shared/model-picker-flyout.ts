@@ -6,6 +6,29 @@
 
 export const MODEL_PICKER_FLYOUT_MARGIN_PX = 8
 
+/** The widest the flyout grows to show its models' names whole. */
+export const MODEL_PICKER_FLYOUT_MAX_WIDTH_PX = 560
+/** The widest it grows over the menu for that, where the menu leaves no room beside it. */
+export const MODEL_PICKER_FLYOUT_MAX_OVERLAP_WIDTH_PX = 360
+
+export interface FlyoutWidthInput {
+  /** The width the longest row needs. */
+  rowWidth: number
+  /** Room beside the menu on the side it opens. */
+  room: number
+  /** Room across the whole window or clipping container. */
+  span: number
+  minWidth: number
+}
+
+/** The flyout's width: its longest row's, over the menu where there is no room for it beside. */
+export function computeFlyoutWidth(input: FlyoutWidthInput): number {
+  const { rowWidth, room, span, minWidth } = input
+  const beside = Math.min(room, MODEL_PICKER_FLYOUT_MAX_WIDTH_PX)
+  const over = Math.min(span, MODEL_PICKER_FLYOUT_MAX_OVERLAP_WIDTH_PX)
+  return Math.floor(Math.max(minWidth, Math.min(rowWidth, Math.max(beside, over))))
+}
+
 export interface FlyoutVerticalLayoutInput {
   /** card.offsetTop relative to pop. */
   cardOffsetTop: number

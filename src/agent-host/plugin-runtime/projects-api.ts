@@ -27,6 +27,7 @@ import {
 } from '@shared/plugins'
 import { HostError } from '../errors'
 import type { PluginApiCall } from './call'
+import type { PluginProjectRefs } from './project-refs'
 
 /** Maximum confirmation cards a single plugin may raise in one rolling rate-limit window. */
 export const PLUGIN_PROJECT_ADD_RATE_LIMIT = 10
@@ -237,15 +238,24 @@ export class PluginProjectAddService implements PluginProjectsDeps {
   private async findActiveProject(canonical: string): Promise<Project | null> {
     const platform = this.platform()
     const wantKey = normalizeBotProjectPath(canonical, platform)
-    for (const proj of this.deps.projects()) {
-      if (proj.archivedAt !== null) continue
-      const folders = proj.folders && proj.folders.length > 0 ? proj.folders : [proj.path]
+    const active = this.deps.projects().filter((proj) => proj.archivedAt === null)
+    for (const proj of active) {
+      if (normalizeBotProjectPath(proj.path, platform) === wantKey) {
+        return proj
+      }
+      const canonicalProj = await this.realpathFn(proj.path).catch(() => null)
+      if (canonicalProj && normalizeBotProjectPath(canonicalProj, platform) === wantKey) {
+        return proj
+      }
+    }
+    for (const proj of active) {
+      const folders = proj.folders ?? []
       for (const folder of folders) {
         if (normalizeBotProjectPath(folder, platform) === wantKey) {
           return proj
         }
-        const canonicalProj = await this.realpathFn(folder).catch(() => null)
-        if (canonicalProj && normalizeBotProjectPath(canonicalProj, platform) === wantKey) {
+        const canonicalFolder = await this.realpathFn(folder).catch(() => null)
+        if (canonicalFolder && normalizeBotProjectPath(canonicalFolder, platform) === wantKey) {
           return proj
         }
       }
@@ -518,15 +528,22 @@ export class PluginProjectAddService implements PluginProjectsDeps {
 }
 
 /** Registers the `projects.add` plugin API call gated by the `projects.add` permission. */
-export function projectCalls(deps?: PluginProjectsDeps): Record<string, PluginApiCall> {
+export function projectCalls(
+  deps?: PluginProjectsDeps,
+  refs?: Pick<PluginProjectRefs, 'one'>,
+): Record<string, PluginApiCall> {
   return {
     'projects.add': {
       permission: 'projects.add',
-      run: deps
-        ? ({ pluginId }, [input]) => deps.add(pluginId, input)
-        : () => {
-            throw new Error('projects.add is unavailable in this host')
-          },
+      run: async ({ pluginId }, [input]) => {
+        if (!deps) throw new Error('projects.add is unavailable in this host')
+        const result = await deps.add(pluginId, input)
+        if (!result.project || !refs) return result
+        return {
+          ...result,
+          project: { ...result.project, ...(await refs.one(result.project.path)) },
+        }
+      },
     },
   }
 }

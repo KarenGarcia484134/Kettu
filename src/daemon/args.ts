@@ -14,19 +14,24 @@ import {
 } from '@shared/external-mcp'
 import { parseAddress, parsePort } from '@shared/remote/address'
 import {
+  normalizeSshAddressTarget,
   parseIdentityFile,
   parseSshPort,
   parseSshTarget,
+  sshTargetProblem,
   type SshAddress,
 } from '@shared/remote/hosts'
 import { normalizeShortPairingCode, parsePairingLink } from '@shared/remote/pairing'
+import { parseListenWords, type DirectListen } from '@shared/remote/listen'
 import type { DirectAddress } from '@shared/remote/protocol'
 import { isRelayHostId, isRelayRoutingMode, type RelayRoutingMode } from '@shared/remote/relay'
 import type { ReportExtra, ReportRangeName } from '@shared/report'
-import { checkCustomProxyUrl, type ProxySettings } from '@shared/settings'
+import { normalizeCustomProxyUrl, type ProxySettings } from '@shared/settings'
 import type { UpdateChannel } from '@shared/updates'
-import { ADDRESS_PROBLEM, PORT_PROBLEM } from './control'
-import { LOG_LEVELS } from './logs'
+import { ADDRESS_PROBLEM, LISTEN_PROBLEM, PORT_PROBLEM } from './control'
+import { LOG_LEVELS, LOG_PROCESSES } from './logs'
+import { validateDaemonCustomProxy } from './proxy'
+import { quoteCliValue as quote } from './terminal-text'
 
 export type Command =
   | { kind: 'help' }
@@ -51,15 +56,17 @@ export type Command =
   | { kind: 'requests-add'; name: string | null }
   | { kind: 'requests-reject' }
   /**
-   * `noQr`：省略终端二维码，仅输出短码与配对链接（`--link` / `--no-qr`）；
+   * `noQr`：省略终端二维码，仅输出配对链接（`--link` / `--no-qr`）；
+   * `code`: also make an 8-character code, which hands the link to the account service (`--code`);
    * `yes`：跳过本次配对确认与命名提示，自动使用设备默认名称确认添加（`-y` / `--yes`）。
    */
-  | { kind: 'pair'; noQr: boolean; yes: boolean }
+  | { kind: 'pair'; noQr: boolean; code: boolean; yes: boolean }
   | { kind: 'direct' }
   /** `yes`: change it without asking. */
   | { kind: 'direct-port'; port: number; yes: boolean }
   | { kind: 'direct-add'; address: DirectAddress }
   | { kind: 'direct-remove'; address: DirectAddress }
+  | { kind: 'direct-listen'; listen: DirectListen }
   | { kind: 'direct-web'; enabled: boolean }
   | { kind: 'web-admin' }
   | { kind: 'web-admin-set'; enabled: boolean }
@@ -155,7 +162,9 @@ Commands:
   hosts pair <relay-id>        Pair with a discovered host of your Kettu account
   hosts ssh <user@host[:port]> Add a remote machine over SSH
   hosts remove <id>            Remove a paired remote host and disconnect it
-  pair [--link] [--yes]        Add a device: QR code, 8-character code, link, or live account approval
+  pair [--link] [--code] [--yes]
+                               Add a device: QR code, link, or live account approval, and an
+                               8-character code with --code
   requests [--watch]           Show or interactively watch account pairing requests
   requests add [<name>]        Add it, under another name if given, once the codes match
   requests reject              Turn it down
@@ -163,14 +172,16 @@ Commands:
   direct port <port>           Listen on another port, from 1024 to 65535
   direct add <host>:<port>     Add an address of your own, such as a forwarded port
   direct remove <host>:<port>  Remove an address of your own
+  direct listen all|<name>...  Listen on every address, or only on the interfaces and IP
+                               addresses named, such as tailscale0, eth0/ipv4 or 100.64.0.1;
+                               one that is not there is waited for, never replaced by all
   direct web on|off            Serve the web client over cleartext HTTP on the direct port
                                (off by default; trusted private network or VPN only)
   web-admin [status]           Say whether paired web clients may manage relays and pairing
   web-admin on|off             Allow or disallow paired web clients to manage this host's
                                relays, discovery and device pairing (off by default)
-  terminal                     Say whether devices may use this computer's terminal
-  terminal on                  Let devices use the terminal, which runs any command
-  terminal off                 Stop it; devices' terminals close but keep running here
+  terminal                     Say that paired devices may use this computer's terminal, which runs
+                               any command; devices remove takes a device's access away
   relay status                 Say which relays devices reach this computer through
   relay list                   List routing mode, slot order, cloud pools and saved self-hosted relays
   relay add <link> [--name <n>] Check and add a self-hosted relay (up to 8 saved, 5 enabled)
@@ -232,7 +243,9 @@ Options:
                                terminals or Linux kettu.service cgroup background processes run
   --beta                       kettu update: update from the beta channel (shorthand for --channel beta)
   --channel <stable|beta>      kettu update: release channel to check (stable or beta)
-  --link                       kettu pair: omit the terminal QR code (print short code and link only)
+  --link                       kettu pair: omit the terminal QR code (print the link only)
+  --code                       kettu pair: also make an 8-character code to type on the device,
+                               which hands the link to the Kettu account service for a while
   --no-qr                      kettu pair / kettu login: omit the terminal QR code
   -w, --watch                  kettu requests: stay open and approve incoming requests interactively
   --reverse                    kettu hosts pair: also let the remote host connect back here
@@ -264,6 +277,8 @@ Environment:
   KETTU_ACCOUNT_URL            The account service to sign in to instead of https://www.kettu.sh
   KETTU_DIRECT_PORT            The port for direct connections, applied at every start; without
                                it the first start picks one at random and keeps it
+  KETTU_DIRECT_LISTEN          Where direct connections listen, applied at every start: all, or
+                               interfaces and IP addresses separated by commas
   KETTU_RELAY_LINK             The link your own relay printed, checked and used at every start
   KETTU_RELAY_LINKS            Comma- or newline-separated self-hosted relay links applied at start
   KETTU_RELAY_MODE             Host relay routing mode (priority or auto), applied at start
@@ -286,7 +301,7 @@ added to NO_PROXY so the daemon connects to your relay directly.
 
 Subcommands:
   status                       Show active mode, redacted proxy URL and effective NO_PROXY (default)
-  set <url>                    Set a custom proxy URL (http://, https://, socks5://, etc.)
+  set <url>                    Set a custom proxy URL (http://, https://, socks://, or socks5://)
   set --mode <mode>            Set proxy mode explicitly: custom (requires <url>), environment, or off
   clear                        Reset proxy mode to environment and clear any custom proxy URL
   off                          Disable proxy completely (ignore environment proxy variables)
@@ -313,6 +328,7 @@ const OPTIONS = {
   beta: { type: 'boolean' },
   channel: { type: 'string' },
   link: { type: 'boolean' },
+  code: { type: 'boolean' },
   'no-qr': { type: 'boolean' },
   watch: { type: 'boolean', short: 'w' },
   reverse: { type: 'boolean' },
@@ -343,6 +359,7 @@ const OPTION_COMMAND: Partial<Record<OptionName, Command['kind']>> = {
   beta: 'update',
   channel: 'update',
   link: 'pair',
+  code: 'pair',
   watch: 'requests',
   reverse: 'hosts-pair',
   port: 'hosts-ssh',
@@ -366,8 +383,6 @@ const OPTION_COMMAND: Partial<Record<OptionName, Command['kind']>> = {
 
 const RANGES: Record<string, ReportRangeName> = { hour: 'hour', today: 'today', '2d': 'twoDays' }
 const CLI_EXTRAS: readonly ReportExtra[] = ['titles', 'messages', 'verbose', 'dumps']
-
-const quote = (value: string): string => `'${value}'`
 
 type Given = Map<OptionName, { raw: string; value: string | undefined }>
 
@@ -467,7 +482,9 @@ export function parseCommand(argv: readonly string[]): Command {
     }
   }
   const noQr = given.has('no-qr')
-  if (command.kind === 'pair') return { ...command, noQr: noQr || given.has('link'), yes }
+  if (command.kind === 'pair') {
+    return { ...command, noQr: noQr || given.has('link'), code: given.has('code'), yes }
+  }
   if (command.kind === 'login') return { ...command, noQr }
   if (noQr) return { kind: 'usage', message: "'--no-qr' is only for kettu pair and kettu login" }
   if (command.kind === 'requests') return { ...command, watch: given.has('watch') }
@@ -565,6 +582,11 @@ function reportCommand(given: Given): Command {
 
 function logsCommand(given: Given): Command {
   const value = (name: OptionName): string | null => given.get(name)?.value ?? null
+  const process = value('process')
+  if (process !== null && !LOG_PROCESSES.includes(process)) {
+    const names = `${LOG_PROCESSES.slice(0, -1).join(', ')} or ${LOG_PROCESSES.at(-1)}`
+    return { kind: 'usage', message: `The process is ${names}, not ${quote(process)}` }
+  }
   const level = value('level')
   if (level !== null && !LOG_LEVELS.includes(level as LogLevel)) {
     return {
@@ -578,7 +600,7 @@ function logsCommand(given: Given): Command {
   }
   return {
     kind: 'logs',
-    process: value('process'),
+    process,
     level: level as LogLevel | null,
     op: value('op'),
     since: value('since'),
@@ -608,7 +630,7 @@ function parseWords(words: string[], yes: boolean): Command {
     case 'logout':
       return extra(0) ?? { kind: 'logout' }
     case 'pair':
-      return extra(0) ?? { kind: 'pair', noQr: false, yes }
+      return extra(0) ?? { kind: 'pair', noQr: false, code: false, yes }
     case 'ssh-setup':
       return extra(1) ?? { kind: 'ssh-setup', request: rest[0] ?? null }
 
@@ -839,21 +861,14 @@ function proxySetCommand(rawUrl: string | null, given: Given): Command {
       message: `Proxy URL must be at most ${MAX_PROXY_URL_LENGTH} characters`,
     }
   }
-  const issue = checkCustomProxyUrl(url)
-  if (issue === 'socks-credentials') {
+  const problem = validateDaemonCustomProxy({ mode: 'custom', url, noProxy: '' })
+  if (problem !== null) {
     return {
       kind: 'usage',
-      message:
-        'SOCKS proxy URLs cannot include credentials; use an HTTP/HTTPS proxy or an unauthenticated local SOCKS bridge',
+      message: problem,
     }
   }
-  if (issue === 'invalid') {
-    return {
-      kind: 'usage',
-      message:
-        'Proxy URL must be an http, https, or socks URL such as http://proxy.example.com:8080',
-    }
-  }
+  const normalizedUrl = normalizeCustomProxyUrl(url)
   const noProxy = (noProxyOption ?? '').trim()
   if (noProxy.length > MAX_PROXY_NO_PROXY_LENGTH) {
     return {
@@ -865,7 +880,7 @@ function proxySetCommand(rawUrl: string | null, given: Given): Command {
     kind: 'proxy-set',
     proxy: {
       mode: 'custom',
-      url,
+      url: normalizedUrl,
       noProxy,
     },
   }
@@ -1008,6 +1023,19 @@ function parseSync(rest: string[], yes: boolean): Command {
 function parseDirect(rest: string[], yes: boolean): Command {
   const [action, value, extra] = rest
   if (action === undefined) return { kind: 'direct' }
+  if (action === 'listen') {
+    const words = rest.slice(1)
+    const parsed = parseListenWords(words)
+    if (parsed) return { kind: 'direct-listen', listen: parsed.listen }
+    if (words.some((word) => word.includes(','))) {
+      return {
+        kind: 'usage',
+        message:
+          'Separate interface names and IP addresses with spaces, not commas (for example, kettu direct listen lo eth0)',
+      }
+    }
+    return { kind: 'usage', message: LISTEN_PROBLEM }
+  }
   if (action !== 'port' && action !== 'add' && action !== 'remove' && action !== 'web') {
     return { kind: 'usage', message: `Unknown direct command ${quote(action)}` }
   }
@@ -1078,23 +1106,37 @@ function parseHosts(rest: string[]): Command {
     if (value === undefined) return { kind: 'usage', message: 'Name the SSH target, as user@host' }
     if (extra !== undefined)
       return { kind: 'usage', message: `Unexpected argument ${quote(extra)}` }
-    // 支持 `user@host:2222` 写法，自动拆分非 IPv6 目标尾部端口。
+    // `user@host:2222` names a port; bracketed IPv6 targets are normalized below, and ssh splits URIs.
     let rawTarget = value
     let sshPort: number | undefined
     const colon = value.lastIndexOf(':')
-    if (colon > 0 && value.indexOf(':') === colon && /^\d+$/.test(value.slice(colon + 1))) {
-      const parsedPort = parseSshPort(Number(value.slice(colon + 1)))
-      if (parsedPort === null) {
-        return { kind: 'usage', message: 'SSH port must be a number from 1 to 65535' }
-      }
-      rawTarget = value.slice(0, colon)
-      sshPort = parsedPort
+    const single = colon !== -1 && value.indexOf(':') === colon && !/^ssh:\/\//i.test(value)
+    if (single) rawTarget = value.slice(0, colon)
+    const badPort: Command = {
+      kind: 'usage',
+      message: 'SSH port must be a number from 1 to 65535',
     }
-    const target = parseSshTarget(rawTarget)
-    if (!target) {
+    if (single) {
+      const portText = value.slice(colon + 1)
+      if (parseSshTarget(rawTarget)) {
+        const port = /^\d+$/.test(portText) ? parseSshPort(Number(portText)) : null
+        if (port === null) return badPort
+        sshPort = port
+      }
+    }
+    if (sshTargetProblem(rawTarget) === 'port') return badPort
+    const normalized = normalizeSshAddressTarget(rawTarget)
+    if (!normalized) {
       return { kind: 'usage', message: 'That is not a valid SSH target' }
     }
-    return { kind: 'hosts-ssh', address: { target, ...(sshPort !== undefined ? { sshPort } : {}) } }
+    const resolvedPort = sshPort ?? normalized.sshPort
+    return {
+      kind: 'hosts-ssh',
+      address: {
+        target: normalized.target,
+        ...(resolvedPort !== undefined ? { sshPort: resolvedPort } : {}),
+      },
+    }
   }
   if (action === 'remove') {
     if (value === undefined) return { kind: 'usage', message: "Name the host's id to remove" }

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import type { ProjectScript, SessionBranchesResult, SessionSummary } from '@shared/agent-host'
 import { resolveHarnessCapabilities } from '@shared/harness-capabilities'
 import { useBotWorkReadOnly } from '@renderer/stores/bots'
@@ -10,7 +11,10 @@ import type {
   SessionView,
   ThreadState,
 } from '@shared/thread'
+import { mapWslPathToWindows } from '@shared/wsl-path'
 import { isLocalProject } from '@renderer/features/files/operations'
+import { useLocalWslDistroForHost } from '@renderer/features/files/wsl-local'
+import { errorMessage } from '@renderer/lib/host'
 import { hostPath } from '@renderer/lib/host-paths'
 import { isWeb } from '@renderer/lib/platform'
 import { sessionFolder } from '@renderer/lib/session-folder'
@@ -37,6 +41,11 @@ import {
   supportsNativeBranches,
   type BranchSwitchBlockReason,
 } from './branch-navigator-model'
+import {
+  buildSessionFamily,
+  selectSessionFamilyMembers,
+  type SessionFamily,
+} from './session-family-model'
 
 const READ_ONLY_MODES = new Set(['read-only', 'readonly', 'plan'])
 
@@ -45,6 +54,12 @@ function isReadOnlyConfig(config: readonly ConfigOption[] | undefined): boolean 
   const modeOption = config.find((opt) => opt.category === 'mode' || opt.id === 'mode')
   if (!modeOption || typeof modeOption.value !== 'string') return false
   return READ_ONLY_MODES.has(modeOption.value.toLowerCase())
+}
+
+/** The family a session belongs to, for `SessionFamilyMenu`; null for a session on its own. */
+export function useSessionFamily(sessionId: string): SessionFamily | null {
+  const members = useSessionsStore(useShallow((s) => selectSessionFamilyMembers(s.byId, sessionId)))
+  return useMemo(() => buildSessionFamily(members, sessionId), [members, sessionId])
 }
 
 export interface WorkspaceFolderRow {
@@ -59,6 +74,8 @@ export interface SessionWorkspaceModel {
   sessionId: string
   /** 当前会话实际工作目录（worktree 会话为其 worktree 目录）。 */
   targetFolder: string
+  /** Local desktop path for opening in the file manager or external editors (mapped for WSL 2 on Windows), or null. */
+  localExternalTarget: string | null
   /** 供界面展示的精简工作目录路径（已去 host 前缀）。 */
   cwdLocation: string
   cwdName: string
@@ -108,6 +125,7 @@ export function useSessionWorkspaceModel(
   const botWork = useBotWorkReadOnly(summary)
   const readOnly = isReadOnlyConfig(session?.config)
   const agentLabel = agentName(summary.agentId, hostId)
+  const wslDistro = useLocalWslDistroForHost(hostId)
 
   return useMemo(() => {
     if (summary.scratch || summary.origin === 'subagent' || summary.origin === 'bot_main') {
@@ -116,7 +134,12 @@ export function useSessionWorkspaceModel(
     const archived = sessionIsArchived || projectIsArchived
     const targetFolder = sessionFolder(summary)
     const displayFolder = hostPath(targetFolder)
-    const canOpenExternal = !isWeb && isLocalProject(targetFolder)
+    const localExternalTarget = isLocalProject(targetFolder)
+      ? targetFolder
+      : !isWeb && wslDistro
+        ? mapWslPathToWindows(displayFolder, wslDistro)
+        : null
+    const canOpenExternal = !isWeb && localExternalTarget !== null
     const ownerProjectPath = ownerProject?.path ?? null
     const scripts = ownerProject?.scripts ?? EMPTY_SCRIPTS
     const canEditScripts = ownerProjectPath !== null && !archived && !botWork
@@ -177,6 +200,7 @@ export function useSessionWorkspaceModel(
     return {
       sessionId: summary.id,
       targetFolder,
+      localExternalTarget,
       cwdLocation: compactDisplayPath(displayFolder),
       cwdName: repoPathBasename(displayFolder),
       worktreeBranch: summary.worktree?.branch ?? null,
@@ -204,19 +228,24 @@ export function useSessionWorkspaceModel(
     botWork,
     readOnly,
     agentLabel,
+    wslDistro,
   ])
 }
 
 export interface BranchNavigatorState {
   supported: boolean
   data: SessionBranchesResult | null
+  /** Why the latest read failed; `data` is then what was read before, if anything. */
+  error: string | null
   branchCount: number
   hasBranches: boolean
   blocked: BranchSwitchBlockReason | null
   setData: (next: SessionBranchesResult) => void
+  /** Reads the branches again; settles once the read has, whether or not it worked. */
+  refresh: () => Promise<void>
 }
 
-/** Tracks native session branch availability and cached branch counts for the top bar. */
+/** The native session branches both the top bar's count and the open branch list show. */
 export function useBranchNavigatorState(
   summary: SessionSummary,
   session: SessionView | undefined,
@@ -228,8 +257,28 @@ export function useBranchNavigatorState(
   const supported = enabled && supportsNativeBranches(agent, summary)
   const [cached, setCached] = useState<{
     sessionId: string
-    data: SessionBranchesResult
+    data: SessionBranchesResult | null
+    error: string | null
   } | null>(null)
+  // The read whose answer counts: a newer read or a branch switch makes the ones before it stale.
+  const latestRead = useRef<{ sessionId: string } | null>(null)
+  const { id: sessionId, projectPath } = summary
+
+  const refresh = useCallback(async () => {
+    const read = { sessionId }
+    latestRead.current = read
+    try {
+      const data = await fetchSessionBranches({ id: sessionId, projectPath })
+      if (latestRead.current === read) setCached({ sessionId, data, error: null })
+    } catch (reason) {
+      if (latestRead.current !== read) return
+      setCached((prev) => ({
+        sessionId,
+        data: prev?.sessionId === sessionId ? prev.data : null,
+        error: errorMessage(reason),
+      }))
+    }
+  }, [sessionId, projectPath])
 
   const blocked = branchSwitchBlockReason(session, summary, archived)
   const acpSessionId = session?.acpSessionId ?? null
@@ -241,35 +290,34 @@ export function useBranchNavigatorState(
   useEffect(() => {
     if (!supported) return
     if (status === 'starting') return
-    let cancelled = false
-    void fetchSessionBranches(summary)
-      .then((data) => {
-        if (!cancelled) setCached({ sessionId: summary.id, data })
-      })
-      .catch(() => {
-        // Opening the popover surfaces load errors cleanly; background count stays quiet.
-      })
-    return () => {
-      cancelled = true
-    }
+    void refresh()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `refreshKey` tracks the relevant session changes
   }, [supported, refreshKey])
 
-  const data = cached?.sessionId === summary.id ? cached.data : null
+  const own = cached?.sessionId === sessionId ? cached : null
+  const data = own?.data ?? null
+  const error = own?.error ?? null
   const setData = useCallback(
-    (next: SessionBranchesResult) => setCached({ sessionId: summary.id, data: next }),
-    [summary.id],
+    (next: SessionBranchesResult) => {
+      // A switch that ends after the header moved on to another session.
+      if (latestRead.current !== null && latestRead.current.sessionId !== sessionId) return
+      latestRead.current = null
+      setCached({ sessionId, data: next, error: null })
+    },
+    [sessionId],
   )
   return useMemo(
     () => ({
       supported,
       data,
+      error,
       branchCount: data?.branchCount ?? 0,
       hasBranches: data?.hasBranches === true,
       blocked,
       setData,
+      refresh,
     }),
-    [supported, data, blocked, setData],
+    [supported, data, error, blocked, setData, refresh],
   )
 }
 

@@ -6,7 +6,6 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { LocalThemePublishCandidate } from '@shared/agent-host'
 import { toHandle, type MineListing, type PublishKind } from '@shared/market-publish'
-import { displayTitle } from '@shared/marketplace'
 import { currentLocale } from '@renderer/lib/i18n'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { parentPath } from './model'
@@ -94,7 +93,7 @@ export function useLocalPublishables(): LocalPublishable[] {
       })
     }
     for (const plugin of installedPlugins ?? []) {
-      if (plugin.source.kind !== 'local') continue
+      if (!plugin.development || plugin.source.kind !== 'local') continue
       list.push({
         key: `plugin:${plugin.id}`,
         name: pluginTitle(plugin.contents, locale),
@@ -116,7 +115,7 @@ export function useLocalPublishables(): LocalPublishable[] {
       if (skill.source !== 'local' || !skill.origin) continue
       list.push({
         key: `skill:${skill.id}`,
-        name: displayTitle(skill.name),
+        name: skill.name,
         kind: 'skill',
         path: skill.origin,
         listed: listedOf('skill', toHandle(skill.name), skill.origin),
@@ -164,17 +163,20 @@ export function pickWebZipFile(): Promise<File | null> {
   })
 }
 
+/** Lists every kind, so a new one without a name fails the type check. */
+const KIND_NAMES = {
+  skill: 'kind.skill',
+  workflow: 'kind.workflow',
+  'mcp-server': 'kind.mcp',
+  theme: 'kind.theme',
+  'avatar-pack': 'kind.avatarPack',
+  card: 'kind.card',
+  'agent-plugin': 'kind.plugin',
+  plugin: 'kind.plugin',
+} as const satisfies Record<PublishKind, string>
+
 /** The kind's name as the Marketplace calls it. */
 export function useKindName(): (kind: PublishKind) => string {
   const { t } = useTranslation('marketplace')
-  return (kind) =>
-    kind === 'skill'
-      ? t('kind.skill')
-      : kind === 'workflow'
-        ? t('kind.workflow')
-        : kind === 'mcp-server'
-          ? t('kind.mcp')
-          : kind === 'theme'
-            ? t('kind.theme')
-            : t('kind.plugin')
+  return (kind) => t(KIND_NAMES[kind])
 }

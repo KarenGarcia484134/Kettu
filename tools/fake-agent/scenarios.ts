@@ -43,6 +43,7 @@ import {
 } from './content.ts'
 import { artifacts } from './artifacts.ts'
 import { browser, deviceTool, openSite } from './browser.ts'
+import { cards } from './cards.ts'
 import { computer } from './computer.ts'
 import type { ScenarioName } from './options.ts'
 import type { Scenario, Turn } from './turn.ts'
@@ -558,6 +559,19 @@ const longTurn: Scenario = async (turn) => {
     await grow(600)
   }
   return 'end_turn'
+}
+
+const quietTurn: Scenario = async (turn) => {
+  await turn.send({
+    sessionUpdate: 'tool_call',
+    toolCallId: `quiet-${turn.id}`,
+    title: 'Run sleep 600',
+    kind: 'execute',
+    status: 'in_progress',
+    rawInput: { command: 'sleep 600' },
+  })
+  await turn.sleep(10 * 60_000)
+  return turn.signal.aborted ? 'cancelled' : 'end_turn'
 }
 
 // Never resolves: the process is gone before the turn could end.
@@ -1206,6 +1220,17 @@ const reasoning: Scenario = async (turn) => {
   return 'end_turn'
 }
 
+// As a provider does that ends a long thought with nothing but a line break. A command shows no
+// notice for it, so start the agent with `FAKE_AGENT_SCENARIO=empty-reply` to see one.
+const emptyReply: Scenario = async (turn) => {
+  turn.session.emptyReply = !turn.session.emptyReply
+  if (!turn.session.emptyReply) return attachments(turn)
+  if (!(await stream(turn, THOUGHT_TEXT, { kind: 'thought' }))) return 'cancelled'
+  await stream(turn, '\n', { messageId: turn.messageId(), chunks: ['\n'] })
+  await sendUsage(turn)
+  return 'end_turn'
+}
+
 const svg: Scenario = async (turn) => {
   if (!(await stream(turn, SVG_REPLY, { messageId: turn.messageId() }))) return 'cancelled'
   return 'end_turn'
@@ -1719,10 +1744,12 @@ export const SCENARIO_RUNNERS: Record<ScenarioName, Scenario> = {
   'parallel-permissions': parallelPermissions,
   cancel,
   'long-turn': longTurn,
+  'quiet-turn': quietTurn,
   crash,
   error,
   'auth-required': authRequired,
   'out-of-credit': outOfCredit,
+  'empty-reply': emptyReply,
   'limit-stop': limitStop,
   'large-history': largeHistory,
   'slow-start': slowStart,
@@ -1747,6 +1774,7 @@ export const SCENARIO_RUNNERS: Record<ScenarioName, Scenario> = {
   artifacts,
   report,
   tables,
+  cards,
   'open-site': openSite,
   browser,
   device: deviceTool,

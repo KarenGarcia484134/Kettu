@@ -35,6 +35,7 @@ import type { MediaFile, MediaGrant } from '@shared/media'
 import type { Platform } from '@shared/platform'
 import { HostError, invalidParams, notFound } from './errors'
 import { isAbsolutePath, pathKey } from './paths'
+import { decodeText, NO_CHOICE } from './text-encoding/decode'
 
 const LINK_RENAME_FALLBACK: ReadonlySet<string> = new Set([
   'EXDEV',
@@ -98,25 +99,19 @@ function isBinary(bytes: Uint8Array): boolean {
   return false
 }
 
-const utf8Fatal = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-const utf8Lossy = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true })
-
-function decodeUtf8(bytes: Uint8Array): { text: string; editable: boolean } {
-  try {
-    return { text: utf8Fatal.decode(bytes), editable: true }
-  } catch {
-    return { text: utf8Lossy.decode(bytes), editable: false }
-  }
-}
-
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
 
-function expandHome(raw: string, home: string, sep: '/' | '\\'): string {
+function expandHome(
+  raw: string,
+  home: string,
+  sep: '/' | '\\',
+  platformPaths: path.PlatformPath,
+): string {
   if (raw === '~') return home
   if (raw.startsWith('~/') || raw.startsWith('~\\')) {
-    return path.join(home, raw.slice(2).replace(/[\\/]+/g, sep))
+    return platformPaths.join(home, raw.slice(2).replace(/[\\/]+/g, sep))
   }
   return raw
 }
@@ -184,11 +179,10 @@ export class HostFsService {
   }
 
   private resolveTarget(rawPath: string): string {
-    const trimmed = rawPath.trim()
-    if (!trimmed || trimmed.includes('\0')) {
+    if (!rawPath || rawPath.trim().length === 0 || rawPath.includes('\0')) {
       throw invalidParams('Path must be a non-empty string without NUL bytes')
     }
-    const expanded = expandHome(trimmed, this.homeDir(), this.sep)
+    const expanded = expandHome(rawPath, this.homeDir(), this.sep, this.paths)
     if (!isAbsolutePath(expanded, this.deps.platform)) {
       throw invalidParams(`Path must be absolute: ${rawPath}`)
     }
@@ -411,14 +405,14 @@ export class HostFsService {
       return { kind: 'too-large', path: target, size: info.size, limit }
     }
     const bytes = await this.readBounded(target, info.size)
-    if (isBinary(bytes)) {
-      return { kind: 'binary', path: target, size: info.size }
-    }
+    const read = decodeText(bytes, NO_CHOICE)
+    if (!read) return { kind: 'binary', path: target, size: info.size }
     return {
       kind: 'text',
       path: target,
       size: bytes.length,
-      ...decodeUtf8(bytes),
+      text: read.text,
+      editable: read.encoding === 'utf-8' && read.exact,
       version: sha256Hex(bytes),
     }
   }
@@ -432,11 +426,27 @@ export class HostFsService {
     }
     const key = await this.writeLockKey(target)
     return this.locks.run([key], async () => {
-      const info = await stat(target).catch(() => null)
+      let info: Stats | null
+      try {
+        info = await stat(target)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          info = null
+        } else {
+          throw toHostError(error, target)
+        }
+      }
       if (info?.isDirectory()) {
         throw invalidParams(`Path is a directory: ${target}`)
       }
-      if (expectedVersion !== null && info?.isFile()) {
+      if (expectedVersion !== null) {
+        if (info === null) {
+          throw notFound(`Path does not exist: ${target}`)
+        }
+        if (!info.isFile()) {
+          throw invalidParams(`Not a regular file: ${target}`)
+        }
         const current = info.size > limit ? null : await this.readBounded(target, info.size)
         if (current === null || sha256Hex(current) !== expectedVersion) {
           throw new HostError('conflict', `File changed since read: ${target}`)

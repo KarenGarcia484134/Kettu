@@ -3,13 +3,14 @@
 // optional.routines、optional.providers）的快照读取与应用载荷，严格隔离敏感凭据。
 
 import { sha256 } from '@noble/hashes/sha2.js'
-import type { AgentId, HarnessId } from './agents'
+import { harnessOf, isHarnessId, type AgentId, type HarnessId } from './agents'
 import type { Bot, BotAvatar, BotRelocationInfo, BotSyncMode } from './bots'
 import type { MemoryProvidersConfig, MemorySource } from './memory'
 import type { InstalledKettuPlugin, PluginSettingValue } from './plugins'
 import type { ProjectIcon } from './project-icon'
 import type { ProjectScript } from './project-scripts'
 import type {
+  ModelEdits,
   ModelPrice,
   ModelProvider,
   ProviderAuthKind,
@@ -26,6 +27,45 @@ import type {
   Schedule,
   TimeLimitMinutes,
 } from './routines'
+
+/**
+ * The one rule for what sync carries per agent: only harnesses' default agents mean the same on
+ * every device. An added agent exists on its own device alone, even when two devices gave theirs
+ * the same id, so what belongs to it is neither sent nor changed by what arrives.
+ */
+export function isPortableAgent(id: string): id is HarnessId {
+  return isHarnessId(id)
+}
+
+/** A synced list of agents as this device keeps it: the cloud's, and its own added ones. */
+export function withLocalAgentIds(
+  synced: readonly AgentId[],
+  local: readonly AgentId[],
+): AgentId[] {
+  return [...synced.filter(isPortableAgent), ...local.filter((id) => !isPortableAgent(id))]
+}
+
+/** `withLocalAgentIds` for a choice of agents that may be all of them. */
+export function withLocalAgents(
+  synced: 'all' | readonly AgentId[],
+  local: 'all' | readonly AgentId[],
+): 'all' | AgentId[] {
+  if (synced === 'all') return 'all'
+  return withLocalAgentIds(synced, local === 'all' ? [] : local)
+}
+
+/**
+ * The agent a synced Bot or routine runs with here. Sync names an added agent by its harness, so
+ * that harness's default agent arriving leaves the added one chosen here, while it still exists.
+ */
+export function withLocalAgentChoice(
+  synced: AgentId,
+  local: AgentId,
+  added: readonly { id: AgentId }[],
+): AgentId {
+  const kept = synced === harnessOf(local) && added.some((agent) => agent.id === local)
+  return kept ? local : synced
+}
 
 /** Scopes temporarily or intentionally excluded from sync snapshots so missing items are never tombstoned. */
 export type SyncUnavailableScope =
@@ -123,6 +163,9 @@ export interface HostSyncBotPersonaItem {
   notify?: Bot['notify']
   collab?: Bot['collab']
   showWorkInProjects?: Bot['showWorkInProjects']
+  ownTools?: Bot['ownTools']
+  /** False while the switch is off, true while on; an older Kettu sends neither this nor a list. */
+  installedTools?: boolean
   syncMode?: BotSyncMode
   homeHostId?: string | null
   homeHostName?: string | null
@@ -150,6 +193,10 @@ export interface HostSyncRoutineItem {
   reportPolicy?: Routine['reportPolicy']
   timeLimitMinutes: TimeLimitMinutes
   keptRunSessions: Routine['keptRunSessions']
+  /** Sent beside 200 only; versions before 0.1.98 omit it. */
+  keepAllRunSessions?: boolean
+  /** The turn that made or changed it, null for the owner's own; an older Kettu omits it. */
+  hold?: Routine['hold'] | null
   /** 远端模板恒为 false，跨机应用时绝不允许自动激活重复触发。 */
   enabled: boolean
 }
@@ -164,9 +211,19 @@ export interface HostSyncProviderModel {
   reasoningLevels?: readonly NonNullable<ProviderModel['reasoningLevels']>[number][]
   protocols?: readonly ProviderProtocol[]
   price: ModelPrice | null
+  /** The user took the price out (see `ProviderModel.priceCleared`). */
+  priceCleared?: boolean
   enabled: boolean
   recommended?: boolean
   source: ProviderModel['source']
+}
+
+/** The marks of a model the user changed (see `ProviderModel`). */
+export interface SyncedModelEdits {
+  id: string
+  userModified?: boolean
+  onlyTicked?: boolean
+  edits?: ModelEdits
 }
 
 /** 经 provider 脱敏后的便携模型服务商结构（绝不含 API Key 或敏感 Header）。 */
@@ -178,12 +235,22 @@ export interface HostSyncModelProviderItem {
   providerKind: ProviderKind
   presetId: string | null
   followPresetUpdates: boolean
+  /** Whether the addresses are the user's own and not the preset's; 0.1.94 and earlier omit it. */
+  endpointsModified?: boolean
+  /** The preset's route the user chose. */
+  routeId?: string
   endpoints: ProviderEndpoints
   authKind: ProviderAuthKind
   headers: Record<string, string>
   currency: string | null
   budget: ProviderBudget | null
   models: HostSyncProviderModel[]
+  /** True once the user has ticked or unticked a model (see `ModelProvider.modelsPicked`). */
+  modelsPicked?: boolean
+  /** What the user edited of the models (see `ProviderModel`); 0.1.99 and earlier omit it. */
+  modelEdits?: SyncedModelEdits[]
+  /** The user chose this version: it applies whole. Set on this computer only, never synced. */
+  replaces?: boolean
   needsCredentials: boolean
 }
 
@@ -216,11 +283,33 @@ export interface HostSyncProjectMetaItem {
   folderName?: string | null
   /** Normalized credential-free Git origin identity (`host/owner/repo`) for cross-host disambiguation. */
   repoId?: string | null
+  /** Portable custom project icon (`null` clears custom icon; `undefined` preserves legacy local icon or unhydrated image icon). */
   icon?: ProjectIcon | null
   scripts?: ProjectScript[]
   pinnedAt?: number | null
   /** Portable sidebar group name (`null` clears group assignment; `undefined` preserves legacy local group). */
   groupName?: string | null
+}
+
+/** A memory the user deleted here, by the names its entry had in the snapshot. */
+export interface HostSyncDeletedMemory extends Pick<
+  HostSyncMemoryEntry,
+  'layer' | 'id' | 'projectKey' | 'repoId' | 'botId'
+> {
+  /** The SHA-256 of its title and text. */
+  content: string
+}
+
+/** The names of an open project, which find it for a memory from another computer. */
+export interface HostSyncMemoryProject {
+  rawName: string
+  normalizedFolder: string
+  normalizedName: string
+  baseKey: string
+  repoId: string | null
+  /** The `projectKey` its memories have in the snapshot. */
+  activeKey: string
+  disambiguatedKeys: string[]
 }
 
 /** agent-host 返回给主进程的真实状态快照。 */
@@ -231,6 +320,9 @@ export interface HostSyncSnapshot {
   routines: Routine[]
   modelProviders: ModelProvider[]
   memories?: HostSyncMemoryEntry[]
+  /** The memories that are gone because they were deleted; any other may still exist. */
+  deletedMemories?: HostSyncDeletedMemory[]
+  memoryProjects?: HostSyncMemoryProject[]
   /** Memory backend routing config (`defaultBackend` + `layerOverrides`) synced under `settings`. */
   memoryProviders?: MemoryProvidersConfig
   projectMetas?: HostSyncProjectMetaItem[]
@@ -243,6 +335,8 @@ export interface HostSyncSnapshot {
 
 /** 主进程下发给 agent-host 执行的同步应用请求。 */
 export interface HostSyncApplyRequest {
+  /** Local model providers to give another id, before anything else in the request is applied. */
+  providerMoves?: Array<{ fromId: string; toId: string }>
   customSkillUpserts?: HostSyncCustomSkillItem[]
   customSkillDeletes?: string[]
   /** 是否在本次调用结束时强制刷新托管技能索引与软链。 */
@@ -293,6 +387,7 @@ export interface HostSyncApplyItemOutcome {
 
 /** Per-category apply outcomes aligned 1:1 with the corresponding `HostSyncApplyRequest` arrays. */
 export interface HostSyncApplyOutcomes {
+  providerMoves?: HostSyncApplyItemOutcome[]
   customSkillUpserts?: HostSyncApplyItemOutcome[]
   customSkillDeletes?: HostSyncApplyItemOutcome[]
   pluginUpserts?: HostSyncApplyItemOutcome[]

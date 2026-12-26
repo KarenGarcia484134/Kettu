@@ -29,6 +29,12 @@ export type ProfileMenuItem = {
   checked?: boolean;
   /** A hairline above this item, to group the ones after it */
   divider?: boolean;
+  /** Your own words at the end in place of a note, e.g. how much of a limit is used */
+  value?: ReactNode;
+  /** What screen readers say for the row, when its label alone misses its value */
+  ariaLabel?: string;
+  /** Draws the row as a button across the card: "primary" for the one thing to do, "soft" for a calm one */
+  button?: "primary" | "soft";
   /** A small gray line, not something to pick: a title over the items after it, or a note */
   heading?: boolean;
   /** Your own control in place of the row, e.g. a Segmented Control across the card */
@@ -48,6 +54,8 @@ export type ProfileSetup = {
 
 export type ProfileMenuProps = {
   name: string;
+  /** A small mark right after the name, e.g. the plan */
+  tag?: ReactNode;
   email: string;
   /** Replaces the default avatar */
   avatar?: ReactNode;
@@ -91,6 +99,7 @@ export function clampSubmenuTop({
 
 export function ProfileMenu({
   name,
+  tag,
   email,
   avatar,
   items = defaultItems,
@@ -180,6 +189,8 @@ export function ProfileMenu({
         return undefined;
       },
       rest: () => box.querySelector(':scope > .ui-pmc__item[aria-expanded="true"]'),
+      // A row drawn as a button keeps its own fill
+      ownsFill: (row) => row.hasAttribute("data-button"),
       followFocus: true,
     });
   }, []);
@@ -249,6 +260,8 @@ export function ProfileMenu({
             aria-expanded={opens ? sub?.id === item.id : undefined}
             data-sub={opens ? item.id : undefined}
             data-tone={item.tone}
+            data-button={item.button}
+            aria-label={item.ariaLabel}
             className="ui-pmc__item"
             onClick={(e) => (opens ? (sub?.id === item.id ? setSub(null) : openSub(item.id, e.currentTarget)) : item.onSelect?.())}
             onPointerEnter={(e) => {
@@ -272,6 +285,7 @@ export function ProfileMenu({
                 {item.note}
               </span>
             )}
+            {item.value}
             {item.shortcut && <kbd className="ui-pmc__kbd">{item.shortcut}</kbd>}
             {endSlot === "chevron" ? (
               <ChevronIcon />
@@ -293,8 +307,11 @@ export function ProfileMenu({
       </span>
       <span className="ui-pmc__who">
         {shownName && (
-          <span className="ui-pmc__name" dir="auto" title={onUser ? undefined : shownName}>
-            {shownName}
+          <span className="ui-pmc__name-line">
+            <span className="ui-pmc__name" dir="auto" title={onUser ? undefined : shownName}>
+              {shownName}
+            </span>
+            {tag}
           </span>
         )}
         <span className="ui-pmc__email" dir="auto" title={onUser ? undefined : email}>
@@ -492,10 +509,10 @@ export const css = /* css */ `
   box-sizing: border-box;
   container-type: inline-size;
   width: 100%;
-  max-width: 260px;
-  font-family: "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  font-size: 13px;
-  line-height: 20px;
+  max-width: calc(260px * var(--ui-scale));
+  font-family: var(--aui-font, "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+  font-size: calc(13px * var(--ui-scale));
+  line-height: calc(20px * var(--ui-scale));
   font-weight: 400;
   color: var(--ui-pmc-ink);
   -webkit-font-smoothing: antialiased;
@@ -531,7 +548,9 @@ export const css = /* css */ `
 }
 .ui-pmc__avatar > * { display: block; width: 100%; height: 100%; object-fit: cover; }
 .ui-pmc__who { display: grid; min-width: 0; }
+.ui-pmc__name-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .ui-pmc__name {
+  min-width: 0;
   overflow: hidden;
   font-weight: 500;
   color: var(--ui-pmc-strong);
@@ -540,8 +559,8 @@ export const css = /* css */ `
 }
 .ui-pmc__email {
   overflow: hidden;
-  font-size: 12px;
-  line-height: 16px;
+  font-size: calc(12px * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   color: var(--ui-pmc-muted);
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -555,7 +574,7 @@ export const css = /* css */ `
   align-items: center;
   gap: 10px;
   width: 100%;
-  height: 32px;
+  height: calc(32px * var(--ui-scale));
   padding: 0 8px;
   border-radius: 6px;
   color: var(--ui-pmc-ink);
@@ -602,7 +621,7 @@ export const css = /* css */ `
 .ui-pmc__go { flex: none; width: 14px; height: 14px; margin-left: auto; color: var(--ui-pmc-muted); opacity: 0; transition: opacity 140ms ease; }
 .ui-pmc__user-button:is(:hover, :focus-visible) .ui-pmc__go { opacity: 1; }
 .ui-pmc__go * { vector-effect: non-scaling-stroke; }
-.ui-pmc__note { flex: none; font-size: 12px; color: var(--ui-pmc-muted); }
+.ui-pmc__note { flex: none; font-size: calc(12px * var(--ui-scale)); color: var(--ui-pmc-muted); }
 .ui-pmc__item[data-tone="quiet"] { color: var(--ui-pmc-text); }
 .ui-pmc__item[data-tone="quiet"] .ui-pmc__icon { color: var(--ui-pmc-muted); }
 .ui-pmc__item[data-tone="away"] .ui-pmc__label { color: var(--ui-pmc-muted); }
@@ -616,9 +635,9 @@ export const css = /* css */ `
   padding: 0 6px;
   border-radius: 5px;
   background: var(--ui-pmc-badge-wash);
-  font-size: 11px;
+  font-size: calc(11px * var(--ui-scale));
   font-weight: 500;
-  line-height: 18px;
+  line-height: calc(18px * var(--ui-scale));
   color: var(--ui-pmc-badge);
 }
 
@@ -628,8 +647,8 @@ export const css = /* css */ `
   display: block;
   overflow: hidden;
   padding: 6px 8px 2px;
-  font-size: 12px;
-  line-height: 16px;
+  font-size: calc(12px * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
   color: var(--ui-pmc-muted);
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -638,7 +657,7 @@ export const css = /* css */ `
 .ui-pmc__kbd {
   flex: none;
   font: inherit;
-  font-size: 12px;
+  font-size: calc(12px * var(--ui-scale));
   color: var(--ui-pmc-muted);
   font-variant-numeric: tabular-nums;
 }
@@ -655,7 +674,7 @@ export const css = /* css */ `
   --glide-fill-bg: var(--ui-pmc-hover);
   z-index: 1;
   left: calc(100% + 4px);
-  width: 240px;
+  width: calc(240px * var(--ui-scale));
   max-height: calc(100dvh - 16px);
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -680,8 +699,8 @@ export const css = /* css */ `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 12px;
-  line-height: 16px;
+  font-size: calc(12px * var(--ui-scale));
+  line-height: calc(16px * var(--ui-scale));
 }
 .ui-pmc__setup-title { color: var(--ui-pmc-text); font-weight: 500; }
 .ui-pmc__setup-count { font-variant-numeric: tabular-nums; color: var(--ui-pmc-muted); }
@@ -708,7 +727,7 @@ export const css = /* css */ `
   align-items: center;
   gap: 8px;
   width: calc(100% + 16px);
-  height: 28px;
+  height: calc(28px * var(--ui-scale));
   margin: 6px -8px 0;
   padding: 0 8px;
   border-radius: 6px;
@@ -736,8 +755,8 @@ export const css = /* css */ `
 
 /* Touch screens: taller rows */
 @media (hover: none) and (pointer: coarse) {
-  .ui-pmc__item { height: 40px; }
-  .ui-pmc__next { height: 36px; }
+  .ui-pmc__item { height: calc(40px * var(--ui-scale)); }
+  .ui-pmc__next { height: calc(36px * var(--ui-scale)); }
 }
 @media (prefers-reduced-motion: reduce) {
   .ui-pmc__item, .ui-pmc__icon, .ui-pmc__fill, .ui-pmc__next, .ui-pmc__next svg { transition: none; }

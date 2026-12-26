@@ -10,6 +10,7 @@
     "cline": "Cline's session file",
     "antigravity": "Antigravity's session file",
     "pi": "Pi's session file",
+    "omp": "OMP's session file",
     "acp": "messages since Kettu started"
   },
   "totals": {
@@ -44,6 +45,7 @@
   },
   "older": "Earlier turns load as you scroll up",
   "loadingOlder": "Loading earlier turns…",
+  "olderFailed": "Couldn't load earlier turns",
   "start": "The session starts here",
   "turn": "Turn {{index}}",
   "turnEarlier": "Earlier turn",
@@ -74,8 +76,12 @@
     "records_one": "{{count}} record from {{source}}",
     "records_other": "{{count}} records from {{source}}",
     "showFull": "Show in full",
+    "showFullFailed": "Couldn't load full text: {{error}}",
     "copy": "Copy JSON",
     "copied": "Copied",
+    "copying": "Copying…",
+    "copyReadFailed": "Couldn't copy, because the full text didn't load: {{error}}",
+    "copyWriteFailed": "Couldn't write to the clipboard",
     "reading": "Reading…",
     "cacheRead": "Cache read",
     "cacheWrite": "Cache write",
@@ -121,6 +127,11 @@
     "groups_other": "Messages · {{count}}",
     "grouped": "grouped by kind",
     "raw": "JSON-RPC as Kettu exchanged it",
+    "cut": "partial",
+    "dropped_one": "The first message of this turn is no longer kept. The counts and messages here leave it out.",
+    "dropped_other": "The first {{count}} messages of this turn are no longer kept. The counts and messages here leave them out.",
+    "summaryLatest_one": "Latest turn · earlier ones no longer kept",
+    "summaryLatest_other": "Latest {{count}} turns · earlier ones no longer kept",
     "summary_one": "{{count}} turn · messages since Kettu started",
     "summary_other": "{{count}} turns · messages since Kettu started"
   }

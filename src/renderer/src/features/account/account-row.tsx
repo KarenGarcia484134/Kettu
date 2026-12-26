@@ -1,8 +1,12 @@
+import { lazySoon } from '@renderer/components/lazy-part'
+import { PartBoundary } from '@renderer/components/part-boundary'
 import { useEffect } from 'react'
 import { Settings01Icon, UserIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import { Icon, type AppShellProps } from '@renderer/components/affect/app-shell'
 import { InsecureMark } from '@renderer/features/sidebar/insecure-card'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
+import { ThemedControl } from '@renderer/features/theme-components/themed-control'
 import { useCloudOff } from '@renderer/lib/cloud'
 import { isHosted, isWeb } from '@renderer/lib/platform'
 import { useFormattedShortcut } from '@renderer/lib/shortcuts'
@@ -10,12 +14,15 @@ import { useAccountStore } from '@renderer/stores/account'
 import { useSettingsStore } from '@renderer/stores/settings'
 import { setSettingsDot } from '@renderer/stores/updates'
 import { openSettings, useViewStore } from '@renderer/stores/view'
-import { AccountMenu } from './account-menu'
 import { LockButton } from './lock-button'
 import { RemoteButton } from './remote-button'
 import { identityOf } from './model'
 import { PlanRing } from './plan-ring'
 import { useSettingsAttention, useThisComputerName } from './use-account'
+
+const AccountMenu = lazySoon(() =>
+  import('./account-menu').then((module) => ({ default: module.AccountMenu })),
+)
 
 /**
  * The sidebar's account row for App Shell: who you are on one line, which opens the account menu,
@@ -56,6 +63,16 @@ export function useAccountShell(): Pick<
             : identity.name
   const person = plain || cloudOff || signingIn || !identity.name || hidden
   const settingsShortcut = useFormattedShortcut('settings')
+  const themed = useThemeComponent('sidebar.account')
+  const state = plain
+    ? 'host'
+    : cloudOff
+      ? 'self-hosted'
+      : signingIn
+        ? 'signing-in'
+        : identity.name
+          ? 'signed-in'
+          : 'signed-out'
 
   return {
     user: {
@@ -71,8 +88,22 @@ export function useAccountShell(): Pick<
           <Icon icon={UserIcon} size={12} />
         </span>
       ) : undefined,
+      draw: themed
+        ? (row, { picture, open }) => (
+            <ThemedControl
+              of={themed}
+              control={row}
+              data={{ name, state, hidden: state === 'signed-in' && hidden, open }}
+              parts={{ picture: <span className="kettu-user-picture">{picture}</span> }}
+            />
+          )
+        : undefined,
     },
-    userMenu: (close) => <AccountMenu identity={identity} close={close} />,
+    userMenu: (close) => (
+      <PartBoundary>
+        <AccountMenu identity={identity} close={close} />
+      </PartBoundary>
+    ),
     userAction: {
       icon: Settings01Icon,
       label: attention ? t('account.settingsAttention') : t('account.settings'),

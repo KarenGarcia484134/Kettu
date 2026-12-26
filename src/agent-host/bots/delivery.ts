@@ -3,7 +3,9 @@
 // of its own: the steps are the ones the role file asks for.
 
 import { normalizeWorktreeBaseBranch } from '@shared/branch-name'
-import { isHostError } from '../errors'
+import { cutText } from '@shared/whole-text'
+import { HostError, isHostError } from '../errors'
+import { t } from '../i18n'
 import {
   BOT_DELIVERY_CHECK_CHARS,
   BOT_DELIVERY_MAX_CHECKS,
@@ -12,6 +14,7 @@ import {
   botDeliveryHasSteps,
   botDeliveryMerged,
   botDeliveryStuck,
+  botDeliveryWaits,
   isBotDeliveryStepKind,
   orderedSteps,
   parseBotDeliveryCheck,
@@ -19,6 +22,7 @@ import {
   type BotDelivery,
   type BotDeliveryAction,
   type BotDeliveryCheck,
+  type BotDeliveryGoesOn,
   type BotDeliveryStep,
 } from '@shared/bot-delivery'
 
@@ -42,6 +46,25 @@ export function isMissingWorktreeOrRepoError(error: unknown): boolean {
   }
   const message = error instanceof Error ? error.message : String(error)
   return MISSING_WORKTREE_RE.test(message)
+}
+
+/** The user's answer on a delivery's card was refused, and nothing was touched. */
+export class DeliveryGoesOnError extends HostError {
+  constructor(readonly why: BotDeliveryGoesOn) {
+    super('restricted', t(why === 'running' ? 'bot.work.stillRunning' : 'bot.work.wentOn'))
+  }
+}
+
+/** What a work session's computer answers its Bot's home about a discard it refused. */
+export function refusedDiscard(error: unknown): { result: 'kept'; refused: BotDeliveryGoesOn } {
+  if (error instanceof DeliveryGoesOnError) return { result: 'kept', refused: error.why }
+  throw error
+}
+
+/** Reads such an answer; null when the discard was not refused. */
+export function refusalOf(data: unknown): BotDeliveryGoesOn | null {
+  const refused = (data as { refused?: unknown } | null)?.refused
+  return refused === 'running' || refused === 'reworked' ? refused : null
 }
 
 /** What a work session reports through `report_delivery`. */
@@ -98,13 +121,13 @@ export function parseDeliveryReport(o: Record<string, unknown>): BotDeliveryRepo
     steps.push(step)
   }
   return {
-    summary: summary.slice(0, BOT_DELIVERY_SUMMARY_CHARS),
+    summary: cutText(summary, BOT_DELIVERY_SUMMARY_CHARS),
     checks: checks.map((check) => ({
       ...check,
-      name: check.name.slice(0, BOT_DELIVERY_CHECK_CHARS),
+      name: cutText(check.name, BOT_DELIVERY_CHECK_CHARS),
     })),
     checksMs: typeof seconds === 'number' ? Math.round(seconds * 1000) : null,
-    rule: rule ? rule.slice(0, BOT_DELIVERY_RULE_CHARS) : null,
+    rule: rule ? cutText(rule, BOT_DELIVERY_RULE_CHARS) : null,
     steps: orderedSteps(steps),
   }
 }
@@ -145,11 +168,20 @@ export function deliveryFromReport(
     change !== null &&
     change.files === 0 &&
     change.uncommitted === 0
-  // Steps reported before keep their state unless the session reports them again.
-  const known = new Map((previous?.steps ?? []).map((step) => [step.kind, step]))
+  // Steps reported before keep their state unless the session reports them again. After a waiting
+  // card was handled outside the card (passedAt), drop unfinished/failed steps from the superseded
+  // attempt while preserving any steps that already completed.
+  const previousSteps =
+    previous?.passedAt !== undefined
+      ? (previous.steps ?? []).filter((step) => step.state === 'done')
+      : (previous?.steps ?? [])
+  const known = new Map(previousSteps.map((step) => [step.kind, step]))
   for (const step of report.steps) known.set(step.kind, step)
-  const mergedReported = known.get('merge')?.state === 'done'
-  const ruled = report.rule !== null || choice === 'push_pr' || choice === 'merge' || mergedReported
+  const progressedReported = [...known.values()].some(
+    (step) => step.kind !== 'cleanup' && step.state !== 'todo',
+  )
+  const ruled =
+    report.rule !== null || choice === 'push_pr' || choice === 'merge' || progressedReported
   const steps = ruled && !empty ? withCleanup(orderedSteps([...known.values()]), cleanedAt) : []
   const base =
     normalizeWorktreeBaseBranch(change?.base) ??
@@ -189,6 +221,7 @@ export function deliveryMerged(delivery: BotDelivery): BotDelivery {
   )
   const next: BotDelivery = { ...delivery, steps }
   delete next.stoppedAt
+  delete next.passedAt
   return next
 }
 
@@ -205,6 +238,7 @@ export function deliveryCleaned(delivery: BotDelivery, now: number, merged: bool
   )
   const next: BotDelivery = { ...base, steps, cleanedAt: now }
   delete next.stoppedAt
+  delete next.passedAt
   return next
 }
 
@@ -217,10 +251,36 @@ export function deliveryStopped(delivery: BotDelivery, now: number): BotDelivery
   return botDeliveryStuck(marked) && !botDeliveryStuck(delivery) ? marked : delivery
 }
 
+/**
+ * Marks a waiting delivery as handled outside its card (the user replied in chat or the work
+ * session was reworked), clearing its waiting/stuck state while leaving the worktree intact.
+ */
+export function deliveryPassed(delivery: BotDelivery, now: number): BotDelivery {
+  if (!botDeliveryWaits(delivery)) return delivery
+  const next: BotDelivery = { ...delivery, passedAt: now }
+  delete next.stoppedAt
+  return next
+}
+
+/** A session's delivery with the answers its Bot's home has; what the session reported stays. */
+export function deliverySynced(current: BotDelivery | undefined, home: BotDelivery): BotDelivery {
+  const next = { ...(current ?? home) }
+  if (home.held) next.held = true
+  else delete next.held
+  if (home.choice) next.choice = home.choice
+  else delete next.choice
+  if (home.cleanedAt !== undefined) next.cleanedAt = home.cleanedAt
+  else delete next.cleanedAt
+  if (home.passedAt !== undefined) next.passedAt = home.passedAt
+  else delete next.passedAt
+  return next
+}
+
 /** The delivery once the user acted on its card; what the session does next starts afresh. */
 export function deliveryAfterAction(current: BotDelivery, action: BotDeliveryAction): BotDelivery {
   const delivery = { ...current }
   delete delivery.stoppedAt
+  delete delivery.passedAt
   switch (action) {
     case 'hold':
       return { ...delivery, held: true }
@@ -273,14 +333,14 @@ export function deliveryNextText(delivery: BotDelivery): string {
       'short note.'
     )
   }
-  if (delivery.rule === null && delivery.choice === undefined) {
-    return (
-      'Recorded. The role file says nothing about delivering this project, so leave the change ' +
-      'committed in its worktree: do not push it, open no pull request and merge nothing. End ' +
-      'your turn with a short note; the user picks what happens from the delivery card.'
-    )
-  }
   if (!botDeliveryHasSteps(delivery) && delivery.choice === undefined) {
+    if (delivery.rule === null) {
+      return (
+        'Recorded. The role file says nothing about delivering this project, so leave the change ' +
+        'committed in its worktree: do not push it, open no pull request and merge nothing. End ' +
+        'your turn with a short note; the user picks what happens from the delivery card.'
+      )
+    }
     return (
       'Recorded. No automated git delivery steps (push, pr, ci, merge) were reported, so leave ' +
       'the change committed in its worktree: do not push it, open no pull request and merge ' +
@@ -296,6 +356,12 @@ export function deliveryNextText(delivery: BotDelivery): string {
       'user. If you can fix what failed, do it and report again; otherwise end your turn with a ' +
       'short note on what failed.'
     )
+  }
+  if (
+    botDeliveryHasSteps(delivery) &&
+    delivery.steps.every((step) => step.kind === 'cleanup' || step.state === 'done')
+  ) {
+    return 'Recorded. All reported delivery steps are done; end your turn with a short note.'
   }
   const hold = delivery.held
     ? ' The user asked you to hold before merging: do not merge; stop once the steps before the merge are done.'

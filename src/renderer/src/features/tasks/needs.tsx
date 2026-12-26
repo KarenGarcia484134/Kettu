@@ -1,4 +1,15 @@
-import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react'
+import {
+  createContext,
+  use,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type ReactNode,
+  type Ref,
+} from 'react'
 import {
   Alert02Icon,
   Attachment01Icon,
@@ -15,6 +26,12 @@ import {
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import {
+  createImeCompositionGuard,
+  resolveReviewNoteKey,
+  shouldBlurFieldOnEscape,
+} from '@shared/ime-guard'
+import { getTaskNeedDraft, taskNeedKey } from '@shared/task-workbench'
+import {
   DEFAULT_EXTEND_DURATION_MINUTES,
   DEFAULT_EXTEND_ROUNDS,
   MAX_STEP_INPUT_ATTACHMENTS,
@@ -24,6 +41,7 @@ import {
   type TaskNeed,
   type TaskView,
 } from '@shared/workflow'
+import { sendStepInput } from '@shared/workflow-step-answer'
 import { ApprovalCard } from '@renderer/components/affect/approval-card'
 import { ProtectedSurface } from '@renderer/components/ui/protected-surface'
 import { Button } from '@renderer/components/ui/button'
@@ -38,14 +56,18 @@ import { Clamp } from '@renderer/features/session/clamp'
 import { Markdown } from '@renderer/features/session/markdown'
 import { AutoModelPoolPicker } from '@renderer/features/session/new-session/workflow-auto-pool-picker'
 import { Glyph } from '@renderer/features/shell/glyph'
+import { useTokenUnit } from '@renderer/hooks/use-token-unit'
+import { AnswerPause, movedElsewhere, pauseHandlers } from '@renderer/lib/answer-pause'
 import { runningFor } from '@renderer/lib/format'
 import { errorMessage, host, hostAt, taskHost } from '@renderer/lib/host'
 import { hostOfPath } from '@renderer/lib/host-paths'
+import { isOwnAnswer, noteOwnAnswer } from '@renderer/lib/own-answers'
 import { useNow } from '@renderer/lib/use-now'
 import { cn } from '@renderer/lib/utils'
 import { agentName } from '@renderer/stores/agents'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { useTasksStore } from '@renderer/stores/tasks'
+import { useCardRoom } from './card-room'
 import {
   blockedText,
   heldRound,
@@ -65,16 +87,19 @@ import {
 } from './step-attachments'
 import { DocumentChip } from './timeline'
 
+/** What an answer from the card around is noted under. */
+const AnswerKeyContext = createContext('')
+
 /** A request to the task's host that returns its view, with its state for the card that sent it. */
 function useTaskRequest(taskId: string) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const answerKey = use(AnswerKeyContext)
   const run = async (request: () => Promise<TaskView>): Promise<boolean> => {
     setBusy(true)
     setError(null)
     try {
-      const view = await request()
-      useTasksStore.getState().receive(view, useTasksStore.getState().hosts[taskId] ?? null)
+      await noteOwnAnswer(answerKey, useTasksStore.getState().request(taskHost(taskId), request))
       return true
     } catch (reason) {
       setError(errorMessage(reason))
@@ -88,11 +113,40 @@ function useTaskRequest(taskId: string) {
 
 /** What waits for you on the task, a card each, in the order it came. */
 export function NeedCards({ view }: { view: TaskView }) {
-  if (view.status !== 'running' || view.needs.length === 0) return null
+  return <Needs key={view.id} view={view} needs={view.needs} className="mt-2 flex flex-col gap-3" />
+}
+
+/** The cards pause when one handled elsewhere leaves and the ones below move to where it was. */
+function Needs({
+  view,
+  needs,
+  className,
+}: {
+  view: TaskView
+  needs: TaskNeed[]
+  className: string
+}) {
+  const root = useRef<HTMLDivElement>(null)
+  const [pause] = useState(() => new AnswerPause())
+  const handlers = useMemo(() => pauseHandlers(() => true, pause), [pause])
+  const shown = view.status === 'running' ? needs : []
+  const keys = shown.map((need) => `need:${view.id}:${needKey(need)}`)
+  const before = useRef(keys)
+  useLayoutEffect(() => {
+    const moved = movedElsewhere(before.current, keys, isOwnAnswer)
+    before.current = keys
+    if (moved.clicks) pause.start(root.current)
+  })
+  useLayoutEffect(() => () => pause.end(), [pause])
+  if (shown.length === 0) return null
   return (
-    <div className="mt-2 flex flex-col gap-3">
-      {view.needs.map((need) => (
-        <NeedCard key={needKey(need)} view={view} need={need} />
+    <div ref={root} className={className} {...handlers}>
+      {shown.map((need, i) => (
+        <div key={keys[i]} data-need-key={needKey(need)}>
+          <AnswerKeyContext value={keys[i]!}>
+            <NeedCard view={view} need={need} />
+          </AnswerKeyContext>
+        </div>
       ))}
     </div>
   )
@@ -100,17 +154,16 @@ export function NeedCards({ view }: { view: TaskView }) {
 
 /** Need cards belonging specifically to `stepId` (plus global circuit-breaker pauses). */
 export function StepNeedCards({ view, stepId }: { view: TaskView; stepId: string }) {
-  if (view.status !== 'running') return null
   const matching = view.needs.filter(
     (need) => need.kind === 'circuit_breaker' || need.stepId === stepId,
   )
-  if (matching.length === 0) return null
   return (
-    <div className="flex flex-col gap-2.5">
-      {matching.map((need) => (
-        <NeedCard key={needKey(need)} view={view} need={need} />
-      ))}
-    </div>
+    <Needs
+      key={`${view.id}:${stepId}`}
+      view={view}
+      needs={matching}
+      className="flex flex-col gap-2.5"
+    />
   )
 }
 
@@ -140,10 +193,13 @@ function NeedCard({ view, need }: { view: TaskView; need: TaskNeed }) {
 function ReviewCard({ view, roundId }: { view: TaskView; roundId: string }) {
   const { t } = useTranslation('tasks')
   const round = view.rounds.find((r) => r.id === roundId)
-  const [note, setNote] = useState('')
+  const draftKey = `review:${roundId}`
+  const note = useTasksStore((s) => getTaskNeedDraft(s.needDrafts, view.id, draftKey).text)
   const [empty, setEmpty] = useState(false)
+  const noteRef = useRef<HTMLTextAreaElement>(null)
   const { busy, error, run } = useTaskRequest(view.id)
   const { threads } = useComments(round?.document?.artifactId ?? null)
+  const room = useCardRoom()
   if (!round) return null
   const hostId = hostOfPath(view.projectPath)
   const step = stepTitle(view.workflow, round.stepId)
@@ -155,8 +211,8 @@ function ReviewCard({ view, roundId }: { view: TaskView; roundId: string }) {
       ? t('state.done')
       : outcomeTitle(view.workflow, round.stepId, round.outcome)
   const reportedNote = round.note?.trim() ? round.note : null
-  const answer = (approve: boolean) =>
-    run(() =>
+  const answer = async (approve: boolean) => {
+    const ok = await run(() =>
       host('tasks.review', {
         taskId: view.id,
         roundId,
@@ -164,12 +220,18 @@ function ReviewCard({ view, roundId }: { view: TaskView; roundId: string }) {
         ...(!approve && note.trim() ? { note: note.trim() } : {}),
       }),
     )
+    if (ok) useTasksStore.getState().clearNeedDraft(view.id, draftKey)
+    return ok
+  }
   return (
-    <div className="min-w-0">
-      <p className="mb-1.5 px-1 text-hint text-(--thread-muted)">
-        {[t('timeline.round', { step, n: round.n }), agent].join(t('separator'))}
-      </p>
-      <ProtectedSurface surface="permission" elevated>
+    <ProtectedSurface surface="permission" elevated>
+      <div
+        className={cn('ks-need-review min-w-0', room !== null && 'ks-need-pinned')}
+        style={{ maxHeight: room ?? undefined }}
+      >
+        <p className="mb-1.5 truncate px-1 text-hint text-(--thread-muted)">
+          {[t('timeline.round', { step, n: round.n }), agent].join(t('separator'))}
+        </p>
         <ApprovalCard
           title={t('review.title', { step })}
           description={t('review.reported', { agent, outcome })}
@@ -187,6 +249,7 @@ function ReviewCard({ view, roundId }: { view: TaskView; roundId: string }) {
             // A send back must give the next round something to fix.
             if (!note.trim() && comments === 0) {
               setEmpty(true)
+              noteRef.current?.focus()
               return
             }
             void answer(false)
@@ -216,13 +279,17 @@ function ReviewCard({ view, roundId }: { view: TaskView; roundId: string }) {
               {comments > 0 && (
                 <span className="flex items-center gap-1.5 text-hint text-(--thread-muted)">
                   <Glyph icon={Comment01Icon} size={13} />
-                  {t('review.comments', { count: comments, agent })}
+                  {comments === 1
+                    ? t('review.commentsSingle', { agent })
+                    : t('review.comments', { count: comments, agent })}
                 </span>
               )}
               <NoteField
+                ref={noteRef}
                 value={note}
+                consumeModEnter
                 onChange={(value) => {
-                  setNote(value)
+                  useTasksStore.getState().setNeedDraftText(view.id, draftKey, value)
                   setEmpty(false)
                 }}
                 placeholder={t('review.notePlaceholder', { agent })}
@@ -232,8 +299,8 @@ function ReviewCard({ view, roundId }: { view: TaskView; roundId: string }) {
         />
         {empty && <CardError text={t('review.sendBackEmpty')} />}
         {error && <CardError text={error} />}
-      </ProtectedSurface>
-    </div>
+      </div>
+    </ProtectedSurface>
   )
 }
 
@@ -245,21 +312,18 @@ function PersonCard({ view, roundId }: { view: TaskView; roundId: string }) {
   const { t } = useTranslation('tasks')
   const round = view.rounds.find((r) => r.id === roundId)
   const step = view.workflow.steps.find((s) => s.id === round?.stepId)
-  const [text, setText] = useState('')
-  const [choice, setChoice] = useState<string | null>(null)
-  const [attachments, setAttachments] = useState<StepAttachmentDraft[]>([])
+  const draftKey = `person:${roundId}`
+  const draft = useTasksStore((s) => getTaskNeedDraft(s.needDrafts, view.id, draftKey))
+  const text = draft.text
+  const choice = draft.choice
+  const attachments = draft.attachments
+  const uploadError = draft.error
   const [uploadingCount, setUploadingCount] = useState(0)
-  const [uploadError, setUploadError] = useState<string | null>(null)
   const [chosenOutcome, setChosenOutcome] = useState<string | null>(null)
   const [missingInput, setMissingInput] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const attachmentsRef = useRef<StepAttachmentDraft[]>([])
   const mountedRef = useRef(true)
   const { busy, error, clearError, run } = useTaskRequest(view.id)
-
-  useEffect(() => {
-    attachmentsRef.current = attachments
-  }, [attachments])
 
   useEffect(() => {
     mountedRef.current = true
@@ -284,32 +348,42 @@ function PersonCard({ view, roundId }: { view: TaskView; roundId: string }) {
 
   const submit = (outcome?: string, overrideChoice?: string | null) => {
     if (busyOrUploading) return
-    const activeChoice = overrideChoice !== undefined ? overrideChoice : choice
-    const trimmed = text.trim()
-    if (!multiOutcome && required && !trimmed && !activeChoice && attachments.length === 0) {
+    const liveDraft = getTaskNeedDraft(useTasksStore.getState().needDrafts, view.id, draftKey)
+    const activeChoice = overrideChoice !== undefined ? overrideChoice : liveDraft.choice
+    const trimmed = liveDraft.text.trim()
+    if (
+      !multiOutcome &&
+      required &&
+      !trimmed &&
+      !activeChoice &&
+      liveDraft.attachments.length === 0
+    ) {
       setMissingInput(true)
       return
     }
     setMissingInput(false)
-    setUploadError(null)
+    useTasksStore.getState().setNeedDraftError(view.id, draftKey, null)
     setChosenOutcome(outcome ?? step.outcomes[0]?.name ?? null)
     void run(async () => {
-      const currentDrafts = attachmentsRef.current
+      const currentDrafts = getTaskNeedDraft(
+        useTasksStore.getState().needDrafts,
+        view.id,
+        draftKey,
+      ).attachments
       let readyAttachments: StepAttachmentDraft['attachment'][] = []
       if (currentDrafts.length > 0) {
         const prepared = await ensureStepAttachmentsUploaded(currentDrafts, {
           hostId: targetHostId,
         })
-        if (mountedRef.current) {
-          attachmentsRef.current = prepared.drafts
-          setAttachments(prepared.drafts)
+        if (useTasksStore.getState().summaries[view.id]) {
+          useTasksStore.getState().mergeNeedDraftAttachments(view.id, draftKey, prepared.drafts)
         }
         if (!prepared.ok) {
           throw new Error(prepared.error)
         }
         readyAttachments = prepared.attachments
       }
-      return hostAt(targetHostId, 'tasks.triggerInput', {
+      const input = {
         taskId: view.id,
         stepId: step.id,
         roundId,
@@ -317,7 +391,13 @@ function PersonCard({ view, roundId }: { view: TaskView; roundId: string }) {
         ...(activeChoice ? { choice: activeChoice } : {}),
         ...(outcome ? { outcome } : {}),
         ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
+      }
+      return sendStepInput(step, input, {
+        triggerInput: (params) => hostAt(targetHostId, 'tasks.triggerInput', params),
+        answer: (params) => hostAt(targetHostId, 'tasks.answer', params),
       })
+    }).then((ok) => {
+      if (ok) useTasksStore.getState().clearNeedDraft(view.id, draftKey)
     })
   }
 
@@ -325,47 +405,57 @@ function PersonCard({ view, roundId }: { view: TaskView; roundId: string }) {
     const picked = Array.from(event.target.files ?? [])
     event.target.value = ''
     if (picked.length === 0) return
+    const targetTaskId = view.id
     setUploadingCount((count) => count + 1)
-    setUploadError(null)
+    useTasksStore.getState().setNeedDraftError(targetTaskId, draftKey, null)
     try {
-      const result = await readStepAttachments(picked, attachmentsRef.current.length, {
+      const existingCount = getTaskNeedDraft(
+        useTasksStore.getState().needDrafts,
+        targetTaskId,
+        draftKey,
+      ).attachments.length
+      const result = await readStepAttachments(picked, existingCount, {
         hostId: targetHostId,
       })
-      if (!mountedRef.current) {
-        for (const draft of result.drafts) {
-          void removeStepAttachment(draft, { hostId: targetHostId })
+      const liveView = useTasksStore.getState().views[targetTaskId]
+      const stillWaiting =
+        liveView?.status === 'running' &&
+        liveView.needs.some((n) => n.kind === 'person' && n.roundId === roundId)
+      if (!stillWaiting) {
+        for (const item of result.drafts) {
+          void removeStepAttachment(item, { hostId: targetHostId })
         }
         return
       }
       if (result.drafts.length > 0) {
-        const prev = attachmentsRef.current
-        const room = Math.max(0, MAX_STEP_INPUT_ATTACHMENTS - prev.length)
-        const accepted = result.drafts.slice(0, room)
-        const overflow = result.drafts.slice(room)
-        for (const draft of overflow) {
-          void removeStepAttachment(draft, { hostId: targetHostId })
+        const overflow = useTasksStore
+          .getState()
+          .appendNeedDraftAttachments(
+            targetTaskId,
+            draftKey,
+            result.drafts,
+            MAX_STEP_INPUT_ATTACHMENTS,
+          )
+        for (const item of overflow) {
+          void removeStepAttachment(item, { hostId: targetHostId })
         }
-        const next = [...prev, ...accepted]
-        attachmentsRef.current = next
-        setAttachments(next)
-        setMissingInput(false)
+        if (mountedRef.current) setMissingInput(false)
       }
       if (result.errors.length > 0) {
-        setUploadError(result.errors.join(' · '))
+        useTasksStore
+          .getState()
+          .setNeedDraftError(targetTaskId, draftKey, result.errors.join(' · '))
       }
     } finally {
       if (mountedRef.current) setUploadingCount((count) => Math.max(0, count - 1))
     }
   }
 
-  const handleRemoveAttachment = (draft: StepAttachmentDraft) => {
-    void removeStepAttachment(draft, { hostId: targetHostId })
-    const next = attachmentsRef.current.filter((item) => item.id !== draft.id)
-    attachmentsRef.current = next
-    setAttachments(next)
-    const remainingErrors = next.flatMap((item) => (item.error ? [item.error] : []))
-    setUploadError(remainingErrors.length > 0 ? remainingErrors.join(' · ') : null)
-    if (remainingErrors.length === 0) clearError()
+  const handleRemoveAttachment = (item: StepAttachmentDraft) => {
+    void removeStepAttachment(item, { hostId: targetHostId })
+    useTasksStore.getState().removeNeedDraftAttachment(view.id, draftKey, item.id)
+    const remaining = getTaskNeedDraft(useTasksStore.getState().needDrafts, view.id, draftKey)
+    if (remaining.error === null) clearError()
   }
 
   return (
@@ -374,6 +464,61 @@ function PersonCard({ view, roundId }: { view: TaskView; roundId: string }) {
       title={t('person.title', { step: stepTitle(view.workflow, step.id) })}
       body={<MarkdownNote text={step.prompt} />}
       error={error ?? uploadError}
+      footer={
+        <>
+          {missingInput && <CardError text={t('workbench.inputRequiredHint')} />}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {allowAttachments ? (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(event) => void handleFiles(event)}
+                />
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={busyOrUploading || attachments.length >= MAX_STEP_INPUT_ATTACHMENTS}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Glyph icon={Attachment01Icon} size={13} />
+                  <span>{t('workbench.inputAttach')}</span>
+                </Button>
+              </>
+            ) : (
+              <span />
+            )}
+
+            <div className="flex flex-wrap justify-end gap-2">
+              {multiOutcome ? (
+                step.outcomes.map((outcome, idx) => (
+                  <Button
+                    key={outcome.name}
+                    size="sm"
+                    variant={idx === 0 ? 'default' : 'outline'}
+                    disabled={busyOrUploading}
+                    aria-busy={busy && chosenOutcome === outcome.name}
+                    onClick={() => submit(outcome.name)}
+                  >
+                    {outcomeTitle(view.workflow, step.id, outcome.name)}
+                  </Button>
+                ))
+              ) : (
+                <Button
+                  size="sm"
+                  disabled={busyOrUploading}
+                  aria-busy={busy}
+                  onClick={() => submit(step.outcomes[0]?.name)}
+                >
+                  {t('workbench.inputSubmit')}
+                </Button>
+              )}
+            </div>
+          </div>
+        </>
+      }
     >
       {choices.length > 0 && (
         <div className="flex flex-wrap gap-1.5">
@@ -386,7 +531,7 @@ function PersonCard({ view, roundId }: { view: TaskView; roundId: string }) {
                 disabled={busy}
                 onClick={() => {
                   const next = active ? null : item
-                  setChoice(next)
+                  useTasksStore.getState().setNeedDraftChoice(view.id, draftKey, next)
                   setMissingInput(false)
                 }}
                 className={cn(
@@ -410,7 +555,7 @@ function PersonCard({ view, roundId }: { view: TaskView; roundId: string }) {
         placeholder={step.input?.placeholder || t('workbench.inputPlaceholder')}
         aria-label={step.input?.placeholder || t('workbench.inputPlaceholder')}
         onChange={(event) => {
-          setText(event.target.value)
+          useTasksStore.getState().setNeedDraftText(view.id, draftKey, event.target.value)
           setMissingInput(false)
         }}
         onKeyDown={(event) => {
@@ -435,7 +580,7 @@ function PersonCard({ view, roundId }: { view: TaskView; roundId: string }) {
               key={draft.id}
               title={draft.error}
               className={cn(
-                'inline-flex max-w-full items-center gap-1 rounded-md px-2 py-0.5 text-[11px]',
+                'inline-flex max-w-full items-center gap-1 rounded-md px-2 py-0.5 text-[calc(11px*var(--ui-scale))]',
                 draft.error
                   ? 'border border-danger/40 bg-(--danger-tint) text-danger'
                   : 'bg-subtle text-primary',
@@ -465,59 +610,6 @@ function PersonCard({ view, roundId }: { view: TaskView; roundId: string }) {
           ))}
         </div>
       )}
-
-      {missingInput && <CardError text={t('workbench.inputRequiredHint')} />}
-
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        {allowAttachments ? (
-          <>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(event) => void handleFiles(event)}
-            />
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={busyOrUploading || attachments.length >= MAX_STEP_INPUT_ATTACHMENTS}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Glyph icon={Attachment01Icon} size={13} />
-              <span>{t('workbench.inputAttach')}</span>
-            </Button>
-          </>
-        ) : (
-          <span />
-        )}
-
-        <div className="flex flex-wrap justify-end gap-2">
-          {multiOutcome ? (
-            step.outcomes.map((outcome, idx) => (
-              <Button
-                key={outcome.name}
-                size="sm"
-                variant={idx === 0 ? 'default' : 'outline'}
-                disabled={busyOrUploading}
-                aria-busy={busy && chosenOutcome === outcome.name}
-                onClick={() => submit(outcome.name)}
-              >
-                {outcomeTitle(view.workflow, step.id, outcome.name)}
-              </Button>
-            ))
-          ) : (
-            <Button
-              size="sm"
-              disabled={busyOrUploading}
-              aria-busy={busy}
-              onClick={() => submit(step.outcomes[0]?.name)}
-            >
-              {t('workbench.inputSubmit')}
-            </Button>
-          )}
-        </div>
-      </div>
     </Card>
   )
 }
@@ -542,33 +634,42 @@ function AskingCard({
   return (
     <Card
       icon={HelpCircleIcon}
-      title={t('asking.title', { agent, step: stepTitle(view.workflow, need.stepId) })}
-      body={t('asking.body')}
+      title={
+        need.question
+          ? t('asking.waiting', { step: stepTitle(view.workflow, need.stepId) })
+          : t('asking.title', { agent, step: stepTitle(view.workflow, need.stepId) })
+      }
+      body={need.question ? <MarkdownNote text={need.question} /> : t('asking.body')}
       error={error}
-    >
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          onClick={() =>
-            void run(() => host('tasks.clearAsking', { taskId: view.id, roundId: need.roundId }))
-          }
-        >
-          {t('asking.clearAndResume')}
-        </Button>
-        <Button
-          size="sm"
-          disabled={!canOpen}
-          onClick={() =>
-            canOpen &&
-            openStepSession(need.sessionId, view.projectPath, stepHostId, stepProjectPath)
-          }
-        >
-          {t('asking.open')}
-        </Button>
-      </div>
-    </Card>
+      footer={
+        <div className="flex flex-wrap justify-end gap-2">
+          {!need.question && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() =>
+                void run(() =>
+                  host('tasks.clearAsking', { taskId: view.id, roundId: need.roundId }),
+                )
+              }
+            >
+              {t('asking.clearAndResume')}
+            </Button>
+          )}
+          <Button
+            size="sm"
+            disabled={!canOpen}
+            onClick={() =>
+              canOpen &&
+              openStepSession(need.sessionId, view.projectPath, stepHostId, stepProjectPath)
+            }
+          >
+            {t(need.question ? 'asking.reply' : 'asking.open')}
+          </Button>
+        </div>
+      }
+    />
   )
 }
 
@@ -585,6 +686,7 @@ function BlockedCard({
 }) {
   const { t } = useTranslation(['tasks', 'common'])
   const now = useNow()
+  const tokenUnit = useTokenUnit()
   const [pinning, setPinning] = useState(false)
   const [editingPool, setEditingPool] = useState(false)
   const currentTaskPool =
@@ -593,6 +695,7 @@ function BlockedCard({
       : (view.autoPool ?? null)
   const [draftPool, setDraftPool] = useState<AutoModelCandidate[] | null>(currentTaskPool)
   const { busy, error, run } = useTaskRequest(view.id)
+  const retry = useRetry(view, need.stepId, taskNeedKey(need), busy)
   const hostId = hostOfPath(view.projectPath)
   const step = stepTitle(view.workflow, need.stepId)
   const held = heldRound(view, need.stepId)
@@ -609,27 +712,72 @@ function BlockedCard({
   const canPin =
     view.workflow.steps.find((s) => s.id === need.stepId)?.by === 'agent' &&
     held?.state !== 'picking'
+  const options: { id: string; label: string; onSelect: () => void }[] = []
+  if (isRemoteBlocked) {
+    options.push({
+      id: 'runLocal',
+      label: t('blocked.runLocal'),
+      onSelect: () =>
+        void run(() => host('tasks.runLocal', { taskId: view.id, stepId: need.stepId })),
+    })
+  }
+  if (isPoolBlocked) {
+    options.push({
+      id: 'adjustPool',
+      label: t('blocked.adjustPool'),
+      onSelect: () => {
+        setDraftPool(currentTaskPool ? currentTaskPool.map((c) => ({ ...c })) : null)
+        setEditingPool(true)
+      },
+    })
+  }
+  if (isPinConflict) {
+    options.push({
+      id: 'useAutoPool',
+      label: t('blocked.useAutoPool'),
+      onSelect: () =>
+        void run(() => host('tasks.pin', { taskId: view.id, stepId: need.stepId, pick: null })),
+    })
+  }
+  if (isReviewConflict) {
+    options.push({
+      id: 'allowSharedReview',
+      label: t('blocked.allowSharedReview'),
+      onSelect: () =>
+        void run(() => host('tasks.allowSharedReview', { taskId: view.id, stepId: need.stepId })),
+    })
+  }
+  if (isLimitBlocked) {
+    options.push({
+      id: 'ignoreLimit',
+      label: t('blocked.ignoreLimit'),
+      onSelect: () =>
+        void run(() =>
+          host('tasks.ignorePlanLimits', {
+            taskId: view.id,
+            stepId: need.stepId,
+            ...(retry.note.trim() ? { note: retry.note.trim() } : {}),
+          }),
+        ),
+    })
+  }
+  if (canPin) {
+    options.push({
+      id: 'pin',
+      label: t('blocked.pin'),
+      onSelect: () => setPinning(true),
+    })
+  }
+  const [primaryAlt, ...moreAlts] = options
   return (
     <Card
       icon={Alert02Icon}
       tone="warning"
       title={t(held ? 'blocked.heldTitle' : 'blocked.title', { step })}
-      body={blockedText(need.reason, hostId, now, held !== undefined)}
-      error={error}
-    >
-      {pinning ? (
-        <PinEditor view={view} stepId={need.stepId} onDone={() => setPinning(false)} />
-      ) : editingPool ? (
-        <div className="flex flex-col gap-2.5">
-          <AutoModelPoolPicker
-            hostId={hostId}
-            value={draftPool}
-            onChange={setDraftPool}
-            workflow={view.workflow}
-            workflowPins={view.pins}
-            disabled={busy}
-            compact
-          />
+      body={blockedText(need.reason, hostId, now, held !== undefined, tokenUnit)}
+      error={error ?? retry.error}
+      footer={
+        pinning ? null : editingPool ? (
           <div className="flex justify-end gap-2">
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditingPool(false)}>
               {t('common:actions.cancel')}
@@ -648,116 +796,64 @@ function BlockedCard({
               {t('blocked.applyPool')}
             </Button>
           </div>
+        ) : (
+          <div className={BUTTONS}>
+            {moreAlts.length > 0 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={retry.disabled}
+                      aria-label={t('workbench.moreRecovery')}
+                      title={t('workbench.moreRecovery')}
+                    />
+                  }
+                >
+                  <Glyph icon={MoreHorizontalIcon} size={14} />
+                  <span>{t('workbench.moreRecovery')}</span>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {moreAlts.map((item) => (
+                    <DropdownMenuItem key={item.id} onClick={item.onSelect}>
+                      {item.label}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            {primaryAlt && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={retry.disabled}
+                onClick={primaryAlt.onSelect}
+              >
+                {primaryAlt.label}
+              </Button>
+            )}
+            {retry.button}
+          </div>
+        )
+      }
+    >
+      {pinning ? (
+        <PinEditor view={view} stepId={need.stepId} onDone={() => setPinning(false)} />
+      ) : editingPool ? (
+        <div className="flex flex-col gap-2.5">
+          <AutoModelPoolPicker
+            hostId={hostId}
+            value={draftPool}
+            onChange={setDraftPool}
+            workflow={view.workflow}
+            workflowPins={view.pins}
+            disabled={busy}
+            compact
+          />
         </div>
       ) : (
-        <RetryRow
-          view={view}
-          stepId={need.stepId}
-          busy={busy}
-          extra={(note, rowBusy) => {
-            const disabled = busy || rowBusy
-            const options: { id: string; label: string; onSelect: () => void }[] = []
-            if (isRemoteBlocked) {
-              options.push({
-                id: 'runLocal',
-                label: t('blocked.runLocal'),
-                onSelect: () =>
-                  void run(() => host('tasks.runLocal', { taskId: view.id, stepId: need.stepId })),
-              })
-            }
-            if (isPoolBlocked) {
-              options.push({
-                id: 'adjustPool',
-                label: t('blocked.adjustPool'),
-                onSelect: () => {
-                  setDraftPool(currentTaskPool ? currentTaskPool.map((c) => ({ ...c })) : null)
-                  setEditingPool(true)
-                },
-              })
-            }
-            if (isPinConflict) {
-              options.push({
-                id: 'useAutoPool',
-                label: t('blocked.useAutoPool'),
-                onSelect: () =>
-                  void run(() =>
-                    host('tasks.pin', { taskId: view.id, stepId: need.stepId, pick: null }),
-                  ),
-              })
-            }
-            if (isReviewConflict) {
-              options.push({
-                id: 'allowSharedReview',
-                label: t('blocked.allowSharedReview'),
-                onSelect: () =>
-                  void run(() =>
-                    host('tasks.allowSharedReview', { taskId: view.id, stepId: need.stepId }),
-                  ),
-              })
-            }
-            if (isLimitBlocked) {
-              options.push({
-                id: 'ignoreLimit',
-                label: t('blocked.ignoreLimit'),
-                onSelect: () =>
-                  void run(() =>
-                    host('tasks.ignorePlanLimits', {
-                      taskId: view.id,
-                      stepId: need.stepId,
-                      ...(note.trim() ? { note: note.trim() } : {}),
-                    }),
-                  ),
-              })
-            }
-            if (canPin) {
-              options.push({
-                id: 'pin',
-                label: t('blocked.pin'),
-                onSelect: () => setPinning(true),
-              })
-            }
-            const [primaryAlt, ...moreAlts] = options
-            return (
-              <>
-                {moreAlts.length > 0 && (
-                  <DropdownMenu>
-                    <DropdownMenuTrigger
-                      render={
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={disabled}
-                          aria-label={t('workbench.moreRecovery')}
-                          title={t('workbench.moreRecovery')}
-                        />
-                      }
-                    >
-                      <Glyph icon={MoreHorizontalIcon} size={14} />
-                      <span>{t('workbench.moreRecovery')}</span>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      {moreAlts.map((item) => (
-                        <DropdownMenuItem key={item.id} onClick={item.onSelect}>
-                          {item.label}
-                        </DropdownMenuItem>
-                      ))}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                )}
-                {primaryAlt && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={disabled}
-                    onClick={primaryAlt.onSelect}
-                  >
-                    {primaryAlt.label}
-                  </Button>
-                )}
-              </>
-            )
-          }}
-        />
+        retry.field
       )}
     </Card>
   )
@@ -768,17 +864,87 @@ function StuckCard({ view, need }: { view: TaskView; need: Extract<TaskNeed, { k
   const { t } = useTranslation('tasks')
   const [pinning, setPinning] = useState(false)
   const { busy, error, run } = useTaskRequest(view.id)
+  const retry = useRetry(view, need.stepId, taskNeedKey(need))
   const round = view.rounds.find((r) => r.id === need.roundId)
   const session = useSessionsStore((s) => (round?.sessionId ? s.byId[round.sessionId] : undefined))
   const canOpen = Boolean(session || (round?.sessionId && round.hostId))
   const canPin = view.workflow.steps.find((s) => s.id === need.stepId)?.by === 'agent'
   const step = stepTitle(view.workflow, need.stepId)
+  const actions: { id: string; label: string; onSelect: () => void }[] = []
+  if (need.reason === 'send_back_limit') {
+    actions.push({
+      id: 'extendLimit',
+      label: t('stuck.extendLimit'),
+      onSelect: () =>
+        void run(() => host('tasks.extendSendBackLimit', { taskId: view.id, stepId: need.stepId })),
+    })
+  } else {
+    actions.push({
+      id: 'reopenRound',
+      label: t('stuck.reopenRound'),
+      onSelect: () =>
+        void run(() => host('tasks.reopenRound', { taskId: view.id, roundId: need.roundId })),
+    })
+  }
+  if (canPin) {
+    actions.push({
+      id: 'switchModel',
+      label: t('stuck.switchModel'),
+      onSelect: () => setPinning(true),
+    })
+  }
+  if (canOpen && round?.sessionId) {
+    actions.push({
+      id: 'openSession',
+      label: t('asking.open'),
+      onSelect: () =>
+        openStepSession(round.sessionId!, view.projectPath, round.hostId, round.projectPath),
+    })
+  }
+  const [primaryAlt, ...moreAlts] = actions
   return (
     <Card
       icon={Alert02Icon}
       tone="danger"
       title={t('stuckTitle', { step })}
-      error={error}
+      error={error ?? retry.error}
+      footer={
+        pinning ? null : (
+          <div className={BUTTONS}>
+            {moreAlts.length > 0 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  render={
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      aria-label={t('workbench.moreRecovery')}
+                      title={t('workbench.moreRecovery')}
+                    />
+                  }
+                >
+                  <Glyph icon={MoreHorizontalIcon} size={14} />
+                  <span>{t('workbench.moreRecovery')}</span>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {moreAlts.map((item) => (
+                    <DropdownMenuItem key={item.id} onClick={item.onSelect}>
+                      {item.label}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            {primaryAlt && (
+              <Button size="sm" variant="outline" disabled={busy} onClick={primaryAlt.onSelect}>
+                {primaryAlt.label}
+              </Button>
+            )}
+            {retry.button}
+          </div>
+        )
+      }
       body={
         <>
           <span>{stuckText(need.reason, step)}</span>
@@ -793,87 +959,7 @@ function StuckCard({ view, need }: { view: TaskView; need: Extract<TaskNeed, { k
       {pinning ? (
         <PinEditor view={view} stepId={need.stepId} onDone={() => setPinning(false)} />
       ) : (
-        <RetryRow
-          view={view}
-          stepId={need.stepId}
-          extra={(() => {
-            const actions: { id: string; label: string; onSelect: () => void }[] = []
-            if (need.reason === 'send_back_limit') {
-              actions.push({
-                id: 'extendLimit',
-                label: t('stuck.extendLimit'),
-                onSelect: () =>
-                  void run(() =>
-                    host('tasks.extendSendBackLimit', { taskId: view.id, stepId: need.stepId }),
-                  ),
-              })
-            } else {
-              actions.push({
-                id: 'reopenRound',
-                label: t('stuck.reopenRound'),
-                onSelect: () =>
-                  void run(() =>
-                    host('tasks.reopenRound', { taskId: view.id, roundId: need.roundId }),
-                  ),
-              })
-            }
-            if (canPin) {
-              actions.push({
-                id: 'switchModel',
-                label: t('stuck.switchModel'),
-                onSelect: () => setPinning(true),
-              })
-            }
-            if (canOpen && round?.sessionId) {
-              actions.push({
-                id: 'openSession',
-                label: t('asking.open'),
-                onSelect: () =>
-                  openStepSession(
-                    round.sessionId!,
-                    view.projectPath,
-                    round.hostId,
-                    round.projectPath,
-                  ),
-              })
-            }
-            const [primaryAlt, ...moreAlts] = actions
-            return (
-              <>
-                {moreAlts.length > 0 && (
-                  <DropdownMenu>
-                    <DropdownMenuTrigger
-                      render={
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={busy}
-                          aria-label={t('workbench.moreRecovery')}
-                          title={t('workbench.moreRecovery')}
-                        />
-                      }
-                    >
-                      <Glyph icon={MoreHorizontalIcon} size={14} />
-                      <span>{t('workbench.moreRecovery')}</span>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      {moreAlts.map((item) => (
-                        <DropdownMenuItem key={item.id} onClick={item.onSelect}>
-                          {item.label}
-                        </DropdownMenuItem>
-                      ))}
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                )}
-                {primaryAlt && (
-                  <Button size="sm" variant="outline" disabled={busy} onClick={primaryAlt.onSelect}>
-                    {primaryAlt.label}
-                  </Button>
-                )}
-              </>
-            )
-          })()}
-        />
+        retry.field
       )}
     </Card>
   )
@@ -888,6 +974,7 @@ function MergeCard({
   need: Extract<TaskNeed, { kind: 'end_merge' }>
 }) {
   const { t } = useTranslation('tasks')
+  const retry = useRetry(view, need.stepId, taskNeedKey(need))
   return (
     <Card
       icon={GitMergeIcon}
@@ -907,8 +994,10 @@ function MergeCard({
           )}
         </>
       }
+      error={retry.error}
+      footer={<div className={BUTTONS}>{retry.button}</div>}
     >
-      <RetryRow view={view} stepId={need.stepId} />
+      {retry.field}
     </Card>
   )
 }
@@ -928,8 +1017,10 @@ function CircuitBreakerCard({
   const isRounds = need.reason === 'max_rounds'
   const defaultAmount = isRounds ? DEFAULT_EXTEND_ROUNDS : DEFAULT_EXTEND_DURATION_MINUTES
   const maxAmount = isRounds ? MAX_WORKFLOW_ROUNDS : MAX_WORKFLOW_DURATION_MINUTES
-  const [amountInput, setAmountInput] = useState(String(defaultAmount))
-  const [note, setNote] = useState('')
+  const draftKey = taskNeedKey(need)
+  const draft = useTasksStore((s) => getTaskNeedDraft(s.needDrafts, view.id, draftKey))
+  const amountInput = draft.choice ?? String(defaultAmount)
+  const note = draft.text
   const { busy, error, run } = useTaskRequest(view.id)
 
   const parsedAmount = Number.parseInt(amountInput, 10)
@@ -953,11 +1044,64 @@ function CircuitBreakerCard({
       tone="warning"
       title={t(isRounds ? 'circuitBreaker.roundsTitle' : 'circuitBreaker.durationTitle')}
       error={error}
+      footer={
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void run(() => host('tasks.cancel', { taskId: view.id }))}
+          >
+            {t('circuitBreaker.cancelTask')}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() =>
+              void run(() =>
+                host('tasks.extendCircuitBreaker', {
+                  taskId: view.id,
+                  unlimited: true,
+                  ...(note.trim() ? { note: note.trim() } : {}),
+                }),
+              )
+            }
+          >
+            {t('circuitBreaker.removeLimit')}
+          </Button>
+          <Button
+            size="sm"
+            disabled={busy}
+            onClick={() =>
+              void run(() =>
+                host('tasks.extendCircuitBreaker', {
+                  taskId: view.id,
+                  ...(isRounds ? { addRounds: validAmount } : { addDurationMinutes: validAmount }),
+                  ...(note.trim() ? { note: note.trim() } : {}),
+                }),
+              )
+            }
+          >
+            {t(isRounds ? 'circuitBreaker.extendRounds' : 'circuitBreaker.extendDuration', {
+              count: validAmount,
+            })}
+          </Button>
+        </div>
+      }
       body={
         <div className="flex flex-col gap-1">
           <span>
             {isRounds
-              ? t('circuitBreaker.roundsBody', { rounds: need.rounds, limit: need.limit })
+              ? (need.stoppedRounds ?? 0) > 0
+                ? t('circuitBreaker.roundsBodyWithStopped', {
+                    rounds: need.rounds,
+                    limit: need.limit,
+                    effective:
+                      need.effectiveRounds ?? Math.max(0, need.rounds - (need.stoppedRounds ?? 0)),
+                    stopped: need.stoppedRounds ?? 0,
+                  })
+                : t('circuitBreaker.roundsBody', { rounds: need.rounds, limit: need.limit })
               : t('circuitBreaker.durationBody', {
                   elapsed: runningFor(need.elapsedMs),
                   limit: need.limit,
@@ -982,112 +1126,77 @@ function CircuitBreakerCard({
             max={maxAmount}
             value={amountInput}
             disabled={busy}
-            onChange={(event) => setAmountInput(event.target.value)}
+            onChange={(event) => {
+              const next = event.target.value
+              useTasksStore
+                .getState()
+                .setNeedDraftChoice(view.id, draftKey, next === String(defaultAmount) ? null : next)
+            }}
             className="h-7 w-20 rounded-[8px] bg-(--bg-surface) px-2 text-small font-medium text-(--thread-ink) tabular-nums shadow-[inset_0_0_0_0.5px_var(--border-strong)] outline-none focus-visible:shadow-[inset_0_0_0_1px_var(--focus)]"
           />
         </label>
       </div>
       <NoteField
         value={note}
-        onChange={setNote}
+        onChange={(value) => useTasksStore.getState().setNeedDraftText(view.id, draftKey, value)}
         placeholder={t('circuitBreaker.notePlaceholder')}
       />
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          onClick={() => void run(() => host('tasks.cancel', { taskId: view.id }))}
-        >
-          {t('circuitBreaker.cancelTask')}
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={busy}
-          onClick={() =>
-            void run(() =>
-              host('tasks.extendCircuitBreaker', {
-                taskId: view.id,
-                unlimited: true,
-                ...(note.trim() ? { note: note.trim() } : {}),
-              }),
-            )
-          }
-        >
-          {t('circuitBreaker.removeLimit')}
-        </Button>
-        <Button
-          size="sm"
-          disabled={busy}
-          onClick={() =>
-            void run(() =>
-              host('tasks.extendCircuitBreaker', {
-                taskId: view.id,
-                ...(isRounds ? { addRounds: validAmount } : { addDurationMinutes: validAmount }),
-                ...(note.trim() ? { note: note.trim() } : {}),
-              }),
-            )
-          }
-        >
-          {t(isRounds ? 'circuitBreaker.extendRounds' : 'circuitBreaker.extendDuration', {
-            count: validAmount,
-          })}
-        </Button>
-      </div>
     </Card>
   )
 }
 
-/** Retry with an optional note for the step's agent, beside the card's other actions. */
-function RetryRow({
-  view,
-  stepId,
-  busy: externalBusy = false,
-  extra,
-}: {
-  view: TaskView
-  stepId: string
-  busy?: boolean
-  extra?: ReactNode | ((note: string, busy: boolean) => ReactNode)
-}) {
+const BUTTONS = 'flex flex-wrap items-center justify-end gap-2'
+
+/** Retry with an optional note for the step's agent: the field for the card, the button for its foot. */
+function useRetry(view: TaskView, stepId: string, draftKey: string, externalBusy = false) {
   const { t } = useTranslation('tasks')
-  const [note, setNote] = useState('')
+  const note = useTasksStore((s) => getTaskNeedDraft(s.needDrafts, view.id, draftKey).text)
   const { busy, error, run } = useTaskRequest(view.id)
   const disabled = busy || externalBusy
-  return (
-    <>
-      <NoteField value={note} onChange={setNote} placeholder={t('retry.notePlaceholder')} />
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        {typeof extra === 'function' ? extra(note, disabled) : extra}
-        <Button
-          size="sm"
-          disabled={disabled}
-          onClick={() =>
-            void run(() =>
-              host('tasks.retry', {
-                taskId: view.id,
-                stepId,
-                ...(note.trim() ? { note: note.trim() } : {}),
-              }),
-            )
-          }
-        >
-          {t('retry.button')}
-        </Button>
-      </div>
-      {error && <CardError text={error} />}
-    </>
-  )
+  return {
+    note,
+    disabled,
+    error,
+    field: (
+      <NoteField
+        value={note}
+        onChange={(value) => useTasksStore.getState().setNeedDraftText(view.id, draftKey, value)}
+        placeholder={t('retry.notePlaceholder')}
+      />
+    ),
+    button: (
+      <Button
+        size="sm"
+        disabled={disabled}
+        onClick={() =>
+          void run(() =>
+            host('tasks.retry', {
+              taskId: view.id,
+              stepId,
+              ...(note.trim() ? { note: note.trim() } : {}),
+            }),
+          ).then((ok) => {
+            if (ok) useTasksStore.getState().clearNeedDraft(view.id, draftKey)
+          })
+        }
+      >
+        {t('retry.button')}
+      </Button>
+    ),
+  }
 }
 
-/** A card that waits for you, in the thread's card look, its tone on its icon. */
+/**
+ * A card that waits for you, in the thread's card look, its tone on its icon. Pinned above a
+ * conversation, its title and `footer` stay in view and what is between them scrolls.
+ */
 function Card({
   icon,
   tone,
   title,
   body,
   error,
+  footer,
   children,
 }: {
   icon: Parameters<typeof Glyph>[0]['icon']
@@ -1095,11 +1204,19 @@ function Card({
   title: string
   body: ReactNode
   error?: string | null
+  footer?: ReactNode
   children?: ReactNode
 }) {
+  const room = useCardRoom()
   return (
-    <section className="flex flex-col gap-3 rounded-2xl bg-(--thread-card) p-4 shadow-(--thread-card-shadow)">
-      <header className="flex gap-3">
+    <section
+      style={{ maxHeight: room ?? undefined }}
+      className={cn(
+        'flex flex-col gap-3 rounded-2xl bg-(--thread-card) shadow-(--thread-card-shadow)',
+        room === null ? 'p-4' : 'p-3',
+      )}
+    >
+      <header className="flex shrink-0 gap-3">
         <span
           className={cn(
             'mt-px grid size-5 shrink-0 place-items-center text-(--thread-muted)',
@@ -1109,14 +1226,20 @@ function Card({
         >
           <Glyph icon={icon} size={16} />
         </span>
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <span className="text-label font-medium text-(--thread-ink)">{title}</span>
-          <div className="text-small text-(--thread-text)" data-selectable="">
-            {body}
-          </div>
-        </div>
+        <span className="min-w-0 text-label font-medium text-(--thread-ink)">{title}</span>
       </header>
-      {children}
+      <div
+        className={cn(
+          '-mt-2.5 flex min-h-0 flex-col gap-3',
+          room !== null && '-mx-1 overflow-y-auto px-1',
+        )}
+      >
+        <div className="min-w-0 pl-8 text-small text-(--thread-text)" data-selectable="">
+          {body}
+        </div>
+        {children}
+      </div>
+      {footer && <div className="flex shrink-0 flex-col gap-3">{footer}</div>}
       {error && <CardError text={error} />}
     </section>
   )
@@ -1130,7 +1253,7 @@ function MarkdownNote({ text, maxHeight = 120 }: { text: string; maxHeight?: num
       maxHeight={maxHeight}
       more={t('sentBack.more')}
       less={t('sentBack.less')}
-      buttonClassName="-mx-1.5 mt-1"
+      buttonClassName="mt-1"
     >
       <Markdown markdown={text} className="markdown-compact" />
     </Clamp>
@@ -1138,29 +1261,51 @@ function MarkdownNote({ text, maxHeight = 120 }: { text: string; maxHeight?: num
 }
 
 function NoteField({
+  ref,
   value,
   onChange,
   placeholder,
+  consumeModEnter = false,
 }: {
+  ref?: Ref<HTMLTextAreaElement>
   value: string
   onChange: (value: string) => void
   placeholder: string
+  /** Prevent Cmd/Ctrl+Enter from bubbling to an outer ApprovalCard while typing feedback. */
+  consumeModEnter?: boolean
 }) {
+  const [imeGuard] = useState(createImeCompositionGuard)
   return (
     <textarea
+      ref={ref}
       rows={1}
       value={value}
       placeholder={placeholder}
       aria-label={placeholder}
       onChange={(event) => onChange(event.target.value)}
+      onCompositionStart={() => imeGuard.onCompositionStart()}
+      onCompositionEnd={() => imeGuard.onCompositionEnd()}
+      onBlur={() => imeGuard.reset()}
       onKeyDown={(event) => {
+        if (consumeModEnter) {
+          const action = resolveReviewNoteKey(event, { imeGuard })
+          if (action === 'blur') {
+            event.preventDefault()
+            event.stopPropagation()
+            event.currentTarget.blur()
+          } else if (action === 'consume') {
+            event.preventDefault()
+            event.stopPropagation()
+          }
+          return
+        }
         // Esc leaves the field rather than answering the card around it.
-        if (event.key === 'Escape') {
+        if (shouldBlurFieldOnEscape(event, { inEditableField: true, imeGuard })) {
           event.stopPropagation()
           event.currentTarget.blur()
         }
       }}
-      className="field-sizing-content max-h-40 min-h-9 w-full resize-none rounded-[9px] bg-(--bg-surface) px-2.5 py-2 text-small text-(--thread-ink) shadow-[inset_0_0_0_0.5px_var(--border-strong)] outline-none placeholder:text-(--thread-faint) focus-visible:shadow-[inset_0_0_0_1px_var(--focus)]"
+      className="field-sizing-content max-h-40 min-h-9 w-full resize-none rounded-[9px] bg-(--bg-surface) px-2.5 py-2 text-small text-(--thread-ink) shadow-[inset_0_0_0_0.5px_var(--border-strong)] outline-none placeholder:text-(--thread-faint) focus-visible:shadow-[inset_0_0_0_1.5px_var(--focus)]"
     />
   )
 }

@@ -1,3 +1,4 @@
+import { LEGACY_MAX_PINNED_MODELS, MAX_PINNED_MODELS } from '@shared/agent-host'
 import type { ArtifactRecord, HostInfo } from '@shared/remote/host-admin'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { useOtherHost } from '@renderer/stores/hosts'
@@ -16,7 +17,9 @@ export type HostFeature = keyof Pick<
   | 'thumbnails'
   | 'partThumbnails'
   | 'pinnedModels'
+  | 'refreshOptions'
   | 'drives'
+  | 'places'
   | 'mkdir'
   | 'folderAttachments'
   | 'fileAttachments'
@@ -39,6 +42,13 @@ export function useHostHas(feature: HostFeature): boolean | null {
   const scope = useHostScope()
   const known = scope.useInfoStore((s) => (s.info ? (s.info[feature] ?? false) : null))
   return isWeb || scope.hostId !== null ? known : true
+}
+
+/** How many models an agent may have pinned on the host the section shows. */
+export function useMaxPinnedModels(): number {
+  const scope = useHostScope()
+  const known = scope.useInfoStore((s) => s.info?.maxPinnedModels ?? LEGACY_MAX_PINNED_MODELS)
+  return isWeb || scope.hostId !== null ? Math.min(known, MAX_PINNED_MODELS) : MAX_PINNED_MODELS
 }
 
 /**

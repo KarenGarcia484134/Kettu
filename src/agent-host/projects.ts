@@ -4,10 +4,13 @@ import { randomUUID } from 'node:crypto'
 import { realpath as fsRealpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import {
+  MAX_PINNED_BOT_ORDER,
   MAX_PINNED_PROJECT_ORDER,
   MAX_SESSION_ORDER,
   PINNED_NO_PROJECT_KEY,
+  type HostPinScope,
   type NoProject,
+  type PinnedProjectSortMode,
   type PinnedSessionSortMode,
   type Project,
   type ProjectAddRepositoryResult,
@@ -24,6 +27,7 @@ import {
   normalizeProjectGroupNameKey,
   normalizeReorderedGroups,
   parseProjectGroups,
+  projectGroupCollapseKey,
   sanitizeProjectGroupId,
   validateProjectGroupName,
   type ProjectGroup,
@@ -35,8 +39,13 @@ import {
   type ProjectIcon,
 } from '@shared/project-icon'
 import { validateProjectScripts, type ProjectScript } from '@shared/project-scripts'
-import { DEFAULT_WORKTREE_SETTINGS, type ProjectWorktreeSettings } from '@shared/git'
+import {
+  DEFAULT_SETUP_MINUTES,
+  DEFAULT_WORKTREE_SETTINGS,
+  type ProjectWorktreeSettings,
+} from '@shared/git'
 import type { Platform } from '@shared/platform'
+import type { LinkFolderAdd } from '@shared/files'
 import { invalidParams, notFound } from './errors'
 import type { Exec } from './git/exec'
 import { t } from './i18n'
@@ -56,6 +65,11 @@ import {
   type WatchFolder,
 } from './project-repositories'
 import { detectProjectIcons, prepareProjectIconImage, ProjectIconCache } from './project-icons'
+import { MISSING_FOLDER_STAT_TIMEOUT_MS, MissingFolderRefresher } from './projects-missing'
+import { moveClientPath } from '@shared/client-moves'
+import { KeyedTurns, mergeDuplicateProjects } from './project-duplicates'
+import { folderGone } from './project-move/gone'
+import { newMoves, type ProjectFolderMove } from '@shared/project-move'
 import type { JsonFile, ProjectRecord, ProjectsFile } from './storage'
 
 export const PROJECT_NAME_MAX = 200
@@ -69,11 +83,19 @@ export interface ProjectsDeps {
   now?: () => number
   realpath?: (value: string) => Promise<string>
   isDirectory?: (value: string) => Promise<boolean>
+  /** Per-folder stat timeout (ms) for missing-folder probes; defaults to 2000 ms. */
+  missingCheckTimeoutMs?: number
+  /** Whether a folder that is not there is gone, not only out of reach. */
+  folderGone?: (value: string) => Promise<boolean>
   /** Runs git, to leave out the found repositories a project's own repository ignores. */
   exec?: Exec
   /** Replaces the folder watching that keeps the found repositories current, for tests. */
   watchFolder?: WatchFolder
   rescanDebounceMs?: number
+  /** The changes of a project's folder made here, for the clients that keep something by it. */
+  moves?: readonly ProjectFolderMove[]
+  /** Optional guard run before registering a new project or adding a new project folder. */
+  checkFolder?: (canonical: string) => void
 }
 
 export interface ProjectUpdate {
@@ -83,6 +105,8 @@ export interface ProjectUpdate {
   ignoreRepositories?: string[]
   scripts?: ProjectScript[]
   groupId?: string | null
+  /** Checks the canonical path of each folder `folders` adds, and throws to refuse it. */
+  checkNewFolder?: (canonical: string) => Promise<void>
 }
 
 /** Most recent real activity timestamp (ms) per normalized project key and for scratch sessions. */
@@ -102,15 +126,23 @@ async function isDirectory(value: string): Promise<boolean> {
   }
 }
 
+type OpenOptions = { name?: string; own?: boolean; asNew?: boolean; within?: string }
+
 export class Projects {
   private records: ProjectRecord[] = []
   private groups: ProjectGroup[] = []
   private noProjectPinnedAt: number | undefined
+  private noProjectPinScope: 'sidebar' | undefined
   private noProjectSessionSort: SessionSortMode | undefined
   private noProjectSessionOrder: string[] | undefined
   private pinnedSessionSort: PinnedSessionSortMode | undefined
   private pinnedSessionOrder: string[] | undefined
+  private pinnedProjectSort: PinnedProjectSortMode | undefined
   private pinnedProjectOrder: string[] | undefined
+  private pinnedBotOrder: string[] | undefined
+  private followedMoves: string[] = []
+  /** Whether the Bots' own folders listed by mistake were looked for. */
+  botWorkspacesSorted = false
   private missing = new Map<string, boolean>()
   private listeners = new Set<
     (projects: Project[], noProject: NoProject, projectGroups: ProjectGroup[]) => void
@@ -118,10 +150,12 @@ export class Projects {
   private readonly now: () => number
   private readonly realpath: (value: string) => Promise<string>
   private readonly isDirectory: (value: string) => Promise<boolean>
+  private readonly missingRefresher: MissingFolderRefresher<ProjectRecord>
   private readonly repositories: ProjectRepositoryIndex
   private readonly iconCache: ProjectIconCache | null
   private readonly iconDataUrls = new Map<string, string>()
   private readonly inFlightResolve = new Map<string, Promise<string>>()
+  private readonly adding = new KeyedTurns()
   private readonly activeDeepScans = new Map<
     string,
     { scanId: string; controller: AbortController }
@@ -161,6 +195,27 @@ export class Projects {
     this.now = deps.now ?? Date.now
     this.realpath = deps.realpath ?? ((value) => fsRealpath(value))
     this.isDirectory = deps.isDirectory ?? isDirectory
+    this.missingRefresher = new MissingFolderRefresher<ProjectRecord>({
+      entries: () =>
+        this.records.flatMap((record) =>
+          this.foldersOf(record).map((folder) => ({ record, folder, key: this.key(folder) })),
+        ),
+      isMissing: (key) => this.missing.get(key) ?? false,
+      setMissing: (key, missing) => this.missing.set(key, missing),
+      isDirectory: this.isDirectory,
+      timeoutMs: deps.missingCheckTimeoutMs ?? MISSING_FOLDER_STAT_TIMEOUT_MS,
+      onChanged: () => this.notify(),
+      onRecovered: (records) => {
+        for (const record of records) {
+          void this.repositories
+            .rescan(record.path, this.scanRequest(record))
+            .then((updated) => {
+              if (updated) this.notify()
+            })
+            .catch(() => {})
+        }
+      },
+    })
     this.repositories = new ProjectRepositoryIndex({
       platform: deps.platform,
       exec: deps.exec,
@@ -187,7 +242,9 @@ export class Projects {
     const file = await this.deps.file.load()
     this.groups = parseProjectGroups(file.projectGroups)
     const validGroupIds = new Set(this.groups.map((group) => group.id))
-    this.records = file.projects.map((record) => {
+    const single = mergeDuplicateProjects(file.projects, (value) => this.key(value))
+    const merge = single.length < file.projects.length && (await this.deps.file.keepCopy('merge'))
+    this.records = (merge ? single : file.projects).map((record) => {
       const seen = new Set<string>([this.key(record.path)])
       const folders = (record.folders ?? []).filter((folder) => {
         const key = this.key(folder)
@@ -249,14 +306,24 @@ export class Projects {
       }
     }
     this.noProjectPinnedAt = file.noProjectPinnedAt
+    this.noProjectPinScope =
+      file.noProjectPinnedAt !== undefined && file.noProjectPinScope === 'sidebar'
+        ? 'sidebar'
+        : undefined
     this.noProjectSessionSort = file.noProjectSessionSort
     this.noProjectSessionOrder = file.noProjectSessionOrder
       ? [...file.noProjectSessionOrder]
       : undefined
     this.pinnedSessionSort = file.pinnedSessionSort
     this.pinnedSessionOrder = file.pinnedSessionOrder ? [...file.pinnedSessionOrder] : undefined
+    this.pinnedProjectSort = file.pinnedProjectSort
     const loadedPinnedOrder = this.normalizePinnedProjectOrder(file.pinnedProjectOrder ?? [])
     this.pinnedProjectOrder = loadedPinnedOrder.length > 0 ? loadedPinnedOrder : undefined
+    const loadedBotOrder = normalizeBoundedOrder(file.pinnedBotOrder ?? [], MAX_PINNED_BOT_ORDER)
+    this.pinnedBotOrder = loadedBotOrder.length > 0 ? loadedBotOrder : undefined
+    this.followedMoves = [...(file.followedMoves ?? [])]
+    this.botWorkspacesSorted = file.botWorkspacesSorted === true
+    if (merge) this.save()
     this.iconDataUrls.clear()
     await Promise.all([this.hydrateIcons(), this.refreshMissing(false)])
   }
@@ -327,6 +394,9 @@ export class Projects {
       lastOpenedAt: record.lastOpenedAt,
       ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
       pinnedAt: record.pinnedAt ?? null,
+      ...(record.pinnedAt !== undefined && record.pinScope === 'sidebar'
+        ? { pinScope: 'sidebar' as const }
+        : {}),
       archivedAt: record.archivedAt ?? null,
       order: record.order ?? null,
       ...(record.groupId ? { groupId: record.groupId } : {}),
@@ -347,6 +417,9 @@ export class Projects {
         : Array.isArray(record.worktree?.repositories)
           ? { worktreeRepositories: [...record.worktree.repositories] }
           : {}),
+      ...(record.worktree?.botsOnCurrentBranch === true
+        ? { botsOnCurrentBranch: true as const }
+        : {}),
       ...this.repositoryField(record),
     }
   }
@@ -365,7 +438,8 @@ export class Projects {
   } {
     const scan = this.repositories.peek(record.path, this.scanRequest(record))
     if (!scan) return {}
-    const suggested = scan.suggestedFolders.filter((item) => this.find(item.path) === undefined)
+    const own = new Set(this.foldersOf(record).map((folder) => this.key(folder)))
+    const suggested = scan.suggestedFolders.filter((item) => !own.has(this.key(item.path)))
     return {
       repositories: this.repositoryList(record, scan),
       ...(suggested.length > 0 ? { suggestedFolders: suggested } : {}),
@@ -457,6 +531,18 @@ export class Projects {
     return this.ordered().map((record) => this.toProject(record, effectiveSnapshot))
   }
 
+  /** Every project's folder and name, archived ones included, without working out anything else. */
+  named(): { path: string; name: string }[] {
+    return this.records.map(({ path, name }) => ({ path, name }))
+  }
+
+  /** Unarchived projects' primary folders and names, for Live Activity snapshots. */
+  activeNamed(): { path: string; name: string }[] {
+    return this.records
+      .filter((record) => record.archivedAt === undefined)
+      .map(({ path, name }) => ({ path, name }))
+  }
+
   /** The list with each project's repositories, scanning the projects not scanned yet. */
   async listScanned(): Promise<Project[]> {
     await this.scan(this.records)
@@ -471,6 +557,7 @@ export class Projects {
 
   /** Looks for a project's repositories again now; listeners hear of it when it changed. */
   async rescan(record: ProjectRecord): Promise<Project> {
+    await this.refreshMissing(true, this.missingTargetKeys(record.path))
     if (await this.repositories.rescan(record.path, this.scanRequest(record))) this.notify()
     return this.toProject(record)
   }
@@ -866,6 +953,10 @@ export class Projects {
     if (effectiveSnapshot) this.lastEmittedNoProjectActivity = lastActivityAt
     return {
       pinnedAt: this.noProjectPinnedAt ?? null,
+      ...(this.noProjectPinnedAt !== undefined && this.noProjectPinScope === 'sidebar'
+        ? { pinScope: 'sidebar' as const }
+        : {}),
+      sidebarPins: true as const,
       ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
       sessionSort: this.noProjectSessionSort ?? 'activity',
       ...(this.noProjectSessionOrder && this.noProjectSessionOrder.length > 0
@@ -875,10 +966,15 @@ export class Projects {
       ...(this.pinnedSessionOrder && this.pinnedSessionOrder.length > 0
         ? { pinnedSessionOrder: [...this.pinnedSessionOrder] }
         : {}),
+      pinnedProjectSort: this.pinnedProjectSort ?? 'custom',
       pinnedProjectOrder:
         this.pinnedProjectOrder && this.pinnedProjectOrder.length > 0
           ? [...this.pinnedProjectOrder]
           : null,
+      ...(this.pinnedBotOrder && this.pinnedBotOrder.length > 0
+        ? { pinnedBotOrder: [...this.pinnedBotOrder] }
+        : {}),
+      ...(this.deps.moves?.length ? { folderMoves: [...this.deps.moves] } : {}),
     }
   }
 
@@ -971,8 +1067,53 @@ export class Projects {
     return pending
   }
 
-  /** Adds a folder, or marks an existing project (primary or additional folder) as opened now. */
-  async add(value: string, options?: { name?: string }): Promise<Project> {
+  /** The projects that have the folder as an extra one, when no project has it as its own. */
+  private extraOwners(canonical: string): ProjectRecord[] {
+    if (this.findPrimary(canonical)) return []
+    const key = this.key(canonical)
+    return this.records.filter((record) => record.folders?.some((item) => this.key(item) === key))
+  }
+
+  /**
+   * The projects a canonical folder is an extra one of, the last opened first, when the own folder
+   * of each of them is gone. Empty as soon as one still has its folder, or may only not reach it.
+   */
+  async lostOwners(canonical: string): Promise<ProjectRecord[]> {
+    const owners = this.extraOwners(canonical)
+    const gone = this.deps.folderGone ?? ((folder) => folderGone(folder, this.deps.platform))
+    const lost = await Promise.all(owners.map((owner) => gone(owner.path)))
+    if (lost.includes(false)) return []
+    return owners.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)
+  }
+
+  /** The project whose own folder is `own`, when it has the canonical folder too. */
+  private projectWithin(own: string | undefined, canonical: string): ProjectRecord | undefined {
+    const record = own === undefined ? undefined : this.findPrimary(own)
+    const key = this.key(canonical)
+    return record && this.foldersOf(record).some((folder) => this.key(folder) === key)
+      ? record
+      : undefined
+  }
+
+  /** The project a canonical folder opens; of several that share it, one that has its own folder. */
+  private async projectToOpen(canonical: string): Promise<ProjectRecord | undefined> {
+    const owners = this.extraOwners(canonical)
+    if (owners.length > 1) {
+      const there = await Promise.all(owners.map((owner) => this.isDirectory(owner.path)))
+      const usable = owners[there.indexOf(true)]
+      if (usable) return usable
+    }
+    return this.find(canonical)
+  }
+
+  /**
+   * Adds a folder, or marks the project that has it (as its own or an extra folder) as opened now.
+   * With `own`, as when someone opens the folder as a project, one that is only an extra folder of
+   * others becomes a project too, and they keep it. Those that all lost their own folder still
+   * open instead, unless `asNew`, since the folder may be where theirs went. `within` names the
+   * project to open when several have the folder, by its own.
+   */
+  async add(value: string, options?: OpenOptions): Promise<Project> {
     let trimmedName: string | undefined
     if (options?.name !== undefined) {
       trimmedName = options.name.trim()
@@ -981,7 +1122,25 @@ export class Projects {
       }
     }
     const canonical = await this.resolveDirectory(value)
-    const existing = this.find(canonical)
+    // One at a time for a folder, so the next finds the project this one makes.
+    const record = await this.adding.run(this.key(canonical), () =>
+      this.openOrCreate(canonical, trimmedName, options),
+    )
+    this.missing.set(this.key(canonical), false)
+    await this.scan([record])
+    this.changed()
+    return this.toProject(record)
+  }
+
+  private async openOrCreate(
+    canonical: string,
+    trimmedName: string | undefined,
+    { own, asNew, within }: OpenOptions = {},
+  ): Promise<ProjectRecord> {
+    const alone = own && (asNew || (await this.lostOwners(canonical)).length === 0)
+    const existing = alone
+      ? this.findPrimary(canonical)
+      : (this.projectWithin(within, canonical) ?? (await this.projectToOpen(canonical)))
     if (existing) {
       const wasArchived = existing.archivedAt !== undefined
       existing.lastOpenedAt = this.now()
@@ -997,11 +1156,9 @@ export class Projects {
           existing.customName = true
         }
       }
-      this.missing.set(this.key(canonical), false)
-      await this.scan([existing])
-      this.changed()
-      return this.toProject(existing)
+      return existing
     }
+    this.deps.checkFolder?.(canonical)
     const now = this.now()
     const places = this.records.flatMap((record) => record.order ?? [])
     const fallback = folderName(canonical, this.deps.platform)
@@ -1016,10 +1173,21 @@ export class Projects {
       ...(places.length > 0 ? { order: Math.max(...places) + 1 } : {}),
     }
     this.records.push(created)
-    this.missing.set(this.key(canonical), false)
-    await this.scan([created])
-    this.changed()
-    return this.toProject(created)
+    return created
+  }
+
+  /** The projects as they are stored, archived ones too. */
+  known(): { path: string; name: string; folders?: string[] }[] {
+    return this.records.map(({ path, name, folders }) => ({
+      path,
+      name,
+      ...(folders ? { folders } : {}),
+    }))
+  }
+
+  /** Throws when a folder may not be a project's, as adding it would. */
+  assertAllowed(canonical: string): void {
+    this.deps.checkFolder?.(canonical)
   }
 
   /** The stored project for a primary path that may no longer exist, matched without realpath. */
@@ -1044,11 +1212,28 @@ export class Projects {
     return record
   }
 
+  /** Whether the canonical folder `target`, which a link in the folder `root` leads to, can join its project. */
+  linkFolderAdd(root: string, target: string): LinkFolderAdd {
+    const record = this.find(root)
+    if (!record) return { state: 'no-project' }
+    const { platform } = this.deps
+    const within = this.foldersOf(record).find(
+      (folder) => samePath(target, folder, platform) || isInside(target, folder, platform),
+    )
+    if (within !== undefined) return { state: 'added', within }
+    try {
+      this.deps.checkFolder?.(target)
+    } catch {
+      return { state: 'restricted' }
+    }
+    return { state: 'ok' }
+  }
+
   /**
    * Updates a project's display name and/or associated source folders.
    * Clearing `name` (empty or null) restores the primary folder basename.
-   * `folders` must retain the primary folder, reject duplicates, invalid paths, and folders
-   * already belonging to another project.
+   * `folders` must retain the primary folder and reject duplicates and invalid paths. Other
+   * projects may have the same extra folder, or have it as their own.
    */
   async update(record: ProjectRecord, changes: ProjectUpdate): Promise<Project> {
     const api = this.deps.platform === 'win32' ? path.win32 : path.posix
@@ -1092,9 +1277,9 @@ export class Projects {
         if (seen.has(key)) {
           throw invalidParams(t('project.duplicateFolder', { path: raw }))
         }
-        const owner = this.find(canonical)
-        if (owner && owner !== record) {
-          throw invalidParams(t('project.folderInOtherProject', { path: raw, name: owner.name }))
+        if (existing === undefined) {
+          this.deps.checkFolder?.(canonical)
+          await changes.checkNewFolder?.(canonical)
         }
         seen.add(key)
         nextMissing.set(key, isMissing)
@@ -1282,6 +1467,8 @@ export class Projects {
       ...(storedDefault === 'local' || storedDefault === 'worktree'
         ? { defaultWorkspace: storedDefault }
         : {}),
+      botsOnCurrentBranch: stored.botsOnCurrentBranch === true,
+      setupMinutes: stored.setupMinutes ?? DEFAULT_SETUP_MINUTES,
     }
   }
 
@@ -1301,9 +1488,24 @@ export class Projects {
     if (settings.defaultWorkspace === 'local' || settings.defaultWorkspace === 'worktree') {
       differs.defaultWorkspace = settings.defaultWorkspace
     }
+    // A client that does not know these settings leaves them out, which must not change them.
+    if (settings.botsOnCurrentBranch ?? record.worktree?.botsOnCurrentBranch) {
+      differs.botsOnCurrentBranch = true
+    }
+    const minutes = settings.setupMinutes ?? record.worktree?.setupMinutes
+    if (minutes !== undefined && minutes !== DEFAULT_SETUP_MINUTES) differs.setupMinutes = minutes
     if (Object.keys(differs).length > 0) record.worktree = differs
     else delete record.worktree
     this.changed()
+  }
+
+  /** Changes only the settings given, and gives them all as they are then. */
+  updateWorktreeSettings(
+    value: string,
+    changes: Partial<ProjectWorktreeSettings>,
+  ): ProjectWorktreeSettings {
+    this.setWorktreeSettings(value, { ...this.worktreeSettings(value), ...changes })
+    return this.worktreeSettings(value)
   }
 
   /** Scans common logo and favicon paths inside the project's primary folder. */
@@ -1324,10 +1526,16 @@ export class Projects {
     this.changed()
   }
 
+  noteBotWorkspacesSorted(): void {
+    this.botWorkspacesSorted = true
+    this.changed()
+  }
+
   /** Hides a project from the sidebar while keeping its record, settings and history. */
   archive(record: ProjectRecord): Project {
     if (record.archivedAt !== undefined) return this.toProject(record)
     delete record.pinnedAt
+    delete record.pinScope
     this.removePinnedProjectOrderEntry(record.path)
     record.archivedAt = this.now()
     this.changed()
@@ -1348,16 +1556,22 @@ export class Projects {
     this.changed()
   }
 
-  pin(record: ProjectRecord, pinned: boolean): void {
+  pin(record: ProjectRecord, pinned: boolean, scope: HostPinScope = 'global'): void {
     if (pinned && record.archivedAt !== undefined) return
-    if (pinned === (record.pinnedAt !== undefined)) return
-    if (pinned) {
-      record.pinnedAt = this.now()
-      this.appendPinnedProjectOrderEntry(record.path)
-    } else {
+    if (!pinned) {
+      if (record.pinnedAt === undefined && record.pinScope === undefined) return
       delete record.pinnedAt
+      delete record.pinScope
       this.removePinnedProjectOrderEntry(record.path)
+      this.changed()
+      return
     }
+    const nextScope: 'sidebar' | undefined = scope === 'sidebar' ? 'sidebar' : undefined
+    if (record.pinnedAt !== undefined && record.pinScope === nextScope) return
+    record.pinnedAt = this.now()
+    if (nextScope === 'sidebar') record.pinScope = 'sidebar'
+    else delete record.pinScope
+    this.appendPinnedProjectOrderEntry(record.path)
     this.changed()
   }
 
@@ -1447,7 +1661,28 @@ export class Projects {
     for (const record of this.records) {
       if (record.groupId === id) delete record.groupId
     }
+    this.removePinnedProjectOrderEntry(projectGroupCollapseKey(null, id))
     this.changed()
+  }
+
+  /** Pins or unpins a project group globally in the top Pinned section. */
+  pinGroup(id: string, pinned: boolean, pinnedAt?: number): ProjectGroup {
+    const target = this.groups.find((group) => group.id === id)
+    if (!target) throw notFound(t('project.noGroup'))
+    const key = projectGroupCollapseKey(null, id)
+    if (pinned) {
+      const next = pinnedAt ?? this.now()
+      if (target.pinnedAt === undefined || (pinnedAt !== undefined && target.pinnedAt !== next)) {
+        target.pinnedAt = next
+        this.appendPinnedProjectOrderEntry(key)
+        this.changed()
+      }
+    } else if (target.pinnedAt !== undefined) {
+      delete target.pinnedAt
+      this.removePinnedProjectOrderEntry(key)
+      this.changed()
+    }
+    return { ...target }
   }
 
   /** Saves a new display order for the host's project groups. */
@@ -1463,15 +1698,20 @@ export class Projects {
     return this.listGroups()
   }
 
-  pinNoProject(pinned: boolean): void {
-    if (pinned === (this.noProjectPinnedAt !== undefined)) return
-    if (pinned) {
-      this.noProjectPinnedAt = this.now()
-      this.appendPinnedProjectOrderEntry(PINNED_NO_PROJECT_KEY)
-    } else {
+  pinNoProject(pinned: boolean, scope: HostPinScope = 'global'): void {
+    if (!pinned) {
+      if (this.noProjectPinnedAt === undefined && this.noProjectPinScope === undefined) return
       this.noProjectPinnedAt = undefined
+      this.noProjectPinScope = undefined
       this.removePinnedProjectOrderEntry(PINNED_NO_PROJECT_KEY)
+      this.changed()
+      return
     }
+    const nextScope: 'sidebar' | undefined = scope === 'sidebar' ? 'sidebar' : undefined
+    if (this.noProjectPinnedAt !== undefined && this.noProjectPinScope === nextScope) return
+    this.noProjectPinnedAt = this.now()
+    this.noProjectPinScope = nextScope
+    this.appendPinnedProjectOrderEntry(PINNED_NO_PROJECT_KEY)
     this.changed()
   }
 
@@ -1481,6 +1721,45 @@ export class Projects {
     const nextOrder = normalized.length > 0 ? normalized : undefined
     if (sameOrder(this.pinnedProjectOrder, nextOrder)) return
     this.pinnedProjectOrder = nextOrder
+    this.changed()
+  }
+
+  /** Updates how Pinned sorts pinned projects, optionally saving a custom folder order. */
+  setPinnedProjectSort(sort: PinnedProjectSortMode, order?: readonly string[]): void {
+    const nextSort = sort === 'custom' ? undefined : sort
+    const nextOrder =
+      order !== undefined
+        ? (() => {
+            const normalized = this.normalizePinnedProjectOrder(order)
+            return normalized.length > 0 ? normalized : undefined
+          })()
+        : this.pinnedProjectOrder
+    if (this.pinnedProjectSort === nextSort && sameOrder(this.pinnedProjectOrder, nextOrder)) {
+      return
+    }
+    this.pinnedProjectSort = nextSort
+    this.pinnedProjectOrder = nextOrder
+    this.changed()
+  }
+
+  /** Saves the user's custom order for pinned Bots and Bot groups. */
+  setPinnedBotOrder(order: readonly string[]): void {
+    const normalized = normalizeBoundedOrder(order, MAX_PINNED_BOT_ORDER)
+    const nextOrder = normalized.length > 0 ? normalized : undefined
+    if (sameOrder(this.pinnedBotOrder, nextOrder)) return
+    this.pinnedBotOrder = nextOrder
+    this.changed()
+  }
+
+  /** Has the pinned projects of other hosts follow the moves made there, each once. */
+  followMoves(moves: readonly ProjectFolderMove[]): void {
+    const fresh = newMoves(moves, this.followedMoves)
+    if (fresh.length === 0) return
+    for (const move of fresh) {
+      const next = this.pinnedProjectOrder?.map((entry) => moveClientPath(entry, move) ?? entry)
+      this.pinnedProjectOrder = next && [...new Set(next)]
+    }
+    this.followedMoves = [...this.followedMoves, ...fresh.map(({ id }) => id)]
     this.changed()
   }
 
@@ -1564,22 +1843,36 @@ export class Projects {
     this.changed()
   }
 
+  /** Whether any project (or the named project) currently has a missing folder. */
+  hasMissing(projectPath?: string): boolean {
+    return this.missingRefresher.hasMissing(this.missingTargetKeys(projectPath))
+  }
+
   /** Marks projects whose folders are gone; they stay listed, so an unmounted drive loses nothing. */
-  async refreshMissing(notify = true): Promise<void> {
-    let changed = false
-    await Promise.all(
-      this.records.flatMap((record) =>
-        this.foldersOf(record).map(async (folder) => {
-          const missing = !(await this.isDirectory(folder))
-          const key = this.key(folder)
-          if (this.missing.get(key) !== missing) {
-            this.missing.set(key, missing)
-            changed = true
-          }
-        }),
-      ),
+  refreshMissing(notify = true, targetKeys: Set<string> | null = null): Promise<void> {
+    return this.missingRefresher.run({ onlyMissing: false, targetKeys, notify })
+  }
+
+  /**
+   * Re-probes only currently missing folders (all, or those of `projectPath`), returning the
+   * latest project list without issuing any filesystem stat when nothing is missing.
+   */
+  async recheckMissing(projectPath?: string): Promise<Project[]> {
+    await this.missingRefresher.run({
+      onlyMissing: true,
+      targetKeys: this.missingTargetKeys(projectPath),
+      notify: true,
+    })
+    return this.listScanned()
+  }
+
+  private missingTargetKeys(projectPath?: string): Set<string> | null {
+    if (!projectPath) return null
+    const targetKey = this.key(projectPath)
+    const record = this.records.find((r) =>
+      this.foldersOf(r).some((folder) => this.key(folder) === targetKey),
     )
-    if (changed && notify) this.notify()
+    return record ? new Set(this.foldersOf(record).map((f) => this.key(f))) : new Set<string>()
   }
 
   onChange(
@@ -1590,6 +1883,11 @@ export class Projects {
   }
 
   private changed(): void {
+    this.save()
+    this.notify()
+  }
+
+  private save(): void {
     this.deps.file.save({
       version: 1,
       projects: this.records.map((record) => ({
@@ -1613,6 +1911,9 @@ export class Projects {
       ...(this.noProjectPinnedAt === undefined
         ? {}
         : { noProjectPinnedAt: this.noProjectPinnedAt }),
+      ...(this.noProjectPinnedAt !== undefined && this.noProjectPinScope === 'sidebar'
+        ? { noProjectPinScope: 'sidebar' as const }
+        : {}),
       ...(this.noProjectSessionSort === undefined
         ? {}
         : { noProjectSessionSort: this.noProjectSessionSort }),
@@ -1625,11 +1926,18 @@ export class Projects {
       ...(this.pinnedSessionOrder && this.pinnedSessionOrder.length > 0
         ? { pinnedSessionOrder: [...this.pinnedSessionOrder] }
         : {}),
+      ...(this.pinnedProjectSort === undefined
+        ? {}
+        : { pinnedProjectSort: this.pinnedProjectSort }),
       ...(this.pinnedProjectOrder && this.pinnedProjectOrder.length > 0
         ? { pinnedProjectOrder: [...this.pinnedProjectOrder] }
         : {}),
+      ...(this.pinnedBotOrder && this.pinnedBotOrder.length > 0
+        ? { pinnedBotOrder: [...this.pinnedBotOrder] }
+        : {}),
+      ...(this.followedMoves.length > 0 ? { followedMoves: [...this.followedMoves] } : {}),
+      ...(this.botWorkspacesSorted ? { botWorkspacesSorted: true } : {}),
     })
-    this.notify()
   }
 
   private notify(snapshot?: ProjectActivitySnapshot): void {
@@ -1654,25 +1962,31 @@ export class Projects {
 
 const REMOTE_HOST_PATH_KEY = /^kettu-host:[0-9a-f]{32}:[\s\S]+$/
 const REMOTE_NO_PROJECT_KEY = /^no-project:[0-9a-f]{32}$/
+const PINNED_PROJECT_GROUP_KEY = /^project-group:(?:[0-9a-f]{32}:)?[^\s\0]{1,128}$/
 
 function isSpecialPinnedKey(entry: string): boolean {
   return (
     entry === PINNED_NO_PROJECT_KEY ||
     REMOTE_NO_PROJECT_KEY.test(entry) ||
-    REMOTE_HOST_PATH_KEY.test(entry)
+    REMOTE_HOST_PATH_KEY.test(entry) ||
+    PINNED_PROJECT_GROUP_KEY.test(entry)
   )
 }
 
-function normalizeOrder(order: readonly string[]): string[] {
+function normalizeBoundedOrder(order: readonly string[], max: number): string[] {
   const seen = new Set<string>()
   const out: string[] = []
   for (const id of order) {
     if (!id || seen.has(id)) continue
     seen.add(id)
     out.push(id)
-    if (out.length >= MAX_SESSION_ORDER) break
+    if (out.length >= max) break
   }
   return out
+}
+
+function normalizeOrder(order: readonly string[]): string[] {
+  return normalizeBoundedOrder(order, MAX_SESSION_ORDER)
 }
 
 function sameOrder(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {

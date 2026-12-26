@@ -2,11 +2,12 @@
 // sidebar summaries, session directory tags, and cross-repository GitHub references.
 
 import type { Project, ProjectRepository, SessionSummary } from '@shared/agent-host'
-import type {
-  GitHubRepository,
-  GitStatus,
-  ProjectRepositorySource,
-  RepositorySummary,
+import {
+  changedFileCount,
+  type GitHubRepository,
+  type GitStatus,
+  type ProjectRepositorySource,
+  type RepositorySummary,
 } from '@shared/git'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 
@@ -125,31 +126,54 @@ export function isMultiRepoProject(
   return projectGitRepositories(project).length > 1
 }
 
+/** Whether `folderPath` is one of the project's folders or a repository found in them. */
+function projectHasRepoPath(
+  project: Pick<Project, 'path' | 'folders' | 'repositories'>,
+  folderPath: string,
+): boolean {
+  return (
+    sameRepoPath(project.path, folderPath) ||
+    (project.folders?.some((folder) => sameRepoPath(folder, folderPath)) ?? false) ||
+    (project.repositories?.some((repo) => sameRepoPath(repo.path, folderPath)) ?? false)
+  )
+}
+
 /**
  * Finds the project that owns `folderPath` directly (primary path or added folders) or contains it
- * as one of its discovered repositories.
+ * as one of its discovered repositories. `startedFrom`, the project of the session that works
+ * there, is the one when it has the folder too.
  */
 export function findProjectForRepoPath(
   projects: readonly Project[],
   folderPath: string | null | undefined,
+  startedFrom?: string | null,
 ): Project | undefined {
   if (!folderPath) return undefined
+  if (startedFrom) {
+    const project = projects.find((p) => sameRepoPath(p.path, startedFrom))
+    if (project && projectHasRepoPath(project, folderPath)) return project
+  }
   const direct =
     projects.find((p) => sameRepoPath(p.path, folderPath)) ??
     projects.find((p) => p.folders?.some((f) => sameRepoPath(f, folderPath))) ??
     projects.find((p) => p.repositories?.some((r) => sameRepoPath(r.path, folderPath)))
   if (direct) return direct
-  // Fall back to the deepest project folder containing `folderPath`.
+  // Fall back to the deepest project folder containing `folderPath` (preferring primary paths on tie).
   let best: Project | undefined
   let bestLen = -1
+  let bestIsPrimary = false
   for (const project of projects) {
-    const roots = [project.path, ...(project.folders ?? [])]
-    for (const root of roots) {
+    const roots: readonly [string, boolean][] = [
+      [project.path, true],
+      ...(project.folders ?? []).map((folder): [string, boolean] => [folder, false]),
+    ]
+    for (const [root, isPrimary] of roots) {
       if (isPathWithinRepo(folderPath, root)) {
         const len = normalizeRepoPathKey(root).length
-        if (len > bestLen) {
+        if (len > bestLen || (len === bestLen && isPrimary && !bestIsPrimary)) {
           best = project
           bestLen = len
+          bestIsPrimary = isPrimary
         }
       }
     }
@@ -157,11 +181,30 @@ export function findProjectForRepoPath(
   return best
 }
 
+/** Every project that has `folderPath`, the one it is found for first. */
+export function projectsWithRepoPath(projects: readonly Project[], folderPath: string): Project[] {
+  const found = findProjectForRepoPath(projects, folderPath)
+  const others = projects.filter((p) => p !== found && projectHasRepoPath(p, folderPath))
+  return found ? [found, ...others] : others
+}
+
 /** Total uncommitted file count from a live `GitStatus`. */
 export function statusChangedCount(status: GitStatus | undefined): number {
   if (!status?.repo) return 0
-  const { staged, unstaged, untracked, conflicted } = status.changes
-  return staged + unstaged + untracked + conflicted
+  return changedFileCount(status.changes)
+}
+
+/**
+ * The branch of a task worktree's repository before its live status is known. A summary git could
+ * read is right even without a branch (detached or unborn); the task's branch only stands in for
+ * one that is missing or failed.
+ */
+export function taskRepositoryBranch(
+  summary: RepositorySummary | undefined,
+  taskBranch: string,
+): string | null {
+  if (!summary || summary.failed) return taskBranch
+  return summary.branch ?? summary.detachedAt?.slice(0, 7) ?? null
 }
 
 export interface ResolveActiveRepositoryInput {
@@ -336,7 +379,7 @@ export function mergeRepositoryItems(
     const liveReady = !!live?.repo
     const branch = liveReady
       ? (live.head.branch ?? (live.head.detached ? (live.head.oid?.slice(0, 7) ?? null) : null))
-      : (summary?.branch ?? null)
+      : (summary?.branch ?? summary?.detachedAt?.slice(0, 7) ?? null)
     const upstream = liveReady ? (live.upstream?.name ?? null) : (summary?.upstream ?? null)
     const ahead = liveReady ? (live.upstream?.ahead ?? 0) : (summary?.ahead ?? 0)
     const behind = liveReady ? (live.upstream?.behind ?? 0) : (summary?.behind ?? 0)

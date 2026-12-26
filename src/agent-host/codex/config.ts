@@ -2,8 +2,9 @@
 // codex-acp offered, so sessions, their stored choices and Routines' modes carry over. Codex has
 // no session settings of its own between turns: every turn sends them.
 
-import { hasUsableEffortLevels } from '@shared/agent-providers'
+import { hasUsableEffortLevels, providerModelEffortLevels } from '@shared/agent-providers'
 import { carriedEffort, loweredEffort } from '@shared/effort'
+import type { WorkflowPermissionMode } from '@shared/permission-modes'
 import type { ConfigOption } from '@shared/thread'
 import { t } from '../i18n'
 import type {
@@ -24,7 +25,8 @@ export const FAST_ID = 'fast-mode'
 export const SERVICE_TIER_ID = 'service-tier'
 export const STANDARD_SERVICE_TIER = 'default'
 
-export type ModeId = 'read-only' | 'workspace-write' | 'agent' | 'agent-full-access'
+export type ModeId =
+  'read-only' | 'workspace-write' | 'agent' | 'danger-full-access-ask' | 'agent-full-access'
 
 interface Mode {
   id: ModeId
@@ -68,9 +70,17 @@ export const MODES: readonly Mode[] = [
   },
 ]
 
+const FULL_ACCESS_ASK_MODE: Mode = {
+  id: 'danger-full-access-ask',
+  approvalPolicy: 'on-request',
+  approvalsReviewer: 'user',
+  sandbox: { type: 'dangerFullAccess' },
+}
+
 export const DEFAULT_MODE: ModeId = 'agent'
 
 export function modeOf(id: string): Mode | null {
+  if (id === FULL_ACCESS_ASK_MODE.id) return FULL_ACCESS_ASK_MODE
   return MODES.find((mode) => mode.id === id) ?? null
 }
 
@@ -92,18 +102,134 @@ export function sandboxPolicyFor(
   }
 }
 
-/** The mode a thread's policy matches, as codex-acp read it back on a resume; else the default. */
+/**
+ * Augments Codex's resolved `workspaceWrite` sandbox with `additionalDirectories` when Kettu is
+ * following Codex's local config. Preserves `networkAccess`, `excludeTmpdirEnvVar`,
+ * `excludeSlashTmp`, and any existing `writableRoots`. Returns `null` when no override is needed.
+ */
+export function sandboxPolicyWithAdditionalDirs(
+  sandbox: SandboxPolicy,
+  additionalDirectories?: readonly string[],
+): SandboxPolicy | null {
+  if (sandbox.type !== 'workspaceWrite') return null
+  const extra = additionalDirectories?.filter((dir) => dir.length > 0) ?? []
+  if (extra.length === 0) return null
+  const existing = sandbox.writableRoots ?? []
+  const merged = [...new Set([...existing, ...extra])]
+  if (merged.length === existing.length) return null
+  return {
+    ...sandbox,
+    writableRoots: merged,
+  }
+}
+
+const CODEX_MODE_RANK: Readonly<Record<ModeId, number>> = {
+  'read-only': 1,
+  'workspace-write': 2,
+  agent: 3,
+  'danger-full-access-ask': 4,
+  'agent-full-access': 5,
+}
+
+/** Maps a Kettu workflow/enforced permission tier to Codex's corresponding mode (fail-closed to `read-only`). */
+export function codexModeForWorkflowPermission(mode: WorkflowPermissionMode | undefined): ModeId {
+  switch (mode) {
+    case 'full-access':
+      return 'agent-full-access'
+    case 'auto':
+      return 'agent'
+    case 'accept-edits':
+      return 'workspace-write'
+    case 'ask':
+    default:
+      return 'read-only'
+  }
+}
+
+/** Clamps `wanted` so it never exceeds `ceiling`. */
+export function clampCodexMode(wanted: ModeId, ceiling: ModeId): ModeId {
+  return CODEX_MODE_RANK[wanted] <= CODEX_MODE_RANK[ceiling] ? wanted : ceiling
+}
+
+/** The mode a thread's policy matches, as Codex resolved it from local config or overrides. */
 export function modeFromPolicy(
   settings: Pick<ThreadSettings, 'approvalPolicy' | 'approvalsReviewer' | 'sandbox'>,
 ): ModeId {
   const sandbox = settings.sandbox?.type
-  if (settings.approvalPolicy === 'never' && sandbox === 'dangerFullAccess') {
-    return 'agent-full-access'
+  if (sandbox === 'dangerFullAccess' || sandbox === 'externalSandbox') {
+    return settings.approvalPolicy === 'never' ? 'agent-full-access' : 'danger-full-access-ask'
   }
-  if (settings.approvalPolicy !== 'on-request') return DEFAULT_MODE
   if (sandbox === 'readOnly') return 'read-only'
   if (sandbox === 'workspaceWrite') {
+    if (settings.approvalPolicy === 'never') return 'agent'
     return settings.approvalsReviewer === 'user' ? 'workspace-write' : 'agent'
+  }
+  return DEFAULT_MODE
+}
+
+function normalizedConfigString(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim().toLowerCase()
+  return trimmed === '' ? null : trimmed
+}
+
+function activeCodexConfigTable(config: Record<string, unknown>): Record<string, unknown> {
+  const profileName =
+    typeof config.profile === 'string' && config.profile.trim() !== ''
+      ? config.profile.trim()
+      : null
+  const profiles =
+    typeof config.profiles === 'object' &&
+    config.profiles !== null &&
+    !Array.isArray(config.profiles)
+      ? (config.profiles as Record<string, unknown>)
+      : null
+  const activeProfile =
+    profileName &&
+    profiles &&
+    typeof profiles[profileName] === 'object' &&
+    profiles[profileName] !== null &&
+    !Array.isArray(profiles[profileName])
+      ? (profiles[profileName] as Record<string, unknown>)
+      : null
+  return activeProfile ? { ...config, ...activeProfile } : config
+}
+
+/**
+ * Maps a parsed Codex `config.toml` (honoring any active `profile`) or `config/read` effective
+ * config object to Kettu's closest Codex permission mode id.
+ */
+export function modeFromCodexConfig(config: Record<string, unknown> | null | undefined): ModeId {
+  if (!config) return DEFAULT_MODE
+  const effective = activeCodexConfigTable(config)
+  const sandbox =
+    normalizedConfigString(effective.sandbox_mode) ?? normalizedConfigString(effective.sandboxMode)
+  const rawApproval =
+    effective.approval_policy !== undefined ? effective.approval_policy : effective.approvalPolicy
+  const approvalPolicy = normalizedConfigString(rawApproval)
+  const hasApprovalPolicy =
+    rawApproval !== undefined &&
+    rawApproval !== null &&
+    (typeof rawApproval !== 'string' || approvalPolicy !== null)
+  const approvalsReviewer =
+    normalizedConfigString(effective.approvals_reviewer) ??
+    normalizedConfigString(effective.approvalsReviewer)
+  const autoReviewed =
+    approvalsReviewer === 'auto_review' || approvalsReviewer === 'guardian_subagent'
+
+  if (sandbox === 'danger-full-access') {
+    return approvalPolicy === 'never' ? 'agent-full-access' : 'danger-full-access-ask'
+  }
+  if (sandbox === 'read-only') return 'read-only'
+  if (sandbox === 'workspace-write') {
+    if (approvalPolicy === 'never') return 'agent'
+    return autoReviewed ? 'agent' : 'workspace-write'
+  }
+  if (sandbox === null) {
+    if (approvalPolicy === 'never') return 'agent'
+    if (autoReviewed) return 'agent'
+    if (approvalsReviewer === 'user' || hasApprovalPolicy) return 'workspace-write'
+    return DEFAULT_MODE
   }
   return DEFAULT_MODE
 }
@@ -337,7 +463,9 @@ function resolvedModelEfforts(
   const modelLevels = model?.supportedReasoningEfforts.map((e) => e.reasoningEffort) ?? []
   if (customEffortLevels !== undefined) {
     if (customEffortLevels.length === 0) return null
-    if (model && hasUsableEffortLevels(modelLevels)) {
+    // Codex's own list stands in for the default levels, never for the ones the user set.
+    const unset = customEffortLevels.join() === providerModelEffortLevels('codex', null).join()
+    if (unset && model && hasUsableEffortLevels(modelLevels)) {
       return { source: 'model', levels: modelLevels }
     }
     return { source: 'custom', levels: customEffortLevels }
@@ -577,10 +705,11 @@ export function buildConfig(
   const older = olderModels(listed)
   const modelChoices: NonNullable<ConfigOption['choices']> = listed.map((model) => ({
     value: model.id,
-    name: modelName(model.displayName),
+    name: model.gateway ? model.displayName : modelName(model.displayName),
     modelId: model.model || model.id,
     ...(model.description ? { description: model.description } : {}),
     ...(older.has(model.id) ? { older: true as const } : {}),
+    ...model.gateway,
   }))
   if (!listed.some((model) => model.id === settings.model)) {
     const activeModelId = current?.model || settings.model
@@ -590,6 +719,10 @@ export function buildConfig(
       ...(activeModelId ? { modelId: activeModelId } : {}),
     })
   }
+  const offeredModes =
+    settings.mode === FULL_ACCESS_ASK_MODE.id
+      ? [...MODES.slice(0, -1), FULL_ACCESS_ASK_MODE, MODES[MODES.length - 1]!]
+      : MODES
   const options: ConfigOption[] = [
     {
       id: MODE_ID,
@@ -598,7 +731,7 @@ export function buildConfig(
       category: 'mode',
       type: 'select',
       value: settings.mode,
-      choices: MODES.map((mode) => ({
+      choices: offeredModes.map((mode) => ({
         value: mode.id,
         name: t(`codex.mode.${mode.id}.name`),
         description: t(`codex.mode.${mode.id}.description`),

@@ -10,13 +10,9 @@ import type { PermissionRequest, SessionTarget } from '../connection'
 import { Diagnostics } from '../diagnostics'
 import type { Projects } from '../projects'
 import type { ScratchFolders } from '../scratch'
-import {
-  sameStillRunning,
-  sameSummaryValue,
-  SessionManager,
-  snapshotSummaryForDiff,
-  type SessionEvents,
-} from '../sessions'
+import { SessionManager } from '../sessions'
+import { sameStillRunning, sameSummaryValue, snapshotSummaryForDiff } from './summary-diff'
+import type { SessionEvents } from './deps'
 import { returnedFile, sessionsFile } from '../storage'
 
 const ALLOW_ONCE: PermissionOption[] = [
@@ -60,6 +56,7 @@ describe('sessions summary diff helpers', () => {
     expect(sameStillRunning(base, { ...base, commands: 2 })).toBe(false)
     expect(sameStillRunning(base, { ...base, subagents: 0 })).toBe(false)
     expect(sameStillRunning(base, { ...base, monitors: 1 })).toBe(false)
+    expect(sameStillRunning(base, { ...base, workflows: 1 })).toBe(false)
     expect(sameStillRunning(base, { ...base, scheduled: 0 })).toBe(false)
     expect(sameStillRunning(base, { ...base, reportsBack: true })).toBe(false)
     expect(sameStillRunning(base, { ...base, unnamed: true })).toBe(false)

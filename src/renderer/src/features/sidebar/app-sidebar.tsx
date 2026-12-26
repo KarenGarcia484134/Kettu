@@ -1,35 +1,34 @@
 import {
   memo,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
 } from 'react'
 import {
   Add01Icon,
   ArrowRight01Icon,
-  ArrowUpDownIcon,
   FolderAddIcon,
   Gps01Icon,
-  Layers01Icon,
+  InboxDownloadIcon,
+  Link01Icon,
   MoreHorizontalIcon,
   PencilEdit02Icon,
   RoboticIcon,
   Settings02Icon,
-  UnfoldLessIcon,
-  UnfoldMoreIcon,
+  ViewIcon,
+  WifiDisconnected01Icon,
 } from '@hugeicons/core-free-icons'
 import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import type {
   AgentStatus,
-  PinnedSessionSortMode,
   Project,
-  ProjectGroup,
+  ProjectGroup as ProjectGroupModel,
   SessionSortMode,
 } from '@shared/agent-host'
 import { isActiveBotRequest } from '@shared/bots'
@@ -42,23 +41,27 @@ import {
 import { collectCandidateTreeIds, collectFinishedArchivableIds } from '@shared/session-auto-archive'
 import {
   isGloballyPinned,
+  isHostPinned,
   isProjectPinned,
-  mergePinnedSessionOrder,
   reorderSectionRowIds,
 } from '@shared/session-pin'
 import {
   collectSidebarCollapsibleScope,
   hasAnyCollapsedSidebarGroup,
   hasAnyOpenSidebarGroup,
-  setSidebarGroupsCollapsed,
-  toggleSidebarGroupCollapse,
 } from '@shared/sidebar-collapsed'
 import { countDraftedRows, draftedIdsKeyForRows, prioritizeDraftRows } from '@shared/sidebar-drafts'
 import { resetSidebarScrollForHostFilter } from '@shared/sidebar-glide'
-import { resolveSidebarPinsPlacement } from '@shared/sidebar-pins'
+import { filterSidebarRowsByStatus, shouldBypassSidebarRowLimit } from '@shared/sidebar-view'
 import { computeManualProjectMove } from '@shared/sidebar-sortable'
 import { allTaskStepSessionIds } from '@shared/workflow-step-rows'
 import { newSession } from '@renderer/app/actions'
+import { opens } from '@renderer/features/theme-components/active'
+import { useThemeComponent } from '@renderer/features/theme-components/hooks'
+import { MenuPress, ThemedControl } from '@renderer/features/theme-components/themed-control'
+import { SidebarFold } from './sidebar-fold'
+import { ThemedRowMenu } from './themed-row-menu'
+import { statusFields } from './themed-rows'
 import { retryHostState } from '@renderer/app/bootstrap'
 import { RemoteDesktopMenuItem } from '@renderer/features/remote-desktop/remote-desktop-entry'
 import {
@@ -76,11 +79,10 @@ import {
   DropdownMenuTrigger,
 } from '@renderer/components/ui/dropdown-menu'
 import { Button } from '@renderer/components/ui/button'
-import { HoverCard, HoverCardContent, HoverCardTrigger } from '@renderer/components/ui/hover-card'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
-import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { HostSwitchBar } from '@renderer/features/account/host-switch'
+import { openProjectSettings } from '@renderer/features/project-settings/project-settings-model'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { NO_PROJECT_ICON } from '@renderer/features/shell/no-project-icon'
 import { ProjectMark } from '@renderer/features/shell/project-icon'
@@ -91,18 +93,17 @@ import { FleetSidebarCard } from '@renderer/features/updates/fleet-sidebar-card'
 import { NoticeCard } from '@renderer/features/updates/update-notice'
 import { useUpdates } from '@renderer/features/updates/use-updates'
 import { findBotWorkRequest } from '@renderer/lib/bot-ui-state'
-import { errorMessage, hostAt } from '@renderer/lib/host'
-import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
+import { errorMessage } from '@renderer/lib/host'
+import { hostOfPath } from '@renderer/lib/host-paths'
 import { isWeb } from '@renderer/lib/platform'
 import { cn } from '@renderer/lib/utils'
 import { useSameList } from '@renderer/lib/use-same-list'
 import { useFleetSidebarSummary } from '@renderer/stores/fleet-updates'
 import { useUpdatesStore } from '@renderer/stores/updates'
-import { loadProjectRepositories } from '@renderer/stores/git'
-import { isMultiRepoProject, isProjectRepository } from '@renderer/stores/project-repos'
+import { isProjectRepository } from '@renderer/stores/project-repos'
 import {
+  flatHostOrder,
   isAway,
-  reorderHostOrder,
   shownHosts,
   useOtherHost,
   useOtherHosts,
@@ -111,7 +112,6 @@ import { useInsecureState } from '@renderer/stores/insecure-notice'
 import {
   activeProjects,
   canManageProjectGroups,
-  canReorderPinnedProjects,
   canSortNoProjectSessions,
   canSortPinnedSessions,
   canSortProjectSessions,
@@ -121,35 +121,27 @@ import {
   isSessionInArchivedProject,
   noProjectKey,
   noProjectPinned,
-  pinnedFolderKey,
-  pinnedFolders,
-  pinnedProjectOrder,
-  projectFolders,
+  ownedProjectFolders,
   projectSessionSort,
-  reorderPinnedProjectOrder,
   useProjectsStore,
 } from '@renderer/stores/projects'
 import {
-  hasNoProjectSessions,
   hostGroup,
   hostOfSession,
   hostOrderedSidebarEntries,
-  hostsWithNoProjectSessions,
   keepSameNodes,
   noProjectGroup,
   pinnedSummaries,
   pinnedTree,
   projectGroupSummaries,
-  projectSessionTree,
   groupSessionTree,
-  reorderRowIds,
-  sessionTree,
   sidebarTabStop,
   sortedSidebarRows,
   type SessionNode,
   type SidebarRow,
   useSessionsStore,
 } from '@renderer/stores/sessions'
+import { openComputerSettings } from '@renderer/features/settings/host-sections'
 import { registerSidebarSortGroup } from '@renderer/features/split/sidebar-reorder'
 import { listedTasks, pinnedTasks, useTasksStore } from '@renderer/stores/tasks'
 import { isRunningTerminal, useTerminalsStore } from '@renderer/stores/terminals'
@@ -160,9 +152,7 @@ import {
   openAgentSettings,
   openBotEditor,
   openSettings,
-  openSettingsItem,
   PINNED_GROUP,
-  setProjectSort,
   showAllRows,
   THIS_COMPUTER,
   useViewStore,
@@ -171,15 +161,9 @@ import { dismissSignIn } from '@renderer/stores/sign-in-notice'
 import { StarCard } from '@renderer/features/github-star/star-prompts'
 import { IdleBotsCard } from '@renderer/features/bots/idle-bots-card'
 import { useIdleBots } from '@renderer/features/bots/use-idle-bots'
-import {
-  newSessionDraftId,
-  useDraftedSelector,
-  useHasSessionDraft,
-} from '@renderer/features/session/composer/drafts'
+import { newSessionDraftId, useDraftedSelector } from '@renderer/features/session/composer/drafts'
 import { projectNameHints } from '@renderer/features/session/project-names'
 import { ActivityView } from './activity-view'
-import { AddProjectButton } from './add-project'
-import { LocateCurrentSessionButton } from './locate-session'
 import {
   locateCurrentSession,
   useActiveSessionLocateState,
@@ -187,53 +171,83 @@ import {
 } from './reveal-session'
 import { archiveFinishedSessions } from './archive-finished'
 import { ArchiveProjectDialog } from './archive-project'
-import { EditProjectDialog } from './edit-project'
-import { BotsGroup, HostBots } from './bot-group'
+import { archiveProjectWithCheck, type ProjectArchiveWorkState } from './archive-project-actions'
+import { BotsGroup, GlobalBotsGroup, HostBots } from './bot-group'
+import { HostFoldAvatars } from './bot-head'
+import { isBotInTopPinned } from './bot-group-hooks'
 import { BotWorkGroupRow } from './bot-work-group-row'
-import { HostEmpty, HostHeading, HostStateText, NeedsYouGroup } from './host-groups'
+import { useBotGroupsStore } from '@renderer/stores/bot-groups'
+import { FoldedHostStatus, HostPinnedGroup } from './host-pinned-group'
+import { PinnedSection } from './pinned-section'
+import { usePinDragStore } from './pin-drag-drop'
+import { HostEmpty, HostHeading, HostStateText } from './host-groups'
+import { HostHover } from './host-hover'
+import { HostHoverContext } from './host-hover-context'
+import { useFlatCollapsibleScope } from './flat-scope'
+import { useHeadingSortScope } from './heading-sort-scope'
 import { useHostLabel } from './host-label'
 import { RemoteHostPill } from './host-pill'
-import { resolveRemoteHostPill, showsHostAcrossHosts } from './host-pill-model'
-import { ImportSessionsDialog } from './import-sessions'
+import { resolveRemoteHostPill } from './host-pill-model'
+import { openSessionImportDialog } from '@renderer/stores/session-import'
+import { switchHost } from '@renderer/stores/host-switch'
 import { InsecureCard } from './insecure-card'
 import { RemoteOfferCard } from './remote-offer-card'
 import { useRemoteOffer } from './use-remote-offer'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
 import { signInLabel, useNotices } from './notices'
+import { ProxyNoticeCard } from './proxy-notice-card'
 import { SignInAgentMark, SignInMarkStack } from './sign-in-mark'
-import {
-  NoProjectMenuItems,
-  PinnedSortMenuItems,
-  ProjectMenuItems,
-  ProjectSortMenuItems,
-  SidebarPinsMenuItems,
-} from './project-menu'
+import { NoProjectMenuItems, PinnedSortMenuItems, ProjectMenuItems } from './project-menu'
 import { useSettingsStore } from '@renderer/stores/settings'
-import { CreateProjectGroupDialog, DissolveProjectGroupDialog } from './project-group-dialog'
+import { CreateProjectGroupDialog } from './project-group-dialog'
 import { ActivityGroupedProjectList, GroupedProjectList } from './project-group-list'
-import { ProjectReposCard, ProjectRepoSummaryBadge } from './project-repos-card'
+import {
+  moveHost,
+  moveRowFocus,
+  toggleGroup,
+  useHasNoProjectDraft,
+  useHasNoProjectRow,
+} from './sidebar-group-actions'
+import { ProjectFolderState } from './project-folder-state'
+import { recheckMissingProjects } from '@renderer/app/missing-projects'
 import { RemoveProjectDialog } from './remove-project'
 import { RunningGroup } from './running-group'
 import { GroupRenameHints } from './rename-hints'
 import { RenameScope } from './rename-scope'
-import {
-  collapsedFolderStatus,
-  folderStatusText,
-  type FolderIndicatorKind,
-  type FolderStatus,
-} from './folder-status'
+import { collapsedFolderStatus, folderStatusText } from './folder-status'
 import { MIN_HIDDEN_ROWS, resolveGroupRows, ROWS_SHOWN } from './row-limit'
-import { CollapsedFolderIndicator, RowEnd } from './session-indicator'
+import { RowEnd, SessionIndicator } from './session-indicator'
 import { SessionRow } from './session-row'
-import { useSidebarGlide } from './sidebar-glide'
-import { setSidebarTabStopKey, tabStopKey, useIsGroupTabStop } from './tab-stop-store'
+import {
+  readRememberedSidebarScrollTop,
+  rememberSidebarScrollTop,
+  SHORT_WINDOW,
+  sidebarScroller,
+  useSidebarGlide,
+} from './sidebar-glide'
+import { useGroupHead, useShownRows } from './shown-rows'
+import { setSidebarTabStopKey, tabStopKey } from './tab-stop-store'
 import { useOpenProject } from './use-open-project'
+import { SidebarFilterBar } from './sidebar-view-controls'
+import {
+  FilterChip,
+  HeadingViewMenuItems,
+  ProjectsHeadingMenuItems,
+  ProjectsHeadingTools,
+} from './projects-heading'
+import { useSidebarStatusMatches, type SidebarStatusMatches } from './use-sidebar-status-matches'
+import { useStableActiveRows } from './use-stable-active-rows'
 import { SortableGroup, SortableList } from './sortable-list'
 import { TaskRow } from './task-row'
+import { RowHostName } from './row-host-name'
+import { UnreadHosts } from './unread-hosts'
+
+// Not among the code that every start reads.
 
 const EMPTY_DRAFTED_IDS: ReadonlySet<string> = new Set()
+const EMPTY_PROJECT_GROUPS: readonly ProjectGroupModel[] = []
 
-const AutoFollowActiveSession = memo(function AutoFollowActiveSession() {
+export const AutoFollowActiveSession = memo(function AutoFollowActiveSession() {
   useAutoFollowActiveSession()
   return null
 })
@@ -242,23 +256,25 @@ const AutoFollowActiveSession = memo(function AutoFollowActiveSession() {
  * Computes the sidebar's single roving Tab stop and writes its string key into the dedicated
  * tab-stop store so switching sessions never re-renders SidebarList or unaffected groups/rows.
  */
-const SidebarTabStopSync = memo(function SidebarTabStopSync({
+export const SidebarTabStopSync = memo(function SidebarTabStopSync({
   projects,
   hosts,
   away,
   shownBotIds,
-  globalPins,
+  flat,
 }: {
   projects: readonly Project[]
   hosts: readonly (string | null)[] | null
   away: readonly string[]
   shownBotIds: ReadonlySet<string> | undefined
-  globalPins: boolean
+  flat: boolean
 }) {
   const main = useViewStore((s) => s.main)
   const collapsedProjects = useViewStore((s) => s.collapsedProjects)
   const expandedParents = useViewStore((s) => s.expandedParents)
   const projectSort = useViewStore((s) => s.projectSort)
+  const activeSessionsFirst = useViewStore((s) => s.activeSessionsFirst)
+  const sessionStatusFilters = useViewStore((s) => s.sessionStatusFilters)
   const tasks = useTasksStore((s) => s.summaries)
   const noProjects = useProjectsStore((s) => s.noProjects)
   const projectGroups = useProjectsStore((s) => s.projectGroups)
@@ -272,8 +288,10 @@ const SidebarTabStopSync = memo(function SidebarTabStopSync({
           hosts,
           away,
           projectSort,
+          activeSessionsFirst,
+          sessionStatusFilters,
           shownBotIds,
-          globalPins,
+          flat,
         },
         s.byId,
         projects,
@@ -298,6 +316,7 @@ export function SidebarList() {
   const { t } = useTranslation(['sidebar', 'common'])
   const listRef = useRef<HTMLDivElement>(null)
   useSidebarGlide(listRef)
+  useShownRows(listRef)
   const projects = useProjectsStore((s) => s.projects)
   const visibleProjects = useMemo(() => activeProjects(projects), [projects])
   const nameHints = useMemo(() => projectNameHints(visibleProjects), [visibleProjects])
@@ -313,14 +332,42 @@ export function SidebarList() {
   useLayoutEffect(() => {
     const previous = prevHostFilterRef.current
     prevHostFilterRef.current = hostFilter
-    const scroller = listRef.current?.closest<HTMLElement>('.ui-as-side__nav') ?? null
-    resetSidebarScrollForHostFilter(previous, hostFilter, scroller)
+    resetSidebarScrollForHostFilter(previous, hostFilter, sidebarScroller(listRef.current))
   }, [hostFilter])
+  useLayoutEffect(() => {
+    const list = listRef.current
+    const nav = list?.closest<HTMLElement>('.ui-as-side__nav')
+    if (!list || !nav) return
+    const sync = () => {
+      const top = sidebarScroller(list)?.scrollTop ?? 0
+      rememberSidebarScrollTop(top)
+      nav.toggleAttribute('data-scrolled', top > 0)
+    }
+    const restore = () => {
+      const saved = readRememberedSidebarScrollTop()
+      const scroller = sidebarScroller(list)
+      if (scroller && saved > 0 && scroller.scrollTop === 0) scroller.scrollTop = saved
+      sync()
+    }
+    restore()
+    // Captured on the nav, which holds the list's scroller and is the scroller in a short window;
+    // growing or shrinking past that height keeps the place in the list.
+    const options = { passive: true, capture: true }
+    const short = window.matchMedia(SHORT_WINDOW)
+    nav.addEventListener('scroll', sync, options)
+    short.addEventListener('change', restore)
+    return () => {
+      sync()
+      nav.removeEventListener('scroll', sync, options)
+      short.removeEventListener('change', restore)
+    }
+  }, [])
   const hostOrder = useViewStore((s) => s.hostOrder)
+  const hostWorkspaces = useSettingsStore((s) => s.settings.hostWorkspaces)
   // With other hosts, the list groups by host; with none, it is as it always was.
   const hosts = useMemo(
-    () => (others.length > 0 ? shownHosts(others, hostFilter, hostOrder) : null),
-    [others, hostFilter, hostOrder],
+    () => (others.length > 0 ? shownHosts(others, hostFilter, hostOrder, hostWorkspaces) : null),
+    [others, hostFilter, hostOrder, hostWorkspaces],
   )
   const away = useMemo(
     () => others.filter((host) => isAway(host.connection)).map((host) => host.id),
@@ -328,46 +375,100 @@ export function SidebarList() {
   )
   const shownBotKey = useBotsStore((s) => shownProjectBotIdsKey(s.byId))
   const shownBotIds = useMemo(() => parseShownProjectBotIds(shownBotKey), [shownBotKey])
-  const sidebarPins = useSettingsStore((s) => s.settings.appearance.sidebarPins)
-  const pinsPlacement = resolveSidebarPinsPlacement({ hosts, sidebarPins })
-  const globalPins = sidebarPins === 'global'
+  const arrangement = useSettingsStore((s) => s.settings.appearance.sidebarArrangement)
+  const flat = arrangement === 'flat' && hosts !== null && hosts.length > 1
+  const flatHosts = useMemo(
+    () => (flat && hosts ? flatHostOrder(hosts, others) : null),
+    [flat, hosts, others],
+  )
+  const statusHostScope = useMemo(() => hosts ?? [null], [hosts])
+  const statusMatches = useSidebarStatusMatches({
+    projects: visibleProjects,
+    allProjects: projects,
+    hosts: statusHostScope,
+    away,
+    shownBotIds,
+  })
+  const sessionStatusFilters = useViewStore((s) => s.sessionStatusFilters)
+  const awaySet = useMemo(() => new Set(away), [away])
+  const hasAnyMultiHostPinnedRowMatch = useSessionsStore((s) => {
+    if (!hosts || hosts.length <= 1 || sessionStatusFilters.length === 0) return false
+    const matchingPinnedNodes = pinnedTree(s.byId).filter(
+      (node) =>
+        hosts.includes(hostOfSession(node.summary)) &&
+        !isSessionInArchivedProject(node.summary, projects),
+    )
+    const rows: SidebarRow[] = matchingPinnedNodes.map((node) => ({
+      kind: 'session',
+      id: node.summary.id,
+      node,
+    }))
+    return (
+      filterSidebarRowsByStatus(rows, sessionStatusFilters, {
+        away: (row) => {
+          const h = row.kind === 'session' ? hostOfSession(row.node.summary) : null
+          return h !== null && awaySet.has(h)
+        },
+      }).length > 0
+    )
+  })
+  const hasAnyMultiHostPinnedTaskMatch = useTasksStore((s) => {
+    if (!hosts || hosts.length <= 1 || sessionStatusFilters.length === 0) return false
+    const matchingPinnedTasks = pinnedTasks(s.summaries).filter((task) => {
+      if (!hosts.includes(hostOfPath(task.projectPath))) return false
+      const owner = findProjectForPath(projects, task.projectPath)
+      return !(owner && isProjectArchived(owner))
+    })
+    const rows: SidebarRow[] = matchingPinnedTasks.map((task) => ({
+      kind: 'task',
+      id: task.id,
+      task,
+    }))
+    return (
+      filterSidebarRowsByStatus(rows, sessionStatusFilters, {
+        away: (row) => {
+          const h = row.kind === 'task' ? hostOfPath(row.task.projectPath) : null
+          return h !== null && awaySet.has(h)
+        },
+      }).length > 0
+    )
+  })
+  const hasMultiHostStatusMatch =
+    statusMatches === null ||
+    statusMatches.projectPaths.size > 0 ||
+    statusMatches.scratchHosts.size > 0 ||
+    hasAnyMultiHostPinnedRowMatch ||
+    hasAnyMultiHostPinnedTaskMatch
   // One dialog each serves every project; they mount the first time a project asks for them.
-  const [importing, setImporting] = useState<{ project: Project; open: boolean } | null>(null)
-  const [editing, setEditing] = useState<{ path: string; open: boolean } | null>(null)
-  const [archiving, setArchiving] = useState<{ project: Project; open: boolean } | null>(null)
+  const [archiving, setArchiving] = useState<{
+    project: Project
+    initialWork?: ProjectArchiveWorkState
+    open: boolean
+  } | null>(null)
   const [removing, setRemoving] = useState<{ project: Project; open: boolean } | null>(null)
   const [creatingGroup, setCreatingGroup] = useState<{
     hostId: string | null
     assignProject?: Project
     open: boolean
   } | null>(null)
-  const [dissolvingGroup, setDissolvingGroup] = useState<{
-    hostId: string | null
-    group: ProjectGroup
-    projectCount: number
-    open: boolean
-  } | null>(null)
   const importSessions = useCallback(
-    (project: Project) => setImporting({ project, open: true }),
+    (project: Project) =>
+      openSessionImportDialog({
+        scope: 'project',
+        projectPath: project.path,
+        hostId: hostOfPath(project.path),
+      }),
     [],
   )
-  const editProject = useCallback(
-    (project: Project) => setEditing({ path: project.path, open: true }),
-    [],
-  )
-  const archiveProject = useCallback(
-    (project: Project) => setArchiving({ project, open: true }),
-    [],
-  )
+  const archiveProject = useCallback((project: Project) => {
+    void archiveProjectWithCheck(project, (target, initialWork) =>
+      setArchiving({ project: target, initialWork, open: true }),
+    )
+  }, [])
   const removeProject = useCallback((project: Project) => setRemoving({ project, open: true }), [])
   const createGroup = useCallback(
     (hostId: string | null, assignProject?: Project) =>
       setCreatingGroup({ hostId, assignProject, open: true }),
-    [],
-  )
-  const dissolveGroup = useCallback(
-    (hostId: string | null, group: ProjectGroup, projectCount: number) =>
-      setDissolvingGroup({ hostId, group, projectCount, open: true }),
     [],
   )
   const handleMoveHost = useCallback(
@@ -376,9 +477,29 @@ export function SidebarList() {
     },
     [hosts],
   )
-  const editingProject = editing
-    ? (projects.find((item) => item.path === editing.path) ?? null)
-    : null
+  const renderPinnedProject = useCallback(
+    (
+      project: Project | null,
+      folderHost: string | null,
+      folderAway: boolean,
+      handleRef?: (element: Element | null) => void,
+    ) => (
+      <ProjectGroup
+        project={project}
+        hint={project ? nameHints.get(project.path) : undefined}
+        shownBotIds={shownBotIds}
+        onImport={importSessions}
+        onArchive={archiveProject}
+        onRemove={removeProject}
+        onCreateGroup={createGroup}
+        hostId={folderHost}
+        away={folderAway}
+        inPins
+        handleRef={handleRef}
+      />
+    ),
+    [nameHints, shownBotIds, importSessions, archiveProject, removeProject, createGroup],
+  )
 
   return (
     <div ref={listRef} className="kettu-side-list" role="presentation" onKeyDown={moveRowFocus}>
@@ -386,13 +507,14 @@ export function SidebarList() {
       {loaded && sidebarView !== 'activity' && (
         <SidebarTabStopSync
           projects={projects}
-          hosts={hosts}
+          hosts={flatHosts ?? hosts}
           away={away}
           shownBotIds={shownBotIds}
-          globalPins={globalPins}
+          flat={flat}
         />
       )}
       <HostSwitchBar />
+      {loaded && <UnreadHosts hosts={statusHostScope} />}
       <div
         role="group"
         aria-label={t('nav.sessions')}
@@ -424,139 +546,126 @@ export function SidebarList() {
           </div>
         ) : sidebarView === 'activity' ? (
           <ActivityView />
-        ) : hosts ? (
-          <>
+        ) : flatHosts ? (
+          <HostHover flat hosts={flatHosts}>
+            <RunningGroup
+              projects={projects}
+              hosts={flatHosts}
+              away={away}
+              onToggle={toggleGroup}
+            />
+            <PinnedSection
+              hosts={flatHosts}
+              away={away}
+              projects={visibleProjects}
+              allProjects={projects}
+              statusMatches={statusMatches}
+              hasHostLayer={false}
+              renderProject={renderPinnedProject}
+            />
+            <GlobalBotsGroup hosts={flatHosts} away={away} />
+            <SingleHostProjects
+              hostId={null}
+              flatHosts={flatHosts}
+              away={away}
+              projects={visibleProjects}
+              allProjects={projects}
+              nameHints={nameHints}
+              shownBotIds={shownBotIds}
+              statusMatches={statusMatches}
+              hasMatches={hasMultiHostStatusMatch}
+              onImport={importSessions}
+              onArchive={archiveProject}
+              onRemove={removeProject}
+              onCreateGroup={createGroup}
+            />
+          </HostHover>
+        ) : hosts && hosts.length > 1 ? (
+          <HostHover hosts={hosts}>
+            <SidebarFilterBar className="kettu-filter-bar--multi" />
             <RunningGroup
               projects={projects}
               hosts={hosts}
               away={away}
               onToggle={toggleGroup}
             />
-            <NeedsYouGroup hosts={hosts} away={away} />
-            {/* One host shown lays out as a single host does: no heading, Bots, Pinned, Projects. */}
-            {hosts.length === 1 ? (
-              <>
-                <BotsGroup hostId={hosts[0]} away={hosts[0] !== null && away.includes(hosts[0])} />
-                <PinnedGroup
-                  projects={visibleProjects}
-                  allProjects={projects}
-                  nameHints={nameHints}
-                  shownBotIds={shownBotIds}
-                  hosts={hosts}
-                  away={away}
-                  onEdit={editProject}
-                  onImport={importSessions}
-                  onArchive={archiveProject}
-                  onRemove={removeProject}
-                  onCreateGroup={createGroup}
-                />
-                <SingleHostProjects
-                  hostId={hosts[0]}
-                  projects={visibleProjects}
-                  allProjects={projects}
-                  nameHints={nameHints}
-                  shownBotIds={shownBotIds}
-                  onEdit={editProject}
-                  onImport={importSessions}
-                  onArchive={archiveProject}
-                  onRemove={removeProject}
-                  onCreateGroup={createGroup}
-                  onDissolveGroup={dissolveGroup}
-                />
-              </>
-            ) : (
-              <>
-                {pinsPlacement === 'top' && (
-                  <PinnedGroup
-                    projects={visibleProjects}
-                    allProjects={projects}
-                    nameHints={nameHints}
-                    shownBotIds={shownBotIds}
-                    hosts={hosts}
-                    away={away}
-                    onEdit={editProject}
-                    onImport={importSessions}
-                    onArchive={archiveProject}
-                    onRemove={removeProject}
-                    onCreateGroup={createGroup}
-                  />
-                )}
-                <SortableList
-                  className="kettu-side-hosts"
-                  onMove={handleMoveHost}
-                  onPress={toggleGroup}
-                >
-                  {hosts.map((hostId, index) => (
-                    <HostSection
-                      key={hostId ?? THIS_COMPUTER}
-                      hostId={hostId}
-                      index={index}
-                      projects={visibleProjects}
-                      allProjects={projects}
-                      nameHints={nameHints}
-                      shownBotIds={shownBotIds}
-                      includePins={pinsPlacement === 'byHost'}
-                      onEdit={editProject}
-                      onImport={importSessions}
-                      onArchive={archiveProject}
-                      onRemove={removeProject}
-                      onCreateGroup={createGroup}
-                      onDissolveGroup={dissolveGroup}
-                    />
-                  ))}
-                </SortableList>
-              </>
+            {!hasMultiHostStatusMatch && (
+              <span className="ui-as-side__empty">{t('view.noMatches')}</span>
             )}
-          </>
-        ) : (
-          <>
-            <RunningGroup projects={projects} onToggle={toggleGroup} />
-            <BotsGroup />
-            <PinnedGroup
+            <PinnedSection
+              hosts={hosts}
+              away={away}
               projects={visibleProjects}
               allProjects={projects}
-              nameHints={nameHints}
-              shownBotIds={shownBotIds}
-              onEdit={editProject}
-              onImport={importSessions}
-              onArchive={archiveProject}
-              onRemove={removeProject}
-              onCreateGroup={createGroup}
+              statusMatches={statusMatches}
+              hasHostLayer
+              renderProject={renderPinnedProject}
+            />
+            <SortableList
+              className="kettu-side-hosts"
+              onMove={handleMoveHost}
+              onPress={toggleGroup}
+            >
+              {hosts.map((hostId, index) => (
+                <HostSection
+                  key={hostId ?? THIS_COMPUTER}
+                  hostId={hostId}
+                  index={index}
+                  projects={visibleProjects}
+                  allProjects={projects}
+                  nameHints={nameHints}
+                  shownBotIds={shownBotIds}
+                  statusMatches={statusMatches}
+                  onImport={importSessions}
+                  onArchive={archiveProject}
+                  onRemove={removeProject}
+                  onCreateGroup={createGroup}
+                />
+              ))}
+            </SortableList>
+          </HostHover>
+        ) : (
+          // One computer, or only one shown: no computer layer, just Pinned, Bot and Projects.
+          <HostHover hosts={statusHostScope}>
+            <RunningGroup
+              projects={projects}
+              hosts={statusHostScope}
+              away={away}
+              onToggle={toggleGroup}
+            />
+            <PinnedSection
+              hosts={statusHostScope}
+              away={away}
+              projects={visibleProjects}
+              allProjects={projects}
+              statusMatches={statusMatches}
+              hasHostLayer={false}
+              renderProject={renderPinnedProject}
+            />
+            <BotsGroup
+              hostId={hosts?.[0] ?? null}
+              away={hosts?.[0] != null && away.includes(hosts[0])}
             />
             <SingleHostProjects
-              hostId={null}
+              hostId={hosts?.[0] ?? null}
+              away={away}
               projects={visibleProjects}
               allProjects={projects}
               nameHints={nameHints}
               shownBotIds={shownBotIds}
-              onEdit={editProject}
+              statusMatches={statusMatches}
               onImport={importSessions}
               onArchive={archiveProject}
               onRemove={removeProject}
               onCreateGroup={createGroup}
-              onDissolveGroup={dissolveGroup}
             />
-          </>
+          </HostHover>
         )}
       </div>
-      {importing && (
-        <ImportSessionsDialog
-          project={importing.project}
-          open={importing.open}
-          onOpenChange={(open) => setImporting({ ...importing, open })}
-        />
-      )}
-      {editing && editingProject && (
-        <EditProjectDialog
-          project={editingProject}
-          open={editing.open}
-          onOpenChange={(open) => setEditing(open ? editing : { ...editing, open: false })}
-          onRequestRemove={removeProject}
-        />
-      )}
       {archiving && (
         <ArchiveProjectDialog
           project={archiving.project}
+          initialWork={archiving.initialWork}
           open={archiving.open}
           onOpenChange={(open) => setArchiving({ ...archiving, open })}
         />
@@ -576,64 +685,7 @@ export function SidebarList() {
           onOpenChange={(open) => setCreatingGroup({ ...creatingGroup, open })}
         />
       )}
-      {dissolvingGroup && (
-        <DissolveProjectGroupDialog
-          hostId={dissolvingGroup.hostId}
-          group={dissolvingGroup.group}
-          projectCount={dissolvingGroup.projectCount}
-          open={dissolvingGroup.open}
-          onOpenChange={(open) => setDissolvingGroup({ ...dissolvingGroup, open })}
-        />
-      )}
     </div>
-  )
-}
-
-/** Whether `hostId` has a session started with No project that the list shows. */
-function useHasNoProjectSessions(hostId: string | null): boolean {
-  return useSessionsStore((s) => hasNoProjectSessions(s.byId, hostId))
-}
-
-/** Whether `hostId` has an unsent New session draft targeting No project. */
-function useHasNoProjectDraft(hostId: string | null): boolean {
-  return useHasSessionDraft(newSessionDraftId({ noProject: true, hostId }))
-}
-
-/** Whether `hostId` should display the No project group (has sessions or an unsent scratch draft). */
-function useHasNoProjectRow(hostId: string | null): boolean {
-  const hasSessions = useHasNoProjectSessions(hostId)
-  const hasDraft = useHasNoProjectDraft(hostId)
-  return hasSessions || hasDraft
-}
-
-/** `hosts` with the one at `from` moved to `to`, kept as this window's order. */
-function moveHost(hosts: readonly (string | null)[], from: number, to: number): void {
-  const order = reorderHostOrder(useViewStore.getState().hostOrder, hosts, from, to)
-  useViewStore.setState({ hostOrder: order })
-}
-
-/** Hover-revealed toggle in the Projects header that collapses or expands all visible groups. */
-function ToggleAllGroupsButton({ anyOpen, onToggle }: { anyOpen: boolean; onToggle: () => void }) {
-  const { t } = useTranslation('sidebar')
-  const label = anyOpen ? t('nav.collapseAllGroups') : t('nav.expandAllGroups')
-  return (
-    <Tooltip>
-      <TooltipTrigger
-        delay={400}
-        render={
-          <button
-            type="button"
-            data-toggle-all-groups=""
-            aria-label={label}
-            onClick={onToggle}
-            className="ui-as-chat-row__tool kettu-projects-toggle-all"
-          />
-        }
-      >
-        <Glyph icon={anyOpen ? UnfoldLessIcon : UnfoldMoreIcon} size={14} />
-      </TooltipTrigger>
-      <TooltipContent side="bottom">{label}</TooltipContent>
-    </Tooltip>
   )
 }
 
@@ -655,7 +707,7 @@ function useHostCollapsibleScope({
   hostId: string | null
   own: readonly Project[]
   allProjects: readonly Project[]
-  groups: readonly ProjectGroup[]
+  groups: readonly ProjectGroupModel[]
   scratch: boolean
   noProjPinned: boolean
   includePinnedHeader: boolean
@@ -725,58 +777,6 @@ function useHostCollapsibleScope({
   return { scope, anyOpen, anyCollapsed }
 }
 
-/** Sort button for a Projects or host header; hover-revealed in manual mode, highlighted in activity mode. */
-function ProjectSortButton({
-  value,
-  onChange,
-  onOpenChange,
-  className,
-}: {
-  value: ProjectSortMode
-  onChange: (next: ProjectSortMode) => void
-  onOpenChange?: (open: boolean) => void
-  className?: string
-}) {
-  const { t } = useTranslation('sidebar')
-  const [open, setOpen] = useState(false)
-  const [mounted, setMounted] = useState(false)
-  if (open && !mounted) setMounted(true)
-  const active = value === 'activity'
-  const label = active ? t('projectSort.activeLabel') : t('projectSort.label')
-  return (
-    <DropdownMenu
-      open={open}
-      onOpenChange={(next) => {
-        setOpen(next)
-        onOpenChange?.(next)
-      }}
-      onOpenChangeComplete={(next) => {
-        if (!next) setMounted(false)
-      }}
-    >
-      <DropdownMenuTrigger
-        render={
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label={label}
-            title={label}
-            data-active={active ? '' : undefined}
-            className={cn('ui-as-chat-row__tool kettu-projects-sort', className)}
-          />
-        }
-      >
-        <Glyph icon={ArrowUpDownIcon} size={13.5} />
-      </DropdownMenuTrigger>
-      {mounted && (
-        <DropdownMenuContent align="end">
-          <ProjectSortMenuItems value={value} onChange={onChange} />
-        </DropdownMenuContent>
-      )}
-    </DropdownMenu>
-  )
-}
-
 /**
  * Activity-sorted host project list (mounted only when `projectSort === 'activity'` so manual
  * mode incurs zero session/task store subscription overhead). Subscribes to a flat shallow-compared
@@ -788,26 +788,24 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
   noProjectPinned,
   nameHints,
   shownBotIds,
-  onEdit,
+  statusMatches,
   onImport,
   onArchive,
   onRemove,
   onCreateGroup,
-  onDissolveGroup,
   hostId,
   away,
 }: {
   projects: readonly Project[]
-  groups: readonly ProjectGroup[]
+  groups: readonly ProjectGroupModel[]
   noProjectPinned: boolean
   nameHints: ReadonlyMap<string, string>
   shownBotIds: ReadonlySet<string> | undefined
-  onEdit: (project: Project) => void
+  statusMatches?: SidebarStatusMatches | null
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
   onCreateGroup: (hostId: string | null, assignProject?: Project) => void
-  onDissolveGroup: (hostId: string | null, group: ProjectGroup, projectCount: number) => void
   hostId: string | null
   away: boolean
 }) {
@@ -837,20 +835,38 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
       ),
     ),
   )
-  const entries = useMemo(
-    () =>
-      decodeHostSidebarOrder(orderTokens, projects, groups, noProjectGroup(hostId), (groupId) =>
-        projectGroupCollapseKey(hostId, groupId),
-      ),
-    [orderTokens, projects, groups, hostId],
-  )
+  const entries = useMemo(() => {
+    const decoded = decodeHostSidebarOrder(
+      orderTokens,
+      projects,
+      groups,
+      noProjectGroup(hostId),
+      (groupId) => projectGroupCollapseKey(hostId, groupId),
+    )
+    if (!statusMatches) return decoded
+    const filtered: typeof decoded = []
+    for (const entry of decoded) {
+      if (entry.kind === 'no-project') {
+        if (statusMatches.scratchHosts.has(hostId)) filtered.push(entry)
+      } else if (entry.kind === 'project') {
+        if (statusMatches.projectPaths.has(entry.project.path)) filtered.push(entry)
+      } else {
+        const matchedProjects = entry.projects.filter((project) =>
+          statusMatches.projectPaths.has(project.path),
+        )
+        if (matchedProjects.length > 0) {
+          filtered.push({ ...entry, projects: matchedProjects })
+        }
+      }
+    }
+    return filtered
+  }, [orderTokens, projects, groups, hostId, statusMatches])
   const renderProject = useCallback(
     (project: Project) => (
       <ProjectGroup
         project={project}
         hint={nameHints.get(project.path)}
         shownBotIds={shownBotIds}
-        onEdit={onEdit}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
@@ -859,7 +875,7 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
         away={away}
       />
     ),
-    [nameHints, shownBotIds, onEdit, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
+    [nameHints, shownBotIds, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
   )
   const renderNoProject = useCallback(
     () => (
@@ -867,7 +883,6 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
         project={null}
         hint={undefined}
         shownBotIds={shownBotIds}
-        onEdit={onEdit}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
@@ -876,7 +891,7 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
         away={away}
       />
     ),
-    [shownBotIds, onEdit, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
+    [shownBotIds, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
   )
   if (groups.length > 0) {
     return (
@@ -887,7 +902,6 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
         away={away}
         onToggleCollapse={toggleGroup}
         onCreateGroup={onCreateGroup}
-        onDissolveGroup={onDissolveGroup}
         renderProject={renderProject}
         renderNoProject={renderNoProject}
       />
@@ -915,18 +929,17 @@ const ActivityHostProjectList = memo(function ActivityHostProjectList({
  * above draggable projects and groups; activity mode orders No project, groups, and projects
  * together by live running/attention state and recency without mutating saved manual order.
  */
-const ProjectList = memo(function ProjectList({
+export const ProjectList = memo(function ProjectList({
   projects,
   noProjectPinned,
   projectSort,
   nameHints,
   shownBotIds,
-  onEdit,
+  statusMatches,
   onImport,
   onArchive,
   onRemove,
   onCreateGroup,
-  onDissolveGroup,
   hostId = null,
   away = false,
 }: {
@@ -935,25 +948,44 @@ const ProjectList = memo(function ProjectList({
   projectSort: ProjectSortMode
   nameHints: ReadonlyMap<string, string>
   shownBotIds: ReadonlySet<string> | undefined
-  onEdit: (project: Project) => void
+  statusMatches?: SidebarStatusMatches | null
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
   onCreateGroup: (hostId: string | null, assignProject?: Project) => void
-  onDissolveGroup: (hostId: string | null, group: ProjectGroup, projectCount: number) => void
   hostId?: string | null
   away?: boolean
 }) {
-  const groups = useProjectsStore((s) => hostProjectGroups(s.projectGroups, hostId))
+  const allGroups = useProjectsStore((s) => hostProjectGroups(s.projectGroups, hostId))
+  const groups = useMemo(() => allGroups.filter((group) => group.pinnedAt == null), [allGroups])
+  const pinnedGroupIds = useMemo(
+    () => new Set(allGroups.filter((group) => group.pinnedAt != null).map((group) => group.id)),
+    [allGroups],
+  )
   const scratch = useHasNoProjectRow(hostId)
-  const shown = useMemo(() => projects.filter((project) => project.pinnedAt == null), [projects])
+  const unpinned = useMemo(
+    () =>
+      projects.filter(
+        (project) =>
+          project.pinnedAt == null && !(project.groupId && pinnedGroupIds.has(project.groupId)),
+      ),
+    [projects, pinnedGroupIds],
+  )
+  const shown = useMemo(
+    () =>
+      statusMatches
+        ? unpinned.filter((project) => statusMatches.projectPaths.has(project.path))
+        : unpinned,
+    [unpinned, statusMatches],
+  )
+  const showNoProject =
+    !noProjectPinned && scratch && (!statusMatches || statusMatches.scratchHosts.has(hostId))
   const renderGroupedProject = useCallback(
     (project: Project, handleRef: (element: Element | null) => void) => (
       <ProjectGroup
         project={project}
         hint={nameHints.get(project.path)}
         shownBotIds={shownBotIds}
-        onEdit={onEdit}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
@@ -963,10 +995,11 @@ const ProjectList = memo(function ProjectList({
         handleRef={handleRef}
       />
     ),
-    [nameHints, shownBotIds, onEdit, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
+    [nameHints, shownBotIds, onImport, onArchive, onRemove, onCreateGroup, hostId, away],
   )
   const move = useCallback(
     (from: number, to: number) => {
+      if (statusMatches) return
       const next = computeManualProjectMove(
         shown.map((project) => project.path),
         from,
@@ -978,44 +1011,41 @@ const ProjectList = memo(function ProjectList({
         .move(next.path, next.before)
         .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
     },
-    [shown],
+    [shown, statusMatches],
   )
   if (projectSort === 'activity') {
     return (
       <ActivityHostProjectList
-        projects={shown}
+        projects={unpinned}
         groups={groups}
         noProjectPinned={noProjectPinned}
         nameHints={nameHints}
         shownBotIds={shownBotIds}
-        onEdit={onEdit}
+        statusMatches={statusMatches}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
         onCreateGroup={onCreateGroup}
-        onDissolveGroup={onDissolveGroup}
         hostId={hostId}
         away={away}
       />
     )
   }
-  const noProjectRow =
-    !noProjectPinned && scratch ? (
-      <div className="kettu-side-sortable">
-        <ProjectGroup
-          project={null}
-          hint={undefined}
-          shownBotIds={shownBotIds}
-          onEdit={onEdit}
-          onImport={onImport}
-          onArchive={onArchive}
-          onRemove={onRemove}
-          onCreateGroup={onCreateGroup}
-          hostId={hostId}
-          away={away}
-        />
-      </div>
-    ) : null
+  const noProjectRow = showNoProject ? (
+    <div className="kettu-side-sortable">
+      <ProjectGroup
+        project={null}
+        hint={undefined}
+        shownBotIds={shownBotIds}
+        onImport={onImport}
+        onArchive={onArchive}
+        onRemove={onRemove}
+        onCreateGroup={onCreateGroup}
+        hostId={hostId}
+        away={away}
+      />
+    </div>
+  ) : null
   if (groups.length > 0) {
     return (
       <>
@@ -1026,27 +1056,32 @@ const ProjectList = memo(function ProjectList({
           groups={groups}
           shownBotIds={shownBotIds}
           away={away}
+          filtered={Boolean(statusMatches)}
           onToggleCollapse={toggleGroup}
           onCreateGroup={onCreateGroup}
-          onDissolveGroup={onDissolveGroup}
           renderProject={renderGroupedProject}
         />
       </>
     )
   }
-  const movable = !away && shown.length > 1 && shown.every((p) => p.order !== undefined)
+  const movable =
+    !away && !statusMatches && shown.length > 1 && shown.every((p) => p.order !== undefined)
   return (
     <>
       {noProjectRow}
-      <SortableList onMove={move} onPress={toggleGroup}>
+      <SortableList dragPinKind="project" onMove={move} onPress={toggleGroup}>
         {shown.map((project, index) => (
-          <SortableGroup key={project.path} id={project.path} index={index} disabled={!movable}>
+          <SortableGroup
+            key={project.path}
+            id={project.path}
+            index={index}
+            disabled={!movable && away}
+          >
             {(handleRef) => (
               <ProjectGroup
                 project={project}
                 hint={nameHints.get(project.path)}
                 shownBotIds={shownBotIds}
-                onEdit={onEdit}
                 onImport={onImport}
                 onArchive={onArchive}
                 onRemove={onRemove}
@@ -1064,173 +1099,54 @@ const ProjectList = memo(function ProjectList({
 })
 
 /**
- * Single-host Projects section (when no other hosts exist or a single host is filtered):
- * hides the redundant host header and renders the standard Projects heading row with sort and add
- * controls, or lightweight connection status when the selected remote host is not online.
+ * One computer's projects in the Flat arrangement: its No project group and projects with no
+ * heading, marked with the computer so hovering a row can point out the rest of its rows.
  */
-const SingleHostProjects = memo(function SingleHostProjects({
+export const FlatHostProjects = memo(function FlatHostProjects({
   hostId,
   projects,
-  allProjects,
   nameHints,
   shownBotIds,
-  onEdit,
+  statusMatches,
   onImport,
   onArchive,
   onRemove,
   onCreateGroup,
-  onDissolveGroup,
 }: {
   hostId: string | null
   projects: readonly Project[]
-  allProjects: readonly Project[]
   nameHints: ReadonlyMap<string, string>
   shownBotIds: ReadonlySet<string> | undefined
-  onEdit: (project: Project) => void
+  statusMatches?: SidebarStatusMatches | null
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
   onCreateGroup: (hostId: string | null, assignProject?: Project) => void
-  onDissolveGroup: (hostId: string | null, group: ProjectGroup, projectCount: number) => void
 }) {
-  const { t } = useTranslation('sidebar')
-  const remoteHost = useOtherHost(hostId)
-  const away = isAway(remoteHost?.connection ?? null)
+  const away = isAway(useOtherHost(hostId)?.connection ?? null)
   const own = useMemo(
     () => projects.filter((project) => hostOfPath(project.path) === hostId),
     [projects, hostId],
   )
-  const groups = useProjectsStore((s) => hostProjectGroups(s.projectGroups, hostId))
-  const canManageGroups = useProjectsStore(
-    (s) => !away && canManageProjectGroups(s.projectGroups, hostId),
-  )
-  const projectSort = useViewStore((s) => s.projectSort)
-  const [sortOpen, setSortOpen] = useState(false)
-  const [labelMenuOpen, setLabelMenuOpen] = useState(false)
-  const [labelMenuMounted, setLabelMenuMounted] = useState(false)
-  const scratch = useHasNoProjectRow(hostId)
   const pinned = useProjectsStore((s) => noProjectPinned(s.noProjects, hostId))
-  const {
-    scope: groupScope,
-    anyOpen,
-    anyCollapsed,
-  } = useHostCollapsibleScope({
-    hostId,
-    own,
-    allProjects,
-    groups,
-    scratch,
-    noProjPinned: pinned,
-    includePinnedHeader: true,
-    includePinnedFolders: true,
-  })
-  const hasCollapsibleGroups = groupScope.allKeys.length > 0
-  const showState = remoteHost !== null && remoteHost.connection.state !== 'online'
-  const showSortControl = own.length > 0 || scratch || groups.length > 0 || projectSort !== 'manual'
-  const hasContextMenu = showSortControl || canManageGroups || hasCollapsibleGroups
-  const headerBar = (
-    <div
-      data-kettu-slot="sidebar-group"
-      className="ui-as-side__label kettu-projects-label"
-      data-menu={sortOpen || labelMenuOpen || undefined}
-    >
-      <span>{t('nav.projects')}</span>
-      {showState ? (
-        <span className="kettu-projects-state">
-          <HostStateText host={remoteHost} />
-        </span>
-      ) : (
-        <span className="kettu-projects-tools">
-          {showSortControl && (
-            <ProjectSortButton
-              value={projectSort}
-              onChange={setProjectSort}
-              onOpenChange={setSortOpen}
-            />
-          )}
-          {hasCollapsibleGroups && (
-            <ToggleAllGroupsButton
-              anyOpen={anyOpen}
-              onToggle={() => setAllGroupsCollapsed(groupScope.allKeys, anyOpen)}
-            />
-          )}
-          <LocateCurrentSessionButton />
-          {!away && <AddProjectButton hostId={hostId} />}
-        </span>
-      )}
-    </div>
-  )
+  const projectSort = useViewStore((s) => s.projectSort)
   return (
-    <div className="ui-as-side__group" role="group" aria-label={t('nav.projects')}>
-      {hasContextMenu ? (
-        <ContextMenu
-          onOpenChange={(open) => {
-            setLabelMenuOpen(open)
-            if (open) setLabelMenuMounted(true)
-          }}
-          onOpenChangeComplete={(open) => {
-            if (!open) setLabelMenuMounted(false)
-          }}
-        >
-          <ContextMenuTrigger render={headerBar} />
-          {labelMenuMounted && (
-            <ContextMenuContent>
-              {showSortControl && (
-                <ProjectSortMenuItems value={projectSort} onChange={setProjectSort} />
-              )}
-              {showSortControl && (canManageGroups || hasCollapsibleGroups) && (
-                <DropdownMenuSeparator />
-              )}
-              {canManageGroups && (
-                <DropdownMenuItem onClick={() => onCreateGroup(hostId)}>
-                  <MenuGlyph icon={Layers01Icon} />
-                  {t('projectGroup.menu.newGroup')}
-                </DropdownMenuItem>
-              )}
-              {hasCollapsibleGroups && (
-                <>
-                  <DropdownMenuItem
-                    disabled={!anyOpen}
-                    onClick={() => setAllGroupsCollapsed(groupScope.allKeys, true)}
-                  >
-                    <MenuGlyph icon={UnfoldLessIcon} />
-                    {t('nav.collapseAllGroups')}
-                  </DropdownMenuItem>
-                  <DropdownMenuItem
-                    disabled={!anyCollapsed}
-                    onClick={() => setAllGroupsCollapsed(groupScope.allKeys, false)}
-                  >
-                    <MenuGlyph icon={UnfoldMoreIcon} />
-                    {t('nav.expandAllGroups')}
-                  </DropdownMenuItem>
-                </>
-              )}
-            </ContextMenuContent>
-          )}
-        </ContextMenu>
-      ) : (
-        headerBar
-      )}
-      {own.length === 0 &&
-        groups.length === 0 &&
-        !scratch &&
-        (hostId === null ? (
-          <span className="ui-as-side__empty">{t('nav.empty')}</span>
-        ) : (
-          <HostEmpty />
-        ))}
+    <div
+      className="kettu-flat-host"
+      data-row-host={hostGroup(hostId)}
+      data-away={away || undefined}
+    >
       <ProjectList
         projects={own}
         noProjectPinned={pinned}
         projectSort={projectSort}
         nameHints={nameHints}
         shownBotIds={shownBotIds}
-        onEdit={onEdit}
+        statusMatches={statusMatches}
         onImport={onImport}
         onArchive={onArchive}
         onRemove={onRemove}
         onCreateGroup={onCreateGroup}
-        onDissolveGroup={onDissolveGroup}
         hostId={hostId}
         away={away}
       />
@@ -1239,23 +1155,242 @@ const SingleHostProjects = memo(function SingleHostProjects({
 })
 
 /**
+ * The Projects section with one computer shown, or every computer's in the Flat arrangement
+ * (`flatHosts`): its heading, the pins above a hairline, then the projects. With one computer
+ * the heading says when a remote one is not online; Flat lists this computer's projects first,
+ * then the others' by computer name, offline ones last.
+ */
+const SingleHostProjects = memo(function SingleHostProjects({
+  hostId,
+  flatHosts = null,
+  away: awayHosts,
+  projects,
+  allProjects,
+  nameHints,
+  shownBotIds,
+  statusMatches,
+  hasMatches = true,
+  onImport,
+  onArchive,
+  onRemove,
+  onCreateGroup,
+}: {
+  hostId: string | null
+  flatHosts?: readonly (string | null)[] | null
+  away?: readonly string[]
+  projects: readonly Project[]
+  allProjects: readonly Project[]
+  nameHints: ReadonlyMap<string, string>
+  shownBotIds: ReadonlySet<string> | undefined
+  statusMatches?: SidebarStatusMatches | null
+  /** Flat only: whether anything across the shown computers matches the status filters. */
+  hasMatches?: boolean
+  onImport: (project: Project) => void
+  onArchive: (project: Project) => void
+  onRemove: (project: Project) => void
+  onCreateGroup: (hostId: string | null, assignProject?: Project) => void
+}) {
+  const { t } = useTranslation('sidebar')
+  const flat = flatHosts !== null
+  const remoteHost = useOtherHost(flat ? null : hostId)
+  const away = isAway(remoteHost?.connection ?? null)
+  const pinsHosts = useMemo(() => flatHosts ?? [hostId], [flatHosts, hostId])
+  const own = useMemo(
+    () =>
+      projects.filter((project) =>
+        flat ? pinsHosts.includes(hostOfPath(project.path)) : hostOfPath(project.path) === hostId,
+      ),
+    [projects, hostId, flat, pinsHosts],
+  )
+  const groups = useProjectsStore((s) =>
+    flat ? EMPTY_PROJECT_GROUPS : hostProjectGroups(s.projectGroups, hostId),
+  )
+  const canManageGroups = useProjectsStore(
+    (s) => !flat && !away && canManageProjectGroups(s.projectGroups, hostId),
+  )
+  const projectSort = useViewStore((s) => s.projectSort)
+  const [viewOpen, setViewOpen] = useState(false)
+  const [labelMenuOpen, setLabelMenuOpen] = useState(false)
+  const [labelMenuMounted, setLabelMenuMounted] = useState(false)
+  const scratch = useHasNoProjectRow(hostId)
+  const pinned = useProjectsStore((s) => noProjectPinned(s.noProjects, hostId))
+  const visibleOwn = useMemo(
+    () =>
+      statusMatches ? own.filter((project) => statusMatches.projectPaths.has(project.path)) : own,
+    [own, statusMatches],
+  )
+  const visibleGroups = useMemo(() => {
+    if (!statusMatches) return groups
+    const activeGroupIds = new Set(
+      visibleOwn.filter((project) => project.pinnedAt == null).map((project) => project.groupId),
+    )
+    return groups.filter((group) => activeGroupIds.has(group.id))
+  }, [groups, statusMatches, visibleOwn])
+  const visibleScratch = scratch && (!statusMatches || statusMatches.scratchHosts.has(hostId))
+  const hostScope = useHostCollapsibleScope({
+    hostId,
+    own: visibleOwn,
+    allProjects,
+    groups: visibleGroups,
+    scratch: visibleScratch,
+    noProjPinned: pinned,
+    includePinnedHeader: false,
+    includePinnedFolders: true,
+  })
+  const flatScope = useFlatCollapsibleScope(flatHosts, projects, statusMatches)
+  const { scope: groupScope, anyOpen } = flat ? flatScope : hostScope
+  const showState = !flat && remoteHost !== null && remoteHost.connection.state !== 'online'
+  // The computers Open project… reaches: every online one in Flat, else this one.
+  const openHosts = useMemo(
+    () =>
+      flat
+        ? pinsHosts.filter((h) => h === null || !(awayHosts ?? []).includes(h))
+        : away
+          ? []
+          : [hostId],
+    [flat, pinsHosts, awayHosts, away, hostId],
+  )
+  const sortScope = useHeadingSortScope({
+    hosts: pinsHosts,
+    projects: own,
+    statusMatches,
+    pinned: false,
+  })
+  const headingMenu = () => (
+    <ProjectsHeadingMenuItems
+      sort={sortScope}
+      collapse={{ keys: groupScope.allKeys, anyOpen }}
+      onNewGroup={canManageGroups ? () => onCreateGroup(hostId) : undefined}
+      importHostId={flat ? null : away ? undefined : hostId}
+    />
+  )
+  const hasVisibleUnpinnedEntries =
+    visibleOwn.some((project) => project.pinnedAt == null) || (!pinned && visibleScratch)
+  const projectGroupsMap = useProjectsStore((s) => s.projectGroups)
+  const ownUnpinnedCount = useMemo(() => {
+    const pinnedGroupKeys = new Set<string>()
+    for (const h of pinsHosts) {
+      for (const g of hostProjectGroups(projectGroupsMap, h)) {
+        if (g.pinnedAt != null) pinnedGroupKeys.add(`${h ?? ''}:${g.id}`)
+      }
+    }
+    return own.filter(
+      (project) =>
+        project.pinnedAt == null &&
+        !(
+          project.groupId &&
+          pinnedGroupKeys.has(`${hostOfPath(project.path) ?? ''}:${project.groupId}`)
+        ),
+    ).length
+  }, [own, pinsHosts, projectGroupsMap])
+  const headerBar = (
+    <div
+      data-kettu-slot="sidebar-group"
+      className="ui-as-side__label kettu-projects-label"
+      data-menu={viewOpen || labelMenuOpen || undefined}
+    >
+      <span className="inline-flex min-w-0 items-baseline">
+        <span>{t('nav.projects')}</span>
+        {ownUnpinnedCount > 0 && (
+          <span className="kettu-projects-label__count">{ownUnpinnedCount}</span>
+        )}
+      </span>
+      <FilterChip />
+      {showState ? (
+        <span className="kettu-projects-state">
+          <HostStateText host={remoteHost} />
+        </span>
+      ) : (
+        <span className="kettu-projects-tools">
+          <ProjectsHeadingTools hosts={openHosts} menu={headingMenu} onOpenChange={setViewOpen} />
+        </span>
+      )}
+    </div>
+  )
+  return (
+    <div className="ui-as-side__group" role="group" aria-label={t('nav.projects')}>
+      <ContextMenu
+        onOpenChange={(open) => {
+          setLabelMenuOpen(open)
+          if (open) setLabelMenuMounted(true)
+        }}
+        onOpenChangeComplete={(open) => {
+          if (!open) setLabelMenuMounted(false)
+        }}
+      >
+        <ContextMenuTrigger render={headerBar} />
+        {labelMenuMounted && <ContextMenuContent>{headingMenu()}</ContextMenuContent>}
+      </ContextMenu>
+      {flatHosts ? (
+        <>
+          {!hasMatches && <span className="ui-as-side__empty">{t('view.noMatches')}</span>}
+          {flatHosts.map((flatHost) => (
+            <FlatHostProjects
+              key={flatHost ?? THIS_COMPUTER}
+              hostId={flatHost}
+              projects={projects}
+              nameHints={nameHints}
+              shownBotIds={shownBotIds}
+              statusMatches={statusMatches}
+              onImport={onImport}
+              onArchive={onArchive}
+              onRemove={onRemove}
+              onCreateGroup={onCreateGroup}
+            />
+          ))}
+        </>
+      ) : (
+        <>
+          {statusMatches
+            ? !hasVisibleUnpinnedEntries && (
+                <span className="ui-as-side__empty">{t('view.noMatches')}</span>
+              )
+            : own.length === 0 &&
+              groups.length === 0 &&
+              !scratch &&
+              (hostId === null ? (
+                <span className="ui-as-side__empty">{t('nav.empty')}</span>
+              ) : (
+                <HostEmpty hostId={hostId} />
+              ))}
+          <div data-row-host={hostGroup(hostId)}>
+            <ProjectList
+              projects={own}
+              noProjectPinned={pinned}
+              projectSort={projectSort}
+              nameHints={nameHints}
+              shownBotIds={shownBotIds}
+              statusMatches={statusMatches}
+              onImport={onImport}
+              onArchive={onArchive}
+              onRemove={onRemove}
+              onCreateGroup={onCreateGroup}
+              hostId={hostId}
+              away={away}
+            />
+          </div>
+        </>
+      )}
+    </div>
+  )
+})
+
+/**
  * One host in the all-hosts view: its heading, the only one, over its Bots, its pins and its
  * projects, each a block of rows with no title of its own.
  */
-const HostSection = memo(function HostSection({
+export const HostSection = memo(function HostSection({
   hostId,
   index,
   projects,
   allProjects,
   nameHints,
   shownBotIds,
-  includePins = true,
-  onEdit,
+  statusMatches,
   onImport,
   onArchive,
   onRemove,
   onCreateGroup,
-  onDissolveGroup,
 }: {
   hostId: string | null
   index: number
@@ -1263,13 +1398,11 @@ const HostSection = memo(function HostSection({
   allProjects: readonly Project[]
   nameHints: ReadonlyMap<string, string>
   shownBotIds: ReadonlySet<string> | undefined
-  includePins?: boolean
-  onEdit: (project: Project) => void
+  statusMatches?: SidebarStatusMatches | null
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
   onCreateGroup: (hostId: string | null, assignProject?: Project) => void
-  onDissolveGroup: (hostId: string | null, group: ProjectGroup, projectCount: number) => void
 }) {
   const { t } = useTranslation(['sidebar', 'bots', 'settings'])
   const away = isAway(useOtherHost(hostId)?.connection ?? null)
@@ -1277,7 +1410,12 @@ const HostSection = memo(function HostSection({
     () => projects.filter((project) => hostOfPath(project.path) === hostId),
     [projects, hostId],
   )
-  const groups = useProjectsStore((s) => hostProjectGroups(s.projectGroups, hostId))
+  const allGroups = useProjectsStore((s) => hostProjectGroups(s.projectGroups, hostId))
+  const groups = useMemo(() => allGroups.filter((group) => group.pinnedAt == null), [allGroups])
+  const pinnedGroupIds = useMemo(
+    () => new Set(allGroups.filter((group) => group.pinnedAt != null).map((group) => group.id)),
+    [allGroups],
+  )
   const canCreateGroup = useProjectsStore(
     (s) => !away && canManageProjectGroups(s.projectGroups, hostId),
   )
@@ -1286,31 +1424,38 @@ const HostSection = memo(function HostSection({
   )
   const projectSort = useViewStore((s) => s.projectSort)
   const scratch = useHasNoProjectRow(hostId)
-  const pinned = useProjectsStore((s) => noProjectPinned(s.noProjects, hostId))
-  const pinnedRows = useSessionsStore((s) =>
-    pinnedSummaries(s.byId).some(
-      (summary) =>
-        summary.archivedAt == null &&
-        isGloballyPinned(summary) &&
-        hostOfSession(summary) === hostId &&
-        !isSessionInArchivedProject(summary, allProjects),
-    ),
-  )
-  const pinnedTaskRows = useTasksStore((s) =>
-    pinnedTasks(s.summaries).some((task) => {
-      if (hostOfPath(task.projectPath) !== hostId) return false
-      const owner = findProjectForPath(allProjects, task.projectPath)
-      return !(owner && isProjectArchived(owner))
+  const noProjectEntry = useProjectsStore((s) => s.noProjects[noProjectKey(hostId)])
+  const pinned = noProjectEntry?.pinnedAt != null
+  const noProjHostPinned = pinned && noProjectEntry?.pinScope !== 'sidebar'
+  const noProjSidebarPinned = pinned && noProjectEntry?.pinScope === 'sidebar'
+  const remoteBotBackups = useConfigSyncStore((s) => s.state?.remoteBotBackups)
+  const botGroupsByHost = useBotGroupsStore((s) => s.byHost)
+  const { remainingBotCount, hasGlobalPinnedBots } = useBotsStore(
+    useShallow((s) => {
+      if (!s.loaded) return { remainingBotCount: 0, hasGlobalPinnedBots: false }
+      const visible = visibleBotsForHost({
+        byId: s.byId,
+        homes: s.homes,
+        hostId,
+        remoteBotBackups,
+        away,
+      })
+      let rem = 0
+      let glob =
+        botGroupsByHost[hostId ?? '']?.groups.some((group) => group.pinnedAt != null) ?? false
+      for (const bot of visible) {
+        if (isBotInTopPinned(botGroupsByHost, hostId, bot.id, true)) glob = true
+        else rem++
+      }
+      return { remainingBotCount: rem, hasGlobalPinnedBots: glob }
     }),
   )
-  const remoteBotBackups = useConfigSyncStore((s) => s.state?.remoteBotBackups)
-  const botCount = useBotsStore((s) =>
-    s.loaded
-      ? visibleBotsForHost({ byId: s.byId, homes: s.homes, hostId, remoteBotBackups, away }).length
-      : 0,
-  )
+  const hasUnpinnedBotGroup =
+    botGroupsByHost[hostId ?? '']?.groups.some((group) => group.pinnedAt == null) ?? false
+  const botCount = remainingBotCount + (hasUnpinnedBotGroup ? 1 : 0)
   const otherHost = useOtherHost(hostId)
   const wslHost = otherHost?.wsl ? otherHost : null
+  const sshHost = otherHost?.ssh ? otherHost : null
   const key = hostGroup(hostId)
   const open = useViewStore((s) => !s.collapsedProjects[key])
   const label = useHostLabel(hostId)
@@ -1320,25 +1465,87 @@ const HostSection = memo(function HostSection({
     () => (hostId !== null && away ? [hostId] : undefined),
     [hostId, away],
   )
-  const hasPinnedRows = pinnedRows || pinnedTaskRows
+  const visibleOwn = useMemo(
+    () =>
+      statusMatches ? own.filter((project) => statusMatches.projectPaths.has(project.path)) : own,
+    [own, statusMatches],
+  )
+  const visibleGroups = useMemo(() => {
+    if (!statusMatches) return groups
+    const activeGroupIds = new Set(
+      visibleOwn.filter((project) => project.pinnedAt == null).map((project) => project.groupId),
+    )
+    return groups.filter((group) => activeGroupIds.has(group.id))
+  }, [groups, statusMatches, visibleOwn])
+  const visibleScratch = scratch && (!statusMatches || statusMatches.scratchHosts.has(hostId))
+  const sortHosts = useMemo(() => [hostId], [hostId])
+  const hasHostPinnedSession = useSessionsStore((s) =>
+    pinnedSummaries(s.byId).some(
+      (summary) =>
+        summary.archivedAt == null &&
+        isHostPinned(summary) &&
+        hostOfSession(summary) === hostId &&
+        !isSessionInArchivedProject(summary, allProjects),
+    ),
+  )
+  const hasSidebarPinnedSession = useSessionsStore((s) =>
+    pinnedSummaries(s.byId).some(
+      (summary) =>
+        summary.archivedAt == null &&
+        summary.pinScope === 'sidebar' &&
+        hostOfSession(summary) === hostId &&
+        !isSessionInArchivedProject(summary, allProjects),
+    ),
+  )
+  const hasHostPinnedTask = useTasksStore((s) =>
+    pinnedTasks(s.summaries).some((task) => {
+      if (!isHostPinned(task) || hostOfPath(task.projectPath) !== hostId) return false
+      const owner = findProjectForPath(allProjects, task.projectPath)
+      return !(owner && isProjectArchived(owner))
+    }),
+  )
+  const hasSidebarPinnedTask = useTasksStore((s) =>
+    pinnedTasks(s.summaries).some((task) => {
+      if (task.pinScope !== 'sidebar' || hostOfPath(task.projectPath) !== hostId) return false
+      const owner = findProjectForPath(allProjects, task.projectPath)
+      return !(owner && isProjectArchived(owner))
+    }),
+  )
+  const hasPinnedRows = hasHostPinnedSession || hasHostPinnedTask
   const hasPins =
-    own.some((project) => project.pinnedAt != null) || (scratch && pinned) || hasPinnedRows
-  const hasShownPins = includePins && hasPins
+    visibleOwn.some((project) => project.pinnedAt != null && project.pinScope !== 'sidebar') ||
+    (visibleScratch && noProjHostPinned) ||
+    hasPinnedRows
+  const hasShownPins = hasPins
   const hasProjects =
-    own.some((project) => project.pinnedAt == null) || groups.length > 0 || (scratch && !pinned)
-  const {
-    scope: hostGroupScope,
-    anyOpen: anyHostGroupOpen,
-    anyCollapsed: anyHostGroupCollapsed,
-  } = useHostCollapsibleScope({
+    visibleOwn.some(
+      (project) =>
+        project.pinnedAt == null && !(project.groupId && pinnedGroupIds.has(project.groupId)),
+    ) ||
+    visibleGroups.length > 0 ||
+    (visibleScratch && !pinned)
+  const hasAnythingInTopPinned =
+    hasGlobalPinnedBots ||
+    pinnedGroupIds.size > 0 ||
+    own.some((project) => project.pinnedAt != null && project.pinScope === 'sidebar') ||
+    noProjSidebarPinned ||
+    hasSidebarPinnedSession ||
+    hasSidebarPinnedTask
+  const { scope: hostGroupScope, anyOpen: anyHostGroupOpen } = useHostCollapsibleScope({
     hostId,
-    own,
+    own: visibleOwn,
     allProjects,
-    groups,
-    scratch,
+    groups: visibleGroups,
+    scratch: visibleScratch,
     noProjPinned: pinned,
     includePinnedHeader: false,
-    includePinnedFolders: includePins,
+    includePinnedFolders: true,
+  })
+  const sortScope = useHeadingSortScope({
+    hosts: sortHosts,
+    projects: own,
+    statusMatches,
+    pinned: canSortPinned && hasPinnedRows,
   })
   const startSession = () => {
     // As New session's host picker does: the host's first project, or No project without one.
@@ -1348,39 +1555,21 @@ const HostSection = memo(function HostSection({
   }
   const menu = () => (
     <>
-      <LocateSessionMenuItem />
+      <HeadingViewMenuItems
+        sort={sortScope}
+        collapse={{ keys: hostGroupScope.allKeys, anyOpen: anyHostGroupOpen }}
+        onNewGroup={canCreateGroup ? () => onCreateGroup(hostId) : undefined}
+        separateCollapse={false}
+      />
       <DropdownMenuSeparator />
-      <ProjectSortMenuItems value={projectSort} onChange={setProjectSort} />
-      {includePins && canSortPinned && hasPinnedRows && (
-        <>
-          <DropdownMenuSeparator />
-          <HostPinnedSortMenuItems />
-        </>
-      )}
-      <DropdownMenuSeparator />
-      <SidebarPinsMenu />
-      <DropdownMenuSeparator />
-      {canCreateGroup && (
-        <DropdownMenuItem onClick={() => onCreateGroup(hostId)}>
-          <MenuGlyph icon={Layers01Icon} />
-          {t('projectGroup.menu.newGroup')}
-        </DropdownMenuItem>
-      )}
       <DropdownMenuItem
-        disabled={hostGroupScope.allKeys.length === 0 || !anyHostGroupOpen}
-        onClick={() => setAllGroupsCollapsed(hostGroupScope.allKeys, true)}
+        onClick={() =>
+          switchHost(hostId ?? THIS_COMPUTER, otherHost?.connection.state === 'connecting')
+        }
       >
-        <MenuGlyph icon={UnfoldLessIcon} />
-        {t('nav.collapseAllGroups')}
+        <MenuGlyph icon={ViewIcon} />
+        {t('rowMenu.showOnlyHost')}
       </DropdownMenuItem>
-      <DropdownMenuItem
-        disabled={hostGroupScope.allKeys.length === 0 || !anyHostGroupCollapsed}
-        onClick={() => setAllGroupsCollapsed(hostGroupScope.allKeys, false)}
-      >
-        <MenuGlyph icon={UnfoldMoreIcon} />
-        {t('nav.expandAllGroups')}
-      </DropdownMenuItem>
-      <DropdownMenuSeparator />
       {wslHost && wslHost.connection.state !== 'stopped' && (
         <DropdownMenuItem
           onClick={() =>
@@ -1389,20 +1578,38 @@ const HostSection = memo(function HostSection({
               : window.kettu.hosts.disconnectWsl(wslHost.id))
           }
         >
-          <MenuGlyph icon={Settings02Icon} />
+          <MenuGlyph
+            icon={wslHost.connection.state === 'offline' ? Link01Icon : WifiDisconnected01Icon}
+          />
           {wslHost.connection.state === 'offline'
             ? t('settings:hosts.page.wsl.wake')
             : t('settings:hosts.page.wsl.disconnect')}
         </DropdownMenuItem>
       )}
+      {sshHost && sshHost.connection.state !== 'stopped' && (
+        <DropdownMenuItem
+          onClick={() =>
+            void (sshHost.connection.state === 'offline'
+              ? window.kettu.hosts.reconnect(sshHost.id)
+              : window.kettu.hosts.disconnect(sshHost.id))
+          }
+        >
+          <MenuGlyph
+            icon={sshHost.connection.state === 'offline' ? Link01Icon : WifiDisconnected01Icon}
+          />
+          {sshHost.connection.state === 'offline'
+            ? t(
+                sshHost.connection.sshPaused || sshHost.connection.disconnected
+                  ? 'settings:hosts.page.ssh.connect'
+                  : 'settings:hosts.page.ssh.reconnect',
+              )
+            : t('settings:hosts.page.ssh.disconnect')}
+        </DropdownMenuItem>
+      )}
       {hostId !== null && <RemoteDesktopMenuItem hostId={hostId} hostName={label} online={!away} />}
-      <DropdownMenuItem
-        onClick={() =>
-          hostId === null ? openSettings('hosts') : openSettingsItem('hosts', hostId)
-        }
-      >
+      <DropdownMenuItem onClick={() => openComputerSettings(hostId)}>
         <MenuGlyph icon={Settings02Icon} />
-        {t('hosts.settings')}
+        {t('rowMenu.hostSettings')}
       </DropdownMenuItem>
     </>
   )
@@ -1421,17 +1628,25 @@ const HostSection = memo(function HostSection({
         <MenuGlyph icon={FolderAddIcon} />
         {t('nav.openProject')}
       </DropdownMenuItem>
+      <DropdownMenuItem onClick={() => openSessionImportDialog({ scope: 'all', hostId })}>
+        <MenuGlyph icon={InboxDownloadIcon} />
+        {t('rowMenu.importSessions')}
+      </DropdownMenuItem>
     </DropdownMenuGroup>
   )
+
+  if (statusMatches && botCount === 0 && !hasShownPins && !hasProjects) {
+    return null
+  }
 
   return (
     <SortableGroup
       id={key}
       index={index}
-      disabled={false}
+      disabled={Boolean(statusMatches)}
       as="section"
       label={label}
-      className="ui-as-side__group kettu-host-section"
+      className={cn('ui-as-side__group kettu-host-section', open && 'kettu-host-section--open')}
     >
       {(handleRef) => (
         <>
@@ -1440,59 +1655,69 @@ const HostSection = memo(function HostSection({
             open={open}
             onToggle={handleToggle}
             handleRef={handleRef}
+            bots={!open && <HostFoldAvatars hostId={hostId} away={away} />}
             status={
-              !open && (
-                <FoldedHostStatus
-                  hostId={hostId}
-                  projects={own}
-                  away={away}
-                  includePins={includePins}
-                />
-              )
+              !open && <FoldedHostStatus hostId={hostId} projects={own} away={away} includeBots />
             }
             menu={menu}
             addMenu={away ? undefined : addMenu}
           />
-          {open && (botCount > 0 || hasShownPins || hasProjects || !hasPins) && (
-            <div className="kettu-host-body">
-              <HostBots hostId={hostId} away={away} />
-              {includePins && (
-                <PinnedGroup
+          <SidebarFold open={open}>
+            {(botCount > 0 || hasShownPins || hasProjects || (!statusMatches && !hasPins)) && (
+              <div className="kettu-host-body" data-row-host={key}>
+                <HostBots hostId={hostId} away={away} />
+                <HostPinnedGroup
                   projects={own}
                   allProjects={allProjects}
-                  nameHints={nameHints}
                   shownBotIds={shownBotIds}
                   hostId={hostId}
                   away={hostAwayList}
-                  onEdit={onEdit}
-                  onImport={onImport}
-                  onArchive={onArchive}
-                  onRemove={onRemove}
-                  onCreateGroup={onCreateGroup}
+                  statusMatches={statusMatches}
+                  renderProject={(project, folderHost, folderAway, projectHandleRef) => (
+                    <ProjectGroup
+                      project={project}
+                      hint={project ? nameHints.get(project.path) : undefined}
+                      shownBotIds={shownBotIds}
+                      onImport={onImport}
+                      onArchive={onArchive}
+                      onRemove={onRemove}
+                      onCreateGroup={onCreateGroup}
+                      hostId={folderHost}
+                      away={folderAway}
+                      handleRef={projectHandleRef}
+                    />
+                  )}
                 />
-              )}
-              {hasProjects && (
-                <div className="kettu-host-projects" role="group" aria-label={t('nav.projects')}>
-                  <ProjectList
-                    projects={own}
-                    noProjectPinned={pinned}
-                    projectSort={projectSort}
-                    nameHints={nameHints}
-                    shownBotIds={shownBotIds}
-                    onEdit={onEdit}
-                    onImport={onImport}
-                    onArchive={onArchive}
-                    onRemove={onRemove}
-                    onCreateGroup={onCreateGroup}
-                    onDissolveGroup={onDissolveGroup}
-                    hostId={hostId}
-                    away={away}
-                  />
-                </div>
-              )}
-              {botCount === 0 && !hasPins && !hasProjects && <HostEmpty />}
-            </div>
-          )}
+                {hasProjects && (
+                  <div className="kettu-host-projects" role="group" aria-label={t('nav.projects')}>
+                    <ProjectList
+                      projects={own}
+                      noProjectPinned={pinned}
+                      projectSort={projectSort}
+                      nameHints={nameHints}
+                      shownBotIds={shownBotIds}
+                      statusMatches={statusMatches}
+                      onImport={onImport}
+                      onArchive={onArchive}
+                      onRemove={onRemove}
+                      onCreateGroup={onCreateGroup}
+                      hostId={hostId}
+                      away={away}
+                    />
+                  </div>
+                )}
+                {!statusMatches &&
+                  botCount === 0 &&
+                  !hasPins &&
+                  !hasProjects &&
+                  (hasAnythingInTopPinned ? (
+                    <span className="ui-as-side__empty">{t('hosts.allInPinned')}</span>
+                  ) : (
+                    <HostEmpty hostId={hostId} />
+                  ))}
+              </div>
+            )}
+          </SidebarFold>
           {projectDialog}
         </>
       )}
@@ -1501,7 +1726,7 @@ const HostSection = memo(function HostSection({
 })
 
 /** Locate the session in front, from a host's menu; off while the list cannot show it. */
-function LocateSessionMenuItem() {
+export function LocateSessionMenuItem() {
   const { t } = useTranslation('sidebar')
   const { availability } = useActiveSessionLocateState()
   return (
@@ -1513,7 +1738,7 @@ function LocateSessionMenuItem() {
 }
 
 /** How pinned sessions sort, from a host's menu: one choice for every host's pins. */
-function HostPinnedSortMenuItems() {
+export function HostPinnedSortMenuItems() {
   const { t } = useTranslation('sidebar')
   const value = useProjectsStore(
     (s) => s.noProjects[noProjectKey(null)]?.pinnedSessionSort ?? 'pin',
@@ -1532,208 +1757,14 @@ function HostPinnedSortMenuItems() {
   )
 }
 
-/** Where multi-computer pinned items appear, from the Pinned or host menu. */
-function SidebarPinsMenu() {
-  const value = useSettingsStore((s) => s.settings.appearance.sidebarPins)
-  return (
-    <SidebarPinsMenuItems
-      value={value}
-      onChange={(next) => {
-        useSettingsStore
-          .getState()
-          .update({ appearance: { sidebarPins: next } })
-          .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
-      }}
-    />
-  )
-}
-
-type FoldedHostStatusTuple = readonly [
-  kind: FolderIndicatorKind | null,
-  waiting: number,
-  running: number,
-  starting: number,
-  background: number,
-  failed: number,
-  interrupted: number,
-  unread: number,
-  hasWaiting: boolean,
-  hasRunning: boolean,
-  rowRunning: boolean,
-  rowStarting: boolean,
-  hasRowBg: boolean,
-  bgCommands: number,
-  bgSubagents: number,
-  bgMonitors: number,
-  bgScheduled: number,
-  bgUnnamed: boolean,
-]
-
-const EMPTY_FOLDED_HOST_TUPLE: FoldedHostStatusTuple = [
-  null,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  0,
-  false,
-  false,
-  false,
-  false,
-  false,
-  -1,
-  0,
-  0,
-  0,
-  false,
-]
-
-/** A folded host's most urgent status across its sessions and tasks, as a folded project shows. */
-const FoldedHostStatus = memo(function FoldedHostStatus({
-  hostId,
-  projects,
-  away,
-  includePins = true,
-}: {
-  hostId: string | null
-  projects: readonly Project[]
-  away: boolean
-  includePins?: boolean
-}) {
-  const { t } = useTranslation('sidebar')
-  const allProjects = useProjectsStore((s) => s.projects)
-  const noProjPinned = useProjectsStore((s) => noProjectPinned(s.noProjects, hostId))
-  const scopedProjects = useMemo(
-    () => (includePins ? projects : projects.filter((project) => project.pinnedAt == null)),
-    [includePins, projects],
-  )
-  const folders = useMemo(() => scopedProjects.flatMap(projectFolders), [scopedProjects])
-  const tasks = useTasksStore(
-    useShallow((s) => [
-      ...listedTasks(s.summaries, folders),
-      ...(includePins
-        ? pinnedTasks(s.summaries).filter((task) => hostOfPath(task.projectPath) === hostId)
-        : []),
-    ]),
-  )
-  const [
-    kind,
-    waiting,
-    running,
-    starting,
-    background,
-    failed,
-    interrupted,
-    unread,
-    hasWaiting,
-    hasRunning,
-    rowRunning,
-    rowStarting,
-    hasRowBg,
-    bgCommands,
-    bgSubagents,
-    bgMonitors,
-    bgScheduled,
-    bgUnnamed,
-  ] = useSessionsStore(
-    useShallow((s): FoldedHostStatusTuple => {
-      const next = collapsedFolderStatus(
-        [
-          ...(includePins
-            ? pinnedTree(s.byId).filter((node) => hostOfSession(node.summary) === hostId)
-            : []),
-          ...(includePins || !noProjPinned ? sessionTree(s.byId, null, hostId) : []),
-          ...scopedProjects.flatMap((project) => projectSessionTree(s.byId, project, allProjects)),
-        ],
-        { collapsed: true, away, tasks },
-      )
-      if (!next) return EMPTY_FOLDED_HOST_TUPLE
-      const bg = next.background
-      return [
-        next.kind,
-        next.counts.waiting,
-        next.counts.running,
-        next.counts.starting,
-        next.counts.background,
-        next.counts.failed,
-        next.counts.interrupted,
-        next.counts.unread,
-        next.hasWaiting,
-        next.hasRunning,
-        next.row.running,
-        next.row.starting,
-        next.row.background !== null,
-        bg ? bg.commands : -1,
-        bg ? bg.subagents : 0,
-        bg?.monitors ?? 0,
-        bg?.scheduled ?? 0,
-        Boolean(bg?.unnamed),
-      ]
-    }),
-  )
-  const status = useMemo<FolderStatus | null>(() => {
-    if (!kind) return null
-    const bgObj =
-      bgCommands >= 0
-        ? {
-            commands: bgCommands,
-            subagents: bgSubagents,
-            ...(bgMonitors > 0 ? { monitors: bgMonitors } : {}),
-            ...(bgScheduled > 0 ? { scheduled: bgScheduled } : {}),
-            ...(bgUnnamed ? { unnamed: true } : {}),
-          }
-        : null
-    return {
-      kind,
-      counts: { waiting, running, starting, background, failed, interrupted, unread },
-      background: bgObj,
-      hasWaiting,
-      hasRunning,
-      row: {
-        waiting,
-        failed: !hasRunning && failed > 0,
-        running: rowRunning,
-        interrupted: !hasRunning && interrupted > 0,
-        background: hasRowBg ? bgObj : null,
-        starting: rowStarting,
-        unread: !hasRunning && unread > 0,
-      },
-    }
-  }, [
-    kind,
-    waiting,
-    running,
-    starting,
-    background,
-    failed,
-    interrupted,
-    unread,
-    hasWaiting,
-    hasRunning,
-    rowRunning,
-    rowStarting,
-    hasRowBg,
-    bgCommands,
-    bgSubagents,
-    bgMonitors,
-    bgScheduled,
-    bgUnnamed,
-  ])
-  if (!status) return null
-  return <CollapsedFolderIndicator folder={status} label={folderStatusText(t, status.counts)} />
-})
-
 /**
  * A project's folder and its sessions and tasks, the latest first, or with a null project the
  * sessions started with No project on `hostId`, if any. An offline host's offer nothing to start.
  */
-const ProjectGroup = memo(function ProjectGroup({
+export const ProjectGroup = memo(function ProjectGroup({
   project,
   hint,
   shownBotIds,
-  onEdit,
   onImport,
   onArchive,
   onRemove,
@@ -1741,12 +1772,12 @@ const ProjectGroup = memo(function ProjectGroup({
   hostId = null,
   away = false,
   showHost = false,
+  inPins = false,
   handleRef,
 }: {
   project: Project | null
   hint: string | undefined
   shownBotIds: ReadonlySet<string> | undefined
-  onEdit: (project: Project) => void
   onImport: (project: Project) => void
   onArchive: (project: Project) => void
   onRemove: (project: Project) => void
@@ -1754,12 +1785,20 @@ const ProjectGroup = memo(function ProjectGroup({
   hostId?: string | null
   away?: boolean
   showHost?: boolean
+  /** Rendered inside the top Pinned section (shows duplicate-name computer hint even By computer). */
+  inPins?: boolean
   /** Where a drag picks the folder up, when its list can be reordered. */
   handleRef?: (element: Element | null) => void
 }) {
   const key = project?.path ?? noProjectGroup(hostId)
   const { t } = useTranslation('sidebar')
   const name = project?.name ?? t('project.noProject')
+  // Around the sidebar's lists, the hover card says where a folder is; Flat and Pinned name a
+  // computer after a folder whose name another computer also has.
+  const hover = useContext(HostHoverContext)
+  const dupHost =
+    hover && (hover.flat || hover.inPins || inPins) ? hover.dupHosts.get(key) : undefined
+  const unpinDropHot = usePinDragStore((s) => s.overOwnProjectKey === key)
   const allProjects = useProjectsStore((s) => s.projects)
   const remoteHost = useOtherHost(hostId)
   // 多机置顶项目与置顶会话保持一致：本机免标，仅远端展示 OS 图标轻胶囊。
@@ -1771,17 +1810,16 @@ const ProjectGroup = memo(function ProjectGroup({
   })
   const open = useViewStore((s) => !s.collapsedProjects[key])
   const allShown = useViewStore((s) => !!s.allRowsShown[key])
-  const groupStop = useIsGroupTabStop(key)
+  const activeSessionsFirst = useViewStore((s) => s.activeSessionsFirst)
+  const sessionStatusFilters = useViewStore((s) => s.sessionStatusFilters)
+  const hasStatusFilters = shouldBypassSidebarRowLimit(sessionStatusFilters)
+  const head = useGroupHead(key)
   const [moreOpen, setMoreOpen] = useState(false)
   const [moreMounted, setMoreMounted] = useState(false)
   if (moreOpen && !moreMounted) setMoreMounted(true)
   const [menuOpen, setMenuOpen] = useState(false)
   const [menuMounted, setMenuMounted] = useState(false)
   if (menuOpen && !menuMounted) setMenuMounted(true)
-  const [reposCardOpen, setReposCardOpen] = useState(false)
-  const [reposCardMounted, setReposCardMounted] = useState(false)
-  if (reposCardOpen && !reposCardMounted) setReposCardMounted(true)
-  const multiRepo = !!project && isMultiRepoProject(project)
   const noProject = useProjectsStore((s) =>
     project ? undefined : s.noProjects[noProjectKey(hostId)],
   )
@@ -1792,7 +1830,10 @@ const ProjectGroup = memo(function ProjectGroup({
   const canSort =
     !away && (project ? canSortProjectSessions(project) : canSortNoProjectSessions(noProject))
   const projectPath = project?.path ?? null
-  const folders = useMemo(() => (project ? projectFolders(project) : []), [project])
+  const ownedFolders = useMemo(
+    () => (project ? ownedProjectFolders(project, allProjects) : []),
+    [project, allProjects],
+  )
   const summaries = useSessionsStore(
     useSameList((s) => projectGroupSummaries(s.byId, project, hostId, allProjects)),
   )
@@ -1802,7 +1843,9 @@ const ProjectGroup = memo(function ProjectGroup({
       [summaries, project, allProjects, hostId, shownBotIds],
     ),
   )
-  const tasks = useTasksStore(useShallow((s) => (project ? listedTasks(s.summaries, folders) : [])))
+  const tasks = useTasksStore(
+    useShallow((s) => (project ? listedTasks(s.summaries, ownedFolders) : [])),
+  )
   const baseRows = useMemo(
     () => sortedSidebarRows(tree, tasks, sortMode, customOrder, 'top', undefined, key),
     [tree, tasks, sortMode, customOrder, key],
@@ -1811,7 +1854,8 @@ const ProjectGroup = memo(function ProjectGroup({
   const draftProjectPath = useDraftedSelector(
     (ids) =>
       project
-        ? (folders.find((folder) => ids.has(newSessionDraftId({ projectPath: folder }))) ?? null)
+        ? (ownedFolders.find((folder) => ids.has(newSessionDraftId({ projectPath: folder }))) ??
+          null)
         : null,
     null,
   )
@@ -1824,13 +1868,29 @@ const ProjectGroup = memo(function ProjectGroup({
     () => (projectDraftKey ? new Set(projectDraftKey.split('\0')) : EMPTY_DRAFTED_IDS),
     [projectDraftKey],
   )
-  const rows = useMemo(
+  const prioritizedRows = useMemo(
     () => prioritizeDraftRows(baseRows, projectDraftedIds, { sortMode }),
     [baseRows, projectDraftedIds, sortMode],
   )
+  const activeOrderedRows = useStableActiveRows(
+    prioritizedRows,
+    activeSessionsFirst,
+    sortMode,
+    customOrder,
+    away,
+  )
+  const rows = useMemo(
+    () =>
+      hasStatusFilters
+        ? filterSidebarRowsByStatus(activeOrderedRows, sessionStatusFilters, { away })
+        : activeOrderedRows,
+    [activeOrderedRows, hasStatusFilters, sessionStatusFilters, away],
+  )
   // Only re-render when the active session/task falls into the truncated tail past ROWS_SHOWN.
   const shownRowIdInTail = useViewStore((s) => {
-    if (!open || rows.length < ROWS_SHOWN + MIN_HIDDEN_ROWS) return null
+    if (hasStatusFilters || !open || rows.length < ROWS_SHOWN + MIN_HIDDEN_ROWS) {
+      return null
+    }
     const id =
       s.main.kind === 'session' ? s.main.sessionId : s.main.kind === 'task' ? s.main.taskId : null
     if (!id) return null
@@ -1919,26 +1979,15 @@ const ProjectGroup = memo(function ProjectGroup({
     [projectPath, hostId],
   )
 
-  const handleSortChange = useCallback(
-    (nextSort: SessionSortMode) => {
-      if (nextSort === 'custom' && (!customOrder || customOrder.length === 0)) {
-        persistSort(
-          'custom',
-          rows.map((r) => r.id),
-        )
-      } else {
-        persistSort(nextSort)
-      }
-    },
-    [customOrder, persistSort, rows],
-  )
-
   const handleReorder = useCallback(
     (rowId: string, targetId: string, position: 'before' | 'after') => {
+      if (hasStatusFilters) return
       const nextOrder = reorderSectionRowIds(
         rows.map((r) => ({
           id: r.id,
-          projectPinned: r.kind === 'session' && isProjectPinned(r.node.summary),
+          projectPinned:
+            (r.kind === 'session' && isProjectPinned(r.node.summary)) ||
+            (r.kind === 'task' && isProjectPinned(r.task)),
         })),
         rowId,
         targetId,
@@ -1955,23 +2004,43 @@ const ProjectGroup = memo(function ProjectGroup({
         })
       }
     },
-    [customOrder, name, persistSort, rows, sortMode, t],
+    [customOrder, hasStatusFilters, name, persistSort, rows, sortMode, t],
   )
 
   const listRef = useRef<HTMLUListElement>(null)
   useEffect(() => {
     const element = listRef.current
-    if (!open || !canSort || !element || rows.length < 2) {
+    if (!open || !canSort || hasStatusFilters || !element || rows.length < 2) {
       registerSidebarSortGroup(key, null)
       return
     }
     registerSidebarSortGroup(key, { element, onReorder: handleReorder })
     return () => registerSidebarSortGroup(key, null)
-  }, [key, open, canSort, rows.length, handleReorder])
-  const folderSummary = useMemo(
-    () => collapsedFolderStatus(tree, { collapsed: !open, away, tasks }),
-    [tree, open, away, tasks],
-  )
+  }, [key, open, canSort, hasStatusFilters, rows.length, handleReorder])
+  const folderSummary = useMemo(() => {
+    if (!hasStatusFilters) {
+      return collapsedFolderStatus(tree, {
+        collapsed: !open,
+        away,
+        tasks,
+      })
+    }
+    const filteredNodes: SessionNode[] = []
+    const filteredTasks: typeof tasks = []
+    for (const row of rows) {
+      if (row.kind === 'session') filteredNodes.push(row.node)
+      else if (row.kind === 'bot-work') filteredNodes.push(...row.nodes)
+      else {
+        filteredTasks.push(row.task)
+        if (row.origin) filteredNodes.push(row.origin)
+      }
+    }
+    return collapsedFolderStatus(filteredNodes, {
+      collapsed: !open,
+      away,
+      tasks: filteredTasks,
+    })
+  }, [hasStatusFilters, tree, open, away, tasks, rows])
   const hiddenDraftCount = useMemo(
     () => (open ? 0 : countDraftedRows(rows, projectDraftedIds)),
     [open, rows, projectDraftedIds],
@@ -2000,6 +2069,9 @@ const ProjectGroup = memo(function ProjectGroup({
       ? null
       : shownRowIdInTail
   const { limited, collapsible } = useMemo(() => {
+    if (hasStatusFilters) {
+      return { limited: { rows, hidden: 0 }, collapsible: false }
+    }
     const resolved = resolveGroupRows(rows, {
       allShown,
       shownId: activeShownId,
@@ -2009,12 +2081,14 @@ const ProjectGroup = memo(function ProjectGroup({
       limited: { rows: resolved.rows, hidden: resolved.hidden },
       collapsible: resolved.collapsible,
     }
-  }, [rows, allShown, activeShownId, projectDraftedIds])
+  }, [hasStatusFilters, rows, allShown, activeShownId, projectDraftedIds])
   const toggleShowAll = (nextShown: boolean) => {
     setCollapsedOverShownId(nextShown ? null : shownRowIdInTail)
     showAllRows(key, nextShown)
   }
   const showingAllRows = open && allShown && collapsible
+  const themed = useThemeComponent('sidebar.project')
+  const moreRef = useRef<HTMLElement>(null)
   const folderRowRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const folderRow = folderRowRef.current
@@ -2023,9 +2097,10 @@ const ProjectGroup = memo(function ProjectGroup({
       folderRow.removeAttribute('data-stuck')
       return
     }
-    const scroller = folderRow.closest<HTMLElement>('.ui-as-side__nav')
+    // The scroll is captured here from the list inside, or from the nav itself in a short window.
+    const nav = folderRow.closest<HTMLElement>('.ui-as-side__nav')
     const container = folderRow.parentElement
-    if (!scroller || !container) return
+    if (!nav || !container) return
     let wasStuck = false
     const syncStuck = () => {
       const nextStuck =
@@ -2036,33 +2111,44 @@ const ProjectGroup = memo(function ProjectGroup({
       }
     }
     syncStuck()
-    scroller.addEventListener('scroll', syncStuck, { passive: true })
+    nav.addEventListener('scroll', syncStuck, { passive: true, capture: true })
     const observer = new ResizeObserver(syncStuck)
-    observer.observe(scroller)
+    observer.observe(nav)
     observer.observe(container)
     return () => {
-      scroller.removeEventListener('scroll', syncStuck)
+      nav.removeEventListener('scroll', syncStuck, { capture: true })
       observer.disconnect()
       folderRow.removeAttribute('data-stuck')
     }
   }, [showingAllRows])
-  if (!project && tree.length === 0 && !hasNewSessionDraft) return null
-  const toggle = () => toggleGroup(key)
+  if (hasStatusFilters ? rows.length === 0 : !project && tree.length === 0 && !hasNewSessionDraft) {
+    return null
+  }
+  const toggle = () => {
+    toggleGroup(key)
+    if (project?.missing) void recheckMissingProjects(project.path)
+  }
   const newLabel = project ? t('project.newSessionIn', { name }) : t('project.newSessionNoProject')
   const canStart = !project?.missing && !away
-  const hasEndContent =
-    showDraftPill ||
-    Boolean(remoteHostPill) ||
-    (multiRepo && Boolean(project)) ||
-    Boolean(folderSummary)
+  const hasEndContent = showDraftPill || Boolean(remoteHostPill) || Boolean(folderSummary)
 
+  const icon = !project ? (
+    <Glyph icon={NO_PROJECT_ICON} />
+  ) : (
+    <ProjectMark
+      icon={project.icon}
+      open={open}
+      repo={isProjectRepository(project)}
+      folderSize={18}
+    />
+  )
   const row = (
     <button
       ref={handleRef}
       type="button"
       data-sidebar-row=""
       data-sidebar-group={key}
-      tabIndex={groupStop ? 0 : -1}
+      {...head}
       aria-expanded={open}
       onClick={(event) => {
         // A drag that ends on the row clicks it; its list folds it then, if it was a press.
@@ -2084,23 +2170,19 @@ const ProjectGroup = memo(function ProjectGroup({
         (project?.missing || away) && 'text-(--faint)!',
       )}
     >
-      {!project ? (
-        <Glyph icon={NO_PROJECT_ICON} />
-      ) : (
-        <ProjectMark
-          icon={project.icon}
-          open={open}
-          repo={isProjectRepository(project)}
-          folderSize={18}
-        />
-      )}
+      {icon}
       <span className="ui-as-side__text">
         {name}
-        {hint && <span className="ml-1.5 text-(--faint)">{hint}</span>}
+        <RowHostName
+          hostId={project ? hostOfPath(project.path) : hostId}
+          shown={Boolean(dupHost)}
+        />
+        {dupHost ? (
+          <span className="kettu-dup-host">{dupHost}</span>
+        ) : (
+          hint && <span className="ml-1.5 text-(--faint)">{hint}</span>
+        )}
       </span>
-      {project?.missing && (
-        <span className="shrink-0 text-[12px] text-(--faint)">{t('project.missing')}</span>
-      )}
       {/* On hover a small arrow after the name: right when closed, down when open. */}
       <span className="ui-as-chat-folder__arrow" aria-hidden>
         <Glyph icon={ArrowRight01Icon} size={13} />
@@ -2135,84 +2217,17 @@ const ProjectGroup = memo(function ProjectGroup({
             </span>
           ))}
         {remoteHostPill && <RemoteHostPill host={remoteHostPill} />}
-        {multiRepo && project && <ProjectRepoSummaryBadge project={project} />}
         {folderSummary && (
-          <CollapsedFolderIndicator
-            folder={folderSummary}
+          <SessionIndicator
+            status={folderSummary.row}
+            expiring={null}
             label={folderLabel}
-            collapseEmpty={
-              showDraftPill || Boolean(remoteHostPill) || (multiRepo && Boolean(project))
-            }
+            collapseEmpty={showDraftPill || Boolean(remoteHostPill)}
           />
         )}
       </RowEnd>
     </button>
   )
-  const tooltip = project ? (
-    <TooltipContent side="right" className="max-w-sm">
-      <span className="flex flex-col gap-1">
-        <span className="font-mono break-all">
-          {folders.length > 1 ? (
-            <span className="flex flex-col gap-0.5">
-              {folders.map((folder) => (
-                <span key={folder}>{hostPath(folder)}</span>
-              ))}
-            </span>
-          ) : (
-            hostPath(project.path)
-          )}
-        </span>
-        {folderLabel && <span>{folderLabel}</span>}
-      </span>
-    </TooltipContent>
-  ) : (
-    <TooltipContent side="right">
-      {folderLabel ? (
-        <span className="flex flex-col gap-1">
-          <span>{t('project.noProjectTooltip')}</span>
-          <span>{folderLabel}</span>
-        </span>
-      ) : (
-        t('project.noProjectTooltip')
-      )}
-    </TooltipContent>
-  )
-  const pin = async (pinned: boolean) => {
-    try {
-      await hostAt(hostId, 'projects.pin', { path: projectPath, pinned })
-      if (hostId !== null) {
-        const currentOrder = pinnedProjectOrder(useProjectsStore.getState().noProjects)
-        if (currentOrder) {
-          const nextOrder = pinned
-            ? [...currentOrder.filter((entry) => entry !== key), key]
-            : currentOrder.filter((entry) => entry !== key)
-          if (
-            nextOrder.length !== currentOrder.length ||
-            nextOrder.some((entry, index) => entry !== currentOrder[index])
-          ) {
-            void useProjectsStore
-              .getState()
-              .setPinnedProjectOrder(nextOrder)
-              .catch(() => {})
-          }
-        }
-      }
-      for (const group of pinned ? [PINNED_GROUP, hostGroup(hostId)] : [hostGroup(hostId)]) {
-        if (useViewStore.getState().collapsedProjects[group]) toggleGroup(group)
-      }
-      if (!pinned && project?.groupId) {
-        const pgKey = projectGroupCollapseKey(hostId, project.groupId)
-        if (useViewStore.getState().collapsedProjects[pgKey]) toggleGroup(pgKey)
-      }
-      // The row moved between groups, so it is a new element; focus follows it there.
-      requestAnimationFrame(() => {
-        if (document.activeElement !== document.body) return
-        document.querySelector<HTMLElement>(`[data-sidebar-group="${CSS.escape(key)}"]`)?.focus()
-      })
-    } catch (error) {
-      toast(errorMessage(error), undefined, { tone: 'warning' })
-    }
-  }
   const assignGroup = (groupId: string | null) => {
     if (!project) return
     useProjectsStore
@@ -2227,11 +2242,9 @@ const ProjectGroup = memo(function ProjectGroup({
           project={project}
           away={away}
           finishedCount={finishedIds.length}
-          onEdit={() => onEdit(project)}
-          onPin={pin}
+          onSettings={() => openProjectSettings(project)}
           onAssignGroup={assignGroup}
           onNewGroupForProject={() => onCreateGroup(hostId, project)}
-          onSortChange={handleSortChange}
           onImport={() => onImport(project)}
           onArchiveFinished={handleArchiveFinished}
           onArchive={() => onArchive(project)}
@@ -2241,24 +2254,67 @@ const ProjectGroup = memo(function ProjectGroup({
         <NoProjectMenuItems
           hostId={hostId}
           pinned={noProject ? noProject.pinnedAt !== null : undefined}
-          sortMode={sortMode}
-          canSort={canSortNoProjectSessions(noProject)}
           finishedCount={finishedIds.length}
           away={away}
-          onPin={pin}
-          onSortChange={handleSortChange}
           onArchiveFinished={handleArchiveFinished}
         />
       )
     ) : null
+
+  const begin = () => newSession(draftProjectPath ?? projectPath, !project, hostId)
+  const drawn = themed && (
+    <ThemedControl
+      of={themed}
+      control={row}
+      holds
+      roving
+      data={{
+        name,
+        path: project?.path,
+        hint: dupHost || hint || undefined,
+        missing: project?.missing ? t('project.missing') : undefined,
+        ...statusFields(t, folderSummary?.row ?? null, null, folderLabel),
+        away,
+        host: remoteHostPill?.name,
+        open,
+        sessions: rows.length,
+        draft: showDraftPill,
+        canStart,
+        labels: {
+          more: t('row.moreFor', { title: name }),
+          new: newLabel,
+          draft: t('row.draft'),
+        },
+      }}
+      actions={{
+        more: opens((trigger) => (
+          <MenuPress trigger={trigger} open={moreOpen} onPress={setMoreOpen} ref={moreRef} />
+        )),
+        new: canStart ? begin : null,
+      }}
+      parts={{
+        icon,
+        status: folderSummary && (
+          <SessionIndicator
+            status={folderSummary.row}
+            expiring={null}
+            label={folderLabel}
+            collapseEmpty
+          />
+        ),
+      }}
+    />
+  )
 
   return (
     <>
       <div
         ref={folderRowRef}
         className="ui-as-chat-folder-row"
+        data-project-row={key}
         data-has-tools=""
         data-sticky={showingAllRows ? '' : undefined}
+        data-drop={unpinDropHot ? 'into' : undefined}
         data-menu={moreOpen || menuOpen || undefined}
       >
         <ContextMenu
@@ -2267,100 +2323,60 @@ const ProjectGroup = memo(function ProjectGroup({
             if (!next) setMenuMounted(false)
           }}
         >
-          {/* Multi-repo projects replace the path tooltip with an interactive repositories card. */}
-          {multiRepo && project ? (
-            <HoverCard
-              open={reposCardOpen && !menuOpen && !moreOpen}
-              onOpenChange={setReposCardOpen}
-              onOpenChangeComplete={(next) => {
-                if (!next) setReposCardMounted(false)
-              }}
-            >
-              <HoverCardTrigger
-                delay={400}
-                closeDelay={150}
-                onPointerEnter={() => void loadProjectRepositories(project.path).catch(() => {})}
-                render={<ContextMenuTrigger render={row} />}
-              />
-              {reposCardMounted && (
-                <HoverCardContent
-                  side="right"
-                  align="start"
-                  sideOffset={10}
-                  alignOffset={-4}
-                  className="w-[320px] p-1.25"
-                >
-                  <ProjectReposCard
-                    project={project}
-                    open={open}
-                    folderLabel={folderLabel}
-                    onClose={() => setReposCardOpen(false)}
-                  />
-                </HoverCardContent>
-              )}
-            </HoverCard>
-          ) : (
-            <Tooltip>
-              <TooltipTrigger render={<ContextMenuTrigger render={row} />} delay={700} />
-              {tooltip}
-            </Tooltip>
-          )}
+          <ContextMenuTrigger render={drawn ?? row} />
           {menuMounted && <ContextMenuContent>{menuItems}</ContextMenuContent>}
         </ContextMenu>
-        {showingAllRows && (
-          <button
-            type="button"
-            tabIndex={-1}
-            data-folder-show-less=""
-            aria-label={t('list.showLess')}
-            onPointerDown={(event) => event.stopPropagation()}
-            onClick={(event) => {
-              event.stopPropagation()
-              toggleShowAll(false)
-            }}
-            className="kettu-folder-show-less"
-          >
-            {t('list.showLess')}
-          </button>
-        )}
-        <span className="ui-as-chat-row__tools">
-          <DropdownMenu
+        {drawn ? (
+          <ThemedRowMenu
             open={moreOpen}
             onOpenChange={setMoreOpen}
-            onOpenChangeComplete={(next) => {
-              if (!next) setMoreMounted(false)
-            }}
+            onClosed={() => setMoreMounted(false)}
+            at={moreRef}
+            row={folderRowRef}
           >
-            <DropdownMenuTrigger
-              render={
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-label={t('row.moreFor', { title: name })}
-                  title={t('row.more')}
-                  className="ui-as-chat-row__tool"
-                />
-              }
+            {moreMounted && menuItems}
+          </ThemedRowMenu>
+        ) : (
+          <span className="ui-as-chat-row__tools">
+            <DropdownMenu
+              open={moreOpen}
+              onOpenChange={setMoreOpen}
+              onOpenChangeComplete={(next) => {
+                if (!next) setMoreMounted(false)
+              }}
             >
-              <Glyph icon={MoreHorizontalIcon} size={15} />
-            </DropdownMenuTrigger>
-            {moreMounted && <DropdownMenuContent align="start">{menuItems}</DropdownMenuContent>}
-          </DropdownMenu>
-          {canStart && (
-            <button
-              type="button"
-              tabIndex={-1}
-              aria-label={newLabel}
-              title={newLabel}
-              onClick={() => newSession(draftProjectPath ?? projectPath, !project, hostId)}
-              className="ui-as-chat-row__tool"
-            >
-              <Glyph icon={Add01Icon} size={14} />
-            </button>
-          )}
-        </span>
+              <DropdownMenuTrigger
+                render={
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    aria-label={t('row.moreFor', { title: name })}
+                    title={t('row.more')}
+                    className="ui-as-chat-row__tool"
+                  />
+                }
+              >
+                <Glyph icon={MoreHorizontalIcon} size={15} />
+              </DropdownMenuTrigger>
+              {moreMounted && <DropdownMenuContent align="start">{menuItems}</DropdownMenuContent>}
+            </DropdownMenu>
+            {canStart && (
+              <button
+                type="button"
+                tabIndex={-1}
+                aria-label={newLabel}
+                title={newLabel}
+                onClick={() => newSession(draftProjectPath ?? projectPath, !project, hostId)}
+                className="ui-as-chat-row__tool"
+              >
+                <Glyph icon={Add01Icon} size={14} />
+              </button>
+            )}
+          </span>
+        )}
       </div>
-      {open && rows.length > 0 && (
+      {project && <ProjectFolderState project={project} away={away} />}
+      <SidebarFold open={open}>
         <ul ref={listRef} className="ui-as-chat-folder__chats">
           <RenameScope value={key}>
             <AnimatePresence initial={false}>
@@ -2369,7 +2385,7 @@ const ProjectGroup = memo(function ProjectGroup({
                   key={row.id}
                   row={row}
                   indent
-                  sortGroupKey={canSort && rows.length > 1 ? key : undefined}
+                  sortGroupKey={canSort && !hasStatusFilters && rows.length > 1 ? key : undefined}
                   pastLimit={limited.hidden > 0 && index >= ROWS_SHOWN}
                 />
               ))}
@@ -2386,14 +2402,16 @@ const ProjectGroup = memo(function ProjectGroup({
                 className="ui-as-side__item kettu-side-more"
               >
                 <span className="ui-as-side__text">
-                  {allShown ? t('list.showLess') : t('list.showMore', { count: limited.hidden })}
+                  {allShown
+                    ? t('rowMenu.showLess')
+                    : t('rowMenu.showMore', { count: limited.hidden })}
                 </span>
               </button>
             </li>
           )}
           <GroupRenameHints scope={key} />
         </ul>
-      )}
+      </SidebarFold>
     </>
   )
 })
@@ -2402,12 +2420,14 @@ const ProjectGroup = memo(function ProjectGroup({
 const GroupRow = memo(function GroupRow({
   row,
   indent,
+  tabStopDisabled,
   showHost,
   sortGroupKey,
   pastLimit,
 }: {
   row: SidebarRow
   indent?: boolean
+  tabStopDisabled?: boolean
   showHost?: boolean
   sortGroupKey?: string
   pastLimit?: boolean
@@ -2417,6 +2437,7 @@ const GroupRow = memo(function GroupRow({
       <SessionRow
         node={row.node}
         indent={indent}
+        tabStopDisabled={tabStopDisabled}
         showHost={showHost}
         sortGroupKey={sortGroupKey}
         pastLimit={pastLimit}
@@ -2431,6 +2452,7 @@ const GroupRow = memo(function GroupRow({
       task={row.task}
       origin={row.origin}
       indent={indent}
+      tabStopDisabled={tabStopDisabled}
       showHost={showHost}
       sortGroupKey={sortGroupKey}
       pastLimit={pastLimit}
@@ -2445,363 +2467,6 @@ function useKeptNodes(next: SessionNode[]): SessionNode[] {
   const nodes = keepSameNodes(kept.nodes, next)
   setKept({ from: next, nodes })
   return nodes
-}
-
-function toggleGroup(key: string): void {
-  useViewStore.setState((s) => toggleSidebarGroupCollapse(s, key))
-}
-
-function setAllGroupsCollapsed(keys: readonly string[], collapsed: boolean): void {
-  useViewStore.setState((s) => setSidebarGroupsCollapsed(s, keys, collapsed) ?? s)
-}
-
-/**
- * The pinned projects and No project groups, then the pinned sessions and tasks, of the hosts
- * shown. Its title folds them. With `hostId`, that host's pins under its heading: no title, and
- * folded only with the host.
- */
-const PinnedGroup = memo(function PinnedGroup({
-  projects,
-  allProjects,
-  nameHints,
-  shownBotIds,
-  hosts: shownHosts,
-  hostId,
-  away,
-  onEdit,
-  onImport,
-  onArchive,
-  onRemove,
-  onCreateGroup,
-}: {
-  projects: readonly Project[]
-  allProjects: readonly Project[]
-  nameHints: ReadonlyMap<string, string>
-  shownBotIds: ReadonlySet<string> | undefined
-  hosts?: readonly (string | null)[]
-  hostId?: string | null
-  away?: readonly string[]
-  onEdit: (project: Project) => void
-  onImport: (project: Project) => void
-  onArchive: (project: Project) => void
-  onRemove: (project: Project) => void
-  onCreateGroup: (hostId: string | null, assignProject?: Project) => void
-}) {
-  const { t } = useTranslation('sidebar')
-  const underHost = hostId !== undefined
-  const groupKey = underHost ? `${PINNED_GROUP}:${hostId ?? THIS_COMPUTER}` : PINNED_GROUP
-  const hosts = useMemo(() => (hostId !== undefined ? [hostId] : shownHosts), [hostId, shownHosts])
-  const open = useViewStore((s) => underHost || !s.collapsedProjects[PINNED_GROUP])
-  const pinnedGroupStop = useIsGroupTabStop(PINNED_GROUP, !underHost)
-  const [sortOpen, setSortOpen] = useState(false)
-  const [sortMounted, setSortMounted] = useState(false)
-  if (sortOpen && !sortMounted) setSortMounted(true)
-  const [ctxOpen, setCtxOpen] = useState(false)
-  const [ctxMounted, setCtxMounted] = useState(false)
-  if (ctxOpen && !ctxMounted) setCtxMounted(true)
-  const noProjects = useProjectsStore((s) => s.noProjects)
-  const localNoProject = noProjects[noProjectKey(null)]
-  const sortMode: PinnedSessionSortMode = localNoProject?.pinnedSessionSort ?? 'pin'
-  const customOrder = localNoProject?.pinnedSessionOrder
-  const canSort = canSortPinnedSessions(localNoProject)
-  const summaries = useSessionsStore(useShallow((s) => pinnedSummaries(s.byId)))
-  const tree = useKeptNodes(
-    useMemo(
-      () =>
-        pinnedTree(Object.fromEntries(summaries.map((x) => [x.id, x]))).filter(
-          (node) =>
-            (!hosts || hosts.includes(hostOfSession(node.summary))) &&
-            !isSessionInArchivedProject(node.summary, allProjects),
-        ),
-      [summaries, hosts, allProjects],
-    ),
-  )
-  const tasks = useTasksStore(
-    useShallow((s) =>
-      pinnedTasks(s.summaries).filter((task) => {
-        if (hosts && !hosts.includes(hostOfPath(task.projectPath))) return false
-        const owner = findProjectForPath(allProjects, task.projectPath)
-        return !(owner && isProjectArchived(owner))
-      }),
-    ),
-  )
-  const rows = useMemo(
-    () => sortedSidebarRows(tree, tasks, sortMode, customOrder, 'bottom'),
-    [tree, tasks, sortMode, customOrder],
-  )
-
-  const persistPinnedSort = useCallback(
-    (nextSort: PinnedSessionSortMode, order?: readonly string[]) => {
-      useProjectsStore
-        .getState()
-        .setPinnedSessionSort(nextSort, order)
-        .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
-    },
-    [],
-  )
-
-  const readGlobalPinnedRowIds = useCallback(() => {
-    const allTree = pinnedTree(useSessionsStore.getState().byId).filter(
-      (node) => !isSessionInArchivedProject(node.summary, allProjects),
-    )
-    const allTasks = pinnedTasks(useTasksStore.getState().summaries).filter((task) => {
-      const owner = findProjectForPath(allProjects, task.projectPath)
-      return !(owner && isProjectArchived(owner))
-    })
-    return sortedSidebarRows(allTree, allTasks, sortMode, customOrder, 'bottom').map((r) => r.id)
-  }, [allProjects, customOrder, sortMode])
-
-  const handlePinnedSortChange = useCallback(
-    (nextSort: PinnedSessionSortMode) => {
-      if (nextSort === 'custom' && (!customOrder || customOrder.length === 0)) {
-        persistPinnedSort('custom', readGlobalPinnedRowIds())
-      } else {
-        persistPinnedSort(nextSort)
-      }
-    },
-    [customOrder, persistPinnedSort, readGlobalPinnedRowIds],
-  )
-
-  const handlePinnedReorder = useCallback(
-    (rowId: string, targetId: string, position: 'before' | 'after') => {
-      const currentIds = rows.map((r) => r.id)
-      const reordered = reorderRowIds(currentIds, rowId, targetId, position)
-      if (!reordered) return
-      const nextOrder = mergePinnedSessionOrder({
-        sortMode,
-        customOrder,
-        globalOrder: readGlobalPinnedRowIds(),
-        reordered,
-      })
-      const prevSort = sortMode
-      const prevOrder = customOrder
-      persistPinnedSort('custom', nextOrder)
-      if (prevSort !== 'custom') {
-        toast(t('sort.switchedToCustom', { name: t('pinned.label') }), {
-          label: t('sort.undo'),
-          onClick: () => persistPinnedSort(prevSort, prevOrder ?? []),
-        })
-      }
-    },
-    [customOrder, persistPinnedSort, readGlobalPinnedRowIds, rows, sortMode, t],
-  )
-
-  const listRef = useRef<HTMLUListElement>(null)
-  useEffect(() => {
-    const element = listRef.current
-    if (!open || !canSort || !element || rows.length < 2) {
-      registerSidebarSortGroup(groupKey, null)
-      return
-    }
-    registerSidebarSortGroup(groupKey, { element, onReorder: handlePinnedReorder })
-    return () => registerSidebarSortGroup(groupKey, null)
-  }, [groupKey, open, canSort, rows.length, handlePinnedReorder])
-
-  // A No project group shows while it has sessions or an unsent scratch draft, pinned or not.
-  const pinnedHostScope = hosts ?? [null]
-  const scratchHosts = useSessionsStore(
-    useShallow((s) => hostsWithNoProjectSessions(s.byId, pinnedHostScope)),
-  )
-  const scratchDraftHostsKey = useDraftedSelector(
-    (ids) =>
-      pinnedHostScope
-        .filter((h) => ids.has(newSessionDraftId({ noProject: true, hostId: h })))
-        .map((h) => h ?? 'local')
-        .join('\0'),
-    '',
-  )
-  const folders = useMemo(() => {
-    const draftedHostKeys = scratchDraftHostsKey ? new Set(scratchDraftHostsKey.split('\0')) : null
-    return pinnedFolders(projects, noProjects, hosts).filter(
-      (folder) =>
-        folder.project ||
-        scratchHosts.includes(folder.hostId) ||
-        Boolean(draftedHostKeys?.has(folder.hostId ?? 'local')),
-    )
-  }, [projects, noProjects, hosts, scratchHosts, scratchDraftHostsKey])
-  const canReorderFolders = canReorderPinnedProjects(localNoProject) && folders.length > 1
-  const handlePinnedFolderMove = useCallback(
-    (from: number, to: number) => {
-      const { projects: allHostProjects, noProjects: allNoProjects } = useProjectsStore.getState()
-      const globalOrder = pinnedFolders(allHostProjects, allNoProjects, null).map(pinnedFolderKey)
-      const nextOrder = reorderPinnedProjectOrder(
-        localNoProject?.pinnedProjectOrder,
-        folders.map(pinnedFolderKey),
-        from,
-        to,
-        globalOrder,
-      )
-      if (!nextOrder) return
-      useProjectsStore
-        .getState()
-        .setPinnedProjectOrder(nextOrder)
-        .catch((error: unknown) => toast(errorMessage(error), undefined, { tone: 'warning' }))
-    },
-    [folders, localNoProject?.pinnedProjectOrder],
-  )
-  if (rows.length === 0 && folders.length === 0) return null
-  const showHost = showsHostAcrossHosts(hosts)
-  const toggle = () => toggleGroup(PINNED_GROUP)
-  const showSortControl = canSort && rows.length > 0
-  const showPlacementControl = !underHost && showHost
-  const showHeaderMenu = showSortControl || showPlacementControl
-  const headerMenuItems =
-    sortMounted || ctxMounted ? (
-      <>
-        {showSortControl && (
-          <PinnedSortMenuItems value={sortMode} onChange={handlePinnedSortChange} />
-        )}
-        {showSortControl && showPlacementControl && <DropdownMenuSeparator />}
-        {showPlacementControl && <SidebarPinsMenu />}
-      </>
-    ) : null
-  const headerToolLabel = showSortControl ? t('pinned.sortLabel') : t('pinned.placementLabel')
-  const headerButton = (
-    <button
-      type="button"
-      data-sidebar-row=""
-      tabIndex={pinnedGroupStop ? 0 : -1}
-      aria-expanded={open}
-      onClick={toggle}
-      onKeyDown={(event) => {
-        if (event.key === 'ArrowRight' && !open) toggle()
-        else if (event.key === 'ArrowLeft' && open) toggle()
-      }}
-      data-kettu-slot="sidebar-group"
-      className="ui-as-side__label kettu-side-label"
-    >
-      {t('pinned.label')}
-      <span className="kettu-side-label__arrow" aria-hidden>
-        <Glyph icon={ArrowRight01Icon} size={12} />
-      </span>
-    </button>
-  )
-  const content = (
-    <>
-      {folders.length > 0 && (
-        <SortableList onMove={handlePinnedFolderMove} onPress={toggleGroup}>
-          {folders.map(({ project, hostId: folderHost }, index) => {
-            const folderKey = project?.path ?? noProjectGroup(folderHost)
-            return (
-              <SortableGroup
-                key={folderKey}
-                id={folderKey}
-                index={index}
-                disabled={!canReorderFolders}
-              >
-                {(handleRef) => (
-                  <ProjectGroup
-                    project={project}
-                    hint={project ? nameHints.get(project.path) : undefined}
-                    shownBotIds={shownBotIds}
-                    onEdit={onEdit}
-                    onImport={onImport}
-                    onArchive={onArchive}
-                    onRemove={onRemove}
-                    onCreateGroup={onCreateGroup}
-                    hostId={folderHost}
-                    away={folderHost !== null && away?.includes(folderHost)}
-                    showHost={showHost}
-                    handleRef={handleRef}
-                  />
-                )}
-              </SortableGroup>
-            )
-          })}
-        </SortableList>
-      )}
-      <ul ref={listRef} className="flex flex-col">
-        <RenameScope value={groupKey}>
-          <AnimatePresence initial={false}>
-            {rows.map((row) => (
-              <GroupRow
-                key={row.id}
-                row={row}
-                showHost={showHost}
-                sortGroupKey={canSort && rows.length > 1 ? groupKey : undefined}
-              />
-            ))}
-          </AnimatePresence>
-        </RenameScope>
-        <GroupRenameHints scope={groupKey} />
-      </ul>
-    </>
-  )
-  if (underHost) return <div className="kettu-host-pins">{content}</div>
-  return (
-    <div
-      className="ui-as-side__group ui-as-chat-pinned"
-      role="group"
-      aria-label={t('pinned.label')}
-    >
-      <div className="kettu-pinned-head" data-menu={sortOpen || ctxOpen || undefined}>
-        {showHeaderMenu ? (
-          <ContextMenu
-            onOpenChange={setCtxOpen}
-            onOpenChangeComplete={(next) => {
-              if (!next) setCtxMounted(false)
-            }}
-          >
-            <ContextMenuTrigger render={headerButton} />
-            {ctxMounted && <ContextMenuContent>{headerMenuItems}</ContextMenuContent>}
-          </ContextMenu>
-        ) : (
-          headerButton
-        )}
-        {showHeaderMenu && (
-          <DropdownMenu
-            open={sortOpen}
-            onOpenChange={setSortOpen}
-            onOpenChangeComplete={(next) => {
-              if (!next) setSortMounted(false)
-            }}
-          >
-            <DropdownMenuTrigger
-              render={
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-label={headerToolLabel}
-                  title={headerToolLabel}
-                  className="ui-as-chat-row__tool kettu-pinned-sort"
-                />
-              }
-            >
-              <Glyph icon={showSortControl ? ArrowUpDownIcon : MoreHorizontalIcon} size={13.5} />
-            </DropdownMenuTrigger>
-            {sortMounted && (
-              <DropdownMenuContent align="start">{headerMenuItems}</DropdownMenuContent>
-            )}
-          </DropdownMenu>
-        )}
-      </div>
-      {open && content}
-    </div>
-  )
-})
-
-/** The list is one Tab stop; the arrow keys move between rows. */
-function moveRowFocus(event: KeyboardEvent<HTMLDivElement>): void {
-  // A row being renamed is a text field, which keeps its own Home and End; a row being dragged
-  // from the keyboard takes the arrows.
-  if (event.target instanceof HTMLInputElement || event.defaultPrevented) return
-  if (
-    event.key !== 'ArrowDown' &&
-    event.key !== 'ArrowUp' &&
-    event.key !== 'Home' &&
-    event.key !== 'End'
-  )
-    return
-  const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[data-sidebar-row]'))
-  if (!rows.length) return
-  const at = rows.indexOf(document.activeElement as HTMLElement)
-  let next = at
-  if (event.key === 'ArrowDown') next = at < 0 ? 0 : Math.min(rows.length - 1, at + 1)
-  if (event.key === 'ArrowUp') next = at < 0 ? rows.length - 1 : Math.max(0, at - 1)
-  if (event.key === 'Home') next = 0
-  if (event.key === 'End') next = rows.length - 1
-  event.preventDefault()
-  rows[next]?.focus()
 }
 
 /**
@@ -2821,7 +2486,7 @@ const LOCAL_HIGH_PRIORITY_FLEET_PHASES = new Set([
 ])
 
 export function SidebarNotices() {
-  const { signIn } = useNotices()
+  const { proxyUnreachable, signIn } = useNotices()
   const { card, items, batch } = useUpdates()
   const fleet = useFleetSidebarSummary()
   const insecure = useInsecureState() === 'shown'
@@ -2855,6 +2520,7 @@ export function SidebarNotices() {
   return (
     <div className="kettu-foot-cards">
       {insecure && <InsecureCard />}
+      {proxyUnreachable && <ProxyNoticeCard status={proxyUnreachable} />}
       {signIn.length > 0 && <SignInCard agents={signIn} />}
       {offer && <RemoteOfferCard offer={offer} />}
       {idleBots.length > 0 && <IdleBotsCard bots={idleBots} />}
@@ -2870,6 +2536,7 @@ export function SidebarNotices() {
       <StarCard
         blocked={
           insecure ||
+          !!proxyUnreachable ||
           signIn.length > 0 ||
           !!offer ||
           idleBots.length > 0 ||

@@ -5,7 +5,13 @@
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { isStrictDeclaration } from '@shared/artifact-capabilities'
-import type { CommentAnchor, CommentAuthor, CommentThread } from '@shared/artifact-comments'
+import type {
+  CommentAnchor,
+  CommentAuthor,
+  CommentBatch,
+  CommentThread,
+  SentThreadScope,
+} from '@shared/artifact-comments'
 import { ARTIFACT_ENTRY, DISK_FILE_BYTES, isHtmlPath } from '@shared/artifact-files'
 import { CANVAS_FILE, CANVAS_LIMITS, parseCanvasDoc } from '@shared/canvas-doc'
 import { DOCUMENT_ENTRY, findDocumentAnchor } from '@shared/artifact-document-anchors'
@@ -27,6 +33,7 @@ import type { CanvasEvent } from '@shared/artifact-canvas'
 import type { ArtifactBrief } from '@shared/host-control'
 import { withParamValues, type ParamValue } from '@shared/artifact-params'
 import { compareVersions, type ArtifactChanges } from '@shared/artifact-changes'
+import { DIAGRAM_FILE } from '@shared/diagram/format'
 import { HostError } from '../errors'
 import { t, tEnglish } from '../i18n'
 import type { LogFn } from '../storage'
@@ -34,7 +41,10 @@ import { ThreadStoreError, type ThreadStore } from '../threads/store'
 import { contentPath, versionKey } from './content'
 import { editElement, EditError, type ElementChange } from './element-edit'
 import { newArtifactId, ulid } from './ids'
+import { CommentBatchTracker } from './comment-batches'
 import { LiveCanvases, type DetachedCanvas } from './live-canvas'
+import { ViewerEdits } from './viewer-edits'
+import { currentNodeAnchors } from './node-anchors'
 import { countPages } from './pages'
 import type {
   ArtifactCallName,
@@ -93,6 +103,24 @@ export interface ArtifactStoreDeps {
   activity(portIds: Iterable<string>, activity: ArtifactActivity): void
   /** Its comments changed, for the ports watching the artifact. */
   comments?(portIds: Iterable<string>, id: string): void
+  /** A comment batch started, finished, or stopped, broadcast so off-screen viewers can react. */
+  commentBatch?(id: string, batch: CommentBatch): void
+  /** Cancels a running session turn when the user clicks Stop on a running comment batch. */
+  cancelSession?(sessionId: string): Promise<void>
+  /** Removes any queued prompt bound to `batchId` from `sessionId` when stopping a queued batch. */
+  removeQueuedCommentBatch?(sessionId: string, batchId: string): boolean
+  /** Whether a session currently has a running turn (used for restart reconciliation & queueing). */
+  isSessionRunning?(sessionId: string): boolean
+  /** Whether a session currently has queued messages waiting for a next turn. */
+  hasQueuedMessages?(sessionId: string): boolean
+  /** Exact comment batch ids owned by the session's currently running turn. */
+  runningCommentBatchIds?(sessionId: string): ReadonlySet<string>
+  /** Exact comment batch ids waiting in the session's prompt queue (including when paused). */
+  queuedCommentBatchIds?(sessionId: string): ReadonlySet<string>
+  /** Whether the session's prompt queue is currently paused. */
+  isQueuePaused?(sessionId: string): boolean
+  /** Whether a `sessions.queue` request with `requestId` was already delivered to `sessionId`. */
+  wasRequestDelivered?(sessionId: string, requestId: string): Promise<boolean>
   /** The owner's seen version of it moved, for every port, since every device lists it. */
   seen?(id: string, version: number): void
   /**
@@ -104,6 +132,10 @@ export interface ArtifactStoreDeps {
   unwatched?(id: string): void
   /** A canvas being worked on changed, for the ports watching the artifact. */
   canvas?(portIds: Iterable<string>, event: CanvasEvent): void
+  /** Asks a window on the port to save the edits its viewers hold, in no version yet. */
+  saveEdits?(portId: string, request: { id: string; client: string; ask: number }): void
+  /** How long the windows asked to save are waited for. */
+  editsWaitMs?: number
   /** How long a canvas stays quiet before the user's changes on it become a version. */
   canvasQuietMs?: number
   /** Initial retry backoff delay for failed live canvas saves. */
@@ -166,8 +198,8 @@ export interface ContentFile {
 }
 
 export function versionSummary(record: VersionRecord): VersionSummary {
-  const { version, createdAt, author, note, size } = record
-  return { version, createdAt, author, note, size }
+  const { version, createdAt, author, note, size, batchId } = record
+  return { version, createdAt, author, note, size, ...(batchId ? { batchId } : {}) }
 }
 
 /** How often a streaming write's place and text reach the viewers at most. */
@@ -198,6 +230,10 @@ export class ArtifactStore {
   private readonly views = new Map<string, Map<string, string | null>>()
   /** The canvas documents clients are working on, with their changes not yet in a version. */
   readonly canvases: LiveCanvases
+  /** The edits open viewers hold, not yet in a version. */
+  readonly edits: ViewerEdits
+  /** Tracks comment batches and infers which comment thread an agent is working on. */
+  readonly commentBatchesTracker: CommentBatchTracker
   private readonly compared = new Map<string, Promise<ArtifactChanges | null>>()
   /** Highest version notified per artifact so delayed post-write work never sends older versions. */
   private readonly notifiedVersion = new Map<string, number>()
@@ -215,6 +251,30 @@ export class ArtifactStore {
       send: (ports, event) => deps.canvas?.(ports, event),
       ...(deps.canvasQuietMs !== undefined ? { quietMs: deps.canvasQuietMs } : {}),
       ...(deps.canvasRetryMs !== undefined ? { retryMs: deps.canvasRetryMs } : {}),
+    })
+    this.edits = new ViewerEdits({
+      ask: (portId, request) => deps.saveEdits?.(portId, request),
+      now: () => this.now(),
+      ...(deps.editsWaitMs !== undefined ? { waitMs: deps.editsWaitMs } : {}),
+    })
+    this.commentBatchesTracker = new CommentBatchTracker({
+      call: (name, params) => this.call(name, params),
+      get: (id) => this.get(id),
+      bytes: (found, file) => this.bytes(found, file),
+      threads: (id) => this.threads(id),
+      account: () => this.currentAccountId,
+      now: () => this.now(),
+      commented: (id) => this.commented(id),
+      sendActivity: (id) => this.sendActivity(id),
+      batchUpdated: (id, batch) => deps.commentBatch?.(id, batch),
+      cancelSession: deps.cancelSession,
+      removeQueuedCommentBatch: deps.removeQueuedCommentBatch,
+      isSessionRunning: deps.isSessionRunning,
+      hasQueuedMessages: deps.hasQueuedMessages,
+      runningCommentBatchIds: deps.runningCommentBatchIds,
+      queuedCommentBatchIds: deps.queuedCommentBatchIds,
+      isQueuePaused: deps.isQueuePaused,
+      wasRequestDelivered: deps.wasRequestDelivered,
     })
   }
 
@@ -249,6 +309,7 @@ export class ArtifactStore {
     for (const timer of this.soon.values()) clearTimeout(timer)
     this.soon.clear()
     this.users.clear()
+    this.commentBatchesTracker.clear()
     const activeWriting = [...this.writingSent.keys()]
     this.writingSent.clear()
     const watched = [...this.watches.keys()]
@@ -336,17 +397,17 @@ export class ArtifactStore {
   }
 
   /**
-   * Reads the latest version under an explicit account id without waiting on `accountTransition`.
+   * Reads a version, the latest by default, under an explicit account id without waiting on `accountTransition`.
    * Used by `LiveCanvases` after awaiting readiness or while flushing an outgoing account.
    */
   getForAccount(
     id: string,
     accountId: string | null,
-    { project }: Reach = {},
+    { project, version }: Reach & { version?: number } = {},
   ): Promise<FoundVersion> {
     return this.callRaw('get', {
       id,
-      version: null,
+      version: version ?? null,
       project: project ?? null,
       accountId,
     })
@@ -425,6 +486,7 @@ export class ArtifactStore {
   start(): void {
     if (this.timer) return
     void this.purge()
+    void this.commentBatchesTracker.reconcile()
     this.timer = setInterval(() => void this.purge(), this.deps.purgeEveryMs ?? PURGE_EVERY_MS)
     this.timer.unref?.()
   }
@@ -640,7 +702,7 @@ export class ArtifactStore {
 
   /**
    * A new version from `baseVersion`, which must be the latest: its files with `changes` made, the
-   * others as they were. `author` null is the user.
+   * others as they were. `author` null is the user, whose window `client` names where it is known.
    */
   async write(
     input: {
@@ -653,15 +715,21 @@ export class ArtifactStore {
       declaration?: Declaration
       type?: ArtifactTypeInfo | null
       unchecked?: string[]
+      client?: string
     } & Reach &
       Editing,
   ): Promise<{ version: number }> {
-    const { project, editor, focus, doing, ...rest } = input
+    const { project, editor, focus, doing, client, ...rest } = input
     checkCanvasFileSize(input.changes, input.type)
     const accountId = this.currentAccountId
     const epoch = this.accountEpoch
+    const batchId =
+      input.author !== null
+        ? this.commentBatchesTracker.runningBatchId(input.id, input.author)
+        : null
     const { version } = await this.call('write', {
       ...rest,
+      ...(batchId !== null ? { batchId } : {}),
       project: project ?? null,
       accountId,
       at: this.now(),
@@ -676,6 +744,7 @@ export class ArtifactStore {
       focus ? { doing: doing ?? 'write', focus } : undefined,
       pieces,
     )
+    if (client !== undefined) this.edits.landed(input.id, client)
     this.versioned(input.id, version)
     return { version }
   }
@@ -694,12 +763,18 @@ export class ArtifactStore {
     const { project, note, editor, ...rest } = input
     const accountId = this.currentAccountId
     const epoch = this.accountEpoch
-    const { version } = await this.call('restore', {
-      ...rest,
-      project: project ?? null,
-      accountId,
-      note: note ?? null,
-      at: this.now(),
+    const { version } = await this.canvases.restoring(rest, project, (baseVersion) => {
+      if (this.accountEpoch !== epoch) {
+        throw new HostError('conflict', 'Live canvas state was reset')
+      }
+      return this.callRaw('restore', {
+        ...rest,
+        baseVersion,
+        project: project ?? null,
+        accountId,
+        note: note ?? null,
+        at: this.now(),
+      })
     })
     if (this.accountEpoch !== epoch) return { version }
     const pieces = editor ? await this.written(input.id, version) : []
@@ -775,7 +850,9 @@ export class ArtifactStore {
   /** Brings the artifact back from Recently deleted; the user's alone. */
   async undelete(id: string): Promise<void> {
     const { changed } = await this.call('undelete', { id, accountId: this.currentAccountId })
-    if (changed) this.deps.changed()
+    if (!changed) return
+    this.deps.changed()
+    this.canvases.undeleted(id)
   }
 
   /** Removes an artifact in Recently deleted for good; the user's alone. */
@@ -806,16 +883,23 @@ export class ArtifactStore {
    * later version has it again.
    */
   async threads(id: string, { project }: Reach = {}): Promise<CommentThread[]> {
-    const threads = await this.call('threads', {
+    const kept = await this.call('threads', {
       id,
       project: project ?? null,
       accountId: this.currentAccountId,
     })
-    const stale = threads.filter((t) => t.anchor.offset !== null)
-    if (stale.length === 0) return threads
+    const stale = kept.filter((t) => t.anchor.offset !== null)
+    const onNodes = kept.some((t) => t.anchor.nodes)
+    if (stale.length === 0 && !onNodes) return kept
     const found = await this.get(id, project ? { project } : {}).catch(() => null)
-    if (!found) return threads
+    if (!found) return kept
     const head = found.version.version
+    if (onNodes) {
+      const file = found.files.find((f) => f.path === DIAGRAM_FILE)
+      const text = file ? (await this.bytes(found, file)).toString('utf8') : null
+      return currentNodeAnchors(kept, text, head)
+    }
+    const threads = kept
     const texts = new Map<string, string | null>()
     // A frame removed from a canvas leaves its file in the version, so the file alone cannot tell.
     const sheet = found.type ? undefined : found.files.find((f) => f.path === CANVAS_FILE)
@@ -841,6 +925,17 @@ export class ArtifactStore {
       const { anchor } = thread
       if (anchor.version === head) continue
       const text = await textOf(anchor.path)
+      // Whole-page HTML anchors (`body` / `html`) stay valid as long as their file still exists.
+      if (
+        text !== null &&
+        anchor.path !== DOCUMENT_ENTRY &&
+        (anchor.tag === 'body' || anchor.tag === 'html')
+      ) {
+        const next: CommentAnchor = { ...anchor, version: head, missing: false }
+        moved.push({ threadId: thread.id, anchor: next })
+        thread.anchor = next
+        continue
+      }
       const old = { offset: anchor.offset!, tag: anchor.tag ?? '', text: anchor.text }
       const offset =
         text === null
@@ -912,8 +1007,127 @@ export class ArtifactStore {
       ...input,
       at: this.now(),
     })
+    if (input.author.session !== null) {
+      const use = this.users.get(id)?.get(input.author.session)
+      this.commentBatchesTracker.onAgentReply(
+        id,
+        input.author.session,
+        threadId,
+        use?.writing ?? null,
+        use?.last?.focus ?? null,
+      )
+    }
     this.commented(id)
     return thread
+  }
+
+  /** Marks a thread as changed by an agent (via MCP `resolve_comment`), awaiting user review. */
+  async markThreadChanged(
+    id: string,
+    threadId: string,
+    sessionId: string,
+    { project }: Reach = {},
+  ): Promise<CommentThread> {
+    const thread = await this.call('markThreadChanged', {
+      id,
+      project: project ?? null,
+      accountId: this.currentAccountId,
+      threadId,
+      sessionId,
+      at: this.now(),
+    })
+    const use = this.users.get(id)?.get(sessionId)
+    this.commentBatchesTracker.onAgentMarkedChanged(
+      id,
+      sessionId,
+      threadId,
+      use?.writing ?? null,
+      use?.last?.focus ?? null,
+    )
+    this.commented(id)
+    return thread
+  }
+
+  /** Edits an unsent user comment message in place. */
+  async editComment(
+    id: string,
+    threadId: string,
+    commentN: number,
+    body: string,
+    { project }: Reach = {},
+  ): Promise<CommentThread> {
+    const updated = await this.call('editComment', {
+      id,
+      project: project ?? null,
+      accountId: this.currentAccountId,
+      threadId,
+      commentN,
+      body,
+    })
+    this.commented(id)
+    return updated
+  }
+
+  /** Lists all comment batches for an artifact, newest first. */
+  commentBatches(id: string): Promise<CommentBatch[]> {
+    return this.commentBatchesTracker.list(id)
+  }
+
+  /** Starts (or queues behind a running batch) a comment batch handed to a session. */
+  startCommentBatch(input: {
+    id: string
+    threadIds: string[]
+    sessionId: string
+    sentComments?: SentThreadScope[]
+    note?: string | null
+    batchId?: string
+    requestId?: string
+  }): Promise<CommentBatch> {
+    return this.commentBatchesTracker.start(input)
+  }
+
+  /** Stops a running or queued comment batch and returns unreached comments to unsent drafts. */
+  stopCommentBatch(id: string, batchId: string): Promise<CommentBatch> {
+    return this.commentBatchesTracker.stop(id, batchId)
+  }
+
+  /** Whether `batchId` was already explicitly stopped, so late-arriving queue RPCs drop it. */
+  isCommentBatchStopped(batchId: string): boolean {
+    return this.commentBatchesTracker.isStopped(batchId)
+  }
+
+  /** Reconciles an ambiguous batch send (`mayHaveArrived`) against live session queue/turn state. */
+  reconcileCommentBatch(
+    id: string,
+    batchId: string,
+    requestId?: string,
+  ): Promise<CommentBatch | null> {
+    return this.commentBatchesTracker.reconcileBatch(id, batchId, requestId)
+  }
+
+  /** Dismisses a finished comment batch's review banner so reload does not re-show it. */
+  dismissCommentBatch(id: string, batchId: string): Promise<void> {
+    return this.commentBatchesTracker.dismiss(id, batchId)
+  }
+
+  /** Notifies the tracker that a session opened or steered a turn carrying `batchId`. */
+  onCommentBatchTurnStarted(sessionId: string, batchId: string): void {
+    void this.commentBatchesTracker.onBatchTurnStarted(sessionId, batchId)
+  }
+
+  /** Notifies the tracker that a session turn carrying `batchIds` ended. */
+  onCommentBatchTurnEnded(sessionId: string, batchIds: readonly string[]): void {
+    void this.commentBatchesTracker.onTurnEnded(sessionId, batchIds)
+  }
+
+  /** Notifies the tracker that a queued prompt carrying `batchId` was removed from the queue. */
+  onCommentBatchDropped(sessionId: string, batchId: string): void {
+    void this.commentBatchesTracker.onBatchDropped(sessionId, batchId)
+  }
+
+  /** Notifies the tracker that a session's queue pause state changed. */
+  onCommentBatchQueueChanged(sessionId: string): void {
+    void this.commentBatchesTracker.onQueueChanged(sessionId)
   }
 
   async resolve(
@@ -988,12 +1202,18 @@ export class ArtifactStore {
   }
 
   /** The user sent the threads to the session; they wait no more until the user writes again. */
-  async markSent(id: string, threadIds: string[], sessionId: string): Promise<void> {
+  async markSent(
+    id: string,
+    threadIds: string[],
+    sessionId: string,
+    sentComments?: SentThreadScope[],
+  ): Promise<void> {
     await this.call('markSent', {
       id,
       threadIds,
       sessionId,
       at: this.now(),
+      ...(sentComments !== undefined ? { sentComments } : {}),
       accountId: this.currentAccountId,
     })
     this.commented(id)
@@ -1009,6 +1229,7 @@ export class ArtifactStore {
     path: string
     offset: number
     change: ElementChange
+    client?: string
   }): Promise<{ version: number }> {
     const found = await this.get(input.id)
     this.refuseDeleted(found)
@@ -1047,6 +1268,7 @@ export class ArtifactStore {
       pages: input.path === ARTIFACT_ENTRY ? countPages(edited) : found.version.pages,
       author: null,
       note: null,
+      client: input.client,
     })
   }
 
@@ -1065,6 +1287,7 @@ export class ArtifactStore {
     baseVersion: number
     path: string
     values: Record<string, ParamValue>
+    client?: string
   }): Promise<{ version: number }> {
     const found = await this.get(input.id)
     this.refuseDeleted(found)
@@ -1089,6 +1312,7 @@ export class ArtifactStore {
       pages: found.version.pages,
       author: null,
       note: null,
+      client: input.client,
     })
   }
 
@@ -1098,13 +1322,19 @@ export class ArtifactStore {
   private using(id: string): ArtifactSession[] {
     const sessions = this.users.get(id)
     return sessions
-      ? [...sessions].map(([sessionId, use]) => ({
-          sessionId,
-          editing: use.editing,
-          ...(use.last ? { doing: use.last.doing, focus: use.last.focus } : {}),
-          held: use.held,
-          ...(use.writing ? { writing: use.writing } : {}),
-        }))
+      ? [...sessions].map(([sessionId, use]) => {
+          const activeThreadId = this.commentBatchesTracker.activeThreadId(id, sessionId)
+          const activeBatchId = this.commentBatchesTracker.activeBatchId(id, sessionId)
+          return {
+            sessionId,
+            editing: use.editing,
+            ...(use.last ? { doing: use.last.doing, focus: use.last.focus } : {}),
+            held: use.held,
+            ...(use.writing ? { writing: use.writing } : {}),
+            ...(activeThreadId !== null ? { activeThreadId } : {}),
+            ...(activeBatchId !== null ? { activeBatchId } : {}),
+          }
+        })
       : []
   }
 
@@ -1153,6 +1383,9 @@ export class ArtifactStore {
       return
     }
     sessions.set(turn.session, now)
+    if (last?.focus) {
+      this.commentBatchesTracker.onWriteSignal(id, turn.session, now.writing, last.focus)
+    }
     this.sendActivity(id)
   }
 
@@ -1181,6 +1414,7 @@ export class ArtifactStore {
         held: was?.held ?? [],
         writing,
       })
+      this.commentBatchesTracker.onWriteSignal(id, turn.session, writing, was?.last?.focus ?? null)
       if (!was?.editing) this.deps.changed()
     }
     if (this.soon.has(id)) return
@@ -1211,6 +1445,8 @@ export class ArtifactStore {
           return changes.sections.map(({ slug }) => ({ kind: 'section', slug: slug ?? '' }))
         case 'slides':
           return changes.slides.map(({ number }) => ({ kind: 'slide', number }))
+        case 'nodes':
+          return changes.nodes.map(({ page, id: node }) => ({ kind: 'node', page, id: node }))
         case 'ranges':
           // A workbook's cells move with the edits around them, so it is held whole.
           return [{ kind: 'whole' }]
@@ -1259,8 +1495,61 @@ export class ArtifactStore {
     )
   }
 
+  /**
+   * Refuses deleting a canvas frame while an agent's live call is still streaming or writing to it
+   * before its version has landed in `held`.
+   */
+  refuseWritingFrames(id: string, version: number, frames: ReadonlySet<string>): void {
+    if (frames.size === 0) return
+    const held: { sessionId: string; pieces: ArtifactPiece[] }[] = []
+    for (const [sessionId, use] of this.users.get(id) ?? []) {
+      const place = use.writing?.live ? use.writing.place : null
+      if (place?.kind === 'frame' && frames.has(place.id)) {
+        held.push({
+          sessionId,
+          pieces: [{ kind: 'frame', id: place.id, file: use.writing?.path ?? '' }],
+        })
+      }
+    }
+    if (held.length === 0) return
+    throw new ArtifactError(
+      'conflict',
+      t('artifacts.held'),
+      { version, deleted: false, held },
+      tEnglish('artifacts.held'),
+    )
+  }
+
+  /**
+   * Refuses editing or deleting a diagram node while an agent's live call is still streaming or
+   * writing to it before its version has landed in `held`.
+   */
+  refuseWritingNodes(
+    id: string,
+    version: number,
+    touches: (page: string, nodeId: string) => boolean,
+  ): void {
+    const held: { sessionId: string; pieces: ArtifactPiece[] }[] = []
+    for (const [sessionId, use] of this.users.get(id) ?? []) {
+      const place = use.writing?.live ? use.writing.place : null
+      if (place?.kind === 'node' && touches(place.page, place.id)) {
+        held.push({
+          sessionId,
+          pieces: [{ kind: 'node', page: place.page, id: place.id }],
+        })
+      }
+    }
+    if (held.length === 0) return
+    throw new ArtifactError(
+      'conflict',
+      t('artifacts.held'),
+      { version, deleted: false, held },
+      tEnglish('artifacts.held'),
+    )
+  }
+
   /** The session's turn ended, or the session went: it uses nothing now. */
-  stopUsing(sessionId: string): void {
+  stopUsing(sessionId: string, endedBatchIds?: readonly string[]): void {
     let edited = false
     for (const [id, sessions] of [...this.users]) {
       const use = sessions.get(sessionId)
@@ -1272,6 +1561,11 @@ export class ArtifactStore {
     }
     // The page's cards show who edits from the list, which no new version refreshes now.
     if (edited) this.deps.changed()
+    // When exact turn-ended batch ids are wired via `onCommentBatchTurnEnded`, only settle from
+    // `stopUsing` when explicitly passed `endedBatchIds` or when unbound (legacy tests / detach).
+    if (endedBatchIds !== undefined || !this.deps.runningCommentBatchIds) {
+      void this.commentBatchesTracker.onTurnEnded(sessionId, endedBatchIds)
+    }
   }
 
   /** Where agents write the artifact now: a live call's place first, else the last one placed. */
@@ -1376,23 +1670,24 @@ export class ArtifactStore {
       ports.delete(portId)
       this.views.get(id)?.delete(portId)
     }
-    if (ports.size === 0) this.unwatched(id)
+    if (ports.size === 0) this.unwatched(id, portId)
     return true
   }
 
   portClosed(portId: string): void {
+    this.edits.portClosed(portId)
     for (const [id, ports] of [...this.watches]) {
       if (!ports.delete(portId)) continue
       this.views.get(id)?.delete(portId)
-      if (ports.size === 0) this.unwatched(id)
+      if (ports.size === 0) this.unwatched(id, null)
       else this.sendActivity(id)
     }
   }
 
-  private unwatched(id: string): void {
+  private unwatched(id: string, portId: string | null): void {
     this.watches.delete(id)
     this.views.delete(id)
-    this.canvases.closed(id)
+    this.canvases.closed(id, portId)
     this.deps.unwatched?.(id)
   }
 }
@@ -1428,6 +1723,8 @@ function pieceKey(piece: ArtifactPiece): string {
       return `section:${piece.slug}`
     case 'slide':
       return `slide:${piece.number}`
+    case 'node':
+      return `node:${piece.page}/${piece.id}`
     case 'whole':
       return 'whole'
   }

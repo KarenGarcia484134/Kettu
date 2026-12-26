@@ -3,6 +3,7 @@
 // complete rather than as deltas.
 
 import path from 'node:path'
+import { crlfToLf, encodeOldEol } from '@shared/diff-hunks'
 import type {
   BackgroundTaskView,
   PlanItem,
@@ -15,6 +16,7 @@ import { addSpeedSample, latestTime, timeRequest } from '@shared/output-speed'
 import { patchFiles } from '../cline/mapper'
 import { fenced } from '../codex/mapper'
 import { t } from '../i18n'
+import { extractPatchInputPaths } from '../patch-paths'
 import { isClaudeRowlessCall, isClaudeRowWhenFailed } from '../plan-tool'
 import {
   addEntry,
@@ -77,20 +79,19 @@ function shown(cwd: string, file: string): string {
   return inside === '' || inside.startsWith('..') || path.isAbsolute(inside) ? file : inside
 }
 
-/** Every file an `apply_patch` payload touches, in order without duplicates. */
-function patchPaths(patch: string, cwd: string): string[] {
-  const paths: string[] = []
+function fileLocationsOf(args: Record<string, unknown>, cwd: string): ToolEntry['locations'] {
+  const out: ToolEntry['locations'] = []
   const seen = new Set<string>()
-  for (const line of toLf(patch).split('\n')) {
-    const match = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$/.exec(line)
-    if (!match) continue
-    const file = absolute(cwd, match[1]!.trim())
-    if (!seen.has(file)) {
-      seen.add(file)
-      paths.push(file)
+  for (const key of ['file_path', 'path', 'filePath'] as const) {
+    const candidate = str(args[key])
+    if (!candidate) continue
+    const resolved = absolute(cwd, candidate)
+    if (!seen.has(resolved)) {
+      seen.add(resolved)
+      out.push({ path: resolved })
     }
   }
-  return paths
+  return out
 }
 
 /** The text of a message's blocks of `type`, joined. */
@@ -112,11 +113,12 @@ type ToolFacts = Pick<ToolEntry, 'title' | 'toolKind' | 'locations' | 'content'>
 
 /** What the thread shows of a call before its result: its title, kind, files and input. */
 export function toolFacts(name: string, args: Record<string, unknown>, cwd: string): ToolFacts {
-  const file = str(args.file_path) ?? str(args.path)
+  const file = str(args.file_path) ?? str(args.path) ?? str(args.filePath)
+  const fileLocations = fileLocationsOf(args, cwd)
   const at = (kind: ToolKind, title: string): ToolFacts => ({
     title,
     toolKind: kind,
-    locations: file ? [{ path: absolute(cwd, file) }] : [],
+    locations: fileLocations,
     content: [],
   })
   if (SHELL_TOOLS.has(name)) {
@@ -141,7 +143,13 @@ export function toolFacts(name: string, args: Record<string, unknown>, cwd: stri
       const content = str(args.content) ?? ''
       if (file)
         facts.content = [
-          { type: 'diff', path: absolute(cwd, file), oldText: null, newText: content },
+          {
+            type: 'diff',
+            path: absolute(cwd, file),
+            oldText: null,
+            newText: crlfToLf(content),
+            beforeUnknown: true,
+          },
         ]
       return facts
     }
@@ -155,9 +163,15 @@ export function toolFacts(name: string, args: Record<string, unknown>, cwd: stri
       return facts
     }
     case 'apply_patch': {
-      const input = str(args.input) ?? ''
-      const files = patchFiles(input, cwd)
-      const paths = patchPaths(input, cwd)
+      const input =
+        str(args.input) ??
+        str(args.patchText) ??
+        str(args.patch_text) ??
+        str(args.patch) ??
+        str(args.diff) ??
+        ''
+      const files = input ? patchFiles(input, cwd) : []
+      const paths = extractPatchInputPaths(args, cwd)
       const title =
         paths.length === 1
           ? t('dsh.tool.editFile', { path: shown(cwd, paths[0]!) })
@@ -477,14 +491,14 @@ export class SessionMapper {
     const thought = blockText(message.content, 'reasoning')
     if (thought) {
       // Both come in one event, so each gets an id of its own up front.
-      const id = messageEntryId(ctx, 'thought', message.id, { preferSuffix: true })!
+      const id = messageEntryId(ctx, 'thought', message.id, { preferSuffix: true }) ?? ctx.nextId()
       if (!ctx.thread.byId[id]) {
         addEntry(ctx, out, { kind: 'thought', id, markdown: thought, streaming: false })
       }
     }
     const text = blockText(message.content, 'text')
     if (text) {
-      const id = messageEntryId(ctx, 'agent', message.id)!
+      const id = messageEntryId(ctx, 'agent', message.id) ?? ctx.nextId()
       if (!ctx.thread.byId[id]) {
         addEntry(ctx, out, {
           kind: 'agent',
@@ -579,14 +593,26 @@ export class SessionMapper {
       // An update without diffs left the file as it was.
     } else if (diffs.length > 0) {
       for (const diff of diffs) {
+        const oldEol = typeof diff.oldText === 'string' ? encodeOldEol(diff.oldText) : undefined
         content.push({
           type: 'diff',
           path: absolute(this.cwd, diff.path),
-          oldText: diff.oldText,
-          newText: diff.newText,
+          oldText: typeof diff.oldText === 'string' ? crlfToLf(diff.oldText) : diff.oldText,
+          newText: crlfToLf(diff.newText),
+          ...(oldEol ? { oldEol } : {}),
         })
       }
       if (change?.stopped === true) content.push(...resultContent(call.name, text))
+    } else if (call.name === 'write' && change?.operation === 'create') {
+      for (const item of existing.content) {
+        if (item.type === 'diff') {
+          const next = { ...item }
+          delete next.beforeUnknown
+          content.push(next)
+        } else {
+          content.push(item)
+        }
+      }
     } else if (call.name === 'write' || call.name === 'edit') {
       content.push(...existing.content)
     } else if (call.name === 'apply_patch') {

@@ -53,6 +53,7 @@ async function createDispatcher(options: {
   ) => Promise<HostBridgeAnswer>
   projectsScanned?: () => Promise<readonly Project[]>
   now?: () => number
+  turnFromOutside?: () => boolean
 }) {
   const ownsDir = options.userDataPath === undefined
   const dir = options.userDataPath ?? (await mkdtemp(path.join(os.tmpdir(), 'kettu-dispatcher-')))
@@ -65,6 +66,17 @@ async function createDispatcher(options: {
     stopReason: string | null
     failureReason?: string
     retryAt?: number
+    pendingWork?: {
+      waitingRequests: number
+      descendantTurns?: number
+      commands?: number
+      tasks?: number
+      subagents?: number
+      monitors?: number
+      scheduled?: number
+      unnamed?: boolean
+    } | null
+    outside?: boolean
   }[] = []
   const delegations: RemoteDelegationRecordParams[] = []
   const storedDelegations: RemoteDelegationRecordParams[] = []
@@ -90,6 +102,7 @@ async function createDispatcher(options: {
     agents: () => [],
     localWorkingSessions: () => 0,
     sessionTitle: () => 'Origin',
+    ...(options.turnFromOutside ? { turnFromOutside: options.turnFromOutside } : {}),
     log: () => {},
     now: options.now ?? (() => 1000),
     recordDelegation: async (params) => {
@@ -108,6 +121,8 @@ async function createDispatcher(options: {
         stopReason: report.stopReason,
         ...(report.failureReason !== undefined ? { failureReason: report.failureReason } : {}),
         ...(report.retryAt !== undefined ? { retryAt: report.retryAt } : {}),
+        ...(report.pendingWork !== undefined ? { pendingWork: report.pendingWork } : {}),
+        ...(options.turnFromOutside ? { outside: report.outside === true } : {}),
       })
     },
     createLocalSession: async () => {
@@ -298,6 +313,73 @@ describe('SessionDispatcher remote follow-up tracking (#5985)', () => {
 
     expect(env.watching).toBe(false)
     expect(env.eventsNeededTransitions).toEqual([true, false])
+  })
+
+  it('says of a call without an answer that it may have run, and how to check', async () => {
+    let failure: HostBridgeAnswer = {
+      ok: false,
+      code: 'failed',
+      message: 'Late',
+      remoteCode: 'timeout',
+    }
+    const env = await createDispatcher({
+      bridge: async (call) =>
+        call.kind === 'inspect_session'
+          ? { ok: true, data: { summary: makeSummary('ready', 100), lastReply: '' } }
+          : failure,
+    })
+    const send = () =>
+      env.dispatcher.sendRemoteFromTool({
+        originSessionId: 'origin',
+        targetHost: REMOTE_TARGET,
+        targetSessionId: 'child',
+        text: 'Follow up',
+        now: false,
+        report: false,
+      })
+    const create = () =>
+      env.dispatcher.startRemoteFromTool({
+        originSessionId: 'origin',
+        targetHost: REMOTE_TARGET,
+        targetProjectPath: null,
+        targetProjectName: null,
+        agentId: 'pi',
+        agentName: 'Pi',
+        prompt: 'Begin',
+        report: false,
+      })
+    await expect(send()).rejects.toThrow(/may still have arrived.*read_session_history/)
+    await expect(create()).rejects.toThrow(/may still have been started.*list_sessions/)
+
+    // What never went, or was refused there, did not run.
+    failure = { ok: false, code: 'offline', message: 'Far is offline.' }
+    await expect(send()).rejects.toThrow(/^Far is offline\.$/)
+    failure = { ok: false, code: 'conflict', message: 'Busy.', remoteCode: 'busy' }
+    await expect(send()).rejects.toThrow(/^Busy\.$/)
+  })
+
+  it('tells the sender why another computer did not take its message', async () => {
+    const message = 'Update Kettu on Far to 0.1.43 or later, then try again.'
+    const env = await createDispatcher({
+      bridge: async (call) =>
+        call.kind === 'inspect_session'
+          ? { ok: true, data: { summary: makeSummary('ready', 100), lastReply: '' } }
+          : { ok: false, code: 'failed', message },
+    })
+    for (const ownBotWork of [false, true]) {
+      await expect(
+        env.dispatcher.sendRemoteFromTool({
+          originSessionId: 'origin',
+          targetHost: REMOTE_TARGET,
+          targetSessionId: 'child',
+          text: 'Follow up',
+          now: false,
+          report: true,
+          ownBotWork,
+        }),
+      ).rejects.toThrow(message)
+    }
+    expect(env.watching).toBe(false)
   })
 
   it('propagates permissionMode alongside remoteStartedBy on create_session bridge calls (#6374, #6375)', async () => {
@@ -1653,5 +1735,470 @@ describe('SessionDispatcher.dispatchRemoteManual target host routing (#7686)', (
         defaultWorktreeRepositories: 'explicit_required',
       },
     ])
+  })
+
+  it('forwards pending waiting requests and background work to deliverRemoteReport when a remote turn settles (#8042)', async () => {
+    let tick = 1000
+    const env = await createDispatcher({
+      now: () => (tick += 10),
+      bridge: async (call) => {
+        if (call.kind === 'create_session') {
+          return { ok: true, data: makeSummary('running', 0) }
+        }
+        if (call.kind === 'inspect_session') {
+          return {
+            ok: true,
+            data: {
+              summary: makeSummary('ready', 200, 'end_turn', { permissionCount: 1 }),
+              lastReply: 'Asked user a question.',
+              runningWork: [
+                {
+                  sessionId: 'child',
+                  agentId: 'codex',
+                  title: 'Remote Codex',
+                  turn: false,
+                  waiting: 1,
+                  commands: ['pnpm test'],
+                  tasks: [],
+                  subagents: [],
+                  scheduled: 0,
+                  unnamed: false,
+                },
+              ],
+            },
+          }
+        }
+        throw new Error(`Unexpected bridge call ${call.kind}`)
+      },
+    })
+
+    await env.dispatcher.startRemoteFromTool({
+      originSessionId: 'origin',
+      targetHost: REMOTE_TARGET,
+      targetProjectPath: null,
+      targetProjectName: null,
+      agentId: 'codex',
+      agentName: 'Codex',
+      prompt: 'Run task',
+      report: true,
+    })
+
+    env.emitSummary(makeSummary('ready', 200, 'end_turn', { permissionCount: 1 }))
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(env.reports).toEqual([
+      {
+        round: 1,
+        targetSessionId: 'child',
+        stopReason: 'end_turn',
+        pendingWork: { waitingRequests: 1, commands: 1 },
+      },
+    ])
+  })
+
+  it.each([
+    ['both sides say it is not', false, { outside: false }, false],
+    ['the turn that sent the work was', true, { outside: false }, true],
+    ['the turn it reports on was', false, { outside: true }, true],
+    ['the target is a version that does not say', false, {}, true],
+  ])('marks a report as from outside by its turns: %s', async (_case, sent, target, outside) => {
+    const env = await createDispatcher({
+      turnFromOutside: () => sent,
+      bridge: async (call) => {
+        if (call.kind === 'create_session') return { ok: true, data: makeSummary('running', 0) }
+        if (call.kind === 'inspect_session') {
+          return {
+            ok: true,
+            data: { summary: makeSummary('ready', 200), lastReply: 'ok', ...target },
+          }
+        }
+        throw new Error(`Unexpected bridge call ${call.kind}`)
+      },
+    })
+    await env.dispatcher.startRemoteFromTool({
+      originSessionId: 'origin',
+      targetHost: REMOTE_TARGET,
+      targetProjectPath: null,
+      targetProjectName: null,
+      agentId: 'codex',
+      agentName: 'Codex',
+      prompt: 'Run task',
+      report: true,
+    })
+    env.emitSummary(makeSummary('ready', 200))
+    await vi.waitFor(() => expect(env.reports).toHaveLength(1))
+    expect(env.reports[0]!.outside).toBe(outside)
+  })
+
+  it('counts work an earlier version sent, and a target that cannot be read, as outside', async () => {
+    for (const older of [true, false]) {
+      const bridge = async (call: HostBridgeCall): Promise<HostBridgeAnswer> => {
+        if (call.kind === 'create_session') return { ok: true, data: makeSummary('running', 0) }
+        if (call.kind === 'inspect_session' && older) {
+          const data = { summary: makeSummary('ready', 200), lastReply: 'ok', outside: false }
+          return { ok: true, data }
+        }
+        return { ok: false, code: 'offline', message: 'Offline' }
+      }
+      const first = await createDispatcher({ turnFromOutside: () => false, bridge })
+      await first.dispatcher.startRemoteFromTool({
+        originSessionId: 'origin',
+        targetHost: REMOTE_TARGET,
+        targetProjectPath: null,
+        targetProjectName: null,
+        agentId: 'codex',
+        agentName: 'Codex',
+        prompt: 'Run task',
+        report: true,
+      })
+      const ledger = await first.readLedger()
+      expect(ledger[0]!.outside).toBe(false)
+      if (older) delete ledger[0]!.outside
+      await writeFile(
+        path.join(first.userDataPath, 'state', 'dispatches.json'),
+        JSON.stringify({ version: 1, dispatches: ledger }),
+      )
+      const next = await createDispatcher({
+        userDataPath: first.userDataPath,
+        otherTaskKeepsEvents: true,
+        turnFromOutside: () => false,
+        bridge,
+      })
+      await next.dispatcher.load()
+      next.emitSummary(makeSummary('ready', 200))
+      await vi.waitFor(() => expect(next.reports).toHaveLength(1))
+      expect(next.reports[0]!.outside, String(older)).toBe(true)
+    }
+  })
+})
+
+describe('a bridge that does not answer', () => {
+  const unanswered: HostBridgeAnswer = {
+    ok: false,
+    code: 'offline',
+    message: 'Remote host bridge timed out after 10000 ms (list_targets).',
+    remoteCode: 'timeout',
+  }
+
+  it('says a computer cannot be checked, and never that it is offline', async () => {
+    let answer: HostBridgeAnswer = { ok: true, data: [REMOTE_TARGET] }
+    const { dispatcher } = await createDispatcher({ bridge: async () => answer })
+    await dispatcher.listTargets()
+
+    answer = unanswered
+    const targetHost = await dispatcher.resolveTarget('Remote')
+    expect(targetHost).toMatchObject({ online: true, stale: true })
+    const sent = dispatcher.startRemoteFromTool({
+      originSessionId: 'origin',
+      targetHost,
+      targetProjectPath: null,
+      targetProjectName: null,
+      agentId: 'pi',
+      agentName: 'Pi',
+      prompt: 'Look at the logs',
+      report: false,
+    })
+    await expect(sent).rejects.toThrow(/cannot be checked right now; it was online when last seen/)
+    await expect(sent).rejects.not.toThrow(/is offline/)
+  })
+
+  it('still says offline of a computer that is', async () => {
+    const { dispatcher } = await createDispatcher({
+      bridge: async () => ({ ok: true, data: [{ ...REMOTE_TARGET, online: false }] }),
+    })
+    const target = await dispatcher.resolveHost('Remote')
+    expect(target.online).toBe(false)
+    expect(target.stale).toBeUndefined()
+  })
+
+  it('does not call a computer unknown it could never ask about', async () => {
+    const { dispatcher } = await createDispatcher({ bridge: async () => unanswered })
+    await expect(dispatcher.resolveHost('Remote')).rejects.toMatchObject({
+      code: 'unavailable',
+      message: expect.stringContaining('cannot ask about paired computers right now'),
+    })
+  })
+
+  it('trusts a computer again once it is heard of', async () => {
+    let answer: HostBridgeAnswer = { ok: true, data: [REMOTE_TARGET] }
+    const { dispatcher } = await createDispatcher({ bridge: async () => answer })
+    await dispatcher.listTargets()
+    answer = unanswered
+    await dispatcher.listTargets()
+    await dispatcher.onHostBridgeEvent({ kind: 'host_offline', hostId: 'remote' })
+    const [, remote] = await dispatcher.listTargets()
+    expect(remote).toMatchObject({ online: false, stale: true })
+  })
+
+  it('follows up a not-idle remote report with one final idle report and skips intermediate busy wakeups', async () => {
+    let tick = 1000
+    let runningCommands: string[] = ['pnpm build', 'pnpm test']
+    const env = await createDispatcher({
+      now: () => (tick += 10),
+      bridge: async (call) => {
+        if (call.kind === 'create_session') {
+          return { ok: true, data: makeSummary('running', 0) }
+        }
+        if (call.kind === 'inspect_session') {
+          return {
+            ok: true,
+            data: {
+              summary: makeSummary('ready', tick, 'end_turn', {
+                permissionCount: 0,
+                stillRunning:
+                  runningCommands.length > 0
+                    ? { commands: runningCommands.length, subagents: 0, reportsBack: true }
+                    : null,
+              }),
+              lastReply:
+                runningCommands.length > 0 ? 'Waiting on commands.' : 'All commands finished.',
+              runningWork:
+                runningCommands.length > 0
+                  ? [
+                      {
+                        sessionId: 'child',
+                        agentId: 'claude-code',
+                        title: 'Remote Claude',
+                        turn: false,
+                        waiting: 0,
+                        commands: [...runningCommands],
+                        tasks: [],
+                        subagents: [],
+                        scheduled: 0,
+                        unnamed: false,
+                      },
+                    ]
+                  : [],
+            },
+          }
+        }
+        throw new Error(`Unexpected bridge call ${call.kind}`)
+      },
+    })
+
+    await env.dispatcher.startRemoteFromTool({
+      originSessionId: 'origin',
+      targetHost: REMOTE_TARGET,
+      targetProjectPath: null,
+      targetProjectName: null,
+      agentId: 'claude-code',
+      agentName: 'Claude Code',
+      prompt: 'Run background work',
+      report: true,
+    })
+
+    // Initial turn ends while two background commands still run -> one "not idle" report.
+    env.emitSummary(
+      makeSummary('ready', 200, 'end_turn', {
+        permissionCount: 0,
+        stillRunning: { commands: 2, subagents: 0, reportsBack: true },
+      }),
+    )
+    await vi.waitFor(() => expect(env.reports).toHaveLength(1))
+    expect(env.reports[0]).toMatchObject({
+      round: 1,
+      targetSessionId: 'child',
+      stopReason: 'end_turn',
+      pendingWork: { waitingRequests: 0, commands: 2 },
+    })
+
+    // Intermediate wakeup finishes while one command still runs -> no duplicate not-idle report.
+    runningCommands = ['pnpm test']
+    env.emitSummary(makeSummary('running', 200))
+    env.emitSummary(
+      makeSummary('ready', 350, 'end_turn', {
+        permissionCount: 0,
+        stillRunning: { commands: 1, subagents: 0, reportsBack: true },
+      }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(env.reports).toHaveLength(1)
+
+    // Final wakeup finishes and session is truly idle -> one final normal report.
+    runningCommands = []
+    env.emitSummary(makeSummary('running', 350))
+    env.emitSummary(
+      makeSummary('ready', 500, 'end_turn', {
+        permissionCount: 0,
+        stillRunning: null,
+      }),
+    )
+    await vi.waitFor(() => expect(env.reports).toHaveLength(2))
+    expect(env.reports[1]).toMatchObject({
+      round: 1,
+      targetSessionId: 'child',
+      stopReason: 'end_turn',
+    })
+    expect(env.reports[1]!.pendingWork).toBeUndefined()
+
+    // Subsequent unrelated idle updates do not duplicate the final report.
+    env.emitSummary(
+      makeSummary('ready', 600, 'end_turn', { permissionCount: 0, stillRunning: null }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    expect(env.reports).toHaveLength(2)
+  })
+
+  it('delivers the final remote report across restart, archive, or failure without duplicating', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-dispatcher-idle-restart-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true }))
+    let tick = 1000
+    let runningCommands = ['pnpm build']
+    const makeBridge =
+      () =>
+      async (call: HostBridgeCall): Promise<HostBridgeAnswer> => {
+        if (call.kind === 'create_session') {
+          return { ok: true, data: makeSummary('running', 0) }
+        }
+        if (call.kind === 'list_sessions') {
+          return {
+            ok: true,
+            data: [
+              makeSummary('ready', 500, 'end_turn', {
+                permissionCount: 0,
+                stillRunning: null,
+                archivedAt: null,
+              }),
+            ],
+          }
+        }
+        if (call.kind === 'inspect_session') {
+          return {
+            ok: true,
+            data: {
+              summary: makeSummary('ready', 500, 'end_turn', {
+                permissionCount: 0,
+                stillRunning:
+                  runningCommands.length > 0
+                    ? { commands: runningCommands.length, subagents: 0, reportsBack: true }
+                    : null,
+              }),
+              lastReply: 'Done',
+              runningWork:
+                runningCommands.length > 0
+                  ? [
+                      {
+                        sessionId: 'child',
+                        agentId: 'claude-code',
+                        title: 'Remote Claude',
+                        turn: false,
+                        waiting: 0,
+                        commands: [...runningCommands],
+                        tasks: [],
+                        subagents: [],
+                        scheduled: 0,
+                        unnamed: false,
+                      },
+                    ]
+                  : [],
+            },
+          }
+        }
+        throw new Error(`Unexpected bridge call ${call.kind}`)
+      }
+
+    const first = await createDispatcher({
+      userDataPath: dir,
+      now: () => (tick += 10),
+      bridge: makeBridge(),
+    })
+    await first.dispatcher.startRemoteFromTool({
+      originSessionId: 'origin',
+      targetHost: REMOTE_TARGET,
+      targetProjectPath: null,
+      targetProjectName: null,
+      agentId: 'claude-code',
+      agentName: 'Claude Code',
+      prompt: 'Run build',
+      report: true,
+    })
+    first.emitSummary(
+      makeSummary('ready', 200, 'end_turn', {
+        permissionCount: 0,
+        stillRunning: { commands: 1, subagents: 0, reportsBack: true },
+      }),
+    )
+    await vi.waitFor(() => expect(first.reports).toHaveLength(1))
+    await first.dispatcher.flush()
+
+    // Restart dispatcher; remote host comes online with the child now idle.
+    runningCommands = []
+    const second = await createDispatcher({
+      userDataPath: dir,
+      now: () => (tick += 10),
+      bridge: makeBridge(),
+    })
+    await second.dispatcher.onHostBridgeEvent({
+      kind: 'host_online',
+      hostId: 'remote',
+      hostName: 'Remote',
+    })
+    await vi.waitFor(() => expect(second.reports).toHaveLength(1))
+    expect(second.reports[0]).toMatchObject({
+      round: 1,
+      targetSessionId: 'child',
+      stopReason: 'end_turn',
+    })
+    expect(second.reports[0]!.pendingWork).toBeUndefined()
+  })
+
+  it('wakes an onDemand standby host during resolveTarget so start_session resolves live projects', async () => {
+    const woke: string[] = []
+    const env = await createDispatcher({
+      bridge: async (call) => {
+        if (call.kind === 'list_targets') {
+          return {
+            ok: true,
+            data: [
+              {
+                hostId: 'sandbox-1',
+                name: 'CloudSandbox',
+                platform: 'linux',
+                online: false,
+                onDemand: true,
+                self: false,
+                projects: [],
+                agents: [],
+                load: null,
+              },
+            ],
+          }
+        }
+        if (call.kind === 'wake_host') {
+          woke.push(call.hostId)
+          return {
+            ok: true,
+            data: {
+              hostId: 'sandbox-1',
+              name: 'CloudSandbox',
+              platform: 'linux',
+              online: true,
+              self: false,
+              projects: [{ path: '/srv/sandbox', name: 'sandbox' }],
+              agents: [],
+              load: { cpuPct: null, memPct: null, workingSessions: 0 },
+            },
+          }
+        }
+        throw new Error(`Unexpected bridge call ${call.kind}`)
+      },
+    })
+
+    // listTargets keeps the standby host asleep and reports onDemand: true.
+    const targets = await env.dispatcher.listTargets()
+    expect(woke).toEqual([])
+    expect(targets.find((t) => t.hostId === 'sandbox-1')).toMatchObject({
+      online: false,
+      onDemand: true,
+    })
+
+    // resolveTarget targeting that host wakes it transparently and returns its live projects.
+    const resolved = await env.dispatcher.resolveTarget('CloudSandbox')
+    expect(woke).toEqual(['sandbox-1'])
+    expect(resolved).toMatchObject({
+      hostId: 'sandbox-1',
+      online: true,
+      projects: [{ path: '/srv/sandbox', name: 'sandbox' }],
+    })
   })
 })

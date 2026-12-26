@@ -37,6 +37,8 @@ const AUTOMATION_PLATFORMS = {
   grok: 'grok',
 } as const
 const AUTOMATION_MS = 20_000
+const AUTOMATION_DISABLED =
+  'Cockpit Tools WebSocket service is disabled (enable ws_enabled in Cockpit Tools settings)'
 const REFRESH_MS = 45_000
 const CURRENT_ACCOUNT_MS = 1_500
 const CREDIT_CACHE_MS = 6 * 60 * 60_000
@@ -647,7 +649,7 @@ export class CockpitAccounts {
     const deadline = params.refresh ? Date.now() + REFRESH_MS : Infinity
     const creditRead = { params, deadline }
     const directory = await this.dataDirectory()
-    const { port, automation: server } = await this.readServer(directory)
+    const { port, automation: server, disabled } = await this.readServer(directory)
     const local = await this.readLocal(directory, params.platform, port)
     const warnings: string[] = []
     const refreshTargets =
@@ -704,7 +706,9 @@ export class CockpitAccounts {
         succeeded > 0,
       )
     }
-    if (!server && targets.length > 0) {
+    if (disabled) {
+      this.warn(warnings, AUTOMATION_DISABLED)
+    } else if (!server && targets.length > 0) {
       this.warn(warnings, 'Cockpit Tools automation is unavailable')
     }
     const connected =
@@ -715,7 +719,7 @@ export class CockpitAccounts {
   async switch(params: CockpitAccountSwitchParams): Promise<CockpitAccountSwitchResult> {
     const { platform, accountId } = params
     const directory = await this.dataDirectory()
-    const { port, automation: server } = await this.readServer(directory)
+    const { port, automation: server, disabled } = await this.readServer(directory)
     const warnings: string[] = []
     if (platform === 'grok') {
       const local = await this.readLocal(directory, platform, port)
@@ -749,13 +753,16 @@ export class CockpitAccounts {
         this.warn(warnings, 'Cockpit Tools reported a warning while switching')
     } else if (outcome.status === 'unavailable' && platform === 'codex') {
       ok = await this.switchWithCli(accountId)
-      if (!ok) this.warn(warnings, 'Cockpit CLI could not switch the Codex account')
+      if (!ok) {
+        if (disabled) this.warn(warnings, AUTOMATION_DISABLED)
+        this.warn(warnings, 'Cockpit CLI could not switch the Codex account')
+      }
     } else {
       this.warn(
         warnings,
         {
           rejected: 'Cockpit Tools rejected the switch',
-          unavailable: 'Cockpit Tools automation is unavailable',
+          unavailable: disabled ? AUTOMATION_DISABLED : 'Cockpit Tools automation is unavailable',
           unconfirmed: 'Cockpit Tools did not confirm the switch',
         }[outcome.status],
       )
@@ -1089,8 +1096,12 @@ export class CockpitAccounts {
 
   private async readServer(
     directory: string,
-  ): Promise<{ port?: number; automation?: AutomationServer }> {
+  ): Promise<{ port?: number; automation?: AutomationServer; disabled?: boolean }> {
     const config = await readJson(path.join(directory, 'server.json'))
+    if (config === null) {
+      const settings = await readJson(path.join(directory, 'config.json'))
+      return { disabled: settings?.ws_enabled === false }
+    }
     const pid = number(config?.pid)
     if (pid !== undefined && Number.isInteger(pid) && pid > 0) {
       try {

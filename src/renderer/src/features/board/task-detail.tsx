@@ -4,15 +4,21 @@ import {
   ArrowUpRight01Icon,
   Copy01Icon,
   Message01Icon,
+  RefreshIcon,
   StopIcon,
   Tick02Icon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
-import { backgroundTaskStopCapability, type BackgroundTaskView } from '@shared/thread'
+import { isScheduledTask, resolveScheduledFireAt } from '@shared/scheduled-tasks'
+import type { BackgroundTaskView } from '@shared/thread'
 import { Button } from '@renderer/components/ui/button'
+import { copyOrTell } from '@renderer/lib/clipboard'
+import { fullTime, scheduledTime } from '@renderer/lib/format'
+import { useNow } from '@renderer/lib/use-now'
 import { Printed } from '@renderer/features/session/entries/shell-block'
 import { TurnDots } from '@renderer/features/session/turn-dots'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
+import { translateTaskGuidance, useTaskStopAction } from './scheduled-task-control'
 import type { TaskOutput } from './use-task-output'
 
 /** 超过该长度或多行的命令默认折叠为 2 行，将可视区重心留给实时输出预览。 */
@@ -35,6 +41,7 @@ function countLines(text: string): number {
  * - 无实时输出的任务（如定时任务或协议受限任务）展示完整命令、停止路径说明，并同样支持点进弹窗查看元信息。
  */
 export function TaskDetail({
+  sessionId = '',
   task,
   output,
   command = false,
@@ -43,6 +50,7 @@ export function TaskDetail({
   stopping = false,
   requested = false,
 }: {
+  sessionId?: string
   task: BackgroundTaskView
   output: TaskOutput | null
   command?: boolean
@@ -52,8 +60,12 @@ export function TaskDetail({
   requested?: boolean
 }) {
   const { t } = useTranslation('board')
+  const now = useNow()
   const live = task.status === 'running'
-  const capability = backgroundTaskStopCapability(task)
+  const isScheduled = isScheduledTask(task)
+  const nextFireAt = live && isScheduled ? resolveScheduledFireAt(task.schedule, now) : null
+  const stopAction = useTaskStopAction(sessionId, task)
+  const { mode: stopMode, capability, guidanceFull, restarting, onRestart } = stopAction
   const pre = useRef<HTMLPreElement>(null)
   // 用户未向上滚离底部时保持自动跟随最新输出。
   const atEnd = useRef(true)
@@ -61,7 +73,9 @@ export function TaskDetail({
   const [cmdExpanded, setCmdExpanded] = useState(false)
   const text = output?.text ?? null
   const commandText = task.command ?? task.title
-  const copySource = output && text ? text : commandText
+  // A workflow has a name rather than a command to copy.
+  const named = task.kind === 'workflow' && !task.command
+  const copySource = output && text ? text : named ? '' : commandText
   const showCommand = command || !output || Boolean(task.command)
   const isLongCommand = commandText.length > LONG_COMMAND_CHARS || commandText.includes('\n')
   const shouldClampCommand = Boolean(output) && isLongCommand && !cmdExpanded
@@ -83,21 +97,31 @@ export function TaskDetail({
         ? 'detail.schedule'
         : task.kind === 'monitor'
           ? 'detail.watching'
-          : 'detail.command'
+          : named
+            ? 'detail.workflow'
+            : 'detail.command'
 
   const capabilityNote =
     !output && live
-      ? capability === 'process_tree'
-        ? t('detail.stopViaProcessTree')
-        : capability === 'ask_agent'
-          ? t('detail.stopViaAskAgent')
-          : capability === 'none'
-            ? t('detail.stopUnsupported')
-            : null
+      ? stopMode === 'restart'
+        ? t('detail.stopViaRestart')
+        : stopMode === 'guidance'
+          ? translateTaskGuidance(t, guidanceFull)
+          : capability === 'process_tree'
+            ? t('detail.stopViaProcessTree')
+            : capability === 'ask_agent'
+              ? t('detail.stopViaAskAgent')
+              : capability === 'none'
+                ? t('detail.stopUnsupported')
+                : null
       : null
 
-  const canStopAction = live && onStop !== undefined && capability !== 'none'
-  const isAskAgent = capability === 'ask_agent'
+  const canStopAction =
+    live &&
+    ((stopMode === 'stop' && onStop !== undefined) ||
+      (stopMode === 'ask_agent' && onStop !== undefined))
+  const canRestartAction = live && stopMode === 'restart'
+  const isAskAgent = stopMode === 'ask_agent'
   const lineCount = text ? countLines(text) : 0
 
   const handleOpenPreviewBox = () => {
@@ -204,8 +228,13 @@ export function TaskDetail({
           </div>
         </div>
       )}
+      {nextFireAt !== null && (
+        <p className="kb-detail__note" title={fullTime(nextFireAt)}>
+          {t('detail.nextTrigger')}: {scheduledTime(nextFireAt, now)}
+        </p>
+      )}
       {capabilityNote && <p className="kb-detail__note">{capabilityNote}</p>}
-      {(onOpenLogs !== undefined || canStopAction || Boolean(copySource)) && (
+      {(onOpenLogs !== undefined || canStopAction || canRestartAction || Boolean(copySource)) && (
         <div className="kb-detail__acts">
           {onOpenLogs && (
             <Button variant="default" size="xs" onClick={onOpenLogs}>
@@ -226,23 +255,43 @@ export function TaskDetail({
                 <PaneIcon icon={isAskAgent ? Message01Icon : StopIcon} size={12} />
               )}
               {stopping
-                ? t(isAskAgent ? 'actions.requestingCancel' : 'actions.stopping')
+                ? t(
+                    isAskAgent
+                      ? 'actions.requestingCancel'
+                      : isScheduled
+                        ? 'actions.cancelling'
+                        : 'actions.stopping',
+                  )
                 : isAskAgent
                   ? t(requested ? 'actions.cancelRequested' : 'actions.requestCancel')
-                  : t('actions.stop')}
+                  : t(isScheduled ? 'actions.cancel' : 'actions.stop')}
             </Button>
           )}
-          <Button
-            variant="outline"
-            size="xs"
-            disabled={!copySource}
-            onClick={() => {
-              void navigator.clipboard.writeText(copySource ?? '').then(() => setCopied(true))
-            }}
-          >
-            <PaneIcon icon={copied ? Tick02Icon : Copy01Icon} size={12} />
-            {t(copied ? 'actions.copied' : output && text ? 'actions.copy' : 'actions.copyCommand')}
-          </Button>
+          {canRestartAction && (
+            <Button variant="outline" size="xs" disabled={restarting} onClick={onRestart}>
+              {restarting ? (
+                <TurnDots phase="working" className="kb-stop-dots" />
+              ) : (
+                <PaneIcon icon={RefreshIcon} size={12} />
+              )}
+              {t(restarting ? 'actions.restarting' : 'actions.restartToStop')}
+            </Button>
+          )}
+          {!named && (
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={!copySource}
+              onClick={() => {
+                void copyOrTell(copySource ?? '', () => setCopied(true))
+              }}
+            >
+              <PaneIcon icon={copied ? Tick02Icon : Copy01Icon} size={12} />
+              {t(
+                copied ? 'actions.copied' : output && text ? 'actions.copy' : 'actions.copyCommand',
+              )}
+            </Button>
+          )}
         </div>
       )}
     </div>
