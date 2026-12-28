@@ -2876,6 +2876,44 @@ describe('a question Codex asks without waiting', () => {
       markdown: 'Which one?',
     })
   })
+
+  it('steers an undelivered notice into an active turn when an asynchronous question is unsupported, and stays silent when idle', async () => {
+    const { server, connection } = await connect()
+    await connection.newSession('/project')
+    const reason = 'Interactive question cards are unavailable during unattended Bot turns.'
+    const t = threadTarget(() => ({ unsupported: reason }))
+    connection.register('thread-1', t.target)
+
+    // While a turn is running, rejecting the card steers an undelivered notice into that turn.
+    server.notify('turn/started', { threadId: 'thread-1', turn: turn('turn-1') })
+    server.notify('item/completed', {
+      ...at,
+      item: asyncMessage('call_unsupported_active', [{ title: 'Continue?', options: ['Yes'] }]),
+    })
+    await until(() => server.sent('turn/steer').length === 1)
+    expect(t.sent).toEqual([])
+    const steerParams = server.sent('turn/steer')[0] as {
+      threadId: string
+      expectedTurnId: string
+      input: Array<{ type: string; text: string }>
+    }
+    expect(steerParams.threadId).toBe('thread-1')
+    expect(steerParams.expectedTurnId).toBe('turn-1')
+    expect(steerParams.input[0]?.text).toContain('<kettu_question_card_undelivered>')
+    expect(steerParams.input[0]?.text).toContain('"delivered":false')
+    expect(steerParams.input[0]?.text).toContain(reason)
+
+    // Once no turn is running, rejecting an async question does not start a turn or steer.
+    server.notify('turn/completed', { threadId: 'thread-1', turn: turn('turn-1', 'completed') })
+    server.notify('item/completed', {
+      ...at,
+      item: asyncMessage('call_unsupported_idle', [{ title: 'Late question?', options: ['Ok'] }]),
+    })
+    await until(() => t.requests.length === 2)
+    await tick()
+    expect(server.sent('turn/steer')).toHaveLength(1)
+    expect(t.sent).toEqual([])
+  })
 })
 
 describe('a plan', () => {
@@ -3893,6 +3931,8 @@ describe('side questions', () => {
       model: multiModel.id,
       effort: 'minimal',
       serviceTier: 'default',
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
       sandboxPolicy: { type: 'readOnly', networkAccess: false },
       collaborationMode: {
         mode: 'default',
@@ -3914,7 +3954,7 @@ describe('side questions', () => {
     })
     expect(await suggesting).toMatchObject({ text: 'Run the test suite', synthetic: false })
 
-    // 2. Ordinary side question still inherits the parent's effort and serviceTier.
+    // 2. Ordinary side question inherits the parent's effort and serviceTier while staying read-only.
     const side = connection.sideQuestion!(
       opened.sessionId,
       { question: 'Explain the cache', history: [], options: parentOptions },
@@ -3928,6 +3968,17 @@ describe('side questions', () => {
       model: multiModel.id,
       effort: 'high',
       serviceTier: 'ultrafast',
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+      collaborationMode: {
+        mode: 'default',
+        settings: {
+          model: multiModel.id,
+          reasoning_effort: 'high',
+          developer_instructions: null,
+        },
+      },
     })
     server.notify('turn/completed', {
       threadId: sideTurn.threadId,
@@ -3973,6 +4024,144 @@ describe('side questions', () => {
       turn: turn('turn-4', 'completed'),
     })
     await noSpeedSuggest
+  })
+
+  it('forces read-only sandbox, never approvalPolicy, and default collaboration on every side-question fork across full-access, auto/plan, and config-following parents (#12164)', async () => {
+    const { server, connection } = await connect()
+    let seq = 0
+    server.on('thread/start', () => {
+      seq += 1
+      return threadResponse(`thread-parent-${seq}`, {
+        approvalPolicy: 'never',
+        approvalsReviewer: 'user',
+        sandbox: { type: 'dangerFullAccess' },
+      })
+    })
+    server.on('thread/fork', () => {
+      seq += 1
+      return threadResponse(`thread-side-${seq}`, {
+        approvalPolicy: 'never',
+        approvalsReviewer: 'user',
+        sandbox: { type: 'readOnly', networkAccess: false },
+      })
+    })
+
+    const expectedReadOnlyTurn = {
+      approvalPolicy: 'never',
+      approvalsReviewer: 'user',
+      sandboxPolicy: { type: 'readOnly', networkAccess: false },
+      collaborationMode: expect.objectContaining({ mode: 'default' }),
+    }
+
+    // 1. Full-access parent: ordinary side question and side question with overrides stay read-only.
+    const fullParent = await connection.newSession('/project', { fullAccess: true })
+    const fullOrdinary = connection.sideQuestion!(
+      fullParent.sessionId,
+      { question: 'Explain the entry point', history: [] },
+      { text: () => {}, step: () => {} },
+      new AbortController().signal,
+    )
+    await until(() => server.sent('turn/start').length === 1)
+    expect(server.sent('turn/start')[0]).toMatchObject(expectedReadOnlyTurn)
+    server.notify('turn/completed', {
+      threadId: server.sent('turn/start')[0]!.threadId,
+      turn: turn('turn-1', 'completed'),
+    })
+    await fullOrdinary
+
+    const fullOverride = connection.sideQuestion!(
+      fullParent.sessionId,
+      { question: 'Check with low effort', history: [], effort: 'low' },
+      { text: () => {}, step: () => {} },
+      new AbortController().signal,
+    )
+    await until(() => server.sent('turn/start').length === 2)
+    expect(server.sent('turn/start')[1]).toMatchObject({
+      ...expectedReadOnlyTurn,
+      effort: 'low',
+    })
+    server.notify('turn/completed', {
+      threadId: server.sent('turn/start')[1]!.threadId,
+      turn: turn('turn-2', 'completed'),
+    })
+    await fullOverride
+
+    // 2. Auto (`agent`) + `plan` collaboration parent with additionalDirectories: never leaks
+    //    workspaceWrite, auto_review, writableRoots, or plan collaboration into side questions.
+    const autoPlanParent = await connection.newSession('/project', {
+      initialMode: 'agent',
+      additionalDirectories: ['/extra-writable'],
+    })
+    await connection.setConfigOption(autoPlanParent.sessionId, 'collaboration_mode', 'plan')
+
+    const autoOrdinary = connection.sideQuestion!(
+      autoPlanParent.sessionId,
+      { question: 'What does this helper do?', history: [] },
+      { text: () => {}, step: () => {} },
+      new AbortController().signal,
+    )
+    await until(() => server.sent('turn/start').length === 3)
+    expect(server.sent('turn/start')[2]).toMatchObject(expectedReadOnlyTurn)
+    server.notify('turn/completed', {
+      threadId: server.sent('turn/start')[2]!.threadId,
+      turn: turn('turn-3', 'completed'),
+    })
+    await autoOrdinary
+
+    const autoOverride = connection.sideQuestion!(
+      autoPlanParent.sessionId,
+      { question: 'Check again', history: [], effort: 'low' },
+      { text: () => {}, step: () => {} },
+      new AbortController().signal,
+    )
+    await until(() => server.sent('turn/start').length === 4)
+    expect(server.sent('turn/start')[3]).toMatchObject({
+      ...expectedReadOnlyTurn,
+      effort: 'low',
+    })
+    server.notify('turn/completed', {
+      threadId: server.sent('turn/start')[3]!.threadId,
+      turn: turn('turn-4', 'completed'),
+    })
+    await autoOverride
+
+    // Parent keeps its own auto/plan settings and writableRoots intact.
+    const autoParentTurn = connection.prompt(autoPlanParent.sessionId, [
+      { type: 'text', text: 'Continue planning' },
+    ])
+    await until(() => server.sent('turn/start').length === 5)
+    expect(server.sent('turn/start')[4]).toMatchObject({
+      threadId: autoPlanParent.sessionId,
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'auto_review',
+      sandboxPolicy: expect.objectContaining({
+        type: 'workspaceWrite',
+        writableRoots: ['/extra-writable'],
+      }),
+      collaborationMode: expect.objectContaining({ mode: 'plan' }),
+    })
+    server.notify('turn/completed', {
+      threadId: autoPlanParent.sessionId,
+      turn: turn('turn-5', 'completed'),
+    })
+    await autoParentTurn
+
+    // 3. Parent following local Codex config (dangerFullAccess in thread/start response):
+    //    side-question fork still sends explicit read-only overrides on turn/start.
+    const configParent = await connection.newSession('/project')
+    const configSide = connection.sideQuestion!(
+      configParent.sessionId,
+      { question: 'Read-only check', history: [] },
+      { text: () => {}, step: () => {} },
+      new AbortController().signal,
+    )
+    await until(() => server.sent('turn/start').length === 6)
+    expect(server.sent('turn/start')[5]).toMatchObject(expectedReadOnlyTurn)
+    server.notify('turn/completed', {
+      threadId: server.sent('turn/start')[5]!.threadId,
+      turn: turn('turn-6', 'completed'),
+    })
+    await configSide
   })
 
   it('samples next-message suggestions natively via thread/sample, cancels on abort, and skips older servers without thread/sample', async () => {
@@ -6001,19 +6190,20 @@ describe('speed tiers (Fast and Ultrafast)', () => {
 
   it('gives each thread the window of its model, and tells once when Codex uses another (#9916)', async () => {
     const { server, connection } = await connect({ run: new FakeCodexCli().run })
-    const launch = (model: string, tokens: number) => ({
+    const launch = (model: string, tokens: number, guessed = false) => ({
       providerLaunch: {
         env: {},
         codexThreadConfig: {
           modelProvider: 'kettu_example',
           model,
-          config: { model_provider: 'kettu_example', model, model_context_window: tokens },
-          window: { tokens, guessed: false },
+          config: { model_provider: 'kettu_example', model },
+          window: { tokens, guessed },
         },
       },
     })
-    const catalogOf = (method: string) =>
-      (server.sent(method).at(-1)!.config as Record<string, unknown>).model_catalog_json as string
+    const configOf = (method: string) =>
+      server.sent(method).at(-1)!.config as Record<string, unknown>
+    const catalogOf = (method: string) => configOf(method).model_catalog_json as string
     const windowIn = async (file: string, slug: string) => {
       const { models } = JSON.parse(await readFile(file, 'utf8')) as {
         models: { slug: string; context_window: number }[]
@@ -6026,6 +6216,11 @@ describe('speed tiers (Fast and Ultrafast)', () => {
     await connection.newSession('/project', launch('gpt-5.5', 500_000))
     expect(await windowIn(first, 'glm-5.4')).toBe(1_000_000)
     expect(await windowIn(catalogOf('thread/start'), 'gpt-5.5')).toBe(500_000)
+    expect(configOf('thread/start').model_context_window).toBe(500_000)
+    // One from public data leaves a model Codex knows as it is (#12504).
+    await connection.newSession('/project', launch('gpt-5.5', 1_050_000, true))
+    expect(configOf('thread/start').model).toBe('gpt-5.5')
+    expect(configOf('thread/start')).not.toHaveProperty('model_context_window')
     await connection.newSession('/project')
     expect(server.sent('thread/start').at(-1)!.config).not.toHaveProperty('model_catalog_json')
     await connection.forkSession(sessionId, '/project', launch('glm-5.4', 1_000_000))
@@ -10376,6 +10571,222 @@ describe('leading <thinking> streaming with Codex marker stripping and turn abor
       streaming: false,
     })
 
+    connection.close()
+  })
+})
+
+describe('thread/resume kettu MCP injection across release-and-restore cycles (#11236)', () => {
+  const kettuServer = (token: string) => ({
+    type: 'http' as const,
+    name: 'kettu',
+    url: 'http://127.0.0.1:9/mcp',
+    headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
+    autoAllow: ['report_step'],
+    prompt: 'Call report_step when finished.',
+  })
+
+  it('recovers missing kettu MCP after release-and-restore by unsubscribing and retrying thread/resume', async () => {
+    const server = new FakeAppServer()
+    const h = hooks()
+    const connection = new CodexConnection(
+      server.transport,
+      h.value,
+      { spec: SPEC, env: { HOME: '/home' }, platform: 'darwin' },
+      { kettuMcpCloseWaitMs: 10, kettuMcpStartupWaitMs: 50 },
+    )
+    await connection.initialize('1.2.3')
+
+    // Initial workflow step session starts with kettu MCP mounted.
+    const opened = await connection.newSession('/project', { mcpServers: [kettuServer('tok-1')] })
+    const threadId = opened.sessionId
+
+    // Release (e.g. out of view / memory critical): thread/unsubscribe runs and drops local thread state.
+    server.on('thread/unsubscribe', (params) => {
+      queueMicrotask(() => server.notify('thread/closed', { threadId: params.threadId }))
+      return { status: 'unsubscribed' }
+    })
+    await connection.closeSession(threadId)
+
+    // First thread/resume returns a thread missing kettu (only fastctx present); retry mounts kettu.
+    let resumeAttempt = 0
+    server.on('thread/resume', (params) => {
+      resumeAttempt += 1
+      server.mcpServers =
+        resumeAttempt === 1
+          ? [
+              {
+                name: 'fastctx',
+                runtimeStatus: 'connected',
+                tools: { search: {} },
+                toolsError: null,
+                authStatus: 'unsupported',
+              },
+            ]
+          : [
+              {
+                name: 'fastctx',
+                runtimeStatus: 'connected',
+                tools: { search: {} },
+                toolsError: null,
+                authStatus: 'unsupported',
+              },
+              {
+                name: 'kettu',
+                runtimeStatus: 'connected',
+                tools: { report_step: {} },
+                toolsError: null,
+                authStatus: 'bearerToken',
+              },
+            ]
+      return threadResponse(params.threadId as string)
+    })
+
+    await connection.resumeSession(threadId, '/project', { mcpServers: [kettuServer('tok-2')] })
+
+    expect(server.sent('thread/resume')).toHaveLength(2)
+    for (const call of server.sent('thread/resume')) {
+      expect(call).toMatchObject({
+        threadId,
+        config: {
+          mcp_servers: {
+            kettu: {
+              url: 'http://127.0.0.1:9/mcp',
+              http_headers: { Authorization: 'Bearer tok-2' },
+              tools: { report_step: { approval_mode: 'approve' } },
+            },
+          },
+        },
+      })
+    }
+    expect(server.sent('thread/unsubscribe')).toEqual([{ threadId }, { threadId }])
+    expect(h.logs.some((line) => line.includes('did not mount MCP server "kettu"'))).toBe(true)
+    expect(h.logs.some((line) => line.includes('recovered MCP server "kettu"'))).toBe(true)
+    connection.close()
+  })
+
+  it('logs startup status failures and persistent kettu MCP mount failure after retry', async () => {
+    const server = new FakeAppServer()
+    const h = hooks()
+    const connection = new CodexConnection(
+      server.transport,
+      h.value,
+      { spec: SPEC, env: { HOME: '/home' }, platform: 'darwin' },
+      { kettuMcpCloseWaitMs: 10, kettuMcpStartupWaitMs: 50 },
+    )
+    await connection.initialize('1.2.3')
+
+    server.on('thread/unsubscribe', () => ({ status: 'notLoaded' }))
+    server.on('thread/resume', (params) => {
+      const id = params.threadId as string
+      server.notify('mcpServer/startupStatus/updated', {
+        threadId: id,
+        name: 'kettu',
+        status: 'failed',
+        error: 'HTTP 503 Service Unavailable',
+      })
+      server.mcpServers = [
+        {
+          name: 'kettu',
+          runtimeStatus: 'failed',
+          tools: {},
+          toolsError: 'HTTP 503 Service Unavailable',
+          authStatus: 'bearerToken',
+        },
+      ]
+      return threadResponse(id)
+    })
+
+    await connection.loadSession('thread-wf-1', '/project', {
+      mcpServers: [kettuServer('tok-fresh')],
+    })
+
+    expect(server.sent('thread/resume')).toHaveLength(2)
+    expect(
+      h.logs.some(
+        (line) =>
+          line.includes('Codex MCP server "kettu" failed on thread thread-wf-1') &&
+          line.includes('HTTP 503 Service Unavailable'),
+      ),
+    ).toBe(true)
+    expect(
+      h.logs.some(
+        (line) =>
+          line.includes('still lacks healthy MCP server "kettu" after retry') &&
+          line.includes('HTTP 503 Service Unavailable'),
+      ),
+    ).toBe(true)
+    connection.close()
+  })
+
+  it('preserves cached config/read MCP layers across transient failures so kettu never collides on resume', async () => {
+    const server = new FakeAppServer()
+    const h = hooks()
+    const connection = new CodexConnection(
+      server.transport,
+      h.value,
+      { spec: SPEC, env: { HOME: '/home' }, platform: 'darwin' },
+      { kettuMcpCloseWaitMs: 10, kettuMcpStartupWaitMs: 50 },
+    )
+    await connection.initialize('1.2.3')
+
+    let configCalls = 0
+    server.on('config/read', () => {
+      configCalls += 1
+      if (configCalls > 1) throw new FakeRpcError(-32603, 'temporary memory pressure')
+      return {
+        config: {
+          mcp_servers: {
+            kettu: { command: 'kettu-mcp-bridge.exe', args: ['kettu'] },
+          },
+        },
+        layers: [
+          {
+            name: { type: 'user', file: '/home/.codex/config.toml' },
+            config: {
+              mcp_servers: {
+                kettu: { command: 'kettu-mcp-bridge.exe', args: ['kettu'] },
+              },
+            },
+          },
+        ],
+      }
+    })
+    server.mcpServers = [
+      {
+        name: 'kettu-kettu',
+        runtimeStatus: 'connected',
+        tools: { report_step: {} },
+        toolsError: null,
+        authStatus: 'bearerToken',
+      },
+    ]
+
+    const opened = await connection.newSession('/project', { mcpServers: [kettuServer('tok-1')] })
+    await connection.closeSession(opened.sessionId)
+    await connection.resumeSession(opened.sessionId, '/project', {
+      mcpServers: [kettuServer('tok-2')],
+    })
+
+    expect(server.sent('thread/resume')).toHaveLength(1)
+    expect(server.sent('thread/resume')[0]).toMatchObject({
+      config: {
+        mcp_servers: {
+          'kettu-kettu': {
+            url: 'http://127.0.0.1:9/mcp',
+            http_headers: { Authorization: 'Bearer tok-2' },
+            tools: { report_step: { approval_mode: 'approve' } },
+          },
+          kettu: { command: 'kettu-mcp-bridge.exe', enabled: false },
+        },
+      },
+    })
+    expect(
+      h.logs.some(
+        (line) =>
+          line.includes('Codex config/read failed for /project') &&
+          line.includes('temporary memory pressure'),
+      ),
+    ).toBe(true)
     connection.close()
   })
 })

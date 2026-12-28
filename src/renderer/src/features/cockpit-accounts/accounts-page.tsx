@@ -17,6 +17,7 @@ import {
   type CockpitPlatform,
   type CockpitQuotaWindowCost,
 } from '@shared/cockpit-accounts'
+import { randomId } from '@shared/random-id'
 import type { AgentId } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
@@ -1381,7 +1382,7 @@ function CodexResetCreditsDialog({
     setPickedOverride(picked)
     let requestId = requestIdsRef.current.get(picked)
     if (!requestId) {
-      requestId = crypto.randomUUID()
+      requestId = randomId()
       requestIdsRef.current.set(picked, requestId)
     }
     setBusy(true)

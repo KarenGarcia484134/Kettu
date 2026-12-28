@@ -1,15 +1,25 @@
-import { useState } from 'react'
+import { useState, type CSSProperties } from 'react'
 import { useTranslation } from 'react-i18next'
 import { listOf, type ReplyCard } from '@shared/reply-cards'
 import { copyOrTell } from '@renderer/lib/clipboard'
 import { useCard } from './card-context'
+import { draftChangeText, draftSubmitText } from './draft-names'
+import { px } from './measure'
 import { CardButton, CardFooter, CardText, WaitRows } from './parts'
 import { draftBody } from './readers'
 
 /** Words that go out in the user's name. A press on them edits; what goes on is the edited text. */
-export function Draft({ card }: { card: ReplyCard }) {
+export function Draft({
+  card,
+  draftName = null,
+  plain = false,
+}: {
+  card: ReplyCard
+  draftName?: string | null
+  plain?: boolean
+}) {
   const { t } = useTranslation('session')
-  const { sessionId, memory, remember, send } = useCard()
+  const { sessionId, memory, remember, send, width, measure } = useCard()
   const [editing, setEditing] = useState(false)
   const [copied, setCopied] = useState(false)
   const written = draftBody(card)
@@ -17,21 +27,29 @@ export function Draft({ card }: { card: ReplyCard }) {
   const { to, cc, subject, kind = '' } = card.set
   const mono = /^(?:commit|提交)/i.test(kind)
   const edited = body.trim() !== written
-  const editable = card.done && sessionId !== null
+  const editable = !plain && card.done && sessionId !== null
+  const isEditing = !plain && editing
 
   const submit = () => {
-    const say = to ? t('cards.draft.saySend') : t('cards.draft.sayUse')
     send(
-      edited ? `${t('cards.draft.sayEdited')}\n\n${body.trim()}` : say,
+      draftSubmitText(card, body, edited, draftName, t),
       to ? t('cards.draft.sent') : t('cards.draft.used'),
     )
   }
-  const change = (how: string) =>
-    send(t('cards.draft.sayChange', { how }) + (edited ? `\n\n${body.trim()}` : ''), how)
+  const change = (how: string) => send(draftChangeText(how, body, edited, draftName, t), how)
+  const headLabels = [
+    to ? t('cards.draft.to') : '',
+    cc ? t('cards.draft.cc') : '',
+    subject ? t('cards.draft.subject') : '',
+  ].filter(Boolean)
+  const headWidth = Math.min(
+    Math.max(60, Math.floor(width * 0.28)),
+    Math.ceil(Math.max(44, ...headLabels.map((label) => measure(label, 12.5)))) + 16,
+  )
   return (
     <>
       {(to || cc || subject) && (
-        <dl className="rc-draft-head">
+        <dl className="rc-draft-head" style={{ '--rc-name': px(headWidth) } as CSSProperties}>
           {to && <Names label={t('cards.draft.to')} names={to} />}
           {cc && <Names label={t('cards.draft.cc')} names={cc} />}
           {subject && (
@@ -44,7 +62,7 @@ export function Draft({ card }: { card: ReplyCard }) {
           )}
         </dl>
       )}
-      {editing ? (
+      {isEditing ? (
         <textarea
           className="rc-draft-body"
           data-mono={mono || undefined}
@@ -58,7 +76,7 @@ export function Draft({ card }: { card: ReplyCard }) {
             if (event.key === 'Escape' && !event.nativeEvent.isComposing) setEditing(false)
           }}
         />
-      ) : (
+      ) : body !== '' ? (
         <div
           className="rc-draft-body"
           data-mono={mono || undefined}
@@ -91,9 +109,9 @@ export function Draft({ card }: { card: ReplyCard }) {
             ),
           )}
         </div>
-      )}
+      ) : null}
       {!card.done && body === '' && <WaitRows count={3} height={24} />}
-      {card.done && (
+      {!plain && card.done && (
         <CardFooter
           hint={
             sessionId !== null && (

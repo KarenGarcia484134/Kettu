@@ -267,7 +267,7 @@ export function guidePrompt(
   const surfacePairs: [string, GuideTopic][] = [
     ["Kettu's browser", 'browser'],
     ['a phone device', 'devices'],
-    ['a terminal', 'terminals'],
+    ['a visible terminal tab in Kettu', 'terminals'],
     ["the user's desktop apps", 'computer'],
   ]
   const activeSurfaces = surfacePairs.filter(([, topic]) => topicVisible(topic))
@@ -315,6 +315,10 @@ export function guidePrompt(
         'AGENTS.md) and user preferences always take precedence when they specify a different ' +
         'verification workflow.'
       : ''
+  const terminalNote = topicVisible('terminals')
+    ? 'Use your own shell for ordinary one-shot commands (such as git log or rg); they do not ' +
+      `need ${skills ? `the ${skillName('terminals')} skill` : `the terminals topic of ${GUIDE_TOOL}`}.`
+    : ''
   const diagrams =
     'Kettu draws mermaid and svg code blocks in replies as diagrams: draw a flowchart or any other ' +
     'diagram with one of them, never as ASCII art or box-drawing characters.'
@@ -343,7 +347,7 @@ export function guidePrompt(
     : list
       ? `${intro}, and its ${GUIDE_TOOL} tool says when and how to use them. Read the matching topic with it before you ${list}.${skillsHint}`
       : `${intro}.${skillsHint}`
-  return `${[head, reach, check, diagrams].filter(Boolean).join(' ')}${cards}`
+  return `${[head, terminalNote, reach, check, diagrams].filter(Boolean).join(' ')}${cards}`
 }
 
 /** 分级列表折叠在网关后面的能力组清单（仅包含当前有效启用的分组）。 */
@@ -476,7 +480,7 @@ export function serviceInstructions(
     }
     const extras: string[] = []
     if (hasTool('request_decision')) extras.push('request_decision compares 2-4 visual previews')
-    if (hasTool('post_inbox')) extras.push('post_inbox posts non-blocking review items to Overview')
+    if (hasTool('post_inbox')) extras.push('post_inbox posts non-blocking messages to Inbox')
     if (extras.length > 0) parts.push(`${extras.join('; ')}.`)
     const body =
       parts.length > 0
@@ -489,9 +493,9 @@ export function serviceInstructions(
     const tabsOn = hasTool('browser_tabs')
     const tail =
       navOn && tabsOn
-        ? ' Reuse your active tab with browser_navigate, keep user-facing tabs open, and close temporary verification tabs with browser_tabs (action: "close").'
+        ? ' Reuse your active tab; external temporary tabs close at turn end unless keep_open is true (or browser_tabs (action: "close")).'
         : navOn
-          ? ' Reuse your active tab with browser_navigate and keep user-facing tabs open.'
+          ? ' Reuse your active tab; external temporary tabs close at turn end unless keep_open is true.'
           : tabsOn
             ? ' Keep user-facing tabs open, and close temporary verification tabs with browser_tabs (action: "close").'
             : ''

@@ -22,8 +22,10 @@ import {
   type ProviderDiscoveredModel,
   type ProviderModel,
   type ProviderNewModels,
+  type ProviderSyncApplyInput,
 } from '@shared/providers'
-import { agentModelsOf, isAgentModel, withPublicContext } from './model-facts'
+import { realModelId, withRealIds, withoutRedundantDisguisedIds } from './disguised-ids'
+import { agentModelsOf, isAgentModel, storedModel, withPublicContext } from './model-facts'
 
 /** How long a tick, or its absence, is remembered for a model the provider stopped listing. */
 const MISSING_KEPT_MS = 14 * 24 * 60 * 60_000
@@ -111,12 +113,13 @@ function refreshed(model: ProviderModel, match: ProviderDiscoveredModel): Provid
  *   them when nothing about them is worth keeping; a partial one leaves them as they are.
  * - Data on the models it has is refreshed, except for the fields the user edited.
  * - Models it has for the first time are added, ticked as the provider's choice for new ones says.
+ * - Disguised ids give way to the real ones once those are listed; `renamed` has the new by the old.
  */
 export function mergeUpstreamModels(
-  currentModels: readonly ProviderModel[],
+  storedModels: readonly ProviderModel[],
   listed: readonly ProviderDiscoveredModel[],
   options: MergeUpstreamOptions,
-): { changed: boolean; models: ProviderModel[] } {
+): { changed: boolean; models: ProviderModel[]; renamed: Readonly<Record<string, string>> } {
   const complete = options.complete !== false
   const missing = (model: ProviderModel): ProviderModel =>
     model.missingUpstream && model.missingSince !== undefined
@@ -124,22 +127,30 @@ export function mergeUpstreamModels(
       : { ...model, missingUpstream: true, missingSince: options.now }
 
   if (listed.length === 0) {
-    if (!complete || !options.isLocal) return { changed: false, models: [...currentModels] }
-    const changed = currentModels.some((model) => !model.missingUpstream)
+    if (!complete || !options.isLocal) {
+      return { changed: false, models: [...storedModels], renamed: {} }
+    }
+    const changed = storedModels.some((model) => !model.missingUpstream)
     return {
       changed,
-      models: currentModels.map((model) => (model.missingUpstream ? model : missing(model))),
+      models: storedModels.map((model) => (model.missingUpstream ? model : missing(model))),
+      renamed: {},
     }
   }
 
   const upstreamById = new Map<string, ProviderDiscoveredModel>()
-  for (const item of agentModelsOf(listed)) {
+  for (const item of agentModelsOf(withoutRedundantDisguisedIds(listed))) {
     if (!upstreamById.has(item.id)) upstreamById.set(item.id, item)
   }
   const policy = newModelsPolicy(options.newModels, {
-    size: complete ? upstreamById.size : Math.max(upstreamById.size, currentModels.length),
-    allTicked: currentModels.length > 0 && currentModels.every((model) => model.enabled),
+    size: complete ? upstreamById.size : Math.max(upstreamById.size, storedModels.length),
+    allTicked: storedModels.length > 0 && storedModels.every((model) => model.enabled),
   })
+  const { models: currentModels, renamed } = withRealIds(
+    storedModels,
+    (id) => upstreamById.has(id),
+    policy === 'all',
+  )
   const inMenu = currentModels.filter((model) => model.enabled).map((model) => model.id)
   // Nobody chose yet, so the menu gets its first models here.
   const untouched = options.cleared !== true && options.picked !== true && inMenu.length === 0
@@ -196,6 +207,126 @@ export function mergeUpstreamModels(
     )
   }
 
-  const changed = JSON.stringify(nextModels) !== JSON.stringify(currentModels)
-  return { changed, models: changed ? nextModels : [...currentModels] }
+  const changed = JSON.stringify(nextModels) !== JSON.stringify(storedModels)
+  return { changed, models: changed ? nextModels : [...storedModels], renamed }
+}
+
+/**
+ * Computes a manual model-sync diff while migrating any pre-existing stored disguised ids whose
+ * real ids are now listed upstream, so references can be updated instead of stranded.
+ */
+export function reconcileModelSync(
+  storedModels: readonly ProviderModel[],
+  upstream: readonly ProviderDiscoveredModel[],
+  options: { complete: boolean; newModels?: ProviderNewModels | null; checkedAt: number },
+): {
+  models: ProviderModel[]
+  modelsChanged: boolean
+  renamed: Readonly<Record<string, string>>
+  upstreamCount: number
+  added: ProviderDiscoveredModel[]
+  missing: string[]
+  unchanged: string[]
+} {
+  const listed = agentModelsOf(withoutRedundantDisguisedIds(upstream)).map((model) =>
+    withPublicContext(model),
+  )
+  const upstreamIds = new Set(listed.map((model) => model.id))
+  const policy = newModelsPolicy(options.newModels, {
+    size: options.complete ? upstreamIds.size : Math.max(upstreamIds.size, storedModels.length),
+    allTicked: storedModels.length > 0 && storedModels.every((model) => model.enabled),
+  })
+  const { models: migrated, renamed } = withRealIds(
+    storedModels,
+    (id) => upstreamIds.has(id),
+    policy === 'all',
+  )
+
+  const currentIds = new Set(migrated.map((model) => model.id))
+  const added = listed.filter((model) => !currentIds.has(model.id))
+  const missing: string[] = []
+  const unchanged: string[] = []
+  for (const model of migrated) {
+    if (upstreamIds.has(model.id)) {
+      unchanged.push(model.id)
+    } else if (options.complete) {
+      missing.push(model.id)
+    }
+  }
+
+  let modelsChanged = Object.keys(renamed).length > 0
+  const models = migrated.map((model) => {
+    const copy = structuredClone(model)
+    if (upstreamIds.has(copy.id)) {
+      if (copy.missingUpstream) {
+        delete copy.missingUpstream
+        delete copy.missingSince
+        modelsChanged = true
+      }
+    } else if (options.complete && !copy.missingUpstream) {
+      copy.missingUpstream = true
+      copy.missingSince = options.checkedAt
+      modelsChanged = true
+    }
+    return copy
+  })
+
+  return {
+    models,
+    modelsChanged,
+    renamed,
+    upstreamCount: listed.length,
+    added,
+    missing,
+    unchanged,
+  }
+}
+
+/**
+ * Applies a manual sync add/remove selection without introducing disguised ids alongside their
+ * real ids, and returns any disguised->real renames so callers can migrate existing references.
+ */
+export function applySyncedModels(
+  currentModels: readonly ProviderModel[],
+  input: Pick<ProviderSyncApplyInput, 'add' | 'remove'>,
+  newModels?: ProviderNewModels | null,
+): { models: ProviderModel[]; renamed: Readonly<Record<string, string>> } {
+  const removeSet = new Set(input.remove ?? [])
+  const kept = currentModels.filter((model) => !removeSet.has(model.id))
+  const candidateIds = new Set<string>([
+    ...kept.map((model) => model.id),
+    ...(input.add ?? []).map((model) => model.id),
+  ])
+  const existingIds = new Set(kept.map((model) => model.id))
+  const combined = [...kept]
+
+  for (const model of input.add ?? []) {
+    const real = realModelId(model.id)
+    if (real !== null && candidateIds.has(real)) continue
+    if (!existingIds.has(model.id)) {
+      combined.push(storedModel(structuredClone(model)))
+      existingIds.add(model.id)
+    }
+  }
+
+  const combinedIds = new Set(combined.map((model) => model.id))
+  const policy = newModelsPolicy(newModels, {
+    size: combinedIds.size,
+    allTicked: currentModels.length > 0 && currentModels.every((model) => model.enabled),
+  })
+  const { models: collapsed, renamed } = withRealIds(
+    combined,
+    (id) => combinedIds.has(id),
+    policy === 'all',
+  )
+  const finalIds = new Set(collapsed.map((model) => model.id))
+  for (const model of currentModels) {
+    if (!removeSet.has(model.id)) continue
+    const real = realModelId(model.id)
+    if (real !== null && finalIds.has(real) && !Object.hasOwn(renamed, model.id)) {
+      renamed[model.id] = real
+    }
+  }
+
+  return { models: [...collapsed], renamed }
 }

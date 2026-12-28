@@ -38,6 +38,15 @@ const list = (endpoints: ProviderEndpoints, fetch: never, timeoutMs?: number) =>
     ...(timeoutMs ? { timeoutMs } : {}),
   })
 
+it('keeps the levels it knows of a list with others (#11973)', async () => {
+  const levels = [['low', 'max', 'ultra', 'persistent'], ['low', 'turbo'], ['turbo'], []]
+  const { fetch } = service(() =>
+    json({ data: levels.map((listed, i) => ({ id: `made-up-${i}`, reasoning_levels: listed })) }),
+  )
+  const { models } = await list(ANTHROPIC, fetch)
+  expect(models.map((model) => model.reasoningLevels)).toEqual([levels[0], ['low'], undefined, []])
+})
+
 describe('Anthropic model lists', () => {
   it('asks for the largest page and follows the cursor to the end', async () => {
     const { urls, fetch } = service((query) =>
@@ -207,6 +216,194 @@ describe('OpenAI model lists', () => {
   })
 })
 
+describe('a model list that Anthropic shares with another protocol', () => {
+  const SHARED: ProviderEndpoints = {
+    anthropic: 'https://models.example.com',
+    chat: 'https://models.example.com/v1',
+  }
+
+  it('is asked as Anthropic only when the other one fails', async () => {
+    const { urls, fetch } = service((query) =>
+      query.has('limit') ? page(ids(0, 2)) : json({ error: 'version required' }, 400),
+    )
+    const result = await list(SHARED, fetch)
+    expect(result.models.map((model) => model.id)).toEqual(ids(0, 2))
+    expect(result.modelsComplete).toBe(true)
+    expect(urls).toEqual([
+      'https://models.example.com/v1/models',
+      'https://models.example.com/v1/models?limit=1000',
+    ])
+  })
+
+  it('is read to the end as Anthropic when the other one gets a part', async () => {
+    const { fetch } = service((query) =>
+      query.has('limit') ? page(ids(0, 25)) : page(ids(0, 20), true),
+    )
+    const result = await list(SHARED, fetch)
+    expect(result.models.map((model) => model.id)).toEqual(ids(0, 25))
+    expect(result.modelsComplete).toBe(true)
+  })
+
+  it('is read to the end by connection test on shared endpoints and single-baseUrl detection (#12209)', async () => {
+    const pagedFetch = (anthropicSupported: boolean) => {
+      const getUrls: string[] = []
+      const fetch = (async (input: unknown, init?: RequestInit) => {
+        const url = String(input)
+        if (init?.method !== 'GET') {
+          if (url.endsWith('/v1/messages') && !anthropicSupported) {
+            return json({ error: { message: 'not found' } }, 404)
+          }
+          return json({ error: { message: 'messages: required' } }, 400)
+        }
+        getUrls.push(url)
+        const query = new URL(url).searchParams
+        return query.has('limit') ? page(ids(0, 25)) : page(ids(0, 20), true)
+      }) as never
+      return { getUrls, fetch }
+    }
+
+    const configured = pagedFetch(true)
+    const tested = await testProviderConnection({
+      endpoints: SHARED,
+      authKind: 'bearer',
+      apiKey: 'made-up-key',
+      fetch: configured.fetch,
+    })
+    expect(tested.outcome).toBe('ok')
+    expect(tested.models.map((model) => model.id)).toEqual(ids(0, 25))
+    expect(tested.modelsComplete).toBe(true)
+
+    const detected = pagedFetch(true)
+    const singleOk = await testProviderConnection({
+      baseUrl: 'https://models.example.com',
+      authKind: 'bearer',
+      apiKey: 'made-up-key',
+      fetch: detected.fetch,
+    })
+    expect(singleOk.outcome).toBe('ok')
+    expect(singleOk.models.map((model) => model.id)).toEqual(ids(0, 25))
+    expect(singleOk.modelsComplete).toBe(true)
+    expect(detected.getUrls).toEqual([
+      'https://models.example.com/v1/models',
+      'https://models.example.com/v1/models?limit=1000',
+    ])
+
+    // When Anthropic inference is unavailable, single-baseUrl detection does not follow up as Anthropic.
+    const chatOnly = pagedFetch(false)
+    const singleChatOnly = await testProviderConnection({
+      baseUrl: 'https://models.example.com',
+      authKind: 'bearer',
+      apiKey: 'made-up-key',
+      fetch: chatOnly.fetch,
+    })
+    expect(singleChatOnly.outcome).toBe('ok')
+    expect(singleChatOnly.models.map((model) => model.id)).toEqual(ids(0, 20))
+    expect(singleChatOnly.modelsComplete).toBe(false)
+    expect(chatOnly.getUrls).toEqual(['https://models.example.com/v1/models'])
+  })
+})
+
+describe('a gateway that disguises ids to Anthropic clients', () => {
+  const disguise = (id: string) => `claude-fable-5-dd-${[...id].reverse().join('')}`
+  const answer = (plain: string[]) =>
+    (async (_input: unknown, init?: RequestInit) =>
+      page(
+        new Headers(init?.headers).has('anthropic-version')
+          ? ['claude-opus-5-6', 'claude-fable-5-dd-o4-tpg']
+          : plain,
+      )) as never
+
+  it('is asked for the real ones where it has only an Anthropic address', async () => {
+    const result = await list(ANTHROPIC, answer(['claude-opus-5-6', 'gpt-4o']))
+    expect(result.models.map((model) => model.id)).toEqual(['claude-opus-5-6', 'gpt-4o'])
+    expect(result.modelsComplete).toBe(true)
+  })
+
+  it('keeps an id that a relay knows by no other name', async () => {
+    const ids = ['claude-opus-5-6', 'claude-fable-5-dd-o4-tpg']
+    const result = await list(ANTHROPIC, answer(ids))
+    expect(result.models.map((model) => model.id)).toEqual(ids)
+  })
+
+  it('resolves all real ids on a paged shared list when plain paging works (#12216)', async () => {
+    const SHARED: ProviderEndpoints = {
+      anthropic: 'https://paged-disguise.example.com',
+      chat: 'https://paged-disguise.example.com/v1',
+    }
+    const real = ['claude-opus-5-6', ...Array.from({ length: 24 }, (_, i) => `gpt-model-${i}`)]
+    const disguised = ['claude-opus-5-6', ...real.slice(1).map(disguise)]
+    const fetch = (async (input: unknown, init?: RequestInit) => {
+      if (init?.method !== 'GET') return json({ error: { message: 'messages: required' } }, 400)
+      const url = new URL(String(input))
+      const asAnthropic = new Headers(init.headers).has('anthropic-version')
+      const source = asAnthropic ? disguised : real
+      if (url.searchParams.has('limit')) {
+        const after = url.searchParams.get('after_id')
+        const start = after ? source.indexOf(after) + 1 : 0
+        return page(source.slice(start), false)
+      }
+      return page(source.slice(0, 20), true)
+    }) as never
+
+    const refreshed = await list(SHARED, fetch)
+    expect(refreshed.models.map((model) => model.id)).toEqual(real)
+    expect(refreshed.modelsComplete).toBe(true)
+
+    const tested = await testProviderConnection({
+      endpoints: SHARED,
+      authKind: 'bearer',
+      apiKey: 'made-up-key',
+      fetch,
+    })
+    expect(tested.models.map((model) => model.id)).toEqual(real)
+    expect(tested.modelsComplete).toBe(true)
+
+    const single = await testProviderConnection({
+      baseUrl: 'https://paged-disguise.example.com',
+      authKind: 'bearer',
+      apiKey: 'made-up-key',
+      fetch,
+    })
+    expect(single.models.map((model) => model.id)).toEqual(real)
+    expect(single.modelsComplete).toBe(true)
+  })
+
+  it('never leaks disguised ids or marks complete when plain follow-up is truncated or fails (#12216)', async () => {
+    const SHARED: ProviderEndpoints = {
+      anthropic: 'https://truncated-plain.example.com',
+      chat: 'https://truncated-plain.example.com/v1',
+    }
+    const real = ['claude-opus-5-6', ...Array.from({ length: 24 }, (_, i) => `gpt-model-${i}`)]
+    const disguised = ['claude-opus-5-6', ...real.slice(1).map(disguise)]
+
+    // Case 1: Plain listing ignores pagination and only ever returns page 1.
+    const truncatedFetch = (async (_input: unknown, init?: RequestInit) => {
+      if (init?.method !== 'GET') return json({ error: { message: 'messages: required' } }, 400)
+      const asAnthropic = new Headers(init.headers).has('anthropic-version')
+      return asAnthropic ? page(disguised, false) : page(real.slice(0, 20), true)
+    }) as never
+
+    const truncated = await list(SHARED, truncatedFetch)
+    expect(truncated.models.map((model) => model.id)).toEqual(real.slice(0, 20))
+    expect(truncated.models.some((model) => model.id.startsWith('claude-fable-5-dd-'))).toBe(false)
+    expect(truncated.modelsComplete).toBe(false)
+
+    // Case 2: Plain follow-up fails transiently (HTTP 503).
+    const failedPlainFetch = (async (_input: unknown, init?: RequestInit) => {
+      if (init?.method !== 'GET') return json({ error: { message: 'messages: required' } }, 400)
+      const asAnthropic = new Headers(init.headers).has('anthropic-version')
+      return asAnthropic
+        ? page(['claude-opus-5-6', disguise('gpt-4o')], false)
+        : json({ error: 'busy' }, 503)
+    }) as never
+
+    const failedPlain = await list(ANTHROPIC, failedPlainFetch)
+    expect(failedPlain.outcome).toBe('ok')
+    expect(failedPlain.models.map((model) => model.id)).toEqual(['claude-opus-5-6'])
+    expect(failedPlain.modelsComplete).toBe(false)
+  })
+})
+
 describe('stored models', () => {
   let dir: string | null = null
   afterEach(async () => {
@@ -249,5 +446,201 @@ describe('stored models', () => {
     second = () => page(ids(20, 25))
     await library.refreshModels({ providerIds: [id], force: true })
     expect(missing()).toEqual(['claude-made-up-0'])
+  })
+
+  it('are the same after a refresh and a connection test of a gateway that disguises ids', async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-model-pages-'))
+    const fetch = (async (_input: unknown, init?: RequestInit) => {
+      if (init?.method !== 'GET') return json({ error: { message: 'messages: required' } }, 400)
+      const asAnthropic = new Headers(init.headers).has('anthropic-version')
+      return page(['claude-opus-5-6', asAnthropic ? 'claude-fable-5-dd-o4-tpg' : 'gpt-4o'])
+    }) as never
+    const library = new ProviderLibrary({ userDataPath: dir, saveSecretKey: async () => {}, fetch })
+    await library.load()
+    const { id } = await library.create({
+      name: 'Made-up gateway',
+      endpoints: { anthropic: 'http://192.0.2.7:8317', chat: 'http://192.0.2.7:8317/v1' },
+      apiKey: 'made-up-key',
+      models: [],
+    })
+    const models = () =>
+      library.get(id)!.models.map((model) => [model.id, model.missingUpstream === true])
+    const all = [
+      ['claude-opus-5-6', false],
+      ['gpt-4o', false],
+    ]
+
+    await library.test({ providerId: id })
+    expect(models()).toEqual(all)
+    await library.refreshModels({ providerIds: [id], force: true })
+    expect(models()).toEqual(all)
+    expect((await library.syncModels(id)).missing).toEqual([])
+    await library.test({ providerId: id })
+    expect(models()).toEqual(all)
+  })
+
+  it('get their real ids, and whoever refers to them is told', async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-model-pages-'))
+    const fetch = (async (_input: unknown, init?: RequestInit) =>
+      page([
+        new Headers(init?.headers).has('anthropic-version') ? 'claude-fable-5-dd-o4-tpg' : 'gpt-4o',
+      ])) as never
+    const library = new ProviderLibrary({ userDataPath: dir, saveSecretKey: async () => {}, fetch })
+    await library.load()
+    const { id } = await library.create({
+      name: 'Made-up gateway',
+      endpoints: ANTHROPIC,
+      apiKey: 'made-up-key',
+      models: [
+        {
+          id: 'claude-fable-5-dd-o4-tpg',
+          contextWindow: null,
+          price: null,
+          enabled: true,
+          source: 'synced',
+        },
+      ],
+    })
+    const told: unknown[] = []
+    library.onModelsRenamed((providerId, models) => {
+      told.push([providerId, models, library.get(id)!.models.map((model) => model.id)])
+    })
+    await library.refreshModels({ providerIds: [id], force: true })
+    await library.refreshModels({ providerIds: [id], force: true })
+    expect(told).toEqual([[id, { 'claude-fable-5-dd-o4-tpg': 'gpt-4o' }, ['gpt-4o']]])
+  })
+
+  it('keeps stored real models intact on refresh when a paged plain follow-up is truncated (#12216)', async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-model-pages-'))
+    const disguise = (id: string) => `claude-fable-5-dd-${[...id].reverse().join('')}`
+    const real = ['claude-opus-5-6', ...Array.from({ length: 24 }, (_, i) => `gpt-model-${i}`)]
+    const disguised = ['claude-opus-5-6', ...real.slice(1).map(disguise)]
+    const fetch = (async (_input: unknown, init?: RequestInit) => {
+      if (init?.method !== 'GET') return json({ error: { message: 'messages: required' } }, 400)
+      const asAnthropic = new Headers(init.headers).has('anthropic-version')
+      return asAnthropic ? page(disguised, false) : page(real.slice(0, 20), true)
+    }) as never
+
+    const library = new ProviderLibrary({ userDataPath: dir, saveSecretKey: async () => {}, fetch })
+    await library.load()
+    const { id } = await library.create({
+      name: 'Paged Disguise Gateway',
+      endpoints: {
+        anthropic: 'https://paged-disguise.example.com',
+        chat: 'https://paged-disguise.example.com/v1',
+      },
+      apiKey: 'made-up-key',
+      models: real.map((modelId) => ({
+        id: modelId,
+        contextWindow: null,
+        price: null,
+        enabled: true,
+        source: 'synced' as const,
+      })),
+    })
+
+    await library.refreshModels({ providerIds: [id], force: true })
+    const afterRefresh = library.get(id)!.models
+    expect(afterRefresh.map((model) => model.id)).toEqual(real)
+    expect(afterRefresh.some((model) => model.missingUpstream)).toBe(false)
+
+    await library.test({ providerId: id })
+    const afterTest = library.get(id)!.models
+    expect(afterTest.map((model) => model.id)).toEqual(real)
+    expect(afterTest.some((model) => model.missingUpstream)).toBe(false)
+  })
+
+  it('filters disguised ids in test and sync results and migrates stored disguised ids with rename notifications (#12217)', async () => {
+    dir = await mkdtemp(path.join(os.tmpdir(), 'kettu-model-pages-'))
+    const fetch = (async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method !== 'GET') return json({ error: { message: 'messages: required' } }, 400)
+      if (url.startsWith('https://anth.example.com/')) {
+        // Relay on Anthropic URL only lists the disguised id even to plain requests.
+        return page(['claude-opus-5-6', 'claude-fable-5-dd-o4-tpg'])
+      }
+      return page(['claude-opus-5-6', 'gpt-4o', 'glm-5'])
+    }) as never
+
+    const library = new ProviderLibrary({ userDataPath: dir, saveSecretKey: async () => {}, fetch })
+    await library.load()
+    const endpoints: ProviderEndpoints = {
+      anthropic: 'https://anth.example.com',
+      chat: 'https://chat.example.com/v1',
+    }
+
+    // 1. Add-flow connection test never offers disguised ids alongside their real ids.
+    const addTest = await library.test({ endpoints, apiKey: 'made-up-key' })
+    expect(addTest.outcome).toBe('ok')
+    expect(addTest.models.map((model) => model.id)).toEqual(['claude-opus-5-6', 'gpt-4o', 'glm-5'])
+
+    // 2. Sync migrates pre-existing stored disguised ids and notifies reference listeners.
+    const { id } = await library.create({
+      name: 'Split URL Gateway',
+      endpoints,
+      apiKey: 'made-up-key',
+      models: [
+        {
+          id: 'claude-opus-5-6',
+          contextWindow: null,
+          price: null,
+          enabled: true,
+          source: 'synced',
+        },
+        {
+          id: 'claude-fable-5-dd-o4-tpg',
+          contextWindow: 123_456,
+          edits: { contextWindow: true },
+          price: null,
+          enabled: true,
+          source: 'synced',
+        },
+      ],
+    })
+    const renamedEvents: Array<[string, Readonly<Record<string, string>>]> = []
+    library.onModelsRenamed((providerId, models) => {
+      renamedEvents.push([providerId, models])
+    })
+
+    const sync = await library.syncModels(id)
+    expect(sync.added.map((model) => model.id)).toEqual(['glm-5'])
+    expect(sync.missing).toEqual([])
+    expect(sync.unchanged).toEqual(['claude-opus-5-6', 'gpt-4o'])
+    expect(renamedEvents).toEqual([[id, { 'claude-fable-5-dd-o4-tpg': 'gpt-4o' }]])
+    const migrated = library.get(id)!.models.find((model) => model.id === 'gpt-4o')
+    expect(migrated).toMatchObject({ id: 'gpt-4o', contextWindow: 123_456, enabled: true })
+
+    // 3. applyModelSync ignores redundant disguised additions and notifies renames when removing a stored disguise.
+    const { id: legacyId } = await library.create({
+      name: 'Legacy Sync Apply',
+      endpoints,
+      apiKey: 'made-up-key',
+      models: [
+        {
+          id: 'claude-fable-5-dd-o4-tpg',
+          contextWindow: null,
+          price: null,
+          enabled: true,
+          source: 'synced',
+        },
+      ],
+    })
+    renamedEvents.length = 0
+    const applied = await library.applyModelSync({
+      providerId: legacyId,
+      remove: ['claude-fable-5-dd-o4-tpg'],
+      add: [
+        { id: 'gpt-4o', contextWindow: null, price: null, enabled: true, source: 'synced' },
+        {
+          id: 'claude-fable-5-dd-o4-tpg',
+          contextWindow: null,
+          price: null,
+          enabled: true,
+          source: 'synced',
+        },
+      ],
+    })
+    expect(applied.models.map((model) => model.id)).toEqual(['gpt-4o'])
+    expect(renamedEvents).toEqual([[legacyId, { 'claude-fable-5-dd-o4-tpg': 'gpt-4o' }]])
   })
 })

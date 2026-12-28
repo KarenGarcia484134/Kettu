@@ -60,8 +60,18 @@ const LITELLM_MAKERS = new Set<unknown>([
   'zai',
 ])
 
+const EFFORT_MAP: Record<Exclude<ModelReasoningLevel, 'none'>, true> = {
+  low: true,
+  medium: true,
+  high: true,
+  xhigh: true,
+  max: true,
+  ultra: true,
+  persistent: true,
+}
+
 /** The effort levels the app knows, besides the one for none. */
-const EFFORTS: readonly ModelReasoningLevel[] = ['low', 'medium', 'high', 'xhigh', 'max']
+export const EFFORTS = Object.keys(EFFORT_MAP) as readonly ModelReasoningLevel[]
 
 const CHAT_MODES = new Set<unknown>(['chat', 'responses', 'completion'])
 /** Names of models for something else, which the lists often give a text output all the same. */

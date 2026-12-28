@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -17,6 +18,7 @@ import {
   FlowIcon,
   FullScreenIcon,
   LeftToRightListBulletIcon,
+  Link01Icon,
   MinusSignIcon,
   PencilEdit02Icon,
   PinIcon,
@@ -26,8 +28,9 @@ import {
   UserIcon,
 } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
+import type { ModelOrigin } from '@shared/provider-model-display'
 import type { AgentId } from '@shared/thread'
-import { WORKFLOW_PERMISSION_MODES, type WorkflowPermissionMode } from '@shared/permission-modes'
+import { isWorkflowPermissionMode, WORKFLOW_PERMISSION_MODES } from '@shared/permission-modes'
 import {
   MAX_WORKFLOW_DURATION_MINUTES,
   MAX_WORKFLOW_ROUNDS,
@@ -50,7 +53,17 @@ import {
 } from '@renderer/components/ui/dialog'
 import { Popover, PopoverContent, PopoverTrigger } from '@renderer/components/ui/popover'
 import { Ring } from '@renderer/components/ui/ring'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue,
+} from '@renderer/components/ui/select'
 import { ModelWords } from '@renderer/features/agents/model-words'
+import { MODE_GLYPH, modeLook } from '@renderer/features/session/composer/modes'
 import { Glyph } from '@renderer/features/shell/glyph'
 import {
   flowLaneEdges,
@@ -675,21 +688,76 @@ export function WorkflowBlueprint({
                   <span className="text-small font-medium text-secondary">
                     {t('workflow.permission.label')}
                   </span>
-                  <select
+                  <Select
                     value={draftPermissionMode ?? ''}
-                    onChange={(e) => {
-                      const val = e.target.value as WorkflowPermissionMode | ''
-                      chooseWorkflowPermissionMode(draftScopeKey, val === '' ? null : val)
+                    onValueChange={(raw) => {
+                      const next = raw !== null && isWorkflowPermissionMode(raw) ? raw : null
+                      chooseWorkflowPermissionMode(draftScopeKey, next)
                     }}
-                    className="h-7.5 rounded-lg bg-subtle px-2 text-small text-primary outline-none focus:ring-[1.5px] focus:ring-(--focus)"
                   >
-                    <option value="">{t('newSession.workflow.stepPermissionFollow')}</option>
-                    {WORKFLOW_PERMISSION_MODES.map((m) => (
-                      <option key={m} value={m}>
-                        {t(`workflow.permission.modes.${m}.name`)}
-                      </option>
-                    ))}
-                  </select>
+                    <SelectTrigger
+                      aria-label={t('workflow.permission.label')}
+                      className="w-full rounded-lg bg-subtle px-2.5 text-small text-primary shadow-[inset_0_0_0_0.5px_var(--border-subtle)] data-[size=default]:h-7.5"
+                    >
+                      <SelectValue className="min-w-0">
+                        <Glyph
+                          icon={
+                            draftPermissionMode === null
+                              ? Link01Icon
+                              : MODE_GLYPH[modeLook(draftPermissionMode)]
+                          }
+                          size={14}
+                          className={cn(
+                            'shrink-0',
+                            draftPermissionMode === 'full-access' ? 'text-danger' : 'text-icon',
+                          )}
+                        />
+                        <span
+                          className={cn(
+                            'truncate',
+                            draftPermissionMode === 'full-access' && 'text-danger',
+                          )}
+                        >
+                          {draftPermissionMode === null
+                            ? t('newSession.workflow.stepPermissionFollow')
+                            : t(`workflow.permission.modes.${draftPermissionMode}.name`)}
+                        </span>
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectContent className="min-w-48">
+                      <SelectGroup>
+                        <SelectItem value="">
+                          <Glyph icon={Link01Icon} size={14} className="shrink-0 text-icon" />
+                          <span className="truncate">
+                            {t('newSession.workflow.stepPermissionFollow')}
+                          </span>
+                        </SelectItem>
+                        <SelectSeparator />
+                        {WORKFLOW_PERMISSION_MODES.map((m) => {
+                          const danger = m === 'full-access'
+                          return (
+                            <Fragment key={m}>
+                              {danger && <SelectSeparator />}
+                              <SelectItem
+                                value={m}
+                                data-variant={danger ? 'destructive' : undefined}
+                                className={danger ? 'text-danger focus:text-danger' : undefined}
+                              >
+                                <Glyph
+                                  icon={MODE_GLYPH[modeLook(m)]}
+                                  size={14}
+                                  className={cn('shrink-0', danger ? 'text-danger' : 'text-icon')}
+                                />
+                                <span className="truncate">
+                                  {t(`workflow.permission.modes.${m}.name`)}
+                                </span>
+                              </SelectItem>
+                            </Fragment>
+                          )
+                        })}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
                 </div>
               </PopoverContent>
             </Popover>
@@ -846,17 +914,19 @@ export function WorkflowBlueprint({
                               hostId={names.effectiveHostId}
                             />
                             <span className="shrink-0 font-medium text-primary">{names.agent}</span>
-                            {names.model && (
+                            {(names.model || names.effort) && (
                               <>
                                 <span className="text-tertiary">·</span>
-                                <ModelWords origin={names.origin} name={names.model} />
+                                <ModelWords
+                                  origin={names.origin}
+                                  name={names.model ?? t('newSession.workflow.defaultModelShort')}
+                                  effort={names.effort}
+                                  effortMark={
+                                    <EffortArcIcon level={spec.effort ?? names.effort ?? ''} />
+                                  }
+                                  effortClass="inline-flex items-center gap-1 text-tertiary"
+                                />
                               </>
-                            )}
-                            {names.effort && (
-                              <span className="ml-1 inline-flex shrink-0 items-center gap-1 text-tertiary">
-                                <EffortArcIcon level={spec.effort ?? names.effort} />
-                                <span>{names.effort}</span>
-                              </span>
                             )}
                           </>
                         ) : (
@@ -1066,7 +1136,7 @@ function DagViewport({
   resolveDisplayNames: (spec: EffectiveStepSpec) => {
     agent: string | null
     model: string | null
-    origin: string | null
+    origin: ModelOrigin | null
     effort: string | null
     effectiveHostId: string | null
   }
@@ -1380,18 +1450,15 @@ function DagViewport({
                       />
                     )}
                   </div>
-                  <div className="flex items-center justify-between gap-1.5 text-[calc(10.5px*var(--ui-scale))]">
+                  <div className="flex items-center gap-1.5 text-[calc(10.5px*var(--ui-scale))]">
                     <ModelWords
                       origin={names.origin}
                       name={names.model ?? t('newSession.workflow.defaultModelShort')}
+                      effort={names.effort}
+                      effortMark={<EffortArcIcon level={spec.effort ?? names.effort ?? ''} />}
+                      effortClass="inline-flex items-center gap-1 text-tertiary"
                       className="text-secondary"
                     />
-                    {names.effort && (
-                      <span className="inline-flex shrink-0 items-center gap-1 text-tertiary">
-                        <EffortArcIcon level={spec.effort ?? names.effort} />
-                        <span>{names.effort}</span>
-                      </span>
-                    )}
                   </div>
                 </div>
               ) : (
@@ -1401,12 +1468,17 @@ function DagViewport({
                       <>
                         <AgentMark agent={spec.agentId} size={13} hostId={names.effectiveHostId} />
                         <span className="shrink-0 font-medium text-primary">{names.agent}</span>
-                        {names.model && (
+                        {(names.model || names.effort) && (
                           <>
                             <span className="text-tertiary">·</span>
                             <ModelWords
                               origin={names.origin}
-                              name={names.model}
+                              name={names.model ?? t('newSession.workflow.defaultModelShort')}
+                              effort={names.effort}
+                              effortMark={
+                                <EffortArcIcon level={spec.effort ?? names.effort ?? ''} />
+                              }
+                              effortClass="inline-flex items-center gap-1 text-tertiary"
                               className="text-secondary"
                             />
                           </>
@@ -1420,12 +1492,6 @@ function DagViewport({
                     )}
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5">
-                    {names.effort && (
-                      <span className="inline-flex items-center gap-1 text-[calc(11px*var(--ui-scale))] text-tertiary">
-                        <EffortArcIcon level={spec.effort ?? names.effort} />
-                        <span>{names.effort}</span>
-                      </span>
-                    )}
                     {spec.pinned ? (
                       <span
                         title={t('newSession.workflow.pinnedStepTooltip')}

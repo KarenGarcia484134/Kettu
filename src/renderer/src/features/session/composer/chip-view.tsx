@@ -18,6 +18,8 @@ import { isSameSessionProject } from '@shared/bot-session-mentions'
 import { githubReferenceFromLink, type GitHubReference } from '@shared/git'
 import { AgentDotWrap, AgentMark } from '@renderer/components/agents/agent-mark'
 import { useAgentDot } from '@renderer/components/agents/use-agent-dot'
+import { originIn } from '@renderer/features/agents/model-origins'
+import { ModelParts } from '@renderer/features/agents/model-words'
 import { SiteIconImage } from '@renderer/components/site-icon-image'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { ProjectPathContext } from '@renderer/features/files/file-refs'
@@ -31,6 +33,7 @@ import {
   useProjectRepository,
   useReferenceData,
 } from '@renderer/features/git/gh-reference-data'
+import { HostIcon } from '@renderer/features/settings/remote-parts'
 import { sessionKeyForHost } from '@renderer/lib/host'
 import { hostOfPath, hostPath } from '@renderer/lib/host-paths'
 import { cn } from '@renderer/lib/utils'
@@ -39,6 +42,7 @@ import { findProjectForPath, useProjectsStore } from '@renderer/stores/projects'
 import { useSessionsStore } from '@renderer/stores/sessions'
 import { loadSiteIcons, useSiteIcon } from '@renderer/stores/site-icons'
 import { shortLinkPath, type Chip } from './chips'
+import { useHostMentionLiveInfo } from './host-mentions'
 import { MODE_GLYPH, modeLook } from './modes'
 import { sessionMentionHost, useSessionMentionDeleted } from './session-mentions'
 import { useLevelName } from './level-name'
@@ -64,18 +68,25 @@ export function ChipView({
   surface?: boolean
   className?: string
 }) {
+  const composerHostId = useGitHostId()
   const sessionDeleted = useSessionMentionDeleted(
     !surface && chip.kind === 'session' ? chip.session : null,
+  )
+  const hostLive = useHostMentionLiveInfo(
+    !surface && chip.kind === 'host' ? chip.host : null,
+    composerHostId,
   )
   const missing =
     chip.kind === 'session'
       ? sessionDeleted
-      : chip.kind !== 'command' &&
-        chip.kind !== 'skill' &&
-        chip.kind !== 'link' &&
-        chip.kind !== 'quote' &&
-        chip.kind !== 'model' &&
-        !!chip.missing
+      : chip.kind === 'host'
+        ? Boolean(hostLive?.removed)
+        : chip.kind !== 'command' &&
+          chip.kind !== 'skill' &&
+          chip.kind !== 'link' &&
+          chip.kind !== 'quote' &&
+          chip.kind !== 'model' &&
+          !!chip.missing
   return (
     <span
       data-chip={chip.kind}
@@ -99,7 +110,7 @@ export function ChipView({
               )
             : cn(
                 'mx-0.5 mb-0.5 gap-1.5 rounded-[7px]',
-                chip.kind === 'model' ? 'max-w-110 pr-1.5 pl-1.25' : 'max-w-80',
+                chip.kind === 'model' ? 'max-w-120 pr-1.5 pl-1.25' : 'max-w-80',
                 chip.kind === 'bot'
                   ? 'pr-2 pl-1'
                   : chip.kind === 'model'
@@ -112,7 +123,10 @@ export function ChipView({
                   ? 'text-tertiary outline-1 -outline-offset-1 outline-border-strong outline-dashed'
                   : state === 'selected'
                     ? 'bg-[color-mix(in_srgb,var(--control-on)_6%,var(--bg-raised))] shadow-[inset_0_0_0_1.5px_var(--control-on)]'
-                    : chip.kind === 'bot' || chip.kind === 'session' || chip.kind === 'model'
+                    : chip.kind === 'bot' ||
+                        chip.kind === 'session' ||
+                        chip.kind === 'model' ||
+                        chip.kind === 'host'
                       ? 'bg-[color-mix(in_srgb,var(--control-on)_9%,var(--bg-raised))] shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--control-on)_34%,var(--border-default)),var(--elevation-raised)] hover:shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--control-on)_52%,var(--border-strong)),var(--elevation-raised)]'
                       : chip.kind === 'skill' || chip.kind === 'command'
                         ? 'bg-[color-mix(in_srgb,var(--control-on)_6%,var(--bg-raised))] shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--control-on)_28%,var(--border-default)),var(--elevation-raised)] hover:shadow-[inset_0_0_0_0.5px_color-mix(in_srgb,var(--control-on)_45%,var(--border-strong)),var(--elevation-raised)]'
@@ -299,6 +313,54 @@ function SessionBody({
   )
 }
 
+function HostBody({
+  chip,
+  missing,
+  surface,
+}: {
+  chip: Extract<Chip, { kind: 'host' }>
+  missing: boolean
+  surface: boolean
+}) {
+  const { t } = useTranslation('composer')
+  const composerHostId = useGitHostId()
+  const live = useHostMentionLiveInfo(chip.host, composerHostId)
+  const displayName = live?.name ?? chip.host.name
+  const displayPlatform = live?.platform ?? chip.host.platform
+  const offline = !missing && live?.status === 'offline'
+
+  return (
+    <>
+      <HostIcon
+        platform={displayPlatform}
+        className={cn(
+          'size-3.25 shrink-0',
+          missing || offline ? 'text-tertiary' : 'text-control-on',
+        )}
+      />
+      <span
+        className={cn(
+          'min-w-0 truncate font-medium',
+          missing ? 'text-tertiary' : offline ? 'text-secondary' : 'text-primary',
+        )}
+      >
+        {displayName}
+      </span>
+      {!surface && (
+        <button
+          type="button"
+          tabIndex={-1}
+          data-chip-remove=""
+          aria-label={t('chips.removeHost')}
+          className="inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-tertiary transition-colors hover:bg-selected hover:text-primary"
+        >
+          <Glyph icon={Cancel01Icon} className="size-2.75" />
+        </button>
+      )}
+    </>
+  )
+}
+
 function ModelBody({
   chip,
   surface,
@@ -306,8 +368,10 @@ function ModelBody({
   chip: Extract<Chip, { kind: 'model' }>
   surface: boolean
 }) {
-  const hostId = useGitHostId()
-  const dot = useAgentDot(chip.model.agentId, hostId)
+  const composerHostId = useGitHostId()
+  const targetHostId =
+    chip.model.clientHostId !== undefined ? chip.model.clientHostId : composerHostId
+  const dot = useAgentDot(chip.model.agentId, targetHostId)
   const modeId = chip.model.mode ?? null
   const modeLabel = chip.model.modeLabel ?? modeId
   const look = modeId ? modeLook(modeId) : null
@@ -322,8 +386,22 @@ function ModelBody({
         data-chip-part="model"
         className={cn('inline-flex min-w-0 items-center gap-1.25', !surface && 'cursor-pointer')}
       >
+        {chip.model.hostName && (
+          <>
+            <HostIcon
+              platform={chip.model.hostPlatform ?? 'linux'}
+              className="size-3 shrink-0 text-tertiary"
+            />
+            <span className="max-w-24 shrink-0 truncate text-small font-medium text-secondary">
+              {chip.model.hostName}
+            </span>
+            <span aria-hidden className="shrink-0 text-tertiary">
+              ·
+            </span>
+          </>
+        )}
         <AgentDotWrap color={dot} size={surface ? 13 : 14}>
-          <AgentMark agent={chip.model.agentId} size={surface ? 13 : 14} hostId={hostId} />
+          <AgentMark agent={chip.model.agentId} size={surface ? 13 : 14} hostId={targetHostId} />
         </AgentDotWrap>
         <span className="max-w-28 shrink-0 truncate text-small font-medium text-secondary">
           {chip.model.agentName}
@@ -331,13 +409,18 @@ function ModelBody({
         <span aria-hidden className="shrink-0 text-tertiary">
           ·
         </span>
-        {chip.model.providerName && (
-          <span className="min-w-0 shrink-9999 truncate text-small text-tertiary">
-            {chip.model.providerName}
-          </span>
-        )}
-        <span className="min-w-0 truncate font-medium text-control-on">{chip.model.modelName}</span>
-        {effortLabel && <span className="shrink-0 text-small text-secondary">{effortLabel}</span>}
+        <ModelParts
+          model={
+            <span className="min-w-0 truncate font-medium text-control-on">
+              {chip.model.modelName}
+            </span>
+          }
+          effort={
+            effortLabel && <span className="shrink-0 text-small text-secondary">{effortLabel}</span>
+          }
+          origin={chip.model.providerName ? originIn(chip.model.providerName) : null}
+          originClass="text-small"
+        />
       </span>
       {modeId && modeLabel && look && (
         <>
@@ -363,6 +446,7 @@ function ChipBody({ chip, missing, surface }: { chip: Chip; missing: boolean; su
   if (chip.kind === 'quote') return <QuoteBody chip={chip} />
   if (chip.kind === 'session')
     return <SessionBody chip={chip} missing={missing} surface={surface} />
+  if (chip.kind === 'host') return <HostBody chip={chip} missing={missing} surface={surface} />
   if (chip.kind === 'model') return <ModelBody chip={chip} surface={surface} />
   if (chip.kind === 'command') {
     if (chip.stackable) return <StackedCommandBody name={chip.name} />

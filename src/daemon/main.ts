@@ -1,5 +1,6 @@
 // Entry of the `kettu` CLI under Node.js, built into out/daemon/main.cjs beside the hosts' bundles.
 
+import { blockInspectorSignal } from '@shared/log/debug-inspector'
 import { tightenDir, tightenFile } from '@shared/log/make-folder'
 import { logProcessFailures, openProcessLog, writeLog } from '@shared/log/process-log'
 import { spawn } from 'node:child_process'
@@ -71,7 +72,7 @@ import {
 } from './key'
 import { runExternalMcpCommand, type ExternalMcpCommand } from './mcp-cli'
 import { noRecordsText, parseTime, readLogs, startLogFollow, type LogFilter } from './logs'
-import { forwardHost, pairDevice, sshTarget } from './pair'
+import { pairDevice, pairSshForward } from './pair'
 import { downloadVerifiedPackage, RESUME_CACHE_DIR_NAME } from './package-download'
 import {
   daemonPart,
@@ -87,7 +88,17 @@ import { runRequestCommand, watchRequests } from './requests'
 import { DaemonSignIn } from './sign-in'
 import { ownRelayBypassUrls, proxiedFetch, type OwnRelayBypassInput } from './proxy'
 import { runProxyCommand, type ProxyCliCommand } from './proxy-cli'
-import { controlSocketPath, DATA_ENV, dataPath, logFolderPath, logPath } from './paths'
+import {
+  controlSocketPath,
+  DATA_ENV,
+  dataPath,
+  HomeDirectoryError,
+  logFolderPath,
+  logPath,
+  safeHome,
+  safeSystemUser,
+  safeUid,
+} from './paths'
 import { terminalQuestions, type ConfirmTerminal } from './questions'
 import { devicesReport, runningReport, stoppedReport, webAdminReport } from './report'
 import { stoppedSettingsWarning } from './settings-guard'
@@ -144,11 +155,7 @@ const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 /** The login name; none where the uid has no passwd entry, as in some containers. */
 function systemUser(): string | undefined {
-  try {
-    return os.userInfo().username
-  } catch {
-    return undefined
-  }
+  return safeSystemUser()
 }
 
 /** The daemon's status, or null when it is not running. */
@@ -286,14 +293,7 @@ async function pair(
     if (stop.signal.aborted) return 130
     const own = relay.own
     const directWeb = web === true
-    const ssh =
-      directWeb && status?.state === 'listening'
-        ? {
-            port: status.port,
-            host: forwardHost(status),
-            target: sshTarget(process.env, os.userInfo().username, os.hostname()),
-          }
-        : null
+    const ssh = pairSshForward(process.env, status, directWeb, os.hostname())
     const settings = await readSettings(data)
     const shortConfig = settings.cloud.enabled
       ? shortPairingConfig(settings.proxy, ownRelayBypassUrls(settings))
@@ -1082,9 +1082,9 @@ async function run(
   >,
   recordRunOutputError?: (stream: OutputStreamName, error: unknown) => void,
 ) {
-  const home = os.homedir()
+  const home = safeHome(process.env)
   const cwd = process.cwd()
-  const uid = process.getuid?.() ?? os.userInfo().uid
+  const uid = safeUid()
   const service: ServiceDeps = {
     platform: process.platform,
     home,
@@ -1162,6 +1162,7 @@ async function run(
       },
       onStopped: (reason) => {
         disarmStartGuard()
+        if (logOpened) writeLog('info', 'daemon', `Stopped (${reason})`)
         writeOutputSafely(process.stdout, formatDaemonStopLine(reason), (error) =>
           recordRunOutputError?.('stdout', error),
         )
@@ -1170,6 +1171,7 @@ async function run(
         if (!logOpened) throw error
         const known =
           error instanceof Failure ||
+          error instanceof HomeDirectoryError ||
           error instanceof AlreadyRunning ||
           error instanceof DataFolderError ||
           isDiskRefusal(error)
@@ -1553,6 +1555,8 @@ const FINISHES: ReadonlySet<Command['kind']> = new Set([
 ])
 
 async function main(argv: string[]): Promise<number> {
+  // Suppress Node.js's built-in SIGUSR1 inspector activation immediately for every CLI command.
+  blockInspectorSignal()
   const command = parseCommand(argv)
   const recordRunOutputError =
     command.kind === 'run'
@@ -1602,9 +1606,9 @@ async function main(argv: string[]): Promise<number> {
         ...(SUPPORTED.includes(process.platform)
           ? {
               toggleDaemonCliAgents: async (enabled: boolean) => {
-                const home = os.homedir()
+                const home = safeHome(process.env)
                 const cwd = process.cwd()
-                const uid = process.getuid?.() ?? os.userInfo().uid
+                const uid = safeUid()
                 const daemonTarget = await resolveCliDaemonTarget({
                   platform: process.platform,
                   home,
@@ -1647,6 +1651,7 @@ async function main(argv: string[]): Promise<number> {
   } catch (error) {
     const known =
       error instanceof Failure ||
+      error instanceof HomeDirectoryError ||
       error instanceof ReportOutputError ||
       error instanceof AlreadyRunning ||
       error instanceof DataFolderError ||

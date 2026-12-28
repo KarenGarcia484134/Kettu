@@ -9,7 +9,7 @@ import { REMOTE_DESKTOP_METHODS, type RemoteDesktopEvent } from '@shared/remote-
 import { hostRequestLimit } from '@shared/host-request-limits'
 import { filePaths } from './attachments'
 import { HostsClient } from './hosts-client'
-import { hostTransport, invoke, send, subscribe } from './ipc'
+import { followSilentHost, hostTransport, invoke, send, subscribe } from './ipc'
 import { PortClient, type ClientPort } from './port-client'
 import { openRemoteDesktopBinaryViewer, ownClipboard } from './rd-viewer'
 
@@ -20,6 +20,8 @@ const agents = new PortClient<HostEvent>({
   lazy: false,
   limitMs: hostRequestLimit,
 })
+
+const onSilentHost = followSilentHost()
 
 const requestHost = agents.request.bind(agents) as AgentsApi['request']
 
@@ -76,6 +78,17 @@ ipcRenderer.on('app:confirm-quit', (_, request: QuitRequest) => {
   }
   for (const listener of quitListeners) listener(request)
   send('app:confirm-quit-shown', request.id)
+})
+
+const beforeQuitFlushListeners = new Set<() => Promise<void> | void>()
+ipcRenderer.on('app:flush-before-quit', (_, id: number) => {
+  if (beforeQuitFlushListeners.size === 0) {
+    send('app:flush-before-quit-done', id)
+    return
+  }
+  void Promise.allSettled(
+    [...beforeQuitFlushListeners].map((listener) => Promise.resolve().then(() => listener())),
+  ).finally(() => send('app:flush-before-quit-done', id))
 })
 
 // A command can arrive before the page subscribes, for example from a notification that
@@ -139,6 +152,7 @@ const onRemoteInboxAsks = subscribe('remote:inbox-asks')
 const onRemoteTransferEvent = subscribe('remote:transfer-event')
 const onConfigSyncChanged = subscribe('config-sync:changed')
 const onIslandChanged = subscribe('island:changed')
+const onIslandDisplaysChanged = subscribe('island:displays-changed')
 const onNativePluginsChanged = subscribe('native-plugins:changed')
 const onRemotePairing = subscribe('remote:pairing')
 const onRemoteDiscovery = subscribe('remote:discovery')
@@ -192,6 +206,13 @@ const api: KettuApi = {
       }
     },
     onConfirmQuitResolved,
+    onBeforeQuitFlush: (listener) => {
+      beforeQuitFlushListeners.add(listener)
+      return () => {
+        beforeQuitFlushListeners.delete(listener)
+      }
+    },
+    setPendingFlush: (pending) => send('app:set-pending-flush', Boolean(pending)),
     onCommand: (listener) => {
       commandListeners.add(listener)
       const held = heldCommands
@@ -256,7 +277,8 @@ const api: KettuApi = {
     status: () => invoke('remote:status'),
     pair: () => invoke('remote:pair'),
     closePairing: (codeId) => invoke('remote:pair-close', codeId),
-    answerPairing: (codeId, add, name) => invoke('remote:pair-answer', codeId, add, name),
+    answerPairing: (codeId, add, name, attempt) =>
+      invoke('remote:pair-answer', codeId, add, name, attempt),
     createShortCode: (link, expiresAt) => invoke('remote:short-code-create', link, expiresAt),
     redeemShortCode: (code) => invoke('remote:short-code-redeem', code),
     revokeShortCode: (code) => invoke('remote:short-code-revoke', code),
@@ -559,6 +581,8 @@ const api: KettuApi = {
     status: () => invoke('island:status'),
     retry: () => invoke('island:retry'),
     onChanged: onIslandChanged,
+    displays: () => invoke('island:displays'),
+    onDisplaysChanged: onIslandDisplaysChanged,
   },
   nativePlugins: {
     list: () => invoke('native-plugins:list'),
@@ -656,6 +680,7 @@ const api: KettuApi = {
     externalRevokeTab: (id, targetId) => invoke('browser:external-revoke-tab', id, targetId),
     externalFocusTab: (targetId) => invoke('browser:external-focus-tab', targetId),
     externalCloseTab: (id, targetId) => invoke('browser:external-close-tab', id, targetId),
+    externalCloseAllTabs: (id) => invoke('browser:external-close-all-tabs', id),
     externalRegisterHost: () => invoke('browser:external-register-host'),
     externalSetDefaultInstance: (instanceId) =>
       invoke('browser:external-set-default-instance', instanceId),
@@ -723,6 +748,7 @@ const api: KettuApi = {
     request: (method, params) => agents.request(method, params),
     onEvent: (listener) => agents.onEvent(listener),
     onConnection: (listener) => agents.onConnection(listener),
+    onSilent: onSilentHost,
     restart: () => invoke('agent-host:restart'),
   } as AgentsApi,
   providers: {
@@ -793,6 +819,8 @@ const api: KettuApi = {
   screenWindows: {
     list: () => invoke('screen-windows:list'),
     onChanged: subscribe('screen-windows:changed'),
+    onOpenFailed: subscribe('screen-window:open-failed'),
+    onLastFrame: subscribe('screen-window:last-frame'),
     open: (handover) => send('screen-window:open', handover),
     focus: (hostId) => send('screen-window:focus', hostId),
     askBack: (hostId) => send('screen-window:ask-back', hostId),

@@ -2,6 +2,8 @@
 
 import { copyFile, link, open, readFile, rename, rm } from 'node:fs/promises'
 import path from 'node:path'
+import { readSessionHome, type SessionHome } from '@shared/at-limit'
+import { parseStoredSessionGoal, type SessionGoal } from '@shared/session-goal'
 import { parseBotToolSet, type BotToolSet } from '@shared/bot-tools'
 import {
   isPinnedProjectSortMode,
@@ -560,6 +562,7 @@ export class JsonFile<T> {
 
 export interface ProjectRecord {
   path: string
+  drivePath?: string
   name: string
   /** Set when `name` was chosen by the user rather than derived from the folder basename. */
   customName?: true
@@ -654,6 +657,7 @@ export interface SessionRecord {
   agentId: AgentId
   acpSessionId: string
   projectPath: string
+  drivePath?: string
   /** 标记该会话属于无项目（Scratch）会话，便于自定义根目录变更或重启后持续兼容识别。 */
   scratch?: true
   /** Primary path of the owning project when `projectPath` is an additional source folder. */
@@ -824,6 +828,10 @@ export interface SessionRecord {
   instructionsAhead?: true
   /** How its last turn ended; cleared when a turn starts. */
   lastTurn?: LastTurn
+  /** Home agent and options before an automatic relay; cleared on manual switch or return home. */
+  home?: SessionHome
+  /** True when the user explicitly clicked "continue at the reset" on a stopped session. */
+  manualContinue?: true
   /** 用户主动点击「不自动继续」取消自动续跑的限额窗口签名；仅在用户主动发起新回合/重试或限额窗口变更时清除。 */
   cancelledLimit?: CancelledLimitWindow
   /** An edit from a message set the turns from it aside; its agent's session is cut at the next send. */
@@ -858,6 +866,8 @@ export interface SessionRecord {
   externalWorktree?: true
   /** Session Import 2.0 metadata (tier, original tool history flag, source harness/id). */
   importInfo?: SessionImportInfo
+  /** Active or paused native harness goal (e.g. Kimi Code); absent when none. */
+  goal?: SessionGoal
   /** Entry ids of non-blocking decision cards still waiting for an answer while not live. */
   waitingDecisions?: string[]
   /** True once the session has recorded at least one conversation message or dispatch card. */
@@ -1333,6 +1343,11 @@ const isNullable =
   (value: unknown): value is V | null =>
     value === null || guard(value)
 
+function projectPaths(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.filter((entry): entry is string => isString(entry) && entry !== ''))]
+}
+
 export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile | string {
   if (!Array.isArray(data.projects)) return 'projects is not a list'
   const projectGroups = parseProjectGroups(data.projectGroups)
@@ -1348,40 +1363,16 @@ export function parseProjectsFile(data: Record<string, unknown>): ProjectsFile |
     ) {
       return `project ${index} is malformed`
     }
-    const folders = Array.isArray(item.folders)
-      ? [
-          ...new Set(
-            item.folders.filter(
-              (folder): folder is string =>
-                isString(folder) && folder !== '' && folder !== item.path,
-            ),
-          ),
-        ]
-      : []
-    const ignoreRepositories = Array.isArray(item.ignoreRepositories)
-      ? [
-          ...new Set(
-            item.ignoreRepositories.filter(
-              (entry): entry is string => isString(entry) && entry !== '',
-            ),
-          ),
-        ]
-      : []
-    const rememberedRepositories = Array.isArray(item.rememberedRepositories)
-      ? [
-          ...new Set(
-            item.rememberedRepositories.filter(
-              (entry): entry is string => isString(entry) && entry !== '',
-            ),
-          ),
-        ]
-      : []
+    const folders = projectPaths(item.folders).filter((folder) => folder !== item.path)
+    const ignoreRepositories = projectPaths(item.ignoreRepositories)
+    const rememberedRepositories = projectPaths(item.rememberedRepositories)
     const icon = parseProjectIcon(item.icon)
     const scripts = parseProjectScripts(item.scripts)
     const sessionOrder = parseSessionOrder(item.sessionOrder)
     const groupId = sanitizeProjectGroupId(item.groupId, validGroupIds)
     projects.push({
       path: item.path,
+      ...(isString(item.drivePath) ? { drivePath: item.drivePath } : {}),
       name: item.name,
       ...(item.customName === true ? { customName: true as const } : {}),
       ...(icon ? { icon } : {}),
@@ -1605,6 +1596,7 @@ function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
   const retryAt =
     failureReason !== undefined ? sanitizeRetryAt(value.retryAt, value.endedAt) : undefined
   const continuesAt = isNullable(isTime)(value.continuesAt) ? value.continuesAt : undefined
+  const continuesBy = isAgentId(value.continuesBy) ? value.continuesBy : undefined
   const continuePaused =
     value.reason === 'limit' && typeof continuesAt !== 'number'
       ? sanitizeContinuePaused(value.continuePaused)
@@ -1631,6 +1623,7 @@ function lastTurnOf(value: unknown): { lastTurn?: LastTurn } {
       ...(failureReason !== undefined ? { failureReason } : {}),
       ...(retryAt !== undefined ? { retryAt } : {}),
       ...(continuesAt !== undefined ? { continuesAt } : {}),
+      ...(continuesBy !== undefined ? { continuesBy } : {}),
       ...(continuePaused !== undefined ? { continuePaused } : {}),
       ...(isRecord(limit) &&
       isString(limit.window) &&
@@ -2187,6 +2180,7 @@ export function parseSessionsFile(
       agentId: item.agentId as AgentId,
       acpSessionId: item.acpSessionId,
       projectPath: item.projectPath,
+      ...(isString(item.drivePath) ? { drivePath: item.drivePath } : {}),
       ...(item.scratch === true ? { scratch: true as const } : {}),
       ...(isString(item.projectOwner) && item.projectOwner !== ''
         ? { projectOwner: item.projectOwner }
@@ -2312,6 +2306,8 @@ export function parseSessionsFile(
         : {}),
       ...(item.instructionsAhead === true ? { instructionsAhead: true as const } : {}),
       ...lastTurnOf(item.lastTurn),
+      ...readSessionHome(item.home),
+      ...(item.manualContinue === true ? { manualContinue: true as const } : {}),
       ...cancelledLimitOf(item.cancelledLimit),
       ...rewoundOf(item.rewound),
       ...carriedOf(item.carried),
@@ -2330,6 +2326,7 @@ export function parseSessionsFile(
       ...(item.importTitleChecked === true ? { importTitleChecked: true as const } : {}),
       ...(item.externalWorktree === true ? { externalWorktree: true as const } : {}),
       ...importInfoOf(item.importInfo),
+      ...parseStoredSessionGoal(item.goal),
       ...waitingDecisionsOf(item.waitingDecisions),
       ...(item.hasMessages === true ? { hasMessages: true as const } : {}),
       ...interruptedOf(item.interrupted),
@@ -2798,6 +2795,7 @@ function interruptedOf(value: unknown): { interrupted?: SessionInterrupted } {
       ...(waitingBackground ? { waitingBackground } : {}),
       ...(scheduled ? { scheduled } : {}),
       ...(fromVersion ? { fromVersion } : {}),
+      ...(value.hostOnly === true ? { hostOnly: true } : {}),
     },
   }
 }

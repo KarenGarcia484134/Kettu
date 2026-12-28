@@ -1,6 +1,6 @@
 // Project paths: canonicalization and comparison by the platform's rules.
 
-import { realpath } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { Platform } from '@shared/platform'
 import { isWindowsUrlPathname, normalizeWindowsUrlPathname } from '@shared/windows-path'
@@ -11,9 +11,10 @@ function api(platform: Platform): path.PlatformPath {
 
 // realpath on Windows can return the extended-length forms; the rest of the app uses plain paths.
 function stripWindowsPrefix(value: string): string {
-  if (/^\\\\\?\\UNC\\/i.test(value)) return `\\\\${value.slice(8)}`
-  if (value.startsWith('\\\\?\\')) return value.slice(4)
-  return value
+  const slashed = value.replace(/\//g, '\\')
+  if (/^\\\\\?\\UNC\\/i.test(slashed)) return `\\\\${slashed.slice(8)}`
+  if (slashed.startsWith('\\\\?\\')) return slashed.slice(4)
+  return slashed
 }
 
 function trimTrailingSeparators(value: string, platform: Platform): string {
@@ -96,6 +97,48 @@ export async function canonicalizePath(
   return trimTrailingSeparators(platform === 'win32' ? stripWindowsPrefix(real) : real, platform)
 }
 
+export async function isDirectory(value: string): Promise<boolean> {
+  try {
+    return (await stat(value)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+/** A drive spelling worth keeping for launch when Windows returned a UNC path. */
+export function mappedDrivePath(
+  value: unknown,
+  canonical: string,
+  platform: Platform,
+): string | undefined {
+  if (platform !== 'win32' || !canonical.startsWith('\\\\') || typeof value !== 'string') {
+    return undefined
+  }
+  const drive = stripWindowsPrefix(value)
+  return /^[a-z]:[\\/]/i.test(drive) ? path.win32.resolve(drive) : undefined
+}
+
+/** Recheck both the mapping and the folder. A local link to a share is not a mapped drive. */
+export async function verifiedDriveCwd(
+  drivePath: string,
+  canonical: string,
+  resolveDirectory: (value: string) => Promise<string>,
+): Promise<string> {
+  const root = path.win32.parse(drivePath).root
+  try {
+    const share = await resolveDirectory(root)
+    if (!samePath(path.win32.join(share, drivePath.slice(root.length)), canonical, 'win32')) {
+      return canonical
+    }
+    if (root === drivePath || samePath(await resolveDirectory(drivePath), canonical, 'win32')) {
+      return drivePath
+    }
+  } catch {
+    // The drive may have been disconnected since the project was opened.
+  }
+  return canonical
+}
+
 /** The real path; for a folder that is gone, that of the nearest one still there and the rest. */
 export async function canonicalPath(folderPath: string): Promise<string> {
   try {
@@ -116,7 +159,7 @@ export function pathKey(value: string, platform: Platform): string {
   const local = normalizeLocalPath(value, platform)
   const p = api(platform)
   if (platform === 'win32') {
-    const normalized = p.normalize(stripWindowsPrefix(local).replace(/\//g, '\\'))
+    const normalized = p.normalize(stripWindowsPrefix(local))
     return trimTrailingSeparators(normalized, platform).toLowerCase()
   }
   return trimTrailingSeparators(p.normalize(local), platform)

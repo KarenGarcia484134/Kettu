@@ -16,6 +16,23 @@
     "restart": "重启",
     "reportProblem": "报告问题"
   },
+  "hostNotice": {
+    "silent": "后台没有响应",
+    "silentNote": "会话暂时不更新",
+    "silentNoteFor": "已 {{time}}，会话暂时不更新",
+    "silentIdleNote": "没有会话在运行",
+    "silentIdleNoteFor": "已 {{time}}，没有会话在运行",
+    "interrupts_other": "重启会中断 {{count}} 个会话",
+    "interruptsNote": "已写的内容会保留，重启后点“继续执行”接着做。",
+    "more_other": "另外 {{count}} 个",
+    "restartNow": "重启后台",
+    "wait": "再等等",
+    "restarting": "正在重启后台…",
+    "stopped": "后台已停止",
+    "stoppedNote": "自动重启没有成功",
+    "revoked": "窗口已断开连接",
+    "revokedNote": "后台的任务不受影响，重新加载就能恢复。"
+  },
   "unreadable": {
     "sessions": {
       "entries_other": "有 {{count}} 个会话没能读出来",
@@ -78,6 +95,9 @@
     "wheelZoom": "在对话上缩放",
     "wheel": "滚轮",
     "showShortcuts": "本列表",
+    "filesSearch": "在工作区中查找文件",
+    "newBrowserTab": "新建浏览器标签页",
+    "devTools": "切换浏览器开发者工具",
     "close": "关闭标签或离开会话",
     "quit": "退出 Kettu",
     "previousSession": "上一个会话",
@@ -134,7 +154,7 @@
       "search": "搜索",
       "activity": "活动",
       "new-session": "新建会话",
-      "overview": "总览",
+      "overview": "收件箱",
       "all-history": "历史记录",
       "terminal": "终端",
       "settings": "设置"
@@ -153,7 +173,7 @@
     },
     "places": {
       "newSession": "新建会话",
-      "overview": "总览",
+      "overview": "收件箱",
       "usage": "用量",
       "accounts": "账号",
       "routines": "定时任务",
@@ -195,6 +215,15 @@
     "empty": {
       "title": "在侧边面板里打开",
       "text": "会话旁边打开的东西都排在一排标签里，智能体打开的也在这里。"
+    },
+    "cards": {
+      "noChanges": "没有改动",
+      "off": {
+        "noProject": "未选项目",
+        "firstMessage": "先发消息",
+        "noDevices": "缺 SDK",
+        "otherHost": "仅限这台电脑"
+      }
     },
     "unavailable": {
       "noProjectTitle": "尚未选择项目",

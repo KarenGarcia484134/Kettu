@@ -882,7 +882,7 @@ a.ui-ansc__source:hover { background: var(--ui-ansc-wash); }
 .ui-ansc__answer li::marker { color: var(--ui-ansc-faint); }
 .ui-ansc__answer > :last-child { margin-bottom: 0; }
 .ui-ansc__empty { color: var(--ui-ansc-muted); }
-.ui-ansc__w { animation: ui-ansc-word 420ms var(--ui-ansc-ease) both; }
+.ui-ansc__w { animation: ui-ansc-word 420ms var(--ui-ansc-ease) backwards; }
 .ui-ansc__w[data-bold] { font-weight: 500; color: var(--ui-ansc-strong); }
 .ui-ansc__code { padding: 1px 4px; border-radius: 4px; background: var(--ui-ansc-fill); font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.92em; }
 .ui-ansc__caret {
@@ -1035,10 +1035,10 @@ a.ui-ansc__source:hover { background: var(--ui-ansc-wash); }
 .ui-ansc__reasons { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows 320ms var(--ui-ansc-ease), opacity 200ms ease; }
 .ui-ansc__reasons[data-open="true"] { grid-template-rows: 1fr; opacity: 1; }
 /* Clipped only top and bottom while folding, with 4px of room so the focus rings stay whole */
-.ui-ansc__reasons > div { display: flex; flex-wrap: wrap; gap: 8px; min-height: 0; overflow: visible clip; margin-top: -4px; padding: 4px 0 0; }
-.ui-ansc__reasons[data-open="true"] > div { padding-bottom: 4px; }
-.ui-ansc[data-framed] .ui-ansc__reasons > div { overflow: hidden; padding: 4px 12px 0; }
-.ui-ansc[data-framed] .ui-ansc__reasons[data-open="true"] > div { padding-bottom: 12px; }
+.ui-ansc__reasons > div { display: flex; flex-wrap: wrap; gap: 8px; min-height: 0; overflow: visible clip; margin-top: -4px; padding: 4px 0 var(--ui-ansc-reasons-end, 0px); }
+.ui-ansc__reasons[data-open="true"] { --ui-ansc-reasons-end: 4px; }
+.ui-ansc[data-framed] .ui-ansc__reasons > div { overflow: hidden; padding: 4px 12px var(--ui-ansc-reasons-end, 0px); }
+.ui-ansc[data-framed] .ui-ansc__reasons[data-open="true"] { --ui-ansc-reasons-end: 12px; }
 .ui-ansc__reasons button {
   min-height: calc(28px * var(--ui-scale));
   max-width: 100%;

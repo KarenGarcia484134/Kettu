@@ -25,17 +25,14 @@ import {
   effectiveDefaultSelection,
   encodeProviderModelChoice,
   isKettuManagedModelChoice,
+  offeredProviderModelsForHarness,
   providerEffortOptionId,
   resolveProviderEffortOption,
   supportsModelProviders,
   type AgentProvidersConfig,
 } from '@shared/agent-providers'
 import { harnessOf } from '@shared/agents'
-import {
-  defaultProviderModelId,
-  offeredProviderModels,
-  type ModelProvider,
-} from '@shared/providers'
+import { defaultProviderModelId, type ModelProvider } from '@shared/providers'
 import { booleanConfigValue, type AgentId, type ConfigOption } from '@shared/thread'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { AgentMarkHost } from '@renderer/components/agents/agent-mark-host'
@@ -64,19 +61,16 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@renderer/components/u
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { effortUnavailableNote } from '@renderer/features/agents/effort-note'
 import type { ListedOrigin } from '@renderer/features/agents/model-origins'
-import { ModelsNeedSession } from '@renderer/features/agents/model-refresh'
+import { ModelsNeedSession, ModelsWithheld } from '@renderer/features/agents/model-refresh'
 import { ModelWords, UpstreamWord } from '@renderer/features/agents/model-words'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
-import {
-  dialStops,
-  shownLevel,
-  type SelectOption,
-} from '@renderer/features/session/composer/levels'
+import { dialStops, type SelectOption } from '@renderer/features/session/composer/levels'
 import {
   defaultUses,
   modelLists,
   moreInOrder,
   nameParts,
+  nameWithUpstream,
   resolveProviderModelName,
   shownChoice,
   shownValue,
@@ -140,13 +134,13 @@ import {
   parseItemKey,
   preparedConfig,
   withOwnModels,
-  resolveProviderChoiceEffortLabel,
   resolveProviderChoiceLabel,
   startConfig,
   type MenuAgent,
   type MenuGroup,
 } from './start-options'
 import { agentTag, limitsOf } from './agent-tag'
+import { resolveButtonLabels } from './button-labels'
 import { menuOrigins, placesUnderHeadings } from './menu-origins'
 import { readFirstOptions, refreshOnMenu, retryPrepare, setOption } from './prepared'
 import { useStartConfig } from './use-start-config'
@@ -346,7 +340,7 @@ export function AgentMenu({
 
       const providerChoices: NonNullable<ConfigOption['choices']> = []
       for (const { provider, binding } of usableBound) {
-        const candidates = offeredProviderModels(provider)
+        const candidates = offeredProviderModelsForHarness(harnessOf(status.id), provider)
         const list =
           candidates.length > 0
             ? candidates
@@ -1159,75 +1153,7 @@ function firstShown(statuses: AgentStatus[], agentId: AgentId | null): AgentId |
     : ((statuses.find(listedInstalled) ?? statuses[0])?.id ?? null)
 }
 
-/** Resolves friendly model and effort trigger text, decoding Model API choices cleanly. */
-function resolveButtonLabels({
-  agentId,
-  config,
-  fallbackConfig,
-  values,
-  providers,
-  origins,
-}: {
-  agentId: AgentId | null
-  config: readonly ConfigOption[] | null | undefined
-  fallbackConfig: readonly ConfigOption[] | null | undefined
-  values?: OptionValues
-  providers: readonly ModelProvider[]
-  origins: ReadonlyMap<string, ListedOrigin> | undefined
-}): {
-  modelName: string | null
-  origin: string | null
-  level: { value: string; name: string } | null
-} {
-  const activeConfig = config ?? fallbackConfig
-  const model = activeConfig?.find((o) => o.category === 'model')
-  const fallbackModel = fallbackConfig?.find((o) => o.category === 'model')
-  const effort = activeConfig?.find((o) => o.category === 'thought_level')
-
-  const rawModelVal =
-    typeof model?.value === 'string' && model.value !== ''
-      ? model.value
-      : typeof values?.[model?.id ?? 'model'] === 'string'
-        ? (values[model?.id ?? 'model'] as string)
-        : typeof values?.model === 'string'
-          ? (values.model as string)
-          : null
-
-  const providerLabel = resolveProviderChoiceLabel(rawModelVal, providers)
-  let modelName: string | null = null
-  let origin: string | null = null
-  if (providerLabel) {
-    modelName = providerLabel.modelName
-    origin = origins?.get(rawModelVal ?? '')?.lead ?? providerLabel.origin
-  } else if (rawModelVal) {
-    const choices = isSelect(model)
-      ? model.choices
-      : isSelect(fallbackModel)
-        ? fallbackModel.choices
-        : undefined
-    const read =
-      (choices && modelLists(choices, rawModelVal).chosen) ??
-      (isSelect(fallbackModel) ? modelLists(fallbackModel.choices, rawModelVal).chosen : null)
-    modelName = read ? nameParts(read).name : rawModelVal
-    origin = (read && origins?.get(read.value)?.lead) || null
-  }
-
-  let level: { value: string; name: string } | null = isSelect(effort)
-    ? shownLevel(effort, String(effort.value))
-    : null
-  if (!level && agentId && rawModelVal && providerLabel) {
-    const effortId = providerEffortOptionId(harnessOf(agentId))
-    const rawEffort =
-      effortId && typeof values?.[effortId] === 'string' ? (values[effortId] as string) : null
-    if (rawEffort && rawEffort !== 'default') {
-      const name = resolveProviderChoiceEffortLabel(agentId, rawModelVal, rawEffort, providers)
-      if (name) level = { value: rawEffort, name }
-    }
-  }
-  return { modelName, origin, level }
-}
-
-/** What the composer's button shows: the agent, the model it starts with and the level. */
+/** What the composer's button shows: the agent, the model it starts with, its level and speed. */
 function AgentButtonLabel({
   agentId,
   values,
@@ -1257,7 +1183,7 @@ function AgentButtonLabel({
       )
     )
   }
-  const { modelName, origin, level } = resolveButtonLabels({
+  const { modelName, origin, level, speed } = resolveButtonLabels({
     agentId,
     config: resolvedConfig ?? liveConfig,
     fallbackConfig: liveConfig ?? start,
@@ -1273,16 +1199,30 @@ function AgentButtonLabel({
         {agentName(agentId, hostId)}
       </span>
       {modelName && (
-        <ModelWords origin={origin} name={modelName} className="shrink-100 text-secondary" />
+        <ModelWords
+          origin={origin}
+          name={modelName}
+          effort={level && levelName(level.value, level.name)}
+          speed={speed}
+          className="mr-auto shrink-[9999] text-secondary"
+        />
       )}
-      {level && (
+      {!modelName && level && (
         <span className="shrink-0 text-secondary">{levelName(level.value, level.name)}</span>
+      )}
+      {!modelName && speed && (
+        <span className="shrink-0 text-secondary" data-model-speed="">
+          <span aria-hidden className="text-tertiary">
+            ·{' '}
+          </span>
+          {speed}
+        </span>
       )}
     </>
   )
 }
 
-/** The model button's label: the model the session starts with, then its level. */
+/** The model button's label: the model the session starts with, then its level and speed. */
 function ModelButtonLabel({
   agentId,
   values,
@@ -1303,7 +1243,7 @@ function ModelButtonLabel({
   const { t } = useTranslation('session')
   const levelName = useLevelName()
   const start = useStartConfig(agentId, values, hostId)
-  const { modelName, origin, level } = resolveButtonLabels({
+  const { modelName, origin, level, speed } = resolveButtonLabels({
     agentId,
     config: resolvedConfig ?? liveConfig,
     fallbackConfig: liveConfig ?? start,
@@ -1312,14 +1252,13 @@ function ModelButtonLabel({
     origins,
   })
   return (
-    <>
-      <ModelWords
-        origin={origin}
-        name={modelName ?? t('newSession.modelMenu.model')}
-        className="text-secondary"
-      />
-      {level && <span className="shrink-0">{levelName(level.value, level.name)}</span>}
-    </>
+    <ModelWords
+      origin={origin}
+      name={modelName ?? t('newSession.modelMenu.model')}
+      effort={level && levelName(level.value, level.name)}
+      speed={speed}
+      className="text-secondary"
+    />
   )
 }
 
@@ -1748,12 +1687,20 @@ function Pane({
         </div>
       )}
       {!searching && !officialDisabled && (
-        <ModelsNeedSession
-          hostId={hostId}
-          status={status}
-          onLeave={onLeave}
-          className="mx-0.5 my-1 h-7 px-2 text-small"
-        />
+        <>
+          <ModelsNeedSession
+            hostId={hostId}
+            status={status}
+            onLeave={onLeave}
+            className="mx-0.5 my-1 h-7 px-2 text-small"
+          />
+          <ModelsWithheld
+            hostId={hostId}
+            status={status}
+            onLeave={onLeave}
+            className="mx-0.5 my-1 h-7 px-2 text-small"
+          />
+        </>
       )}
       {!searching && <ChooseModelsRows providers={cleared} hostId={hostId} onLeave={onLeave} />}
       {searching && groups.length === 0 && (
@@ -1921,7 +1868,9 @@ export function ModelGroup({
           const decoded = decodeProviderModelChoice(read.value)
           const provider = decoded ? providerById?.get(decoded.providerId) : undefined
           const uses = read.isDefault ? defaultUses(read, lists.all) : null
-          const tip = uses ? tc('controls.defaultUses', { model: uses }) : read.choice.description
+          const tip = uses
+            ? tc('controls.defaultUses', { model: nameWithUpstream({ ...read, name: uses }) })
+            : read.choice.description
           const origin = agent.origins?.get(read.value)
           const place = places?.get(key)
           const words = place?.headed ? origin?.upstream : origin?.line

@@ -20,6 +20,7 @@ import {
 } from '@shared/shortcuts'
 import { recordAction } from '@renderer/lib/action-log'
 import { deepActiveElement, eventOriginTarget } from '@renderer/lib/affect-popover'
+import { isOutOfReach } from '@renderer/lib/covered'
 import { errorMessage } from '@renderer/lib/host'
 import { isMac, isMod, platform } from '@renderer/lib/platform'
 import { dialogOpen, hasVisibleOverlay, layerOpen, popupOpen } from '@renderer/lib/overlay-layers'
@@ -399,18 +400,28 @@ export function useKeyboardShortcuts(): void {
         return run(event, step === 'back' ? back : forward)
       }
 
-      // 3. 固定内置：内置浏览器 DevTools。
+      // 3. Built-in browser DevTools and new browser tab (scoped to the active browser pane so Mod+T stays free for main-session shortcuts).
       const inBrowser =
         closestMatch(event.target, '[data-browser-panel]') ||
         closestMatch(document.activeElement, '[data-browser-panel]')
+      const browserPaneActive = inBrowser || usedPane(fromBrowserPage)?.kind === 'browser'
       if (
         isDevToolsShortcut(event, platform) &&
         !inTerminal &&
         !view.settings.open &&
         !layerOpen() &&
-        (inBrowser || usedPane()?.kind === 'browser')
+        browserPaneActive
       ) {
         return run(event, () => emitAppEvent({ kind: 'toggle-browser-devtools' }))
+      }
+      if (
+        matchesShortcutEvent(event, 'Mod+T', platform) &&
+        !inTerminal &&
+        !view.settings.open &&
+        !layerOpen() &&
+        browserPaneActive
+      ) {
+        return run(event, () => emitAppEvent({ kind: 'new-browser-tab' }))
       }
 
       // 4. Customizable: toggle Swarm panel (default Alt+S).
@@ -596,10 +607,6 @@ export function useKeyboardShortcuts(): void {
       }
 
       const key = event.key.toLowerCase()
-      // A new tab in the browser the user used last; elsewhere the key is left alone.
-      if (key === 't' && !event.shiftKey && usedPane()?.kind === 'browser' && !layerOpen()) {
-        return run(event, () => emitAppEvent({ kind: 'new-browser-tab' }))
-      }
       // Find a file in the active Files workspace, even when focus is outside the pane or on a
       // non-editable preview (empty state, rendered Markdown, images, etc.).
       if (
@@ -691,7 +698,7 @@ export function useKeyboardShortcuts(): void {
           closestElement(document.activeElement, '[data-diff-tab]')
         const diffTab =
           focusedDiff instanceof HTMLElement &&
-          !focusedDiff.closest('[inert]') &&
+          !isOutOfReach(focusedDiff) &&
           focusedDiff.checkVisibility({ visibilityProperty: true })
             ? focusedDiff
             : !layerOpen() && sidePanelUsed()
@@ -972,14 +979,14 @@ function inCodeEditor(target: EventTarget | null): boolean {
 function visibleFilesPanel(projectPath: string): HTMLElement | null {
   for (const el of document.querySelectorAll<HTMLElement>('[data-files-panel]')) {
     if (el.dataset.filesPanel !== projectPath) continue
-    if (!el.closest('[inert]') && el.checkVisibility({ visibilityProperty: true })) return el
+    if (!isOutOfReach(el) && el.checkVisibility({ visibilityProperty: true })) return el
   }
   return null
 }
 
 function visibleMarkdownReader(filesPanel: Element): HTMLElement | null {
   for (const el of filesPanel.querySelectorAll<HTMLElement>('[data-markdown-reader]')) {
-    if (!el.closest('[inert]') && el.checkVisibility({ visibilityProperty: true })) return el
+    if (!isOutOfReach(el) && el.checkVisibility({ visibilityProperty: true })) return el
   }
   return null
 }
@@ -988,7 +995,7 @@ function visibleDiffTab(): HTMLElement | null {
   for (const el of document.querySelectorAll<HTMLElement>(
     '[data-side-panel] [data-diff-tab][data-diff-find-target]',
   )) {
-    if (!el.closest('[inert]') && el.checkVisibility({ visibilityProperty: true })) return el
+    if (!isOutOfReach(el) && el.checkVisibility({ visibilityProperty: true })) return el
   }
   return null
 }

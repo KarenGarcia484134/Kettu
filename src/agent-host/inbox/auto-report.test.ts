@@ -1,9 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  buildAutoTurnFailure,
-  isUnattendedInboxSession,
-  type InboxSessionMeta,
-} from './auto-report'
+import { autoInboxPolicy, buildAutoTurnFailure, type InboxSessionMeta } from './auto-report'
 
 const META: InboxSessionMeta = {
   sessionId: 'sess-1',
@@ -15,71 +11,78 @@ const META: InboxSessionMeta = {
   turnId: 'turn-1-1000',
 }
 
-describe('auto-report admission gate and failure builder', () => {
-  it('admits only unattended Routine, Workflow task step, and Bot work sessions', () => {
-    // Ordinary interactive user sessions and Bot main chats stay out of auto-failed admission.
-    expect(isUnattendedInboxSession({ origin: 'user' })).toBe(false)
-    expect(
-      isUnattendedInboxSession({
-        origin: 'bot_main',
-        bot: { botId: 'bot-1', role: 'main' },
-      }),
-    ).toBe(false)
-    expect(isUnattendedInboxSession({ origin: 'subagent' })).toBe(false)
-    expect(
-      isUnattendedInboxSession({
-        origin: 'subagent',
-        task: { taskId: 'task-1' },
-      }),
-    ).toBe(false)
-    expect(
-      isUnattendedInboxSession({
-        origin: 'user',
-        startedBy: 'sess-parent',
-      }),
-    ).toBe(false)
-    expect(
-      isUnattendedInboxSession({
-        origin: 'routine',
-        startedBy: 'sess-parent',
-        routine: { routineId: 'r-1', runId: 'run-1' },
-      }),
-    ).toBe(false)
+describe('auto-failure policy and builders', () => {
+  it('allows automatic failures only for routines, workflow steps, and Bot chats', () => {
+    // Ordinary user sessions never post automatic reports or failures.
+    expect(autoInboxPolicy({ origin: 'user' })).toBe('never')
 
-    // Unattended automated runs are admitted.
+    // Routines, workflow steps, and Bot chats keep automatic failures only.
     expect(
-      isUnattendedInboxSession({
+      autoInboxPolicy({
         origin: 'routine',
         routine: { routineId: 'r-1', runId: 'run-1' },
       }),
-    ).toBe(true)
-    expect(isUnattendedInboxSession({ origin: 'routine' })).toBe(true)
+    ).toBe('failed-only')
+    // Bot-owned routine runs still post failures as their routine.
     expect(
-      isUnattendedInboxSession({
+      autoInboxPolicy({
+        origin: 'routine',
+        routine: { routineId: 'r-2', runId: 'run-2' },
+        bot: { botId: 'bot-1', role: 'work' },
+      }),
+    ).toBe('failed-only')
+    expect(
+      autoInboxPolicy({
         origin: 'task',
         task: { taskId: 'task-1' },
       }),
-    ).toBe(true)
+    ).toBe('failed-only')
     expect(
-      isUnattendedInboxSession({
+      autoInboxPolicy({
+        origin: 'bot_main',
+        bot: { botId: 'bot-1', role: 'main' },
+      }),
+    ).toBe('failed-only')
+
+    // Bot work sessions, subagents, sub-sessions, side chats, and hidden/prepared sessions never post.
+    expect(
+      autoInboxPolicy({
         origin: 'bot_work',
         bot: { botId: 'bot-1', role: 'work', requestId: 'req-1' },
       }),
-    ).toBe(true)
-    expect(isUnattendedInboxSession({ origin: 'bot_work' })).toBe(true)
-    // Legacy/partial records carrying task, routine, or bot work request metadata also qualify.
+    ).toBe('never')
+    expect(autoInboxPolicy({ origin: 'bot_work' })).toBe('never')
+    expect(autoInboxPolicy({ origin: 'subagent' })).toBe('never')
     expect(
-      isUnattendedInboxSession({
-        origin: 'user',
-        task: { taskId: 'task-legacy' },
+      autoInboxPolicy({
+        origin: 'subagent',
+        task: { taskId: 'task-1' },
       }),
-    ).toBe(true)
+    ).toBe('never')
     expect(
-      isUnattendedInboxSession({
+      autoInboxPolicy({
         origin: 'user',
-        bot: { botId: 'bot-1', role: 'work', requestId: 'req-legacy' },
+        startedBy: 'sess-parent',
       }),
-    ).toBe(true)
+    ).toBe('never')
+    expect(
+      autoInboxPolicy({
+        origin: 'user',
+        remoteStartedBy: { hostId: 'h1', sessionId: 's-remote' },
+      }),
+    ).toBe('never')
+    expect(
+      autoInboxPolicy({
+        origin: 'user',
+        side: { at: 1 },
+      }),
+    ).toBe('never')
+    expect(
+      autoInboxPolicy({
+        origin: 'user',
+        prepared: true,
+      }),
+    ).toBe('never')
   })
 
   it('builds retryable and non-retryable failure items with exit code extraction', () => {
@@ -89,7 +92,7 @@ describe('auto-report admission gate and failure builder', () => {
       description: 'Command exited with code 1 while running pnpm test',
       error: 'Command exited with code 1 while running pnpm test',
       retryable: true,
-      branch: 'feat/overview-admission-gate',
+      branch: 'feat/inbox-host',
       unread: true,
     })
     expect(retryable).toMatchObject({
@@ -101,7 +104,7 @@ describe('auto-report admission gate and failure builder', () => {
     expect(retryable.facts).toEqual(
       expect.arrayContaining([
         { label: 'Exit code', value: '1', mono: true },
-        { label: 'Branch', value: 'feat/overview-admission-gate', mono: true },
+        { label: 'Branch', value: 'feat/inbox-host', mono: true },
       ]),
     )
 

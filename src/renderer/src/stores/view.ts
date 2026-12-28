@@ -110,8 +110,10 @@ import type { RoutineDuplicateDraft } from '@renderer/features/routines/model'
 import type { BotAvatar, BotCreatedBy, BotExampleId, BotGrant, BotLimits } from '@shared/bots'
 import type { ExternalProvider } from '@shared/external-bots'
 import { isNarrowWindow, isPhoneWindow, NARROW_WINDOW } from '@renderer/features/shell/narrow'
+import { isAutomaticNavigation } from '@renderer/app/navigation-context'
 import { armStopGuard } from '@renderer/features/session/composer/stop-guard'
 import { hostOfPath } from '@renderer/lib/host-paths'
+import { triggerOnDemandHostWake } from './host-wake'
 import { normalizeOpenSessionId } from '@renderer/lib/host-session-routing'
 import { ensureSessionStorageMigrated } from '@renderer/lib/session-storage-migration'
 import { readJson, writeRaw } from '@renderer/lib/storage'
@@ -198,7 +200,7 @@ type PageView =
     }
   | { kind: 'usage' } // the usage page, opened from the sidebar
   | { kind: 'accounts' } // Cockpit Tools multi-platform accounts page, opened from the sidebar
-  // The Overview page, opened from the sidebar: every task and session that has something to say.
+  // The Inbox page (keeps the 'overview' id for persisted settings and layouts), opened from the sidebar.
   | { kind: 'overview' }
   // The Routines page, opened from the sidebar; with a null routine id, New routine, which an
   // example on the empty Routines page or a duplicate draft fills in.
@@ -585,6 +587,8 @@ interface ViewStore {
   }
   projectPath: string | null
   main: MainView
+  /** Bot currently displayed inside Inbox (`main.kind === 'overview'`), or null. */
+  inboxBotId: string | null
   /** Most recently viewed regular session or Bot conversation for Activity bar Sessions return (not persisted). */
   lastViewedSession: LastViewedSessionTarget | null
   /** Columns of panes, and the pane in focus; the pane's view mirrors `main`. */
@@ -807,6 +811,7 @@ export const useViewStore = create<ViewStore>()(() => ({
   sidebarResetSeq: { overview: 0, usage: 0, routines: 0, artifacts: 0 },
   projectPath: saved.projectPath ?? null,
   main: { kind: 'launch' },
+  inboxBotId: null,
   lastViewedSession: null,
   layout: readLayout(saved.layout) ?? createLayout(),
   visiblePanes: [],
@@ -1934,7 +1939,10 @@ export function layoutSessions(layout: Layout): string[] {
  * The projects the panes in view work in, joined, for their git status: a New session pane's
  * included, which falls back to the selected or first project when it has none of its own.
  */
-export function shownProjects(state: ViewStore, projects: readonly Project[]): string {
+export function shownProjects(
+  state: Pick<ViewStore, 'layout' | 'visiblePanes' | 'projectPath'>,
+  projects: readonly Project[],
+): string {
   const panes = new Set(state.visiblePanes.length ? state.visiblePanes : paneOrder(state.layout))
   const paths = allPanes(state.layout).flatMap((pane) => {
     if (!panes.has(pane.id)) return []
@@ -1962,7 +1970,11 @@ export function layoutProjects(layout: Layout): string[] {
 }
 
 /** The sessions the host counts as seen: those of the panes in view, while sessions show. */
-export function shownLayoutSessions(state: ViewStore): string[] {
+export function shownLayoutSessions(
+  state: Pick<ViewStore, 'main' | 'layout' | 'visiblePanes'> & {
+    settings: Pick<ViewStore['settings'], 'open'>
+  },
+): string[] {
   if (state.settings.open || !sessionsShown(state.main)) return []
   // Before the split has measured its box, every pane counts, so a launch marks nothing unread.
   const panes = new Set(state.visiblePanes.length ? state.visiblePanes : paneOrder(state.layout))
@@ -1973,11 +1985,20 @@ export function shownLayoutSessions(state: ViewStore): string[] {
   )
 }
 
-/** The Bot whose workbench is currently shown in front, or null when viewing another page. */
-export function shownBotId(state: Pick<ViewStore, 'main' | 'settings'>): string | null {
+/** Updates the Bot currently displayed inside Inbox (`main.kind === 'overview'`). */
+export function setInboxShownBot(botId: string | null): void {
+  if (useViewStore.getState().inboxBotId === botId) return
+  useViewStore.setState({ inboxBotId: botId })
+}
+
+/** The Bot currently shown in front (Bot page, Bot edit, or Bot open inside Inbox), or null. */
+export function shownBotId(
+  state: Pick<ViewStore, 'main' | 'settings'> & Partial<Pick<ViewStore, 'inboxBotId'>>,
+): string | null {
   if (state.settings.open) return null
   if (state.main.kind === 'bot') return state.main.botId
   if (state.main.kind === 'bot-edit' && state.main.botId !== null) return state.main.botId
+  if (state.main.kind === 'overview') return state.inboxBotId ?? null
   return null
 }
 
@@ -2107,9 +2128,11 @@ export function closeSplitPane(paneId: string, refocusComposer = false): void {
     requestAnimationFrame(() => {
       const focused = useViewStore.getState().layout.focus
       const pane = document.querySelector<HTMLElement>(`[data-split-pane="${CSS.escape(focused)}"]`)
-      const composer = pane?.querySelector<HTMLElement>(
-        '[data-split-pane] .cm-content, .cm-content',
-      )
+      const composer = pane
+        ? [...pane.querySelectorAll<HTMLElement>('.cm-content')].find(
+            (el) => !el.closest('[inert]') && el.checkVisibility?.() !== false,
+          )
+        : null
       ;(composer ?? pane)?.focus()
     })
   }
@@ -3665,6 +3688,16 @@ export function closeHiddenArtifacts(hidden: ReadonlySet<string>): void {
  * when opening without a project (null for this computer). `target` opens it on a Bot, or with No
  * project in an existing scratch folder.
  */
+function wakeExplicitNewSessionHost(view: Extract<PaneView, { kind: 'new' }>): void {
+  if (isAutomaticNavigation()) return
+  const targetHost = view.noProject
+    ? (view.hostId ?? null)
+    : view.projectPath !== null
+      ? hostOfPath(view.projectPath)
+      : (view.hostId ?? null)
+  if (targetHost) triggerOnDemandHostWake(targetHost)
+}
+
 export function openNewSession(
   projectPath: string | null,
   agentId: AgentId | null,
@@ -3674,17 +3707,18 @@ export function openNewSession(
 ): void {
   guardViewChange(() => {
     let targetPaneId: string | null = null
+    let openedView: Extract<PaneView, { kind: 'new' }> | null = null
     useViewStore.setState((s) => {
-      const nextLayout = showViewInLayout(
-        s.layout,
-        newSessionView(s, projectPath, agentId, noProject, hostId, target),
-      )
+      const view = newSessionView(s, projectPath, agentId, noProject, hostId, target)
+      openedView = view
+      const nextLayout = showViewInLayout(s.layout, view)
       targetPaneId = focusedPane(nextLayout).id
       return {
         ...withLayout(s, nextLayout, true),
         settings: { ...s.settings, open: false },
       }
     })
+    if (openedView) wakeExplicitNewSessionHost(openedView)
     // 显式进入新建会话页时，解绑该 pane 上正在启动的会话（转为后台完成），避免被 PendingSessionView 卡住。
     detachPendingPane(targetPaneId)
   })
@@ -3696,7 +3730,7 @@ export function openNewSubSession(
   agentId: AgentId,
 ): void {
   guardViewChange(() => {
-    const view: PaneView = {
+    const view: Extract<PaneView, { kind: 'new' }> = {
       kind: 'new',
       agentId,
       projectPath: parent.projectPath,
@@ -3713,6 +3747,7 @@ export function openNewSubSession(
         settings: { ...s.settings, open: false },
       }
     })
+    wakeExplicitNewSessionHost(view)
     detachPendingPane(targetPaneId)
   })
 }
@@ -3749,7 +3784,7 @@ function newSessionView(
   noProject: boolean,
   requestedHostId?: string | null,
   target: NewSessionTarget = {},
-): PaneView {
+): Extract<PaneView, { kind: 'new' }> {
   const draft =
     s.main.kind === 'new' ? { ...s.main, projectPath: s.projectPath } : s.newSessionDraft
   const kept = noProject || (projectPath === null && !!draft?.noProject)
@@ -3845,17 +3880,20 @@ export function chooseNewSessionProject(
   projectOwner?: string,
 ): void {
   const pane = newSessionPane(useViewStore.getState().layout)
+  const targetHost = projectPath === null ? (hostId ?? null) : hostOfPath(projectPath)
   chooseNewSession({
-    hostId: projectPath === null ? (hostId ?? null) : hostOfPath(projectPath),
+    hostId: targetHost,
     noProject: projectPath === null,
     projectPath: projectPath ?? (pane?.view.kind === 'new' ? pane.view.projectPath : null),
     ...(projectPath !== null && projectOwner ? { projectOwner } : {}),
   })
+  if (targetHost && !isAutomaticNavigation()) triggerOnDemandHostWake(targetHost)
 }
 
 /** Chooses the host New session starts on, with the project it starts in there, if it has one. */
 export function chooseNewSessionHost(hostId: string | null, projectPath: string | null): void {
   chooseNewSession({ hostId, noProject: false, projectPath })
+  if (hostId && !isAutomaticNavigation()) triggerOnDemandHostWake(hostId)
 }
 
 /**
@@ -3875,15 +3913,11 @@ export function reconcileNewSessionHostForWorkspace(
       ? hostOfPath(pane.view.projectPath)
       : (pane.view.hostId ?? null)
   if (allowedHostIds.includes(currentHost)) return
-  if (pane.view.noProject) {
-    chooseNewSession({
-      hostId: defaultHostId,
-      noProject: true,
-      projectPath: firstProjectOnDefault,
-    })
-  } else {
-    chooseNewSessionHost(defaultHostId, firstProjectOnDefault)
-  }
+  chooseNewSession({
+    hostId: defaultHostId,
+    noProject: pane.view.noProject,
+    projectPath: firstProjectOnDefault,
+  })
 }
 
 /** Chooses a Bot target in New session, keeping the underlying project/host for switching back. */

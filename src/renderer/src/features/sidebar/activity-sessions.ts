@@ -102,6 +102,8 @@ export interface ActivityCounts {
   background: number
   completed: number
   unreadCompleted: number
+  /** True when unreadCompleted > 0 and every unread completed item comes strictly from sub-sessions. */
+  unreadCompletedChildOnly?: boolean
   total: number
 }
 
@@ -138,10 +140,26 @@ function hasWaitingBackground(node: SessionNode): boolean {
 
 function activeUpdatedAt(node: SessionNode): number {
   let latest = Math.max(nodeLastExecutedAt(node), node.summary.interrupted?.at ?? 0)
+  if (node.sides) {
+    for (const side of node.sides) {
+      if (side.archivedAt == null) {
+        const sideAt = sessionLastExecutedAt(side)
+        if (sideAt > latest) latest = sideAt
+      }
+    }
+  }
   for (const child of node.children) {
     if (child.summary.archivedAt != null) continue
     const childInterrupted = child.summary.interrupted?.at ?? 0
     if (childInterrupted > latest) latest = childInterrupted
+    if (child.sides) {
+      for (const side of child.sides) {
+        if (side.archivedAt == null) {
+          const sideAt = sessionLastExecutedAt(side)
+          if (sideAt > latest) latest = sideAt
+        }
+      }
+    }
   }
   return latest
 }
@@ -346,13 +364,28 @@ function isUnreadCompletedSummary(
   )
 }
 
+function isUnreadCompletedTask(task: TaskSummary, activeTaskIds?: ReadonlySet<string>): boolean {
+  const shown = !task.manualUnread && activeTaskIds?.has(task.id)
+  return task.archivedAt === null && task.unread && !shown
+}
+
+function hasUnreadSide(
+  sides: readonly SessionSummary[] | undefined,
+  activeIds?: ReadonlySet<string>,
+): boolean {
+  return Boolean(sides?.some((side) => isUnreadCompletedSummary(side, undefined, activeIds)))
+}
+
 function isCompletedNode(node: SessionNode, activeIds?: ReadonlySet<string>): boolean {
   if (node.summary.origin === 'bot_work') return false
   if (isPersistentCompletedSummary(node.summary)) return true
   if (node.children.some((child) => isPersistentCompletedSummary(child.summary))) return true
   if (isUnreadCompletedSummary(node.summary, node.subagents, activeIds)) return true
-  return node.children.some((child) =>
-    isUnreadCompletedSummary(child.summary, child.subagents, activeIds),
+  if (hasUnreadSide(node.sides, activeIds)) return true
+  return node.children.some(
+    (child) =>
+      isUnreadCompletedSummary(child.summary, child.subagents, activeIds) ||
+      hasUnreadSide(child.sides, activeIds),
   )
 }
 
@@ -711,14 +744,18 @@ export function countActivityItems(
   let background = 0
   let completed = 0
   let unreadCompleted = 0
-  const tally = (bucket: ActivityBucket, unread: boolean) => {
+  let hasNonChildUnread = false
+  const tally = (bucket: ActivityBucket, unreadCount = 0, childOnly = false) => {
     if (bucket === 'waiting') waiting++
     else if (bucket === 'interrupted') interrupted++
     else if (bucket === 'running') running++
     else if (bucket === 'background') background++
     else {
       completed++
-      if (unread) unreadCompleted++
+      if (unreadCount > 0) {
+        unreadCompleted += unreadCount
+        if (!childOnly) hasNonChildUnread = true
+      }
     }
   }
 
@@ -740,7 +777,17 @@ export function countActivityItems(
     }
     const classified = classifyActivityTask(task, stepSessions, activeTaskIds, activeIds)
     if (!classified) continue
-    tally(classified.bucket, classified.status.unread)
+    if (classified.bucket === 'completed') {
+      const taskUnread = isUnreadCompletedTask(task, activeTaskIds)
+      if (taskUnread) {
+        tally('completed', 1, false)
+      } else {
+        const stepUnread = countUnreadStepSessions(stepSessions, activeIds)
+        tally('completed', stepUnread, stepUnread > 0)
+      }
+    } else {
+      tally(classified.bucket)
+    }
   }
 
   forEachClassifiedActivitySession(
@@ -756,7 +803,12 @@ export function countActivityItems(
     },
     (node, _hostId, classified) => {
       if (claimedStepSessionIds?.has(node.summary.id)) return
-      tally(classified.bucket, classified.status.unread)
+      if (classified.bucket === 'completed') {
+        const unread = summarizeNodeUnread(node, activeIds, claimedStepSessionIds ?? undefined)
+        tally('completed', unread.count, unread.childOnly)
+      } else {
+        tally(classified.bucket)
+      }
     },
   )
 
@@ -767,6 +819,7 @@ export function countActivityItems(
     background,
     completed,
     unreadCompleted,
+    unreadCompletedChildOnly: unreadCompleted > 0 && !hasNonChildUnread,
     total: waiting + interrupted + running + background + completed,
   }
 }
@@ -911,6 +964,7 @@ function sameRowStatus(a: RowStatus, b: RowStatus): boolean {
     a.interrupted === b.interrupted &&
     a.starting === b.starting &&
     a.unread === b.unread &&
+    a.sideOrigin === b.sideOrigin &&
     sameBackground(a.background, b.background)
   )
 }
@@ -974,41 +1028,139 @@ export function sameActivityCounts(a: ActivityCounts, b: ActivityCounts): boolea
     a.background === b.background &&
     a.completed === b.completed &&
     a.unreadCompleted === b.unreadCompleted &&
+    Boolean(a.unreadCompletedChildOnly) === Boolean(b.unreadCompletedChildOnly) &&
     a.total === b.total
   )
 }
 
+interface NodeUnreadIds {
+  selfIds: string[]
+  childIds: string[]
+  sideIds: string[]
+}
+
+function collectNodeUnreadIds(
+  node: SessionNode,
+  activeIds: ReadonlySet<string> | undefined,
+  keepMarked: boolean,
+  includeSides: boolean,
+  claimedStepSessionIds?: ReadonlySet<string>,
+): NodeUnreadIds {
+  const selfIds: string[] = []
+  const childIds: string[] = []
+  const sideIds: string[] = []
+  const seen = new Set<string>()
+  const matches = (summary: SessionSummary, subagents?: readonly SessionSummary[]): boolean =>
+    !seen.has(summary.id) &&
+    isUnreadCompletedSummary(summary, subagents, activeIds) &&
+    !(keepMarked && summary.manualUnread === true)
+
+  if (matches(node.summary, node.subagents)) {
+    seen.add(node.summary.id)
+    selfIds.push(node.summary.id)
+  }
+  if (includeSides && node.sides) {
+    for (const side of node.sides) {
+      if (matches(side)) {
+        seen.add(side.id)
+        sideIds.push(side.id)
+      }
+    }
+  }
+  const walkChildren = (children: readonly SessionNode[]) => {
+    for (const child of children) {
+      if (claimedStepSessionIds?.has(child.summary.id)) continue
+      if (matches(child.summary, child.subagents)) {
+        seen.add(child.summary.id)
+        childIds.push(child.summary.id)
+      }
+      if (includeSides && child.sides) {
+        for (const side of child.sides) {
+          if (matches(side)) {
+            seen.add(side.id)
+            childIds.push(side.id)
+          }
+        }
+      }
+      if (child.children.length > 0) walkChildren(child.children)
+    }
+  }
+  walkChildren(node.children)
+  return { selfIds, childIds, sideIds }
+}
+
+function summarizeNodeUnread(
+  node: SessionNode,
+  activeIds: ReadonlySet<string> | undefined,
+  claimedStepSessionIds?: ReadonlySet<string>,
+): { count: number; childOnly: boolean } {
+  const { selfIds, childIds, sideIds } = collectNodeUnreadIds(
+    node,
+    activeIds,
+    false,
+    true,
+    claimedStepSessionIds,
+  )
+  const count = selfIds.length + childIds.length + sideIds.length
+  return {
+    count,
+    childOnly: count > 0 && selfIds.length === 0 && sideIds.length === 0 && childIds.length > 0,
+  }
+}
+
+function countUnreadStepSessions(
+  stepSessions: readonly SessionSummary[],
+  activeIds?: ReadonlySet<string>,
+): number {
+  const seen = new Set<string>()
+  let count = 0
+  for (const session of stepSessions) {
+    if (seen.has(session.id)) continue
+    seen.add(session.id)
+    if (isUnreadCompletedSummary(session, undefined, activeIds)) count++
+  }
+  return count
+}
+
 /**
- * Collects all non-archived unread session IDs (top-level, sub-sessions, and task step sessions)
- * across `items`; `keepMarked` leaves out those the user marked unread themselves.
+ * Collects all non-archived unread session IDs (top-level, sub-sessions, side chats, and task step
+ * sessions) across `items`; `keepMarked` leaves out those the user marked unread themselves.
  */
 export function collectUnreadSessionIds(
   items: readonly (Pick<ActivitySession, 'node'> | ActivityItem)[],
   activeIds?: ReadonlySet<string>,
   keepMarked = false,
+  options?: { includeSides?: boolean },
 ): string[] {
+  const includeSides = options?.includeSides ?? true
   const ids: string[] = []
-  const collected = (summary: SessionSummary, subagents?: readonly SessionSummary[]): boolean =>
-    isUnreadCompletedSummary(summary, subagents, activeIds) &&
-    !(keepMarked && summary.manualUnread === true)
+  const seen = new Set<string>()
+  const push = (id: string) => {
+    if (seen.has(id)) return
+    seen.add(id)
+    ids.push(id)
+  }
   for (const item of items) {
     if ('kind' in item && item.kind === 'task') {
       for (const session of item.stepSessions) {
-        if (collected(session)) {
-          ids.push(session.id)
+        if (
+          isUnreadCompletedSummary(session, undefined, activeIds) &&
+          !(keepMarked && session.manualUnread === true)
+        ) {
+          push(session.id)
         }
       }
       continue
     }
-    const { node } = item
-    if (collected(node.summary, node.subagents)) {
-      ids.push(node.summary.id)
-    }
-    for (const child of node.children) {
-      if (collected(child.summary, child.subagents)) {
-        ids.push(child.summary.id)
-      }
-    }
+    const { selfIds, childIds, sideIds } = collectNodeUnreadIds(
+      item.node,
+      activeIds,
+      keepMarked,
+      includeSides,
+    )
+    for (const id of selfIds) push(id)
+    for (const id of childIds) push(id)
+    for (const id of sideIds) push(id)
   }
   return ids
 }
@@ -1021,9 +1173,7 @@ export function collectUnreadTaskIds(
   const ids: string[] = []
   for (const item of items) {
     if (item.kind !== 'task') continue
-    const { task } = item
-    const shown = !task.manualUnread && activeTaskIds?.has(task.id)
-    if (task.archivedAt === null && task.unread && !shown) {
+    if (isUnreadCompletedTask(item.task, activeTaskIds)) {
       ids.push(item.task.id)
     }
   }
@@ -1033,7 +1183,7 @@ export function collectUnreadTaskIds(
 /**
  * Session IDs to mark read when opening a row in the Recently completed section: the opened session
  * itself, and with `rolledUp`, a collapsed parent whose dot stands for its sub-sessions as well,
- * the unread ones among them.
+ * the unread ones among them (leaving closed side chats unread until opened).
  */
 export function unreadIdsForOpen(
   item: Pick<ActivitySession, 'node'>,
@@ -1044,7 +1194,9 @@ export function unreadIdsForOpen(
   const ids = new Set<string>()
   if (opened.attention === 'unread') ids.add(opened.id)
   if (rolledUp && opened.id === item.node.summary.id) {
-    for (const id of collectUnreadSessionIds([item], activeIds, true)) ids.add(id)
+    for (const id of collectUnreadSessionIds([item], activeIds, true, { includeSides: false })) {
+      ids.add(id)
+    }
   }
   return [...ids]
 }
@@ -1163,9 +1315,13 @@ export function activityRangeOrder(
   )
 }
 
-/** Counts activity items (sessions + workflow tasks) per bucket and overall. */
+/** Counts activity items (sessions + workflow tasks) per bucket and exact markable-unread set. */
 export function countActivitySessions(
-  items: readonly (Pick<ActivityItem, 'bucket'> & { status?: Pick<RowStatus, 'unread'> })[],
+  items: readonly (
+    ActivityItem | (Pick<ActivityItem, 'bucket'> & { status?: Pick<RowStatus, 'unread'> })
+  )[],
+  activeIds?: ReadonlySet<string>,
+  activeTaskIds?: ReadonlySet<string>,
 ): ActivityCounts {
   let waiting = 0
   let interrupted = 0
@@ -1173,6 +1329,7 @@ export function countActivitySessions(
   let background = 0
   let completed = 0
   let unreadCompleted = 0
+  let hasNonChildUnread = false
   for (const item of items) {
     if (item.bucket === 'waiting') waiting++
     else if (item.bucket === 'interrupted') interrupted++
@@ -1180,7 +1337,23 @@ export function countActivitySessions(
     else if (item.bucket === 'background') background++
     else {
       completed++
-      if (item.status?.unread) unreadCompleted++
+      if ('kind' in item && item.kind === 'task') {
+        if (isUnreadCompletedTask(item.task, activeTaskIds)) {
+          unreadCompleted += 1
+          hasNonChildUnread = true
+        } else {
+          unreadCompleted += countUnreadStepSessions(item.stepSessions, activeIds)
+        }
+      } else if ('node' in item) {
+        const unread = summarizeNodeUnread(item.node, activeIds)
+        if (unread.count > 0) {
+          unreadCompleted += unread.count
+          if (!unread.childOnly) hasNonChildUnread = true
+        }
+      } else if (item.status?.unread) {
+        unreadCompleted += 1
+        hasNonChildUnread = true
+      }
     }
   }
   return {
@@ -1190,6 +1363,7 @@ export function countActivitySessions(
     background,
     completed,
     unreadCompleted,
+    unreadCompletedChildOnly: unreadCompleted > 0 && !hasNonChildUnread,
     total: waiting + interrupted + running + background + completed,
   }
 }
@@ -1249,6 +1423,14 @@ export function activitySummaryText(
   }
   if (counts.running > 0) parts.push(t('activity.runningCount', { count: counts.running }))
   if (counts.background > 0) parts.push(t('activity.backgroundCount', { count: counts.background }))
+  if (counts.unreadCompleted > 0) {
+    parts.push(
+      t(
+        counts.unreadCompletedChildOnly ? 'activity.unreadSubsessionCount' : 'activity.unreadCount',
+        { count: counts.unreadCompleted },
+      ),
+    )
+  }
   if (counts.completed > 0) parts.push(t('activity.completedCount', { count: counts.completed }))
   return parts.length > 0 ? parts.join(t('activity.separator')) : null
 }

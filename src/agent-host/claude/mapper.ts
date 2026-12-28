@@ -84,9 +84,20 @@ import { workflowToolStructured } from '../workflow/tools'
 import { backgroundKind, readsOutput } from './background-kind'
 import type { ResolvedContextWindow } from './compact-window'
 import { claudeModelName } from './model-rows'
-import { refusalDetails, refusalReasons } from './refusal'
+import { mapQuickReply } from './quick-reply'
+import { refusalDetails, refusalReasons, RepliesByUuid } from './refusal'
+import {
+  assistantContextUsedPatch,
+  assistantLastRequestPatch,
+  contextTokens,
+  effectiveAutoCompact,
+  isStreamingPlaceholderUsage,
+  type StreamingUsageMeta,
+} from './streaming-usage'
 import { ThinkingTokens } from './thinking-tokens'
 import { PLAN_TOOLS, resultContent, startsBackgroundWork, SUBAGENT_TOOLS, toolView } from './tools'
+
+export { contextTokens } from './streaming-usage'
 
 /** When a main-thread request went out and started its output, and its output tokens. */
 interface RequestTiming {
@@ -285,6 +296,7 @@ export class ClaudeMapper {
   private readonly lanes = new Map<string, StreamLane>()
   /** `<message id>:<kind>` of each text or thought that came as stream deltas, until it ends. */
   private readonly streamed = new Set<string>()
+  private readonly replies = new RepliesByUuid()
   private readonly tools = new Map<string, Tool>()
   /** The task id of the subagent each Agent call started, by the call's id. */
   private readonly subagents = new Map<string, string>()
@@ -604,14 +616,17 @@ export class ClaudeMapper {
     const out = output()
     if (ctx.replaying) return out
     const previous = ctx.thread.session.usage
+    const size = window?.size ?? previous?.size ?? 0
+    const placeholder =
+      usage !== undefined &&
+      isStreamingPlaceholderUsage(usage, { size, previousUsed: previous?.used ?? 0 })
     // A provider that counts no request tokens sends zeros; that is no count, not an empty context.
-    const counted = usage ? contextTokens(usage) : null
+    const counted = usage && !placeholder ? contextTokens(usage) : null
     // Preserve pending post-compaction usage until real non-zero request tokens arrive.
     if (previous?.pending && (counted === null || counted === 0)) return out
     const used = counted === 0 && (previous?.used ?? 0) > 0 ? null : counted
     const counts = !ctx.cancelling
     if (used === null && !counts) return out
-    const size = window?.size ?? previous?.size ?? 0
     const autoCompactWindow = effectiveAutoCompact(window, previous, size)
     out.patches.push({
       op: 'session.update',
@@ -632,9 +647,9 @@ export class ClaudeMapper {
           ? {
               lastRequest: {
                 at: latestTime(sentAt, ctx.thread.session.turnStartedAt) ?? ctx.now,
-                input: usage.input_tokens ?? null,
-                cacheRead: usage.cache_read_input_tokens ?? null,
-                cacheWrite: usage.cache_creation_input_tokens ?? null,
+                input: placeholder ? null : (usage.input_tokens ?? null),
+                cacheRead: placeholder ? null : (usage.cache_read_input_tokens ?? null),
+                cacheWrite: placeholder ? null : (usage.cache_creation_input_tokens ?? null),
                 output: null,
                 ms: null,
               },
@@ -728,6 +743,7 @@ export class ClaudeMapper {
     const laneState = !replaying && rawMessageId === null ? this.lanes.get(lane) : undefined
     const anonymousState = laneState?.messageId === null ? laneState : undefined
     const messageId = rawMessageId ?? nonEmptyString(message.uuid)
+    if (!replaying && sessionId === this.sessionId) this.replies.note(message.uuid, messageId)
     const deliveries: Delivery[] = []
     let consumedText = false
     let consumedThought = false
@@ -777,15 +793,25 @@ export class ClaudeMapper {
           : null
       if (!isMain && model) this.subagentModels.set(sessionId, model)
       const window = model ? this.windowOf(model, isMain) : null
+      const meta = {
+        stopReason: message.message.stop_reason,
+        streaming: isMain ? this.timing !== null : this.lanes.has(lane),
+      }
       if (isMain) {
-        deliveries.push({ sessionId, map: (ctx) => this.contextUsed(ctx, usage, window) })
-        deliveries.push({ sessionId, map: (ctx) => this.lastRequestInput(ctx, usage) })
+        deliveries.push({
+          sessionId,
+          map: (ctx) => this.contextUsed(ctx, usage, window, undefined, meta),
+        })
+        deliveries.push({
+          sessionId,
+          map: (ctx) => this.lastRequestInput(ctx, usage, window, meta),
+        })
       } else {
         deliveries.push({
           sessionId,
           map: (ctx) => {
             const ttl = cacheTtlOfUsage(usage) ?? ctx.thread.session.usage?.cache?.ttl ?? null
-            const out = this.contextUsed(ctx, usage, window, { lastRequestAt: ctx.now, ttl })
+            const out = this.contextUsed(ctx, usage, window, { lastRequestAt: ctx.now, ttl }, meta)
             return { ...out, effects: [...out.effects, { kind: 'subagentRequest' }] }
           },
         })
@@ -896,20 +922,18 @@ export class ClaudeMapper {
   private lastRequestInput(
     ctx: MapperContext,
     usage: NonNullable<AssistantMessage['message']['usage']>,
+    window: ResolvedContextWindow | null = null,
+    meta?: StreamingUsageMeta,
   ): MapperOutput {
     const out = output()
-    const last = ctx.thread.session.lastRequest
-    if (!last || contextTokens(usage) === 0) return out
-    const input = usage.input_tokens ?? null
-    const cacheRead = usage.cache_read_input_tokens ?? null
-    const cacheWrite = usage.cache_creation_input_tokens ?? null
-    if (last.input === input && last.cacheRead === cacheRead && last.cacheWrite === cacheWrite) {
-      return out
-    }
-    out.patches.push({
-      op: 'session.update',
-      changes: { lastRequest: { ...last, input, cacheRead, cacheWrite } },
-    })
+    const patch = assistantLastRequestPatch(
+      ctx.thread.session.lastRequest,
+      ctx.thread.session.usage,
+      usage,
+      window,
+      meta,
+    )
+    if (patch) out.patches.push(patch)
     return out
   }
 
@@ -918,36 +942,11 @@ export class ClaudeMapper {
     usage: NonNullable<AssistantMessage['message']['usage']>,
     window: ResolvedContextWindow | null = null,
     cache: PromptCache | undefined = ctx.thread.session.usage?.cache,
+    meta?: StreamingUsageMeta,
   ): MapperOutput {
     const out = output()
-    const previous = ctx.thread.session.usage
-    const counted = contextTokens(usage)
-    // A provider that counts no request tokens sends zeros; that is no count, not an empty context.
-    if (counted === 0 && ((previous?.used ?? 0) > 0 || previous?.pending)) return out
-    const used = counted + (usage.output_tokens ?? 0)
-    const size = window?.size ?? previous?.size ?? 0
-    const autoCompactWindow = effectiveAutoCompact(window, previous, size)
-    if (
-      previous?.used === used &&
-      previous.size === size &&
-      previous.autoCompactWindow === autoCompactWindow &&
-      previous.cache === cache
-    ) {
-      return out
-    }
-    out.patches.push({
-      op: 'session.update',
-      changes: {
-        usage: {
-          used,
-          size,
-          ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
-          cost: previous?.cost ?? null,
-          tokens: previous?.tokens ?? null,
-          ...(cache ? { cache } : {}),
-        },
-      },
-    })
+    const patch = assistantContextUsedPatch(ctx.thread.session.usage, usage, window, cache, meta)
+    if (patch) out.patches.push(patch)
     return out
   }
 
@@ -1565,6 +1564,8 @@ export class ClaudeMapper {
         return this.backgroundChanged(message)
       case 'session_title_changed':
         return this.sessionTitleChanged(message)
+      case 'quick_reply':
+        return [{ sessionId: parent, map: (ctx) => mapQuickReply(ctx, message) }]
       case 'task_progress':
       case 'commands_changed':
         return []
@@ -1614,7 +1615,11 @@ export class ClaudeMapper {
         ? t('claude.refusal.switchedOnce', names)
         : t('claude.refusal.switched', names)
     const details = refusalDetails(refusalReasons(message), nonEmptyString(message.content))
-    return [this.notice(this.sessionId, 'info', title, details)]
+    const uuids = message.retracted_message_uuids
+    return [
+      { sessionId: this.sessionId, map: (ctx) => this.replies.retract(ctx, uuids) },
+      this.notice(this.sessionId, 'info', title, details),
+    ]
   }
 
   private refusalNotice(
@@ -2405,16 +2410,6 @@ function planning(ctx: MapperContext): boolean {
   )
 }
 
-function effectiveAutoCompact(
-  window: ResolvedContextWindow | null,
-  previous: { autoCompactWindow?: number } | null | undefined,
-  size: number,
-): number | undefined {
-  const candidate =
-    window !== null ? window.autoCompactWindow : (previous?.autoCompactWindow ?? null)
-  return candidate !== null && candidate > 0 && candidate < size ? candidate : undefined
-}
-
 /** Names the model a subagent's request ran on, on the subagent's own session. */
 function subagentModel(ctx: MapperContext, model: string): MapperOutput {
   const out = output()
@@ -2423,17 +2418,4 @@ function subagentModel(ctx: MapperContext, model: string): MapperOutput {
     out.patches.push({ op: 'session.update', changes: { subagent: { ...info, model } } })
   }
   return out
-}
-
-/** The tokens a request read: its input with what it read from and wrote to the cache. */
-export function contextTokens(usage: {
-  input_tokens?: number | null
-  cache_read_input_tokens?: number | null
-  cache_creation_input_tokens?: number | null
-}): number {
-  return (
-    (usage.input_tokens ?? 0) +
-    (usage.cache_read_input_tokens ?? 0) +
-    (usage.cache_creation_input_tokens ?? 0)
-  )
 }

@@ -28,8 +28,10 @@ import { LinkConfirmHost } from '@renderer/features/session/link-confirm'
 import { ThemeReplaceHost } from '@renderer/features/settings/theme-replace-dialog'
 import { useViewerStore } from '@renderer/stores/viewer'
 import { useTimeAsk } from '@renderer/features/reminders/model'
+import { useCoverGuard } from '@renderer/lib/covered'
 import { DebugRestartDialog } from '@renderer/features/shell/debug-mode'
 import { HostBanner } from '@renderer/features/shell/host-banner'
+import { HostNoticeCorner } from '@renderer/features/shell/host-notice-corner'
 import { useHostNoticeShift } from '@renderer/features/shell/host-notice'
 import { LaunchCover } from '@renderer/features/shell/launch-cover'
 import { useLaunchCoverShown } from '@renderer/features/shell/use-launch-cover'
@@ -55,6 +57,8 @@ import { HostFootBar } from '@renderer/features/account/host-foot-bar'
 import { HostSwitcher } from '@renderer/features/account/host-switcher'
 import { CompletedSelectionBar } from '@renderer/features/sidebar/completed-pick'
 import { ActivitySidebarBody } from '@renderer/features/sidebar/activity-sidebar'
+import { useInboxUiStore } from '@renderer/features/inbox/inbox-store'
+import { RequestBar } from '@renderer/features/inbox/request-bar'
 import { SidebarList, SidebarNotices } from '@renderer/features/sidebar/app-sidebar'
 import { GroupFolderDialog } from '@renderer/features/sidebar/group-folder-dialog'
 import { SidebarHeadActions } from '@renderer/features/sidebar/sidebar-head-actions'
@@ -66,6 +70,7 @@ import { useCloseAllTerminalsQuestion } from '@renderer/features/terminal/close-
 import { useWorktreeRemoval } from '@renderer/features/worktrees/remove-worktree-model'
 import { useProjectSettings } from '@renderer/features/project-settings/project-settings-model'
 import { useMarketInboxMonitor } from '@renderer/features/marketplace/needs-inbox-data'
+import { PluginInstallHost } from '@renderer/features/marketplace/plugin-install-host'
 import { useReportNotices } from '@renderer/features/report/report-notices'
 import { isWeb } from '@renderer/lib/platform'
 import { useFormattedShortcut } from '@renderer/lib/shortcuts'
@@ -279,6 +284,8 @@ function useMountedOnce(active: boolean): boolean {
 
 export function App() {
   const settingsOpen = useViewStore((s) => s.settings.open)
+  const workbench = useRef<HTMLDivElement>(null)
+  useCoverGuard(workbench, settingsOpen)
   const launchCoverShown = useLaunchCoverShown()
   // A browser shows another computer's host, whose own app ran its onboarding.
   const onboarding = useSettingsStore((s) => !isWeb && s.loaded && !s.settings.onboarding.done)
@@ -422,7 +429,9 @@ export function App() {
           <div className="relative min-h-0 flex-1">
             {/* The workbench stays in view under Settings, which opens over it. */}
             <div
-              inert={settingsOpen}
+              ref={workbench}
+              data-covered={settingsOpen ? '' : undefined}
+              data-protected-suppressed={settingsOpen ? '' : undefined}
               data-arriving={arriving ? '' : undefined}
               // The main area is the last to settle.
               onAnimationEnd={(event) => {
@@ -620,6 +629,7 @@ export function App() {
         )}
         <LinkConfirmHost />
         <ThemeReplaceHost />
+        <PluginInstallHost />
         <UnsavedGuardHost />
         {boardDragMounted && (
           <PartBoundary>
@@ -653,11 +663,13 @@ export function App() {
           </div>
         )}
         <Toaster />
+        <LazyDecisionEnlargeHost />
         <QuitHint />
         <ZoomHint />
         {/* Mounted after Workbench and LaunchCover so Electron's document-order drag regions
             (TopBar, LaunchCover) never override the banner's no-drag hit area. */}
         <HostBanner />
+        <HostNoticeCorner />
       </div>
     </TooltipProvider>
   )
@@ -677,6 +689,7 @@ const SIDEBAR_LIST = (
 )
 const SIDEBAR_NOTICES = (
   <>
+    <RequestBar variant="classic" />
     <CompletedSelectionBar />
     <SidebarNotices />
     <HostFootBar />
@@ -994,6 +1007,7 @@ function MainFrame() {
       <div ref={content} className="isolate h-full w-full min-w-0 shrink-0">
         {MAIN_AREA}
       </div>
+      <LazyInboxToastMount />
       <span ref={wing} aria-hidden className="kettu-slide__wing" />
     </div>
   )
@@ -1005,3 +1019,28 @@ const NARROW_FRAME = NARROW_WINDOW_MAX_WIDTH
 // Made once, so a toggle that renders the frame passes over the main area, which follows its stores.
 const MAIN_AREA = <MainArea />
 const MAIN_FRAME = <MainFrame />
+
+const LazyInboxToast = lazyPart(() => import('@renderer/features/inbox/inbox-toast'))
+const LazyDecisionEnlarge = lazyPart(
+  () => import('@renderer/features/inbox/decision-enlarge-overlay'),
+)
+
+function LazyInboxToastMount() {
+  const hasToast = useInboxUiStore((s) => s.inboxToast !== null)
+  if (!hasToast) return null
+  return (
+    <PartBoundary>
+      <LazyInboxToast />
+    </PartBoundary>
+  )
+}
+
+function LazyDecisionEnlargeHost() {
+  const hasEnlarged = useInboxUiStore((s) => s.enlargedDecision !== null)
+  if (!hasEnlarged) return null
+  return (
+    <PartBoundary>
+      <LazyDecisionEnlarge />
+    </PartBoundary>
+  )
+}

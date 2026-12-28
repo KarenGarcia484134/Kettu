@@ -12,6 +12,7 @@ import { Icon } from '@renderer/components/affect/app-shell'
 import { SegmentedControl } from '@renderer/components/affect/segmented-control'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { LimitViewSwitch } from '@renderer/components/plan-limit-view'
+import { Bar } from '@renderer/components/ui/bar'
 import { Skeleton } from '@renderer/components/ui/skeleton'
 import { toast } from '@renderer/components/ui/toast'
 import { useLimitView } from '@renderer/hooks/use-limit-view'
@@ -845,18 +846,7 @@ function QuotaBar({
         </span>
       </div>
       {!isRelay && shown !== null && (
-        <div
-          className="k-q__track"
-          role="progressbar"
-          aria-valuenow={shown}
-          aria-valuemax={100}
-        >
-          <div
-            className="k-q__fill"
-            data-tone={tone}
-            style={{ transform: `scaleX(${shown / 100})` }}
-          />
-        </div>
+        <Bar className="k-q__track" value={shown} level={tone} label={q.title} />
       )}
     </div>
   )

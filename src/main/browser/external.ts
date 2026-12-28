@@ -13,7 +13,6 @@ import {
   type BrowserCurrentTarget,
   type ExternalActionFeedback,
   type ExternalActiveSession,
-  type ExternalBrowserNotice,
   type ExternalBrowserSessionState,
   type ExternalBrowserStatus,
   type ExternalBrowserTabInfo,
@@ -24,12 +23,10 @@ import {
   type PageSize,
   type SessionBrowserEngine,
 } from '@shared/browser'
-import type { ControlOutcome, SurfaceControl } from '@shared/control'
-import type { SettingsFile } from '@shared/settings'
+import type { SurfaceControl } from '@shared/control'
 import {
   detectDesktopBrowsers,
   findActivePort,
-  type AutoConnectEnv,
   type DiscoveredActivePort,
 } from './autoconnect-port'
 import { ToolFailure, type LoadOutcome } from './cdp'
@@ -56,7 +53,41 @@ import {
   EXTERNAL_ISOLATED_WORLD,
   EXTERNAL_OVERLAY_HOST_ID,
 } from './external-overlay'
-import { registerNativeMessagingHosts, type NativeHostRegistrationResult } from './native-messaging'
+import {
+  DIRECT_VISIBILITY_PROBE_TIMEOUT_MS,
+  ExternalTabProtectionTracker,
+} from './external-tab-cleanup'
+import {
+  adoptDirectPopupTab,
+  applyCloseAllOwnedTabs,
+  builtinBrowserTarget,
+  classifyExtensionDebuggerDetach,
+  extensionDisplayAliases,
+  extensionDisplayName,
+  formatBrowserTargetsText,
+  isAllowedExternalUrl,
+  isControllablePageUrl,
+  normalizeTargetLabel,
+  planEndSessionsTabs,
+  probeDirectTabVisibility,
+  promoteUngroupedTabToUser,
+  pruneSessionTabsByLiveSet,
+  removeExtensionInstanceTabs,
+  removeTabFromSession,
+  type AmbiguousDetachTakeover,
+  type CloseTabGuard,
+  type DirectOverlayWorld,
+  type ExtensionDebuggerDetachDecision,
+  type ExtensionKnownTab,
+  type ExternalBrowserDeps,
+  type ExternalSession,
+  type OverlaySyncGuard,
+  type PhysicalTabOwner,
+  type SessionTargetTransition,
+} from './external-tab-lifecycle'
+import { registerNativeMessagingHosts } from './native-messaging'
+export { builtinBrowserTarget, classifyExtensionDebuggerDetach, formatBrowserTargetsText }
+export type { ExtensionDebuggerDetachDecision, ExternalBrowserDeps }
 import { opensFreely, originOf } from './origins'
 import { isAllowedNavigation, isHttp, isNeverOpened } from './policy'
 import { listTabs, tabsText, type ListedTab } from './tabs'
@@ -93,264 +124,6 @@ const EXTERNAL_UNAVAILABLE =
 const EXTENSION_UNAVAILABLE =
   'Kettu browser extension is not connected. Install Kettu Browser Connector in Chrome or Edge ' +
   '(or open your browser profile), or switch this session to Chrome direct / Kettu built-in browser.'
-
-interface ExternalSession {
-  readonly sessionId: string
-  ownedTabs: string[]
-  sharedTabs: string[]
-  allowedTabs: Set<string>
-  /** 本会话已获准切换使用的外部浏览器目标 ID（扩展 instanceId 或 'autoconnect'）。 */
-  allowedTargets: Set<string>
-  /** Session-approved http(s) origins tracked as fallback when `needsOriginApproval` is omitted. */
-  approvedOrigins: Set<string>
-  agentTab: string | null
-  idleTimer: ReturnType<typeof setTimeout> | null
-  /** Extension profile pinned to this session once it starts using one. */
-  extensionInstanceId: string | null
-  /** Monotonic generation incremented on every engine/target transition or teardown. */
-  generation: number
-  /** In-flight transition teardown promise awaited before attaching a new target for this session. */
-  pendingTeardown: Promise<void> | null
-}
-
-interface DirectOverlayWorld {
-  contextId: number
-  generation: number
-}
-
-interface OverlaySyncGuard {
-  sessionGeneration?: number
-  targetGeneration?: number
-  /** Allow syncing an extension overlay even when chrome.debugger is currently detached. */
-  allowDetachedExtension?: boolean
-  /** Allow resolving the direct isolated world even when forcing an explicit idle resync. */
-  forceDirectWorld?: boolean
-}
-
-interface SessionTargetTransition {
-  engine: SessionBrowserEngine
-  /** Explicit extension instance to pin when transitioning to extension mode; omit to keep existing. */
-  extensionInstanceId?: string | null
-  /** Persist `engine` in `sessionModes` (false for `settingsChanged()` migrating default-inheriting sessions). */
-  persistMode: boolean
-  /** Emit updated session state and sync extension states at the end of the transition. */
-  emit: boolean
-  /** Explicit prior engine when `defaultEngine()` already changed before `settingsChanged()` ran. */
-  previousEngine?: SessionBrowserEngine
-}
-
-interface ExtensionKnownTab extends ExtensionTabRecord {
-  instanceId: string
-}
-
-interface PhysicalTabOwner {
-  sessionId: string
-  tabId: string
-  engine: 'autoconnect' | 'extension'
-  generation: number
-}
-
-interface AmbiguousDetachTakeover {
-  sessionId: string
-  instanceId: string
-  tabId: number
-  windowId: number | null
-  sessionGeneration: number
-  takeOverSince: number
-  at: number
-}
-
-export type ExtensionDebuggerDetachDecision =
-  'ignore' | 'takeover_confirmed' | 'takeover_foreground_cancel' | 'verify_legacy_active'
-
-/**
- * Classifies an extension `debuggerDetached` event so only explicit DevTools takeover or
- * foreground user-initiated cancel on the controlled tab pauses the agent.
- */
-export function classifyExtensionDebuggerDetach(
-  tabId: number,
-  reason: string,
-  meta?: ExtensionDebuggerDetachMeta,
-): ExtensionDebuggerDetachDecision {
-  if (meta?.selfInitiated === true) return 'ignore'
-  if (reason === 'replaced_with_devtools') return 'takeover_confirmed'
-  if (reason !== 'canceled_by_user') return 'ignore'
-  if (meta?.devtoolsAttached === true) return 'takeover_confirmed'
-  if (meta?.tabActive === false || meta?.windowFocused === false) return 'ignore'
-  if (typeof meta?.activeTabId === 'number' && meta.activeTabId !== tabId) return 'ignore'
-  if (meta?.tabActive === true) return 'takeover_foreground_cancel'
-  return 'verify_legacy_active'
-}
-
-export interface ExternalBrowserDeps {
-  env: AutoConnectEnv
-  appVersion?: string
-  helperBinaryPath?: string
-  settings(): SettingsFile
-  control(sessionId: string): SurfaceControl
-  isInjecting(tabId: string): boolean
-  /** 在异步导航/标签操作的关键步骤前二次核验控制权，用户接管后立即挂起等待。 */
-  gateControl?(sessionId: string): Promise<void>
-  checkOrigin(sessionId: string, url: string): Promise<'allow' | 'deny' | 'timeout'>
-  /** Synchronous check for whether `url` currently requires origin approval for `sessionId`. */
-  needsOriginApproval?(sessionId: string, url: string): boolean
-  watchTarget(tabId: string, target: CdpTarget): void
-  reattachedTarget(tabId: string, target: CdpTarget): void
-  forgetTarget(tabId: string): void
-  dialogOpened(tabId: string, type: string, accepted: boolean): void
-  userTakeOver(sessionId: string, tabId?: string): boolean | void
-  revertUserTakeOver?(sessionId: string, tabId?: string): boolean | void
-  userHandBack(sessionId: string, tabId?: string): boolean | void
-  userAnswerAsk(sessionId: string, outcome: ControlOutcome, tabId?: string): boolean | void
-  agentTabClosed(sessionId: string): void
-  onSessionState(state: ExternalBrowserSessionState): void
-  /** 扩展端触发共享、暂存、收回或被拒绝时回调，供桌面端展示轻提示。 */
-  onExternalNotice?(notice: ExternalBrowserNotice): void
-  agentLabel?(sessionId: string): string
-  sessionLabel?(sessionId: string): string
-  focusKettu?(): void
-  /** Returns optional update hint for an outdated unpacked extension, or null otherwise. */
-  extensionUpdateFor?(conn: Pick<ExtensionConnection, 'extensionId' | 'extensionVersion'>): {
-    latestVersion: string
-    releaseUrl: string
-  } | null
-  /** Notifies listeners whenever a browser extension connects or disconnects. */
-  onExtensionConnectionsChanged?(reason: 'connect' | 'disconnect'): void
-  /** Invoked when the extension popup requests opening Kettu's in-app extension update guide. */
-  onOpenExtensionUpdate?(conn: ExtensionConnection): void
-  log(level: 'info' | 'warn' | 'error', message: string): void
-  /** Optional predicate identifying isolated Bot work sessions restricted to built-in browser. */
-  isIsolated?(sessionId: string): boolean
-  /** Test seam: overrides how `ExternalCdpClient` is instantiated. */
-  createClient?(options: ConstructorParameters<typeof ExternalCdpClient>[0]): ExternalCdpClient
-  /** Test seam: overrides `findActivePort`. */
-  discoverPort?: () => Promise<DiscoveredActivePort | null>
-  /** Test seam: custom Native Messaging host registrar. */
-  registerHost?: () => Promise<NativeHostRegistrationResult>
-  /** Test seam: custom ExtensionServer configuration (e.g. temp socket or loopback TCP). */
-  extensionServerOptions?: Partial<ConstructorParameters<typeof ExtensionServer>[0]>
-  /** Test seam: overrides direct-CDP overlay heartbeat interval in milliseconds. */
-  directOverlayHeartbeatMs?: number
-  /** Test seam: overrides extension overlay.update retry delay in milliseconds. */
-  extensionOverlayRetryMs?: number
-  /** Test seam: overrides the tab-switch detach reconciliation grace window in milliseconds. */
-  tabSwitchDetachReconcileMs?: number
-  /** Test seam: overrides extension `tabs.list` request timeout in milliseconds. */
-  extensionTabsListTimeoutMs?: number
-  /** Test seam: overrides the fast ping timeout after an extension request times out. */
-  extensionTimeoutProbeMs?: number
-  /** Test seam: overrides manual `pingExtensionInstance` timeout in milliseconds. */
-  extensionPingTimeoutMs?: number
-  /** Test seam: overrides the bounded reconnect wait window after a mid-flight extension drop. */
-  extensionReconnectWaitMs?: number
-}
-
-function isAllowedExternalUrl(url: string): boolean {
-  if (url === 'about:blank') return true
-  try {
-    const parsed = new URL(url)
-    return !isNeverOpened(parsed) && (parsed.protocol === 'http:' || parsed.protocol === 'https:')
-  } catch {
-    return false
-  }
-}
-
-function isControllablePageUrl(url: string): boolean {
-  return !url || isAllowedExternalUrl(url)
-}
-
-/** Short display name matching the desktop browser switcher (e.g. "Edge", "Chrome", "Brave"). */
-function shortExternalBrowserName(name: string): string {
-  return name
-    .replace(/^Google\s+/i, '')
-    .replace(/^Microsoft\s+/i, '')
-    .replace(/\s+Browser$/i, '')
-    .trim()
-}
-
-/** Normalized display-name aliases accepted by `browser_select_target` for an extension profile. */
-function extensionDisplayAliases(
-  conn: Pick<ExtensionConnection, 'browserName' | 'profileName'>,
-): Set<string> {
-  const names = new Set<string>([conn.browserName])
-  const shortName = shortExternalBrowserName(conn.browserName)
-  if (shortName) names.add(shortName)
-  const aliases = new Set<string>()
-  for (const browser of names) {
-    aliases.add(normalizeTargetLabel(`${browser} · ${conn.profileName}`))
-    aliases.add(normalizeTargetLabel(`${browser} ${conn.profileName}`))
-  }
-  return aliases
-}
-
-/** 生成与设置页一致的外部扩展 Profile 显示名（如 `Google Chrome · test2`）。 */
-function extensionDisplayName(
-  conn: Pick<ExtensionConnection, 'browserName' | 'profileName'>,
-): string {
-  return `${conn.browserName} · ${conn.profileName}`
-}
-
-/** 归一化目标名称以便匹配（去除首尾空白、折叠多余空格并统一分隔符与大小写）。 */
-function normalizeTargetLabel(text: string): string {
-  return text
-    .trim()
-    .replace(/\s*·\s*/g, ' · ')
-    .replace(/\s+/g, ' ')
-    .toLowerCase()
-}
-
-/** 构造 Kettu 内置浏览器的当前目标描述对象。 */
-export function builtinBrowserTarget(online: boolean): BrowserCurrentTarget {
-  return {
-    id: 'builtin',
-    engine: 'builtin',
-    name: 'Kettu built-in browser',
-    profileName: null,
-    browserId: null,
-    browserName: null,
-    mode: 'builtin',
-    online,
-  }
-}
-
-/** 将 `browser_targets` 的运行态数据格式化为完整易读的文本摘要。 */
-export function formatBrowserTargetsText(data: {
-  engine: SessionBrowserEngine
-  defaultEngine: SessionBrowserEngine
-  isolated: boolean
-  currentTarget: BrowserCurrentTarget
-  targets: readonly ExternalBrowserTargetInfo[]
-}): string {
-  const lines: string[] = [
-    `Active engine: ${data.engine} (global default: ${data.defaultEngine})`,
-    `Current target: ${data.currentTarget.name}` +
-      (data.currentTarget.id ? ` [id: ${data.currentTarget.id}]` : '') +
-      ` (${data.currentTarget.online ? 'online' : 'offline'})`,
-  ]
-  if (data.isolated) {
-    lines.push(
-      'Session policy: isolated Bot work session — locked to Kettu built-in browser; external desktop browser targets are unavailable.',
-    )
-    return lines.join('\n')
-  }
-  if (data.targets.length === 0) {
-    lines.push('Connected external browser targets: none.')
-    return lines.join('\n')
-  }
-  lines.push(`Connected external browser targets (${data.targets.length}):`)
-  for (const t of data.targets) {
-    const flags = [
-      t.current ? 'current' : null,
-      t.isDefault ? 'default external' : null,
-      t.mode === 'extension' ? 'extension · Native Messaging' : 'autoconnect · Chrome direct',
-      t.extensionVersion ? `ext v${t.extensionVersion}` : null,
-      t.online ? 'online' : 'offline',
-      `${t.activeTabs} active ${t.activeTabs === 1 ? 'tab' : 'tabs'}`,
-    ].filter((part): part is string => part !== null)
-    lines.push(`- ${t.name} [id: ${t.id}] (${flags.join(', ')})`)
-  }
-  return lines.join('\n')
-}
 
 export class ExternalBrowserManager {
   // Chrome 144+ DevToolsActivePort direct-connection state.
@@ -389,6 +162,8 @@ export class ExternalBrowserManager {
 
   // Shared per-session state.
   private readonly sessions = new Map<string, ExternalSession>()
+  /** Owned tabs retained after `setSessions()` drops a session until `endSessions()` closes them. */
+  private readonly pendingEndedOwnedTabs = new Map<string, Set<string>>()
   private readonly sessionModes = new Map<string, SessionBrowserEngine>()
   private readonly isolatedSessions = new Set<string>()
   private isolationCheck: ((sessionId: string) => boolean) | null = null
@@ -415,6 +190,7 @@ export class ExternalBrowserManager {
   /** Chrome 144+ direct-mode isolated world ID and generation per target. */
   private readonly directOverlayWorlds = new Map<string, DirectOverlayWorld>()
   private directHeartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private readonly tabProtection: ExternalTabProtectionTracker
   /** Waiters notified when an extension instance reconnects within a short recovery window. */
   private readonly extensionReconnectWaiters = new Set<{
     instanceId: string | null
@@ -424,6 +200,34 @@ export class ExternalBrowserManager {
 
   constructor(private readonly deps: ExternalBrowserDeps) {
     this.lastDefaultEngine = this.defaultEngine()
+    this.tabProtection = new ExternalTabProtectionTracker({
+      getClient: () => this.client,
+      getExtensionServer: () => this.extensionServer,
+      getSessions: () => this.sessions,
+      getExtKnownTabs: () => this.extKnownTabs,
+      getPendingSharedTabs: () => this.pendingSharedTabs,
+      getPendingDetach: (id) => this.pendingDetaches.get(id),
+      hasLiveTargetCleanup: (id) => this.targetCleanups.has(id),
+      directTargetInfo: (id) => this.directTargetInfo(id),
+      equivalentTabIds: (id) => this.equivalentTabIds(id),
+      isAutoCloseEnabled: () => this.deps.settings().browser.autoCloseTabs !== false,
+      control: (sid) => this.deps.control(sid),
+      isTabReferencedAnywhere: (id, exclude) => this.isTabReferencedAnywhere(id, exclude),
+      isTabActivelyReferenced: (id) => this.isTabActivelyReferenced(id),
+      refreshExtensionTabs: (conn) => this.refreshExtensionTabs(conn),
+      onRemovedOwnedTab: (id) => this.recentCanceledByUserTakeovers.delete(id),
+      setAgentTab: (session, next) => this.setAgentTab(session, next),
+      clearIdleTimer: (sid) => this.clearIdleTimer(sid),
+      detachTargetClean: (id) => this.detachTargetClean(id),
+      detachAndCloseTab: (id, guard) => this.detachAndCloseTab(id, guard),
+      onTurnEndChanged: (sid) => {
+        this.syncDirectHeartbeatTimer()
+        this.emitSession(sid)
+        this.syncExtensionStates()
+      },
+      log: (level, message) => this.deps.log(level, message),
+      teardownTimeoutMs: TEARDOWN_OVERLAY_TIMEOUT_MS,
+    })
     this.extensionServer = new ExtensionServer({
       appVersion: deps.appVersion ?? '0.0.0',
       ...deps.extensionServerOptions,
@@ -1247,6 +1051,8 @@ export class ExternalBrowserManager {
     this.extToCdpTargetId.clear()
     this.cdpToExtTabIds.clear()
     this.physicalTabOwners.clear()
+    this.tabProtection.clearAll()
+    this.pendingEndedOwnedTabs.clear()
     this.client?.close()
     this.client = null
     this.activePort = null
@@ -1263,6 +1069,7 @@ export class ExternalBrowserManager {
       waiter.resolve(null)
     }
     this.extensionReconnectWaiters.clear()
+    await this.closeTemporaryTabsOnShutdown()
     this.disconnect()
     await this.extensionServer.close()
   }
@@ -1296,6 +1103,8 @@ export class ExternalBrowserManager {
   async readyAgentTab(sessionId: string): Promise<void> {
     this.assertNotIsolated(sessionId)
     this.clearIdleTimer(sessionId)
+    const session = this.sessions.get(sessionId)
+    if (session) session.activitySeq += 1
     const tabId = this.agentTab(sessionId)
     if (!tabId) return
     await this.ensureAttached(sessionId, tabId)
@@ -1704,6 +1513,12 @@ export class ExternalBrowserManager {
    * background tabs and must never take the foreground.
    */
   async focusTab(targetId: string): Promise<void> {
+    this.tabProtection.markUserProtected(targetId)
+    for (const session of this.sessions.values()) {
+      if (session.ownedTabs.includes(targetId)) {
+        session.keptTabs.add(targetId)
+      }
+    }
     const extRef = parseExtensionTabId(targetId)
     if (extRef) {
       const conn = this.extensionServer.getConnection(extRef.instanceId)
@@ -1780,9 +1595,12 @@ export class ExternalBrowserManager {
         }
 
         const tabId = await this.createExtensionTab(conn, url, { background: false })
-        if (!session.ownedTabs.includes(tabId)) {
-          session.ownedTabs.push(tabId)
+        // Track user-clicked link tabs as shared (and immediately usable) so ending the session
+        // unlinks them without closing tabs the user opened themselves.
+        if (!session.ownedTabs.includes(tabId) && !session.sharedTabs.includes(tabId)) {
+          session.sharedTabs.push(tabId)
         }
+        session.allowedTabs.add(tabId)
         if (
           !session.agentTab ||
           parseExtensionTabId(session.agentTab)?.instanceId !== conn.instanceId
@@ -1827,6 +1645,9 @@ export class ExternalBrowserManager {
           : null
       if (match) {
         try {
+          if (session.ownedTabs.includes(match)) {
+            session.keptTabs.add(match)
+          }
           await client.activateTarget(match)
           this.emitSession(sessionId)
           return true
@@ -1849,9 +1670,10 @@ export class ExternalBrowserManager {
           url,
         })
       }
-      if (!session.ownedTabs.includes(tabId)) {
-        session.ownedTabs.push(tabId)
+      if (!session.ownedTabs.includes(tabId) && !session.sharedTabs.includes(tabId)) {
+        session.sharedTabs.push(tabId)
       }
+      session.allowedTabs.add(tabId)
       if (!session.agentTab || parseExtensionTabId(session.agentTab) !== null) {
         this.setAgentTab(session, tabId)
       }
@@ -1875,17 +1697,63 @@ export class ExternalBrowserManager {
     if (session.sharedTabs.includes(targetId) && !session.ownedTabs.includes(targetId)) {
       return this.revokeTab(sessionId, targetId)
     }
+    if (!session.ownedTabs.includes(targetId)) {
+      return this.sessionState(sessionId)
+    }
+    const extInfo = this.tabProtection.equivalentExtensionTabInfo(targetId)
+    if (extInfo && !extInfo.inKettuGroup) {
+      promoteUngroupedTabToUser(session, targetId)
+      return this.revokeTab(sessionId, targetId)
+    }
     const wasAgent = session.agentTab === targetId
     const wasTakenOver = wasAgent && this.deps.control(sessionId).kind === 'you'
     session.ownedTabs = session.ownedTabs.filter((id) => id !== targetId)
     session.allowedTabs.delete(targetId)
+    session.keptTabs.delete(targetId)
+    session.backgroundCreatedTabs.delete(targetId)
     if (wasAgent) {
       this.setAgentTab(session, session.ownedTabs[0] ?? session.sharedTabs[0] ?? null)
       if (wasTakenOver) {
         this.deps.agentTabClosed(sessionId)
       }
     }
-    await this.detachAndCloseTab(targetId)
+    if (!this.isTabReferencedAnywhere(targetId)) {
+      await this.detachAndCloseTab(targetId)
+    } else if (!this.isTabActivelyReferenced(targetId)) {
+      await this.detachTargetClean(targetId)
+    } else if (wasAgent) {
+      this.reconcileOverlayForReleasedTab(targetId)
+    }
+    this.syncDirectHeartbeatTimer()
+
+    const state = this.sessionState(sessionId)
+    this.deps.onSessionState(state)
+    this.syncExtensionStates()
+    return state
+  }
+
+  /** Closes all agent-owned tabs belonging to `sessionId`, leaving user-shared tabs untouched. */
+  async closeAllSessionTabs(sessionId: string): Promise<ExternalBrowserSessionState> {
+    const session = this.sessions.get(sessionId)
+    if (!session || session.ownedTabs.length === 0) return this.sessionState(sessionId)
+    const wasControlledOwned =
+      session.agentTab !== null &&
+      session.ownedTabs.includes(session.agentTab) &&
+      this.deps.control(sessionId).kind !== 'idle'
+    const outcome = applyCloseAllOwnedTabs(session, {
+      getExtensionTabInfo: (id) => this.tabProtection.equivalentExtensionTabInfo(id),
+      isReferencedElsewhere: (id) => this.isTabReferencedAnywhere(id, sessionId),
+      isActivelyReferenced: (id) => this.isTabActivelyReferenced(id),
+      onRemovedOwnedTab: (id) => this.recentCanceledByUserTakeovers.delete(id),
+      setAgentTab: (next) => this.setAgentTab(session, next),
+    })
+    if (outcome.replacedAgentTab && wasControlledOwned) {
+      this.deps.agentTabClosed(sessionId)
+    }
+    await Promise.allSettled([
+      ...outcome.toClose.map((targetId) => this.detachAndCloseTab(targetId)),
+      ...outcome.toDetach.map((targetId) => this.detachTargetClean(targetId)),
+    ])
     this.syncDirectHeartbeatTimer()
 
     const state = this.sessionState(sessionId)
@@ -1943,7 +1811,11 @@ export class ExternalBrowserManager {
   }
 
   /** Navigates the session's agent tab (creating a new browser tab when the session has none). */
-  async load(sessionId: string, url: string): Promise<LoadOutcome> {
+  async load(
+    sessionId: string,
+    url: string,
+    options?: { keepOpen?: boolean },
+  ): Promise<LoadOutcome> {
     this.assertNotIsolated(sessionId)
     this.clearIdleTimer(sessionId)
     let parsed: URL
@@ -1960,6 +1832,7 @@ export class ExternalBrowserManager {
     await this.deps.gateControl?.(sessionId)
 
     const session = this.ensureSession(sessionId)
+    session.activitySeq += 1
     const activeEngine = this.engineOf(sessionId)
     if (activeEngine === 'builtin') {
       throw new ToolFailure('no_page', 'This session switched to the built-in browser.')
@@ -1980,6 +1853,9 @@ export class ExternalBrowserManager {
         }
         tabId = await this.createExtensionTab(conn, 'about:blank', { background: true })
         session.ownedTabs.push(tabId)
+        if (this.extKnownTabs.get(tabId)?.active === false) {
+          session.backgroundCreatedTabs.add(tabId)
+        }
         this.setAgentTab(session, tabId)
         createdNewTab = true
       }
@@ -2001,6 +1877,9 @@ export class ExternalBrowserManager {
         }
         throw error
       }
+      if (options?.keepOpen && session.ownedTabs.includes(tabId)) {
+        session.keptTabs.add(tabId)
+      }
       await this.syncOverlayForTab(sessionId, target, undefined, {
         sessionGeneration: sessionGen,
         targetGeneration: this.targetGeneration(tabId),
@@ -2017,6 +1896,7 @@ export class ExternalBrowserManager {
     const sessionGen = session.generation
     let tabId = session.agentTab
     let createdNewTab = false
+    let hadOtherDirectTargets = false
     if (!tabId || parseExtensionTabId(tabId) !== null) {
       if (session.ownedTabs.length + session.sharedTabs.length >= MAX_SESSION_TABS) {
         throw new ToolFailure(
@@ -2024,8 +1904,10 @@ export class ExternalBrowserManager {
           `The browser holds at most ${MAX_SESSION_TABS} tabs. Close one first.`,
         )
       }
+      hadOtherDirectTargets = this.allKnownPageTargets.size > 0
       tabId = await client.createTarget('about:blank', { background: true })
       session.ownedTabs.push(tabId)
+      if (hadOtherDirectTargets) session.backgroundCreatedTabs.add(tabId)
       this.setAgentTab(session, tabId)
       createdNewTab = true
     }
@@ -2033,6 +1915,13 @@ export class ExternalBrowserManager {
     let observedUrls: string[]
     try {
       target = await this.ensureAttached(sessionId, tabId)
+      if (createdNewTab && !hadOtherDirectTargets && target instanceof ExternalCdpTarget) {
+        if (
+          (await probeDirectTabVisibility(target, DIRECT_VISIBILITY_PROBE_TIMEOUT_MS)) !== 'visible'
+        ) {
+          session.backgroundCreatedTabs.add(tabId)
+        }
+      }
       await this.deps.gateControl?.(sessionId)
       observedUrls = await this.navigateAndWait(target, url)
       await this.verifyTargetOrigin(sessionId, tabId, target, observedUrls, requestedOrigin)
@@ -2041,6 +1930,9 @@ export class ExternalBrowserManager {
         await this.rollbackCreatedTab(session, tabId)
       }
       throw error
+    }
+    if (options?.keepOpen && session.ownedTabs.includes(tabId)) {
+      session.keptTabs.add(tabId)
     }
     await this.syncOverlayForTab(sessionId, target, undefined, {
       sessionGeneration: sessionGen,
@@ -2055,6 +1947,8 @@ export class ExternalBrowserManager {
 
   async back(sessionId: string): Promise<LoadOutcome> {
     this.assertNotIsolated(sessionId)
+    const activeSession = this.sessions.get(sessionId)
+    if (activeSession) activeSession.activitySeq += 1
     await this.deps.gateControl?.(sessionId)
     const target = await this.requireAttachedAgentTab(sessionId)
     const sessionGen = this.sessions.get(sessionId)?.generation
@@ -2090,6 +1984,8 @@ export class ExternalBrowserManager {
 
   async reload(sessionId: string): Promise<LoadOutcome> {
     this.assertNotIsolated(sessionId)
+    const activeSession = this.sessions.get(sessionId)
+    if (activeSession) activeSession.activitySeq += 1
     await this.deps.gateControl?.(sessionId)
     const target = await this.requireAttachedAgentTab(sessionId)
     const sessionGen = this.sessions.get(sessionId)?.generation
@@ -2186,6 +2082,7 @@ export class ExternalBrowserManager {
     }
 
     const session = this.ensureSession(sessionId)
+    session.activitySeq += 1
     if (extConn) session.extensionInstanceId = extConn.instanceId
     this.pruneDeadTabs(session, isExt)
 
@@ -2215,13 +2112,29 @@ export class ExternalBrowserManager {
             `The browser holds at most ${MAX_SESSION_TABS} tabs. Close one first.`,
           )
         }
+        const hadOtherDirectTargets = !isExt && this.allKnownPageTargets.size > 0
         const targetId = isExt
           ? await this.createExtensionTab(extConn!, 'about:blank', { background: true })
           : await cdpClient!.createTarget('about:blank', { background: true })
         session.ownedTabs.push(targetId)
+        if (isExt) {
+          if (this.extKnownTabs.get(targetId)?.active === false) {
+            session.backgroundCreatedTabs.add(targetId)
+          }
+        } else if (hadOtherDirectTargets) {
+          session.backgroundCreatedTabs.add(targetId)
+        }
         this.setAgentTab(session, targetId)
         const sessionGen = session.generation
         const createdTarget = await this.ensureAttached(sessionId, targetId)
+        if (!isExt && !hadOtherDirectTargets && createdTarget instanceof ExternalCdpTarget) {
+          if (
+            (await probeDirectTabVisibility(createdTarget, DIRECT_VISIBILITY_PROBE_TIMEOUT_MS)) !==
+            'visible'
+          ) {
+            session.backgroundCreatedTabs.add(targetId)
+          }
+        }
         await this.syncOverlayForTab(sessionId, createdTarget, undefined, {
           sessionGeneration: sessionGen,
           targetGeneration: this.targetGeneration(targetId),
@@ -2266,7 +2179,9 @@ export class ExternalBrowserManager {
         await this.deps.gateControl?.(sessionId)
         const id = args.index === undefined ? session.agentTab : at(args.index)
         if (!id) throw new ToolFailure('no_page', 'The browser has no tab to close.')
-        if (session.sharedTabs.includes(id) && !session.ownedTabs.includes(id)) {
+        const ungrouped = this.tabProtection.equivalentExtensionTabInfo(id)?.inKettuGroup === false
+        if ((session.sharedTabs.includes(id) && !session.ownedTabs.includes(id)) || ungrouped) {
+          if (ungrouped) promoteUngroupedTabToUser(session, id)
           await this.revokeTab(sessionId, id)
           done = 'Disconnected the shared tab from this session.'
         } else {
@@ -2292,6 +2207,14 @@ export class ExternalBrowserManager {
   /** Syncs the isolated-world overlay and notifies renderer + extension when control state changes. */
   controlChanged(sessionId: string, state: SurfaceControl): void {
     const session = this.sessions.get(sessionId)
+    if (
+      (state.kind === 'you' || state.kind === 'asks') &&
+      session?.agentTab &&
+      session.ownedTabs.includes(session.agentTab)
+    ) {
+      session.keptTabs.add(session.agentTab)
+      this.tabProtection.markUserProtected(session.agentTab)
+    }
     if (session?.agentTab && this.isTabCompatibleWithSession(session, session.agentTab)) {
       const agentTabId = session.agentTab
       const sessionGen = session.generation
@@ -2389,6 +2312,25 @@ export class ExternalBrowserManager {
   }
 
   /**
+   * Called when a session's turn ends: when `browser.autoCloseTabs` is enabled, closes temporary
+   * agent-owned external tabs that were neither explicitly kept nor interacted with by the user.
+   */
+  turnEnded(sessionId: string): void {
+    if (this.deps.settings().browser.autoCloseTabs === false) return
+    const session = this.sessions.get(sessionId)
+    if (!session || session.ownedTabs.length === 0) return
+    if (this.deps.control(sessionId).kind !== 'idle') return
+    const candidates = session.ownedTabs.filter((id) => !session.keptTabs.has(id))
+    if (candidates.length === 0) return
+    void this.cleanupTemporaryTabsOnTurnEnd(
+      sessionId,
+      session.generation,
+      session.activitySeq,
+      candidates,
+    )
+  }
+
+  /**
    * Ends archived or deleted sessions: revokes old overlays/control before dropping references,
    * closes unreferenced agent-owned tabs while only detaching user-shared tabs so the user's own
    * browser tabs are never closed.
@@ -2402,6 +2344,12 @@ export class ExternalBrowserManager {
     for (const sessionId of sessionIds) {
       this.clearIdleTimer(sessionId)
       this.clearAmbiguousDetachTakeoversForSession(sessionId)
+      const pendingOwned = this.pendingEndedOwnedTabs.get(sessionId)
+      if (pendingOwned) {
+        this.pendingEndedOwnedTabs.delete(sessionId)
+        for (const tabId of pendingOwned) ownedTabs.add(tabId)
+        touched = true
+      }
       const session = this.sessions.get(sessionId)
       if (session) {
         this.bumpSessionGeneration(session)
@@ -2427,23 +2375,15 @@ export class ExternalBrowserManager {
       if (hadSession || hadMode) touched = true
     }
 
-    for (const tabId of ownedTabs) {
-      if (!this.isTabReferencedAnywhere(tabId)) {
-        void this.detachAndCloseTab(tabId)
-      } else if (!this.isTabActivelyReferenced(tabId)) {
-        void this.detachTargetClean(tabId)
-      } else if (controlledTabs.has(tabId)) {
-        this.reconcileOverlayForReleasedTab(tabId)
-      }
-    }
-    for (const tabId of sharedTabs) {
-      if (ownedTabs.has(tabId)) continue
-      if (!this.isTabActivelyReferenced(tabId)) {
-        void this.detachTargetClean(tabId)
-      } else if (controlledTabs.has(tabId)) {
-        this.reconcileOverlayForReleasedTab(tabId)
-      }
-    }
+    const actions = planEndSessionsTabs(ownedTabs, sharedTabs, controlledTabs, {
+      getEquivalentTabIds: (id) => this.equivalentTabIds(id),
+      getExtensionTabInfo: (id) => this.tabProtection.equivalentExtensionTabInfo(id),
+      isReferencedAnywhere: (id) => this.isTabReferencedAnywhere(id),
+      isActivelyReferenced: (id) => this.isTabActivelyReferenced(id),
+    })
+    for (const tabId of actions.toClose) void this.detachAndCloseTab(tabId)
+    for (const tabId of actions.toDetach) void this.detachTargetClean(tabId)
+    for (const tabId of actions.toReconcile) this.reconcileOverlayForReleasedTab(tabId)
 
     this.syncDirectHeartbeatTimer()
     if (touched) {
@@ -2452,7 +2392,7 @@ export class ExternalBrowserManager {
   }
 
   /** Releases all tracking for a session without closing any browser tabs. */
-  forget(sessionId: string): void {
+  forget(sessionId: string, retainOwnedForEnd = false): void {
     this.clearIdleTimer(sessionId)
     this.clearAmbiguousDetachTakeoversForSession(sessionId)
     const session = this.sessions.get(sessionId)
@@ -2464,6 +2404,16 @@ export class ExternalBrowserManager {
       for (const tabId of session.ownedTabs) tabsToRelease.add(tabId)
       for (const tabId of session.sharedTabs) tabsToRelease.add(tabId)
       if (session.agentTab) tabsToRelease.add(session.agentTab)
+    }
+    if (retainOwnedForEnd && session && session.ownedTabs.length > 0) {
+      const shared = new Set(session.sharedTabs.flatMap((id) => this.equivalentTabIds(id)))
+      const owned = session.ownedTabs.filter(
+        (id) => !this.equivalentTabIds(id).some((eqId) => shared.has(eqId)),
+      )
+      this.pendingEndedOwnedTabs.delete(sessionId)
+      if (owned.length > 0) this.pendingEndedOwnedTabs.set(sessionId, new Set(owned))
+    } else {
+      this.pendingEndedOwnedTabs.delete(sessionId)
     }
     this.sessions.delete(sessionId)
     this.sessionModes.delete(sessionId)
@@ -2509,6 +2459,8 @@ export class ExternalBrowserManager {
 
     this.sessionModes.delete(fromSessionId)
     this.isolatedSessions.delete(fromSessionId)
+    this.pendingEndedOwnedTabs.delete(fromSessionId)
+    this.pendingEndedOwnedTabs.delete(toSessionId)
     if (wasIsolated) {
       this.isolatedSessions.add(toSessionId)
     } else if (mode !== undefined) {
@@ -2555,13 +2507,14 @@ export class ExternalBrowserManager {
   /** Releases external browser tracking for sessions or draft keys no longer in the renderer list. */
   setSessions(sessionIds: readonly string[]): void {
     const live = new Set(sessionIds)
+    for (const sessionId of live) this.pendingEndedOwnedTabs.delete(sessionId)
     const tracked = new Set<string>([
       ...this.sessions.keys(),
       ...this.sessionModes.keys(),
       ...this.isolatedSessions.keys(),
     ])
     for (const sessionId of tracked) {
-      if (!live.has(sessionId)) this.forget(sessionId)
+      if (!live.has(sessionId)) this.forget(sessionId, true)
     }
   }
 
@@ -2909,6 +2862,7 @@ export class ExternalBrowserManager {
     }
     for (const id of new Set(deadIds)) {
       this.recentCanceledByUserTakeovers.delete(id)
+      this.tabProtection.clearTab(id)
       this.clearExtensionTargetMapping(id)
       this.clearPhysicalTabOwnerByTabId(id)
       this.bumpTargetGeneration(id)
@@ -2925,12 +2879,7 @@ export class ExternalBrowserManager {
     for (const session of this.sessions.values()) {
       if (session.extensionInstanceId !== conn.instanceId) continue
       const hadAgent = session.agentTab !== null
-      session.ownedTabs = session.ownedTabs.filter(
-        (id) => parseExtensionTabId(id)?.instanceId !== conn.instanceId,
-      )
-      session.sharedTabs = session.sharedTabs.filter(
-        (id) => parseExtensionTabId(id)?.instanceId !== conn.instanceId,
-      )
+      removeExtensionInstanceTabs(session, conn.instanceId)
       session.extensionInstanceId = null
       if (hadAgent) {
         session.agentTab = session.ownedTabs[0] ?? session.sharedTabs[0] ?? null
@@ -3020,6 +2969,7 @@ export class ExternalBrowserManager {
     ) {
       return
     }
+    const wasKeptBefore = ownerSession.keptTabs.has(extId)
     const changed = this.deps.userTakeOver(ownerSession.sessionId, extId)
     const after = this.deps.control(ownerSession.sessionId)
     if ((changed === true || changed === undefined) && after.kind === 'you') {
@@ -3030,6 +2980,7 @@ export class ExternalBrowserManager {
         windowId: match.windowId ?? null,
         sessionGeneration: ownerSession.generation,
         takeOverSince: after.since,
+        wasKeptBefore,
         at: Date.now(),
       })
     }
@@ -3066,6 +3017,7 @@ export class ExternalBrowserManager {
       this.recentCanceledByUserTakeovers.delete(extId)
       this.deps.userTakeOver(ownerSession.sessionId, extId)
     } else if (isControlledAgentTab && decision === 'takeover_foreground_cancel') {
+      const wasKeptBefore = ownerSession.keptTabs.has(extId)
       const changed = this.deps.userTakeOver(ownerSession.sessionId, extId)
       const after = this.deps.control(ownerSession.sessionId)
       if ((changed === true || changed === undefined) && after.kind === 'you') {
@@ -3077,6 +3029,7 @@ export class ExternalBrowserManager {
           windowId: known?.windowId ?? null,
           sessionGeneration: ownerSession.generation,
           takeOverSince: after.since,
+          wasKeptBefore,
           at: Date.now(),
         })
       }
@@ -3099,6 +3052,7 @@ export class ExternalBrowserManager {
     tabId: number,
     windowId: number,
   ): void {
+    const activatedExtId = formatExtensionTabId(conn.instanceId, tabId)
     for (const info of this.extKnownTabs.values()) {
       if (info.instanceId !== conn.instanceId) continue
       if (info.tabId === tabId) {
@@ -3106,6 +3060,14 @@ export class ExternalBrowserManager {
         info.active = true
       } else if (info.windowId === windowId && info.active) {
         info.active = false
+      }
+    }
+    for (const session of this.sessions.values()) {
+      if (
+        session.ownedTabs.includes(activatedExtId) &&
+        session.backgroundCreatedTabs.has(activatedExtId)
+      ) {
+        session.keptTabs.add(activatedExtId)
       }
     }
 
@@ -3139,6 +3101,10 @@ export class ExternalBrowserManager {
         ? this.deps.revertUserTakeOver(entry.sessionId, extId)
         : this.deps.userHandBack(entry.sessionId, extId)
       if (reverted !== false) {
+        if (!entry.wasKeptBefore) {
+          session.keptTabs.delete(extId)
+          this.tabProtection.unmarkUserProtected(extId)
+        }
         revertedAny = true
       }
     }
@@ -3168,6 +3134,15 @@ export class ExternalBrowserManager {
     if (normalizedTargetId) {
       this.recordExtensionTargetMapping(extId, normalizedTargetId)
     }
+    if (prev?.inKettuGroup && !tab.inKettuGroup) {
+      let promoted = false
+      for (const session of this.sessions.values()) {
+        if (promoteUngroupedTabToUser(session, extId)) {
+          promoted = true
+        }
+      }
+      if (promoted) this.syncExtensionStates()
+    }
     if (this.pendingExtensionOverlayResyncs.has(extId)) {
       void this.resyncExtensionTabOverlay(extId, { allowRetry: false })
     } else if (urlChanged) {
@@ -3191,11 +3166,13 @@ export class ExternalBrowserManager {
   private handleExtensionTabRemoved(conn: ExtensionConnection, tabId: number): void {
     const extId = formatExtensionTabId(conn.instanceId, tabId)
     this.recentCanceledByUserTakeovers.delete(extId)
+    this.tabProtection.clearTab(extId)
     this.clearExtensionOverlayTracking(extId)
     this.clearExtensionTargetMapping(extId)
     this.clearPhysicalTabOwnerByTabId(extId)
     this.bumpTargetGeneration(extId)
     this.pendingSharedTabs = this.pendingSharedTabs.filter((id) => id !== extId)
+    this.prunePendingEndedOwnedTab(extId)
     this.extKnownTabs.delete(extId)
     const target = this.extTargets.get(extId)
     target?.markDestroyed()
@@ -3208,9 +3185,7 @@ export class ExternalBrowserManager {
       const wasAgent = session.agentTab === extId
       const had = session.ownedTabs.includes(extId) || session.sharedTabs.includes(extId)
       if (!had) continue
-      session.ownedTabs = session.ownedTabs.filter((id) => id !== extId)
-      session.sharedTabs = session.sharedTabs.filter((id) => id !== extId)
-      session.allowedTabs.delete(extId)
+      removeTabFromSession(session, extId)
       if (wasAgent) {
         session.agentTab = session.ownedTabs[0] ?? session.sharedTabs[0] ?? null
         this.deps.agentTabClosed(session.sessionId)
@@ -4088,6 +4063,10 @@ export class ExternalBrowserManager {
     } catch {
       return
     }
+    if (parsed.type === 'tab-visible') {
+      this.tabProtection.markDirectBackgroundTabVisible(targetId)
+      return
+    }
     if (parsed.type === 'overlay-conflict') {
       if (typeof parsed.conflictingHostId === 'string') {
         this.arbitrateOverlayConflict('autoconnect', targetId, parsed.conflictingHostId)
@@ -4514,19 +4493,16 @@ export class ExternalBrowserManager {
   private handleTargetCreated(info: RemoteTargetInfo): void {
     if (info.type !== 'page') return
     this.allKnownPageTargets.set(info.targetId, info)
-    // Popups opened from a session's tab join that session automatically unless disallowed scheme.
+    // Popups opened from a session's tab join that session and inherit shared/kept protection.
     if (info.openerId && (!info.url || isAllowedExternalUrl(info.url))) {
+      const openerProtectedExternally = this.tabProtection.isTabProtectedAnywhere(info.openerId)
       for (const session of this.sessions.values()) {
         if (this.engineOf(session.sessionId) !== 'autoconnect') continue
         if (
-          session.ownedTabs.includes(info.openerId) ||
-          session.sharedTabs.includes(info.openerId)
+          adoptDirectPopupTab(session, info.targetId, info.openerId, { openerProtectedExternally })
         ) {
-          if (!session.ownedTabs.includes(info.targetId)) {
-            session.ownedTabs.push(info.targetId)
-            this.setAgentTab(session, info.targetId)
-            void this.ensureAttached(session.sessionId, info.targetId).catch(() => {})
-          }
+          this.setAgentTab(session, info.targetId)
+          void this.ensureAttached(session.sessionId, info.targetId).catch(() => {})
           break
         }
       }
@@ -4555,10 +4531,12 @@ export class ExternalBrowserManager {
   }
 
   private handleTargetDestroyed(targetId: string): void {
+    this.tabProtection.clearTab(targetId)
     this.clearMappingsForCdpTarget(targetId)
     this.clearPhysicalTabOwnerByTabId(targetId)
     this.bumpTargetGeneration(targetId)
     this.allKnownPageTargets.delete(targetId)
+    this.prunePendingEndedOwnedTab(targetId)
     this.directOverlayWorlds.delete(targetId)
     this.targetCleanups.get(targetId)?.()
     this.targetCleanups.delete(targetId)
@@ -4567,9 +4545,7 @@ export class ExternalBrowserManager {
       const wasAgent = session.agentTab === targetId
       const had = session.ownedTabs.includes(targetId) || session.sharedTabs.includes(targetId)
       if (!had) continue
-      session.ownedTabs = session.ownedTabs.filter((id) => id !== targetId)
-      session.sharedTabs = session.sharedTabs.filter((id) => id !== targetId)
-      session.allowedTabs.delete(targetId)
+      removeTabFromSession(session, targetId)
       if (wasAgent) {
         session.agentTab = session.ownedTabs[0] ?? session.sharedTabs[0] ?? null
         this.deps.agentTabClosed(session.sessionId)
@@ -4625,8 +4601,10 @@ export class ExternalBrowserManager {
   }
 
   /** Detaches any active debugger session and closes an agent-owned tab in the external browser. */
-  private async detachAndCloseTab(targetId: string): Promise<void> {
+  private async detachAndCloseTab(targetId: string, guard?: CloseTabGuard): Promise<void> {
     await this.detachTargetClean(targetId)
+    if (this.tabProtection.shouldAbortCloseAfterDetach(targetId, guard)) return
+    this.tabProtection.clearTab(targetId)
 
     const extRef = parseExtensionTabId(targetId)
     if (extRef) {
@@ -4654,14 +4632,31 @@ export class ExternalBrowserManager {
 
   /** Rolls back a newly created blank tab when attach, control gating, or initial navigation fails. */
   private async rollbackCreatedTab(session: ExternalSession, tabId: string): Promise<void> {
-    session.ownedTabs = session.ownedTabs.filter((id) => id !== tabId)
-    session.allowedTabs.delete(tabId)
+    removeTabFromSession(session, tabId)
     if (session.agentTab === tabId) {
       this.setAgentTab(session, session.ownedTabs[0] ?? session.sharedTabs[0] ?? null)
     }
     await this.detachAndCloseTab(tabId)
     this.emitSession(session.sessionId)
     this.syncExtensionStates()
+  }
+
+  private cleanupTemporaryTabsOnTurnEnd(
+    sessionId: string,
+    expectedGeneration: number,
+    expectedActivitySeq: number,
+    candidates: readonly string[],
+  ): Promise<void> {
+    return this.tabProtection.cleanupTemporaryTabsOnTurnEnd(
+      sessionId,
+      expectedGeneration,
+      expectedActivitySeq,
+      candidates,
+    )
+  }
+
+  private closeTemporaryTabsOnShutdown(): Promise<void> {
+    return this.tabProtection.closeTemporaryTabsOnShutdown()
   }
 
   private async detachTargetClean(targetId: string): Promise<void> {
@@ -4693,6 +4688,18 @@ export class ExternalBrowserManager {
       const directTarget = this.client?.attachedTarget(targetId) ?? null
       if (directTarget && !directTarget.isDestroyed() && capturedWorld !== undefined) {
         await this.sendIdleOverlay(targetId, directTarget, releaseGen, capturedWorld.contextId)
+      }
+      if (
+        directTarget &&
+        !directTarget.isDestroyed() &&
+        this.targetGeneration(targetId) === releaseGen &&
+        this.tabProtection.shouldProbeDirectVisibilityOnDetach(targetId)
+      ) {
+        const state = await probeDirectTabVisibility(
+          directTarget,
+          DIRECT_VISIBILITY_PROBE_TIMEOUT_MS,
+        )
+        this.tabProtection.recordDirectVisibilityProbe(targetId, state)
       }
       if (this.targetGeneration(targetId) === releaseGen && this.client?.isConnected()) {
         await this.client.detachTarget(targetId).catch(() => {})
@@ -5079,9 +5086,7 @@ export class ExternalBrowserManager {
       if (!had) continue
       changed = true
       this.bumpSessionGeneration(session)
-      session.ownedTabs = session.ownedTabs.filter((id) => id !== tabId)
-      session.sharedTabs = session.sharedTabs.filter((id) => id !== tabId)
-      session.allowedTabs.delete(tabId)
+      removeTabFromSession(session, tabId)
       if (wasAgent) {
         session.agentTab = session.ownedTabs[0] ?? session.sharedTabs[0] ?? null
         this.deps.agentTabClosed(session.sessionId)
@@ -5690,7 +5695,11 @@ export class ExternalBrowserManager {
       if (tabsToDrop.size > 0) {
         session.ownedTabs = session.ownedTabs.filter((id) => !tabsToDrop.has(id))
         session.sharedTabs = session.sharedTabs.filter((id) => !tabsToDrop.has(id))
-        for (const id of tabsToDrop) session.allowedTabs.delete(id)
+        for (const id of tabsToDrop) {
+          session.allowedTabs.delete(id)
+          session.keptTabs.delete(id)
+          session.backgroundCreatedTabs.delete(id)
+        }
       }
       if (next.engine !== 'extension') {
         session.extensionInstanceId = null
@@ -5788,10 +5797,12 @@ export class ExternalBrowserManager {
     return { state, teardown }
   }
 
-  private isTabReferencedAnywhere(targetId: string): boolean {
+  private isTabReferencedAnywhere(targetId: string, excludeSessionId?: string): boolean {
     const ids = this.equivalentTabIds(targetId)
+    if (ids.some((id) => this.pendingSharedTabs.includes(id))) return true
     for (const session of this.sessions.values()) {
-      if (ids.some((id) => session.ownedTabs.includes(id) || session.sharedTabs.includes(id))) {
+      if (excludeSessionId && session.sessionId === excludeSessionId) continue
+      if (ids.some((id) => this.sessionReferencesTab(session, id))) {
         return true
       }
     }
@@ -5800,27 +5811,11 @@ export class ExternalBrowserManager {
 
   private pruneDeadTabs(session: ExternalSession, isExt: boolean): void {
     if (isExt) {
-      const live = new Set(this.extKnownTabs.keys())
-      session.ownedTabs = session.ownedTabs.filter((id) => !parseExtensionTabId(id) || live.has(id))
-      session.sharedTabs = session.sharedTabs.filter(
-        (id) => !parseExtensionTabId(id) || live.has(id),
-      )
-      if (
-        session.agentTab &&
-        parseExtensionTabId(session.agentTab) &&
-        !live.has(session.agentTab)
-      ) {
-        session.agentTab = session.ownedTabs[0] ?? session.sharedTabs[0] ?? null
-      }
+      pruneSessionTabsByLiveSet(session, true, new Set(this.extKnownTabs.keys()))
       return
     }
     if (!this.client?.isConnected()) return
-    const live = new Set(this.allKnownPageTargets.keys())
-    session.ownedTabs = session.ownedTabs.filter((id) => parseExtensionTabId(id) || live.has(id))
-    session.sharedTabs = session.sharedTabs.filter((id) => parseExtensionTabId(id) || live.has(id))
-    if (session.agentTab && !parseExtensionTabId(session.agentTab) && !live.has(session.agentTab)) {
-      session.agentTab = session.ownedTabs[0] ?? session.sharedTabs[0] ?? null
-    }
+    pruneSessionTabsByLiveSet(session, false, new Set(this.allKnownPageTargets.keys()))
   }
 
   /** 统计指定扩展实例当前活跃（已附加调试器或位于 Kettu 标签组内）的标签页数量。 */
@@ -5952,7 +5947,14 @@ export class ExternalBrowserManager {
     }
   }
 
+  private prunePendingEndedOwnedTab(tabId: string): void {
+    for (const [sessionId, tabs] of this.pendingEndedOwnedTabs) {
+      if (tabs.delete(tabId) && tabs.size === 0) this.pendingEndedOwnedTabs.delete(sessionId)
+    }
+  }
+
   private ensureSession(sessionId: string): ExternalSession {
+    this.pendingEndedOwnedTabs.delete(sessionId)
     let session = this.sessions.get(sessionId)
     if (!session) {
       session = {
@@ -5960,12 +5962,15 @@ export class ExternalBrowserManager {
         ownedTabs: [],
         sharedTabs: [],
         allowedTabs: new Set(),
+        keptTabs: new Set(),
+        backgroundCreatedTabs: new Set(),
         allowedTargets: new Set(),
         approvedOrigins: new Set(),
         agentTab: null,
         idleTimer: null,
         extensionInstanceId: null,
         generation: ++this.nextGeneration,
+        activitySeq: 0,
         pendingTeardown: null,
       }
       this.sessions.set(sessionId, session)

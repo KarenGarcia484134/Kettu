@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildGenUiBridgeScript,
   buildGenUiFallbackMarkdown,
+  buildGenUiSandboxedSrcDoc,
   buildGenUiStandaloneArtifactHtml,
+  clampGenUiHeight,
   evalGenUiCondition,
   evalGenUiExpr,
   formatGenUiActionNotice,
@@ -177,9 +180,50 @@ describe('genui Tier-2 HTML validator and artifact promotion', () => {
     )
     expect(validateGenUiHtml('').ok).toBe(false)
     expect(validateGenUiHtml('<script src="https://evil.test/a.js"></script>').ok).toBe(false)
+    expect(validateGenUiHtml('<script/src="https://evil.test/a.js"></script>').ok).toBe(false)
+    expect(validateGenUiHtml('<script title=a\'b src="https://evil.test/a.js"></script>').ok).toBe(
+      false,
+    )
     expect(validateGenUiHeight(120)).toEqual({ ok: true, value: GENUI_LIMITS.minHeightPx })
     expect(validateGenUiHeight(9999)).toEqual({ ok: true, value: GENUI_LIMITS.maxHeightPx })
     expect(validateGenUiHeight('bad').ok).toBe(false)
+  })
+
+  it('rejects external frames, embeds, and objects including HTML5 attribute bypass forms (#12210)', () => {
+    const blocked = [
+      '<iframe src="https://example.com"></iframe>',
+      '<iframe/src="https://example.com"></iframe>',
+      '<IFRAME\nSRC="https://example.com"></IFRAME>',
+      '<iframe title=a\'b src="https://example.com"></iframe>',
+      '<iframe title=a"b src="https://example.com"></iframe>',
+      '<iframe title="a>b" src="https://example.com"></iframe>',
+      '<iframe title="x"src="https://example.com"></iframe>',
+      `<iframe title="${'a'.repeat(500)}" src="https://example.com"></iframe>`,
+      '<iframe srcdoc="<p>hi</p>" src="https://example.com"></iframe>',
+      '<frame src="https://example.com">',
+      '<embed src="https://example.com/demo.svg">',
+      '<embed/src="https://example.com/demo.svg">',
+      '<object data="https://example.com/app.pdf"></object>',
+      '<object/data="https://example.com/app.pdf"></object>',
+      '<OBJECT\tDATA="data:application/pdf;base64,AA=="></OBJECT>',
+      '<object title=a\'b data="https://example.com/doc"></object>',
+      '<script>if (a<b) { const s = "<div title=\'"; }</script><iframe src="https://example.com"></iframe>',
+    ]
+    for (const html of blocked) {
+      const check = validateGenUiHtml(html)
+      expect(check.ok, `expected rejection for: ${html}`).toBe(false)
+    }
+
+    const allowed = [
+      '<iframe srcdoc="<p>Safe inline preview</p>" title="preview"></iframe>',
+      '<div data="ok"><img src="data:image/png;base64,AA==" /></div>',
+      '<script>if (a<b && c>d) { console.log(1) }</script><div>ok</div>',
+      '<!-- <iframe src="https://example.com"></iframe> --><div>ok</div>',
+    ]
+    for (const html of allowed) {
+      const check = validateGenUiHtml(html)
+      expect(check.ok, `expected acceptance for: ${html}`).toBe(true)
+    }
   })
 
   it('builds a standalone Artifact HTML document with bootstrapped state', () => {
@@ -190,5 +234,35 @@ describe('genui Tier-2 HTML validator and artifact promotion', () => {
     expect(doc).toContain('Wave simulator')
     expect(doc).toContain('"freq":440')
     expect(doc).toContain('<div id="app">hi</div>')
+  })
+
+  it('preserves exact subpixel iframe heights and avoids integer rounding loops under fractional DPI', () => {
+    expect(clampGenUiHeight(240.8)).toBe(240.8)
+    expect(clampGenUiHeight(320.6666)).toBe(320.67)
+    expect(clampGenUiHeight(50)).toBe(GENUI_LIMITS.minHeightPx)
+    expect(clampGenUiHeight(9999)).toBe(GENUI_LIMITS.maxHeightPx)
+
+    const bridge = buildGenUiBridgeScript('tok', {}, false, { mode: 'light', vars: {} })
+    expect(bridge).toContain('getBoundingClientRect().height')
+    expect(bridge).not.toContain('Math.ceil(Math.max(body.scrollHeight, body.offsetHeight))')
+    expect(bridge).toContain('Math.abs(h - lastHeight) < 0.25')
+
+    const fragmentDoc = buildGenUiSandboxedSrcDoc('<div>ok</div>', 'tok', {}, false, {
+      mode: 'light',
+      vars: {},
+    })
+    expect(fragmentDoc.startsWith('<!doctype html><html><head><meta ')).toBe(true)
+
+    const headOnlyDoc = buildGenUiSandboxedSrcDoc(
+      '<head lang="en"><title>Card</title></head><body>ok</body>',
+      'tok',
+      {},
+      false,
+      {
+        mode: 'light',
+        vars: {},
+      },
+    )
+    expect(headOnlyDoc.startsWith('<head lang="en"><meta ')).toBe(true)
   })
 })

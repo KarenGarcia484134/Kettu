@@ -2,6 +2,7 @@
 // acts on. Every protocol's mapper produces these, and the helpers here hold for each of them.
 
 import type { PlanLimit } from '@shared/agent-host'
+import type { SessionGoal } from '@shared/session-goal'
 import type { Platform } from '@shared/platform'
 import { startsWithPromptHeader, stripPromptHeaders } from '@shared/prompt-headers'
 import type { SwarmMemberInfo } from '@shared/swarm'
@@ -197,6 +198,9 @@ export type MapperEffect =
       /** Epoch ms when the retry was logged/observed, used to drop stale async reads. */
       observedAt?: number
     }
+  // Entries the agent gave up, such as the half reply of a model stream it lost and asked again:
+  // they leave the thread, and what came after them stays.
+  | { kind: 'retract'; entryIds: string[] }
   // The estimated tokens of the thought the agent is in, null once it ended or when the estimate
   // belongs to none. `heard`: the agent itself just sent one, so its turn is alive.
   | { kind: 'thinking'; tokens: number | null; heard: boolean }
@@ -239,6 +243,12 @@ export type MapperEffect =
       attachmentId: string
       mimeType: string
       data: string // base64
+    }
+  // Native harness goal state observed via tool calls, ACP events, or durable wire logs.
+  | {
+      kind: 'goal'
+      goal: SessionGoal | null
+      source?: 'tool' | 'event' | 'wire'
     }
 
 export interface MapperOutput {

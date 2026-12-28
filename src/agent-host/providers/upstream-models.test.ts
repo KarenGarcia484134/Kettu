@@ -1,7 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { ProviderDiscoveredModel, ProviderModel } from '@shared/providers'
 import { markEdits } from './model-edits'
-import { mergeUpstreamModels, type MergeUpstreamOptions } from './upstream-models'
+import {
+  applySyncedModels,
+  mergeUpstreamModels,
+  reconcileModelSync,
+  type MergeUpstreamOptions,
+} from './upstream-models'
 
 const DAY = 24 * 60 * 60_000
 const NOW = 100 * DAY
@@ -89,6 +94,61 @@ describe('mergeUpstreamModels', () => {
     const gone = merge(current, listed('glm-5'), { picked: true })
     const back = merge([...gone.values()], listed('glm-5', 'glm-4'), { picked: true })
     expect(back.get('glm-4')?.enabled).toBe(false)
+  })
+
+  it('gives the disguised models of a gateway their real ids once it lists those', () => {
+    const current = [
+      stored('claude-opus-5-6'),
+      stored('gpt-4o', { enabled: false, missingUpstream: true, missingSince: NOW - DAY }),
+      stored('claude-fable-5-dd-o4-tpg'),
+      stored('claude-fable-5-dd-5-mlg', { enabled: false }),
+    ]
+    const real = listed('claude-opus-5-6', 'gpt-4o', 'glm-5')
+
+    // The user ticks models by hand, so the tick is a choice of the model it stands for.
+    const byHand = merge(current, real, { picked: true, newModels: 'none' })
+    expect([...byHand.keys()]).toEqual(['claude-opus-5-6', 'gpt-4o', 'glm-5'])
+    expect(byHand.get('gpt-4o')).toEqual(stored('gpt-4o'))
+    expect(byHand.get('glm-5')?.enabled).toBe(false)
+
+    // New models are ticked by themselves, so what the user took out stays out.
+    const byItself = merge(current, real, { picked: true })
+    expect([...byItself.keys()]).toEqual(['claude-opus-5-6', 'gpt-4o', 'glm-5'])
+    expect(byItself.get('gpt-4o')).toEqual(stored('gpt-4o', { enabled: false }))
+  })
+
+  it('keeps the place, tick, name and edits of a model that gets its real id', () => {
+    const edited = stored('claude-fable-5-dd-5-mlg', {
+      contextWindow: 5000,
+      edits: { contextWindow: true },
+    })
+    const current = [
+      stored('claude-fable-5-dd-o4-tpg', { enabled: false, name: 'GPT-4o' }),
+      stored('claude-opus-5-6'),
+      edited,
+      stored('glm-5', { enabled: false }),
+    ]
+    const { models, renamed } = mergeUpstreamModels(
+      current,
+      listed('claude-opus-5-6', 'glm-5', 'gpt-4o'),
+      { isLocal: true, now: NOW },
+    )
+    expect(models.map((model) => model.id)).toEqual(['gpt-4o', 'claude-opus-5-6', 'glm-5'])
+    expect(models[0]).toEqual(stored('gpt-4o', { enabled: false, name: 'GPT-4o' }))
+    expect(models[2]).toMatchObject({ contextWindow: 5000, enabled: false })
+    expect(renamed).toEqual({
+      'claude-fable-5-dd-o4-tpg': 'gpt-4o',
+      'claude-fable-5-dd-5-mlg': 'glm-5',
+    })
+  })
+
+  it('keeps disguised ids where the gateway lists nothing else', () => {
+    const ids = ['claude-opus-5-6', 'claude-fable-5-dd-o4-tpg']
+    const models = merge(
+      ids.map((id) => stored(id)),
+      listed(...ids),
+    )
+    expect([...models.values()]).toEqual(ids.map((id) => stored(id)))
   })
 
   it('drops the old catalog after another key or address was entered', () => {
@@ -232,5 +292,49 @@ describe('mergeUpstreamModels', () => {
     expect(mark(tick(edited), edited).onlyTicked).toBeUndefined()
     // Saving the form as it was changes nothing.
     expect(mark({ ...plain, reasoning: false, userModified: true }, plain).onlyTicked).toBe(true)
+  })
+})
+
+describe('reconcileModelSync and applySyncedModels', () => {
+  it('filters redundant disguised upstream ids and migrates stored disguised ids cleanly (#12217)', () => {
+    const current = [
+      stored('claude-opus-5-6'),
+      stored('claude-fable-5-dd-o4-tpg', {
+        contextWindow: 64_000,
+        edits: { contextWindow: true },
+        missingUpstream: true,
+        missingSince: NOW - DAY,
+      }),
+    ]
+    const upstream = listed('claude-opus-5-6', 'claude-fable-5-dd-o4-tpg', 'gpt-4o', 'glm-5')
+
+    const sync = reconcileModelSync(current, upstream, { complete: true, checkedAt: NOW })
+    expect(sync.added.map((model) => model.id)).toEqual(['glm-5'])
+    expect(sync.missing).toEqual([])
+    expect(sync.unchanged).toEqual(['claude-opus-5-6', 'gpt-4o'])
+    expect(sync.renamed).toEqual({ 'claude-fable-5-dd-o4-tpg': 'gpt-4o' })
+    expect(sync.modelsChanged).toBe(true)
+    expect(sync.models.find((model) => model.id === 'gpt-4o')).toMatchObject({
+      id: 'gpt-4o',
+      contextWindow: 64_000,
+      enabled: true,
+    })
+    expect(sync.models.find((model) => model.id === 'gpt-4o')?.missingUpstream).toBeUndefined()
+  })
+
+  it('drops disguised additions alongside real ids and records renames on applySyncedModels (#12217)', () => {
+    const current = [stored('claude-fable-5-dd-o4-tpg')]
+    const applied = applySyncedModels(current, {
+      remove: ['claude-fable-5-dd-o4-tpg'],
+      add: [stored('gpt-4o'), stored('claude-fable-5-dd-o4-tpg')],
+    })
+    expect(applied.models.map((model) => model.id)).toEqual(['gpt-4o'])
+    expect(applied.renamed).toEqual({ 'claude-fable-5-dd-o4-tpg': 'gpt-4o' })
+
+    const merged = applySyncedModels(current, {
+      add: [stored('gpt-4o', { enabled: false })],
+    })
+    expect(merged.models.map((model) => model.id)).toEqual(['gpt-4o'])
+    expect(merged.renamed).toEqual({ 'claude-fable-5-dd-o4-tpg': 'gpt-4o' })
   })
 })

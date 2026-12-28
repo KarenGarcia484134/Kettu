@@ -60,6 +60,7 @@ import { identityOf } from '@renderer/features/account/model'
 import { PlanRing } from '@renderer/features/account/plan-ring'
 import { RemoteButton } from '@renderer/features/account/remote-button'
 import { useSettingsAttention, useThisComputerName } from '@renderer/features/account/use-account'
+import { HostNoticeBarMark } from '@renderer/features/shell/host-notice-corner'
 import { useHasSessionDraft } from '@renderer/features/session/composer/drafts'
 import { Glyph, MenuGlyph } from '@renderer/features/shell/glyph'
 import { useNarrowWindow } from '@renderer/features/shell/narrow'
@@ -186,7 +187,9 @@ function usePageSignalDetail(
     case 'overview':
       return nav.overviewWaiting > 0
         ? t('activityBar.signals.overviewWaiting', { count: nav.overviewWaiting })
-        : null
+        : nav.overviewUnread > 0
+          ? t('activityBar.signals.overviewUnread', { count: nav.overviewUnread })
+          : null
     case 'routines': {
       const sig = nav.routineSignal
       if (sig?.kind === 'waiting' && sig.count > 0) {
@@ -245,7 +248,8 @@ function ActivityPageButton({
 }) {
   const { t } = useTranslation('sidebar')
   const [menuOpen, setMenuOpen] = useState(false)
-  const { key, label } = page
+  const { key } = page
+  const label = page.title ?? page.label
   const detail = usePageSignalDetail(page, nav, usageDetail)
   const ariaLabel = detail ? `${label} \u00b7 ${detail}` : label
   const ranked = resolveActivityPageSignal(key, signalsInput)
@@ -303,7 +307,7 @@ function ActivityPageButton({
                 closeOnClick={false}
                 onClick={() => togglePageVisibility(candidate.key)}
               >
-                <span>{candidate.label}</span>
+                <span>{candidate.title ?? candidate.label}</span>
                 {shown && (
                   <span aria-hidden className="kettu-ab-menu-chk">
                     <Glyph icon={Tick02Icon} size={14} />
@@ -801,6 +805,7 @@ export function ActivityBar() {
   const signalsInput = useMemo<ActivityPageSignalsInput>(
     () => ({
       overviewWaiting: nav.overviewWaiting,
+      overviewUnread: nav.overviewUnread,
       routineSignal: nav.routineSignal,
       routineRunningCount: nav.routineRunningCount,
       marketplaceSignal: nav.marketplaceSignal,
@@ -809,6 +814,7 @@ export function ActivityBar() {
     }),
     [
       nav.overviewWaiting,
+      nav.overviewUnread,
       nav.routineSignal,
       nav.routineRunningCount,
       nav.marketplaceSignal,
@@ -921,6 +927,7 @@ export function ActivityBar() {
       </div>
 
       <div className="kettu-ab-bar__foot">
+        <HostNoticeBarMark tabIndex={tabIndexOf('hostNotice')} />
         <InsecureMark placement="activity-bar" tabIndex={tabIndexOf('insecure')} />
         <LockButton placement="activity-bar" tabIndex={tabIndexOf('lockWeb')} />
         <PlanRing placement="activity-bar" tabIndex={tabIndexOf('planRing')} />

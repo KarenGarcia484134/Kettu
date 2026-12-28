@@ -17,6 +17,11 @@ import {
 import type { BotPendingResume, BotRepeatable } from './bot-resume'
 import type { BotDelivery, BotDeliveryGoesOn } from './bot-delivery'
 import type { BotHandoffAsk } from './bot-handoff-ask'
+import type {
+  RemoteAgentHandoffFollowUpParams,
+  RemoteAgentHandoffParams,
+  RemoteAgentHandoffSettledEvent,
+} from './bot-remote-handoff'
 import {
   BOT_WEBHOOK_CAUSES,
   BOT_WEBHOOK_HTTP_STATUS,
@@ -1224,8 +1229,10 @@ export interface BotChat {
   sessionId: string | null
   /** Set from the first message; empty until then. */
   title: string
-  /** 是否由用户手动重命名过；为 true 时派发或返工任务不再自动覆盖对话名称。 */
+  /** True when the user renamed this chat; blocks auto-title and task naming. */
   titleManuallySet?: true
+  /** True while `title` is still only an opening placeholder (first message or Bot name). */
+  titlePlaceholder?: true
   archived: boolean
   createdAt: number
   updatedAt: number
@@ -1242,6 +1249,8 @@ export interface BotChatStart {
   agentId?: AgentId
   model?: string | null
   effort?: string | null
+  /** Optional speed tier / fast mode override for the chat's initial session. */
+  serviceTier?: string | null
   /** 对话首条消息显式选定的 Agent 原生权限模式。 */
   mode?: string | null
 }
@@ -1707,12 +1716,16 @@ export function parseBotChat(raw: unknown): BotChat | null {
   if (o.kind === 'channel' && !channel) return null
   const external = parseExternalChatRef(o.external)
   const createdAt = time(o.createdAt)
+  const title = cleanChatText(o.title, BOT_CHAT_TITLE_CHARS)
   return {
     id: o.id,
     kind: o.kind,
     sessionId: typeof o.sessionId === 'string' && o.sessionId.length > 0 ? o.sessionId : null,
-    title: cleanChatText(o.title, BOT_CHAT_TITLE_CHARS),
+    title,
     ...(o.titleManuallySet === true ? { titleManuallySet: true as const } : {}),
+    ...(title && o.titlePlaceholder === true && o.titleManuallySet !== true
+      ? { titlePlaceholder: true as const }
+      : {}),
     archived: o.archived === true,
     createdAt,
     updatedAt: Math.max(createdAt, time(o.updatedAt)),
@@ -2043,6 +2056,8 @@ export type BotRequestStatus =
   | 'waiting_host'
   | 'running'
   | 'waiting_user'
+  /** Paused by `stop_session(cascade: false)`: idle and resumable via follow-up or mode switch. */
+  | 'paused'
   /** Waited too long for the user's answer: its slot was given up, its card is still open. */
   | 'approval_timeout'
   | 'delivered'
@@ -2897,6 +2912,10 @@ export type BotRemoteCall =
     }
   | { kind: 'move_bot'; hostId: string; bundle: BotMoveBundle }
   | ({ kind: 'work_delivery'; hostId: string; sessionId: string } & BotWorkDeliveryOp)
+  | { kind: 'list_remote_bots'; hostId?: string }
+  | { kind: 'agent_handoff'; hostId: string; payload: RemoteAgentHandoffParams }
+  | { kind: 'read_remote_handoff'; hostId: string; handoffId: string }
+  | { kind: 'agent_handoff_follow_up'; hostId: string; payload: RemoteAgentHandoffFollowUpParams }
 
 /**
  * What the Bot's home computer asks of a work session's delivery on another computer: the change
@@ -3027,6 +3046,7 @@ export type BotRemoteEvent =
   | { kind: 'host_online'; hostId: string; hostName: string }
   | { kind: 'host_offline'; hostId: string }
   | { kind: 'host_renamed'; hostId: string; hostName: string }
+  | { kind: 'projects_changed'; hostId: string; projects?: HostTargetProject[] }
   | ({
       kind: 'session_update'
       hostId: string
@@ -3067,6 +3087,7 @@ export type BotRemoteEvent =
       baseBranch?: string | null
     } & BotWorker)
   | { kind: 'session_removed'; hostId: string; sessionId: string }
+  | ({ kind: 'handoff_settled'; hostId: string } & RemoteAgentHandoffSettledEvent)
 
 /** What a session looks like to the Bot that started it, read again after its computer came back. */
 export interface BotWorkSessionState extends BotWorker {
@@ -3722,9 +3743,10 @@ export function isRestrictedBotScope(scope: PermissionScope): boolean {
 
 /** Strips Windows extended-length prefixes (`\\?\` and `\\?\UNC\`). */
 function stripWindowsExtendedPrefix(value: string): string {
-  if (value.startsWith('\\\\?\\UNC\\')) return `\\\\${value.slice(8)}`
-  if (value.startsWith('\\\\?\\')) return value.slice(4)
-  return value
+  const slashed = value.replace(/\//g, '\\')
+  if (/^\\\\\?\\UNC\\/i.test(slashed)) return `\\\\${slashed.slice(8)}`
+  if (slashed.startsWith('\\\\?\\')) return slashed.slice(4)
+  return slashed
 }
 
 /** Normalizes dot segments (`.` and `..`) inside path segments after the root. */
@@ -4903,7 +4925,13 @@ export function parseBotChatStart(raw: unknown): BotChatStart | null {
   if (!isAgentId(o.agentId)) return null
   const text = (value: unknown) =>
     typeof value === 'string' && value.trim() ? value.trim().slice(0, 200) : null
-  return { agentId: o.agentId, model: text(o.model), effort: text(o.effort) }
+  const serviceTier = text(o.serviceTier)
+  return {
+    agentId: o.agentId,
+    model: text(o.model),
+    effort: text(o.effort),
+    ...(serviceTier !== null ? { serviceTier } : {}),
+  }
 }
 
 /** An entry's project, checked; null when it names none. */
@@ -5061,6 +5089,10 @@ export interface BotMentionTarget {
   name: string
   handle: string
   paused?: boolean
+  /** Paired host ID when this Bot lives on another host; omitted for local Bots. */
+  hostId?: string
+  /** Paired host display name when this Bot lives on another host; omitted for local Bots. */
+  hostName?: string
 }
 
 /** 普通会话中 `handoff_to_bot` 工具的当前可用状态。 */
@@ -5114,7 +5146,10 @@ export function buildBotMentionGuidance(
 ): string | null {
   if (targets.length === 0) return null
   const lines = targets.map((bot) => {
-    const label = `"${cleanMentionBotName(bot.name)}" (@${bot.handle})`
+    const hostSuffix = bot.hostId
+      ? `, host: ${cleanMentionBotName(bot.hostName ?? bot.hostId)} [${bot.hostId}]`
+      : ''
+    const label = `"${cleanMentionBotName(bot.name)}" (@${bot.handle}${hostSuffix})`
     return bot.paused ? `- ${label} [paused]` : `- ${label}`
   })
   const firstActive = targets.find((bot) => !bot.paused)
@@ -5123,8 +5158,11 @@ export function buildBotMentionGuidance(
   const body: string[] = ['The user mentioned existing Kettu Bot(s):', ...lines]
   if (mode === 'enabled') {
     if (firstActive) {
+      const exampleArgs = firstActive.hostId
+        ? `bot: "@${firstActive.handle}", host: "${firstActive.hostId}"`
+        : `bot: "@${firstActive.handle}"`
       body.push(
-        `If the user wants to delegate a task to any active Bot above, you MUST call \`handoff_to_bot\` with its handle (for example \`bot: "@${firstActive.handle}"\`).`,
+        `If the user wants to delegate a task to any active Bot above, you MUST call \`handoff_to_bot\` with its handle (for example \`${exampleArgs}\`).`,
       )
       body.push(
         'NEVER call `start_session` or `invoke_subagent` to impersonate a Bot or recreate its persona as an ordinary sub-session.',

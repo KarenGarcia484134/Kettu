@@ -5,12 +5,18 @@ import { stepPermissionCapMode } from './workflow'
 import {
   botModeAllowedByCeiling,
   captureTaskPermissionFromConfig,
+  DROID_MODE_OPTION_ID,
   effectiveModeOf,
   effectiveTaskPermissionLevel,
   explicitTaskPermission,
+  fullAccessModeId,
+  isPlanMode,
+  isRankedHarness,
   isTaskPermissionPolicy,
+  modeOptionIdFor,
   narrowTaskPermissionPolicy,
   normalizeModeAlias,
+  permissionModeRank,
   resolveInheritedParentMode,
   resolveSessionAlwaysAllowAction,
   resolveStepPermissionPolicy,
@@ -1082,5 +1088,280 @@ describe('resolveSessionAlwaysAllowAction (#3312)', () => {
       value: 'agent-full-access',
     })
     expect(resolveSessionAlwaysAllowAction({ ...plainTool, allowFullAccess: false })).toBeNull()
+  })
+
+  it('#12171: narrowTaskPermissionPolicy never widens null or unranked bases and preserves unranked agentId/mode', () => {
+    const cap = (c: 'read-only' | 'ask' | 'accept-edits' | 'auto') => ({
+      level: stepPermissionCapMode(c),
+      ...(c === 'read-only' ? { readOnly: true } : {}),
+    })
+
+    // 1. Null base + non-read-only ceiling records only `ceiling` (level stays null) so it
+    //    never turns into a granted mode on Claude Code or Codex.
+    const nullAuto = narrowTaskPermissionPolicy(null, cap('auto'))
+    expect(nullAuto).toEqual({ source: 'explicit', level: null, ceiling: 'auto' })
+    expect(isTaskPermissionPolicy(nullAuto)).toBe(true)
+    expect(isTaskPermissionPolicy({ source: 'explicit', level: null, ceiling: 'invalid' })).toBe(
+      false,
+    )
+    expect(
+      resolveWorkflowStepPermission({ policy: nullAuto, targetAgentId: 'claude-code' }),
+    ).toEqual({ mode: null, fullAccess: false })
+    expect(resolveWorkflowStepPermission({ policy: nullAuto, targetAgentId: 'codex' })).toEqual({
+      mode: null,
+      fullAccess: false,
+    })
+
+    // 2. Unranked base (OpenCode plan) preserves agentId and mode under every ceiling and never
+    //    widens on same-harness or cross-harness steps.
+    const opencodePlan = explicitTaskPermission({ agentId: 'opencode', mode: 'plan' })
+    expect(opencodePlan).toEqual({
+      source: 'explicit',
+      level: null,
+      agentId: 'opencode',
+      mode: 'plan',
+    })
+    const planCapAsk = narrowTaskPermissionPolicy(opencodePlan, cap('ask'))
+    expect(planCapAsk).toEqual({
+      source: 'explicit',
+      level: null,
+      agentId: 'opencode',
+      mode: 'plan',
+      ceiling: 'ask',
+    })
+    expect(
+      resolveWorkflowStepPermission({ policy: planCapAsk, targetAgentId: 'opencode' }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'plan' }, fullAccess: false })
+    expect(
+      resolveWorkflowStepPermission({ policy: planCapAsk, targetAgentId: 'claude-code' }),
+    ).toEqual({ mode: null, fullAccess: false })
+
+    const planCapAuto = narrowTaskPermissionPolicy(opencodePlan, cap('auto'))
+    expect(planCapAuto).toEqual({
+      source: 'explicit',
+      level: null,
+      agentId: 'opencode',
+      mode: 'plan',
+      ceiling: 'auto',
+    })
+    expect(
+      resolveWorkflowStepPermission({ policy: planCapAuto, targetAgentId: 'opencode' }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'plan' }, fullAccess: false })
+    expect(
+      resolveWorkflowStepPermission({ policy: planCapAuto, targetAgentId: 'claude-code' }),
+    ).toEqual({ mode: null, fullAccess: false })
+
+    const planCapReadOnly = narrowTaskPermissionPolicy(opencodePlan, cap('read-only'))
+    expect(planCapReadOnly).toEqual({
+      source: 'explicit',
+      level: null,
+      agentId: 'opencode',
+      mode: 'plan',
+      ceiling: 'ask',
+      readOnly: true,
+    })
+    expect(
+      resolveWorkflowStepPermission({ policy: planCapReadOnly, targetAgentId: 'opencode' }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'plan' }, fullAccess: false })
+    expect(
+      resolveWorkflowStepPermission({ policy: planCapReadOnly, targetAgentId: 'claude-code' }),
+    ).toEqual({ mode: { optionId: 'mode', value: 'default' }, fullAccess: false })
+
+    // 3. Repeated narrowing on a ceiling-only or unranked policy only narrows, never widens.
+    expect(narrowTaskPermissionPolicy(planCapAsk, cap('auto'))).toEqual(planCapAsk)
+    expect(narrowTaskPermissionPolicy(nullAuto, cap('accept-edits'))).toEqual({
+      source: 'explicit',
+      level: null,
+      ceiling: 'accept-edits',
+    })
+
+    // 4. An unranked full-access mode (`yolo`) is not carried over when capped below full-access.
+    const unrankedYolo = explicitTaskPermission({ agentId: 'opencode', mode: 'yolo' })
+    const yoloCapped = narrowTaskPermissionPolicy(unrankedYolo, cap('auto'))
+    expect(
+      resolveWorkflowStepPermission({ policy: yoloCapped, targetAgentId: 'opencode' }),
+    ).toEqual({ mode: null, fullAccess: false })
+
+    // 5. effectiveTaskPermissionLevel respects ceiling and readOnly without widening.
+    expect(
+      effectiveTaskPermissionLevel({
+        agentId: 'claude-code',
+        config: [modeSelect('default', CLAUDE_CHOICES)],
+        policy: nullAuto,
+      }),
+    ).toBe('ask')
+    expect(
+      effectiveTaskPermissionLevel({
+        agentId: 'claude-code',
+        config: [modeSelect('bypassPermissions', CLAUDE_CHOICES)],
+        policy: nullAuto,
+      }),
+    ).toBe('auto')
+    expect(
+      effectiveTaskPermissionLevel({
+        agentId: 'claude-code',
+        policy: nullAuto,
+      }),
+    ).toBeNull()
+    expect(
+      effectiveTaskPermissionLevel({
+        agentId: 'opencode',
+        config: [modeSelect('build', ['plan', 'build'])],
+        policy: { source: 'explicit', level: null, ceiling: 'ask' },
+      }),
+    ).toBe('ask')
+    expect(
+      effectiveTaskPermissionLevel({
+        agentId: 'opencode',
+        config: [modeSelect('build', ['plan', 'build'])],
+        policy: { source: 'explicit', level: null, readOnly: true },
+      }),
+    ).toBe('ask')
+  })
+
+  it('ranks Factory Droid autonomy_level modes conservatively without elevating auto-high to Full access (#12895)', () => {
+    const DROID_CHOICES = ['spec', 'normal', 'auto-low', 'auto-medium', 'auto-high']
+    const droidSelect = (value: string) => modeSelect(value, DROID_CHOICES, DROID_MODE_OPTION_ID)
+
+    expect(isRankedHarness('droid')).toBe(true)
+    expect(modeOptionIdFor('droid')).toBe('autonomy_level')
+    expect(modeOptionIdFor('droid~work')).toBe('autonomy_level')
+    expect(fullAccessModeId('droid')).toBeNull()
+    expect(isFullAccessMode('auto-high')).toBe(false)
+    expect(isPlanMode('droid', 'spec')).toBe(true)
+    expect(isPlanMode('droid', 'normal')).toBe(false)
+
+    expect(permissionModeRank('droid', 'spec')).toBe(1)
+    expect(permissionModeRank('droid', 'normal')).toBe(1)
+    expect(permissionModeRank('droid', 'auto-low')).toBe(2)
+    expect(permissionModeRank('droid', 'auto-medium')).toBe(2)
+    expect(permissionModeRank('droid', 'auto-high')).toBe(3)
+    expect(permissionModeRank('droid', 'unknown-autonomy')).toBeNull()
+
+    expect(effectiveModeOf('droid', [droidSelect('spec')])).toEqual({
+      optionId: 'autonomy_level',
+      value: 'spec',
+      planning: true,
+    })
+    expect(effectiveModeOf('droid', [droidSelect('auto-high')])).toEqual({
+      optionId: 'autonomy_level',
+      value: 'auto-high',
+      planning: false,
+    })
+
+    // Cross-harness alias normalization never elevates auto-high to Full access.
+    expect(normalizeModeAlias('droid', 'ask')).toBe('normal')
+    expect(normalizeModeAlias('droid', 'accept-edits')).toBe('auto-medium')
+    expect(normalizeModeAlias('droid', 'auto')).toBe('auto-high')
+    expect(normalizeModeAlias('droid', 'full-access')).toBe('full-access')
+    expect(normalizeModeAlias('droid', 'spec')).toBe('spec')
+    expect(normalizeModeAlias('droid', 'auto-high')).toBe('auto-high')
+
+    // Bot ceiling checks keep read/write/commands boundaries intact.
+    expect(botModeAllowedByCeiling('droid', 'spec', 'read')).toBe(true)
+    expect(botModeAllowedByCeiling('droid', 'normal', 'read')).toBe(true)
+    expect(botModeAllowedByCeiling('droid', 'auto-low', 'read')).toBe(false)
+    expect(botModeAllowedByCeiling('droid', 'auto-medium', 'read')).toBe(false)
+    expect(botModeAllowedByCeiling('droid', 'auto-high', 'read')).toBe(false)
+    expect(botModeAllowedByCeiling('droid', 'auto-low', 'write')).toBe(true)
+    expect(botModeAllowedByCeiling('droid', 'auto-medium', 'write')).toBe(true)
+    expect(botModeAllowedByCeiling('droid', 'auto-high', 'write')).toBe(false)
+    expect(botModeAllowedByCeiling('droid', 'auto-high', 'commands')).toBe(true)
+
+    // Task policy capture & workflow resolution clamp spec to ask and cap full-access at auto-high.
+    expect(captureTaskPermissionFromConfig('droid', [droidSelect('spec')])).toEqual({
+      source: 'inherited',
+      level: 'ask',
+      agentId: 'droid',
+    })
+    expect(captureTaskPermissionFromConfig('droid', [droidSelect('auto-high')])).toEqual({
+      source: 'inherited',
+      level: 'auto',
+      agentId: 'droid',
+      mode: 'auto-high',
+    })
+    expect(explicitTaskPermission({ agentId: 'droid', mode: 'spec' })).toEqual({
+      source: 'explicit',
+      level: 'ask',
+      agentId: 'droid',
+    })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: { source: 'explicit', level: 'full-access' },
+        targetAgentId: 'droid',
+        targetConfig: [droidSelect('normal')],
+      }),
+    ).toEqual({
+      mode: { optionId: 'autonomy_level', value: 'auto-high' },
+      fullAccess: false,
+    })
+    expect(
+      resolveWorkflowStepPermission({
+        policy: { source: 'explicit', level: 'ask' },
+        targetAgentId: 'droid',
+        targetConfig: [droidSelect('auto-high')],
+      }),
+    ).toEqual({
+      mode: { optionId: 'autonomy_level', value: 'normal' },
+      fullAccess: false,
+    })
+
+    // Parent inheritance uses autonomy_level and never widens beyond parent rank.
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'droid',
+        parentConfig: [droidSelect('auto-high')],
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('read-only', CODEX_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'agent' })
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'droid',
+        parentConfig: [droidSelect('spec')],
+        targetAgentId: 'codex',
+        targetConfig: [modeSelect('agent', CODEX_CHOICES)],
+      }),
+    ).toEqual({ optionId: 'mode', value: 'read-only' })
+    expect(
+      resolveInheritedParentMode({
+        parentAgentId: 'claude-code',
+        parentConfig: [modeSelect('bypassPermissions', CLAUDE_CHOICES)],
+        targetAgentId: 'droid',
+        targetConfig: [droidSelect('normal')],
+      }),
+    ).toEqual({ optionId: 'autonomy_level', value: 'auto-high' })
+
+    // Session always-allow upgrades normal to auto-high via autonomy_level and stops at auto-high.
+    const allowOnceAndReject = [
+      { id: 'allow-once', kind: 'allow_once' as const },
+      { id: 'reject-once', kind: 'reject_once' as const },
+    ]
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'droid',
+        origin: 'user',
+        config: [droidSelect('normal')],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+      }),
+    ).toEqual({ kind: 'mode', optionId: 'autonomy_level', value: 'auto-high' })
+    expect(
+      resolveSessionAlwaysAllowAction({
+        agentId: 'droid',
+        origin: 'user',
+        config: [droidSelect('auto-high')],
+        hasRoutineScope: false,
+        isPlainToolRequest: true,
+        toolKind: 'execute',
+        risk: 'safe',
+        heuristicRisky: false,
+        options: allowOnceAndReject,
+      }),
+    ).toBeNull()
   })
 })

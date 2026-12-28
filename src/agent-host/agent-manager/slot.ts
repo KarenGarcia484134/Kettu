@@ -212,6 +212,10 @@ export class Slot {
   startedAt = 0
   /** Cancels in-flight transient spawn retry backoff when the agent or host stops. */
   launchAbort: AbortController | null = null
+  /** True while main/daemon is removing this agent's managed folder; blocks starts and refreshes. */
+  removing = false
+  /** In-flight `refreshAccount` runs for this slot, awaited before trashing its managed folder. */
+  accountRefreshRuns = new Set<Promise<void>>()
   intentionalStop = false
   failures: number[] = []
   signIn: AgentStatus['signIn'] = 'unknown'
@@ -625,6 +629,17 @@ export function rememberedCapabilities(
   return isSameVersionText(slot.initRecord.version, version)
     ? slot.initRecord.capabilities
     : undefined
+}
+
+/** The commands a status offers for signing in, which a terminal may run without asking. */
+export function signInCommandsIn(status: AgentStatus): string[] {
+  const { authMethods, providers, isolation } = status
+  return [
+    ...authMethods.flatMap(({ command }) => (command ? [command] : [])),
+    ...(providers ?? []).flatMap(({ loginCommand }) => (loginCommand ? [loginCommand] : [])),
+    ...(isolation?.terminalCommand ? [isolation.terminalCommand] : []),
+    ...Object.values(isolation?.loginCommands ?? {}).filter((command) => command.length > 0),
+  ]
 }
 
 export function rememberedJson(slot: Slot, officialDisabled = false): string {

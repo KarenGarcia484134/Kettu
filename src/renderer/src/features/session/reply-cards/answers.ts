@@ -2,6 +2,7 @@ import type { TFunction } from 'i18next'
 import { plainCell, type ReplyCard } from '@shared/reply-cards'
 import type { ThreadState } from '@shared/thread'
 import { useThreadsStore } from '@renderer/stores/threads'
+import { draftAnswerOf } from './draft-names'
 import { readFields } from './read-fields'
 import { readQuestions } from './readers'
 
@@ -52,12 +53,18 @@ export function answerOf(
   card: ReplyCard,
   said: string | null,
   t: TFunction<'session'>,
+  draftName: string | null = null,
 ): string | null {
   if (said === null || !WAITS.has(card.type)) return null
-  return answered(card, said.trim(), t) ?? (ASKS.has(card.type) ? '' : null)
+  return answered(card, said.trim(), t, draftName) ?? (ASKS.has(card.type) ? '' : null)
 }
 
-function answered(card: ReplyCard, said: string, t: TFunction<'session'>): string | null {
+function answered(
+  card: ReplyCard,
+  said: string,
+  t: TFunction<'session'>,
+  draftName: string | null,
+): string | null {
   const names = card.rows.map((row) => plainCell(row[0] ?? ''))
   switch (card.type) {
     case 'choice': {
@@ -66,10 +73,15 @@ function answered(card: ReplyCard, said: string, t: TFunction<'session'>): strin
       return picked.length > 0 ? picked.join(t('cards.listSeparator')) : null
     }
     case 'ask': {
-      const lines = said.split('\n')
-      const answers = readQuestions(card).map(({ text }) =>
-        lines.find((line) => line.startsWith(`${text} `))?.slice(text.length + 1),
-      )
+      const lines = said.split(/\r?\n/)
+      let next = 0
+      const answers = readQuestions(card).map(({ text }) => {
+        const prefix = `${text} `
+        const index = lines.findIndex((line, i) => i >= next && line.startsWith(prefix))
+        if (index < 0) return undefined
+        next = index + 1
+        return lines[index]!.slice(prefix.length)
+      })
       return answers.length > 0 && answers.every((answer) => answer !== undefined)
         ? answers.join(' · ')
         : null
@@ -92,11 +104,7 @@ function answered(card: ReplyCard, said: string, t: TFunction<'session'>): strin
         : t('cards.todo.some', { count: done.length })
     }
     case 'draft':
-      if (said === t('cards.draft.saySend')) return t('cards.draft.sent')
-      if (said === t('cards.draft.sayUse')) return t('cards.draft.used')
-      return said.startsWith(t('cards.draft.sayEdited'))
-        ? t(card.set.to ? 'cards.draft.sent' : 'cards.draft.used')
-        : null
+      return draftAnswerOf(card, said, t, draftName)
     default:
       return null
   }

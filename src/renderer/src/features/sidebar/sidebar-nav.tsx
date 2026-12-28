@@ -15,7 +15,7 @@ import { isHiddenSidebarPageActive, partitionSidebarPages } from '@shared/sideba
 import { newSession, resolveCurrentNewSessionDraft } from '@renderer/app/actions'
 import { Icon, type AppShellProps, type ShellNavItem } from '@renderer/components/affect/app-shell'
 import { useLocalMarketplaceSummary } from '@renderer/features/marketplace/hooks'
-import { useOverviewBadge } from '@renderer/features/overview/use-overview'
+import { useHasInboxMessages, useInboxBadge } from '@renderer/features/inbox/senders-model'
 import { useRemoteDesktopAvailability } from '@renderer/features/remote-desktop/remote-desktop-availability'
 import {
   runningRoutinesCount,
@@ -65,6 +65,7 @@ export interface SidebarNavModel {
   /** Read with `useHasSessionDraft` by the row that marks it, so a draft renders that row alone. */
   newSessionDraftKey: string
   overviewWaiting: number
+  overviewUnread: number
   routineSignal: ReturnType<typeof strongestSignal>
   routineRunningCount: number
   routines: { end: ReactNode; name: string | undefined }
@@ -80,9 +81,11 @@ export interface SidebarNavModel {
 export function useSidebarNavModel(): SidebarNavModel {
   const { t } = useTranslation('sidebar')
   const labels = { newSession: t('nav.newSession'), more: t('nav.more') }
-  const pages = useSidebarPages()
+  const hasInboxMessages = useHasInboxMessages()
+  // An empty Inbox has no entry here, while Settings still lists the page to place or hide it.
+  const pages = useSidebarPages().filter((page) => page.key !== 'overview' || hasInboxMessages)
   const routines = useRoutinesRow()
-  const overviewBadge = useOverviewBadge()
+  const inboxBadge = useInboxBadge()
   const remoteDesktop = useRemoteDesktopAvailability()
   const marketplaceSummary = useLocalMarketplaceSummary()
   const marketplaceSignal = deriveSidebarMarketplaceSignal(marketplaceSummary)
@@ -143,7 +146,8 @@ export function useSidebarNavModel(): SidebarNavModel {
     activeSidebarPage,
     moreActive,
     newSessionDraftKey,
-    overviewWaiting: overviewBadge.waiting,
+    overviewWaiting: inboxBadge.handOffs,
+    overviewUnread: inboxBadge.unread,
     routineSignal: routines.signal,
     routineRunningCount: routines.runningCount,
     routines: { end: routines.end, name: routines.name },
@@ -172,6 +176,7 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
     moreActive,
     newSessionDraftKey,
     overviewWaiting,
+    overviewUnread,
     routines,
     marketplaceSignal,
     remoteDesktop,
@@ -217,11 +222,16 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
   }
   const ends: Record<OwnSidebarPage, PageEnd> = {
     overview: {
-      end: overviewWaiting > 0 ? <OverviewBadge waiting={overviewWaiting} /> : undefined,
+      end:
+        overviewWaiting > 0 || overviewUnread > 0 ? (
+          <OverviewBadge waiting={overviewWaiting} unread={overviewUnread} />
+        ) : undefined,
       detail:
         overviewWaiting > 0
           ? t('activityBar.signals.overviewWaiting', { count: overviewWaiting })
-          : undefined,
+          : overviewUnread > 0
+            ? t('activityBar.signals.overviewUnread', { count: overviewUnread })
+            : undefined,
     },
     artifacts: {},
     routines: { end: routines.end, ariaLabel: routines.name, detail: routines.name },
@@ -290,16 +300,21 @@ export function useSidebarNav(): Pick<AppShellProps, 'nav' | 'active' | 'onNavig
       ),
     },
     ...visiblePages.map((page) => {
-      const { key: id, label, icon } = page
+      const { key: id, icon } = page
+      const label = page.title ?? page.label
       const { end, ariaLabel, detail } = endOf(page)
       return {
         id,
         label,
         icon,
         end,
-        ariaLabel,
+        ariaLabel: ariaLabel ?? page.title,
         wrap: (row: ReactElement) => (
-          <NavMenu row={draw(row, { id, label, icon }, end, detail)} page={page} />
+          <NavMenu
+            row={draw(row, { id, label, icon }, end, detail)}
+            page={page}
+            tooltip={page.hostLabel ? label : undefined}
+          />
         ),
       }
     }),

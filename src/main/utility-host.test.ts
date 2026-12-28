@@ -3,14 +3,20 @@ import { PassThrough } from 'node:stream'
 import type { MessagePortMain, UtilityProcess, WebContents } from 'electron'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  ALIVE_BEAT_MS,
+  SILENT_AFTER_MS,
   UtilityHostCore,
   type UtilityHostExitReason,
   type UtilityHostRuntime,
 } from './utility-host-core'
 
-type ToChild = { type: 'init' } | { type: 'connect'; windowId: number } | { type: 'shutdown' }
+type ToChild =
+  | { type: 'init'; replacesSilent?: boolean }
+  | { type: 'connect'; windowId: number }
+  | { type: 'shutdown' | 'alive' }
 type FromChild =
-  { type: 'ready' | 'stopped' | 'renewing' | 'slow' | 'stuck' } | { type: 'progress'; step: string }
+  | { type: 'ready' | 'stopped' | 'renewing' | 'slow' | 'stuck' | 'alive' }
+  | { type: 'progress'; step: string }
 
 class FakeChild extends EventEmitter {
   pid = 1234
@@ -708,6 +714,45 @@ describe('UtilityHost initialization failure recovery', () => {
     expect(host.state).toBe('failed')
   })
 
+  it('tells each process how many before it crashed with no healthy run between', async () => {
+    vi.useFakeTimers()
+    const { runtime, children } = createFakeRuntime()
+    const told: number[] = []
+    const host = new UtilityHostCore<ToChild, FromChild>(
+      {
+        label: 'test-host',
+        modulePath: '/fake/host.js',
+        serviceName: 'Test Host',
+        initMessage: (failedStarts) => {
+          told.push(failedStarts)
+          return { type: 'init' }
+        },
+        shutdownMessage: { type: 'shutdown' },
+        readyType: 'ready',
+        stoppedType: 'stopped',
+        onMessage: () => {},
+        now: () => Date.now(),
+      },
+      runtime,
+    )
+    const crash = async () => {
+      children.at(-1)!.emit('exit', 1)
+      await vi.advanceTimersByTimeAsync(5_000)
+    }
+
+    host.start()
+    // One hangs until it is killed, one goes just after it was ready.
+    await crash()
+    children.at(-1)!.emitReady()
+    await crash()
+    children.at(-1)!.emitReady()
+    expect(told).toEqual([0, 1, 2])
+
+    await vi.advanceTimersByTimeAsync(180_000)
+    await crash()
+    expect(told).toEqual([0, 1, 2, 1])
+  })
+
   it('kills the child and recovers via backoff restart when startMessages or postMessage throws once', async () => {
     vi.useFakeTimers()
     const { runtime, children } = createFakeRuntime()
@@ -791,5 +836,154 @@ describe('UtilityHost initialization failure recovery', () => {
     postBoomRuntime.children[1]!.emitReady()
     expect(host2.state).toBe('ready')
     postBoomRuntime.children[1]!.emitCleanExit()
+  })
+})
+
+describe('UtilityHost whose process does not answer', () => {
+  function start() {
+    vi.useFakeTimers()
+    const { runtime, children } = createFakeRuntime()
+    const host = new UtilityHostCore<ToChild, FromChild>(
+      {
+        label: 'test-host',
+        channel: 'agent-host',
+        modulePath: '/fake/host.js',
+        serviceName: 'Fake Host',
+        initMessage: (_failedStarts, replacesSilent) => ({ type: 'init', replacesSilent }),
+        connectMessage: (windowId) => ({ type: 'connect', windowId }),
+        shutdownMessage: { type: 'shutdown' },
+        alive: { ask: { type: 'alive' }, answer: 'alive' },
+        readyType: 'ready',
+        stoppedType: 'stopped',
+        onMessage: () => {},
+      },
+      runtime,
+    )
+    const page = new FakeWebContents(1)
+    host.connect(page as unknown as WebContents)
+    children[0]!.emitReady()
+    const silent = () => page.resets.filter(({ channel }) => channel === 'agent-host:silent')
+    return { host, children, page, silent }
+  }
+
+  it('tells the pages after a while, and once it answers again', () => {
+    const { host, children, silent } = start()
+    const child = children[0]!
+    for (let beat = 0; beat < 10; beat++) {
+      vi.advanceTimersByTime(ALIVE_BEAT_MS)
+      child.emit('message', { type: 'alive' })
+    }
+    expect(silent()).toEqual([])
+
+    const quietFrom = Date.now()
+    vi.advanceTimersByTime(SILENT_AFTER_MS)
+    expect(silent()).toEqual([])
+    vi.advanceTimersByTime(ALIVE_BEAT_MS)
+    expect(silent()).toHaveLength(1)
+    const { since } = silent()[0]!.event as { since: number }
+    expect(Math.abs(since - quietFrom)).toBeLessThanOrEqual(ALIVE_BEAT_MS)
+    // It is only told: nothing ends what may still run in it.
+    expect(host.state).toBe('ready')
+
+    const later = new FakeWebContents(2)
+    host.connect(later as unknown as WebContents)
+    expect(later.resets).toEqual([{ channel: 'agent-host:silent', event: { since } }])
+
+    child.emit('message', { type: 'alive' })
+    expect(silent().at(-1)!.event).toEqual({ since: null })
+  })
+
+  it('takes a computer that slept for one beat', () => {
+    const { silent } = start()
+    vi.advanceTimersByTime(ALIVE_BEAT_MS)
+    vi.setSystemTime(Date.now() + 8 * 3_600_000)
+    vi.advanceTimersByTime(ALIVE_BEAT_MS)
+    expect(silent()).toEqual([])
+  })
+
+  it('gets another process in its place when the user asks, which is no crash', () => {
+    const kill = vi.spyOn(process, 'kill').mockReturnValue(true)
+    try {
+      const { host, children, page, silent } = start()
+      expect(host.restart()).toBe(false)
+      vi.advanceTimersByTime(SILENT_AFTER_MS + ALIVE_BEAT_MS)
+      expect(host.restart()).toBe(true)
+      expect(children[0]!.killed || kill.mock.calls.length > 0).toBe(true)
+      children[0]!.emit('exit', 9)
+
+      expect(silent().at(-1)!.event).toEqual({ since: null })
+      expect(page.resets.at(-1)).toEqual({
+        channel: 'agent-host:reset',
+        event: { failed: false },
+      })
+      expect(children).toHaveLength(2)
+      expect(children[1]!.posted[0]!.message).toEqual({ type: 'init', replacesSilent: true })
+      expect(host.history().some(({ event }) => event === 'crash')).toBe(false)
+
+      children[1]!.emitReady()
+      children[1]!.emit('exit', 1)
+      vi.advanceTimersByTime(500)
+      expect(children[2]!.posted[0]!.message).toEqual({ type: 'init', replacesSilent: false })
+    } finally {
+      kill.mockRestore()
+    }
+  })
+
+  it('idles out with passive connected clients when allowIdleWithClients is set and respawns on next connect', async () => {
+    vi.useFakeTimers()
+    const { runtime, children } = createFakeRuntime()
+    let idle = false
+    const host = new UtilityHostCore<ToChild, FromChild>(
+      {
+        label: 'terminal-host',
+        channel: 'terminal-host',
+        modulePath: '/fake/terminal-host.js',
+        serviceName: 'Fake Terminal Host',
+        idleTimeoutMs: 5 * 60 * 1000,
+        allowIdleWithClients: true,
+        isIdle: () => idle,
+        initMessage: () => ({ type: 'init' }),
+        connectMessage: (windowId) => ({ type: 'connect', windowId }),
+        shutdownMessage: { type: 'shutdown' },
+        readyType: 'ready',
+        stoppedType: 'stopped',
+        onMessage: () => {},
+      },
+      runtime,
+    )
+
+    const page = new FakeWebContents(1)
+    host.connect(page as unknown as WebContents)
+    expect(children).toHaveLength(1)
+    children[0]!.emitReady()
+    expect(page.sent).toHaveLength(1)
+
+    // Still busy after 5 minutes -> stays running.
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(host.state).toBe('ready')
+    expect(children[0]!.posted.some((p) => (p.message as ToChild).type === 'shutdown')).toBe(false)
+
+    // Becomes idle and stays quiet for 5 minutes -> shuts down and sends idle reset to page.
+    idle = true
+    host.touch()
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+    expect(host.state).toBe('stopping')
+    expect(children[0]!.posted.some((p) => (p.message as ToChild).type === 'shutdown')).toBe(true)
+
+    children[0]!.emitCleanExit()
+    expect(host.state).toBe('idle')
+    expect(page.resets.at(-1)).toEqual({
+      channel: 'terminal-host:reset',
+      event: { failed: false, idle: true },
+    })
+
+    // Next page connect transparently respawns the host and hands off a fresh port.
+    host.connect(page as unknown as WebContents)
+    expect(children).toHaveLength(2)
+    expect(host.state).toBe('starting')
+    children[1]!.emitReady()
+    expect(host.state).toBe('ready')
+    expect(page.sent).toHaveLength(2)
+    children[1]!.emitCleanExit()
   })
 })

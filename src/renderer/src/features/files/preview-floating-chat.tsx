@@ -28,18 +28,20 @@ import type { UserContent } from '@shared/thread'
 import { modelWaitKind } from '@shared/turn-phase'
 import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { eventOriginTarget } from '@renderer/lib/affect-popover'
+import { isOutOfReach } from '@renderer/lib/covered'
 import { queryProtectedOverlayLayers } from '@renderer/lib/protected-surface'
 import { toast } from '@renderer/components/ui/toast'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { GitHostContext } from '@renderer/features/git/gh-reference-data'
 import { armStopGuard } from '@renderer/features/session/composer/stop-guard'
 import { Markdown } from '@renderer/features/session/markdown'
+import { sendSessionMessage } from '@renderer/features/session/send-with-switch'
 import { BackgroundDots, TurnDots } from '@renderer/features/session/turn-dots'
 import type { RunningPhase } from '@renderer/features/session/turn-dot-patterns'
 import { replicaTurnPhase } from '@renderer/features/session/turn-phase'
 import { PaneIcon } from '@renderer/features/shell/panel-button'
-import { errorMessage, host, sessionHost } from '@renderer/lib/host'
-import { sendErrorMessage, sendOnce } from '@renderer/lib/send-once'
+import { errorMessage, host } from '@renderer/lib/host'
+import { sendErrorMessage } from '@renderer/lib/send-once'
 import { formatShortcut, isMod } from '@renderer/lib/platform'
 import { agentName } from '@renderer/stores/agents'
 import {
@@ -116,7 +118,7 @@ function hasBlockingInnerOverlay(target: EventTarget | null): boolean {
     ...document.querySelectorAll<HTMLElement>(INNER_OVERLAY_SELECTOR),
     ...(queryProtectedOverlayLayers(INNER_OVERLAY_SELECTOR) as HTMLElement[]),
   ]
-  return candidates.some((el) => !el.closest('[inert]') && isElementVisible(el))
+  return candidates.some((el) => !isOutOfReach(el) && isElementVisible(el))
 }
 
 /** The reply's latest line, on its own so a streamed frame re-renders this text and not the chat. */
@@ -251,15 +253,15 @@ export function PreviewFloatingChat({ panel, sessionId, paneRef }: PreviewFloati
     const content: UserContent[] = [{ type: 'text', text }]
     const optimistic = availability.canSend && availability.mode === 'send'
     let unshow: ReturnType<typeof showSending> | null = null
-    void sendOnce({
+    void sendSessionMessage({
+      sessionId,
+      content,
+      method: 'queue',
       place: 'preview-chat',
-      hostId: sessionHost(sessionId),
-      scope: sessionId,
       sent: text,
-      send: (requestId, again) => {
+      beforeSend: ({ again, switching }) => {
         // One sent again may be in the thread already.
-        if (optimistic && !again) unshow = showSending(sessionId, content)
-        return host('sessions.queue', { sessionId, content, requestId })
+        if (optimistic && !again && !switching) unshow = showSending(sessionId, content)
       },
       onArrived: () => {
         setError(null)

@@ -14,7 +14,10 @@ import type { ConfigOption } from '@shared/thread'
 import { Quosparr, quosparrAntigravityLimits, readQuosparr, watchQuosparrSnapshot } from './index'
 
 const watch = vi.hoisted(() => vi.fn())
-vi.mock('node:fs', () => ({ watch }))
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>()
+  return { ...actual, watch }
+})
 
 const SNAPSHOT = 'widget-snapshot.json'
 const COST = 'api-equivalent-cost.json'
@@ -179,7 +182,8 @@ describe('Quosparr files', () => {
   it('debounces snapshot replacements and ignores other file changes', () => {
     vi.useFakeTimers()
     try {
-      const watcher = Object.assign(new EventEmitter(), { close: vi.fn() })
+      const close = vi.fn()
+      const watcher = Object.assign(new EventEmitter(), { close })
       watch.mockReturnValueOnce(watcher)
       const changed = vi.fn()
       const dispose = watchQuosparrSnapshot(dir, changed)
@@ -200,7 +204,7 @@ describe('Quosparr files', () => {
       onFile('change', SNAPSHOT)
       dispose()
       vi.advanceTimersByTime(500)
-      expect(watcher.close).toHaveBeenCalledOnce()
+      expect(close).toHaveBeenCalledOnce()
       expect(changed).toHaveBeenCalledTimes(1)
     } finally {
       vi.useRealTimers()

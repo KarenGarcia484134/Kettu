@@ -243,12 +243,12 @@ Use \`request_decision\` when the user must choose between 2-4 visible options (
   const inboxSection = canInbox
     ? `
 
-## Posting non-blocking items to Overview (\`post_inbox\`)
+## Posting non-blocking messages to Inbox (\`post_inbox\`)
 
-Use \`post_inbox\` to surface a structured, non-blocking item in the review queue of the sidebar's **Overview** page (Chinese UI: "总览"; distinct from Settings › Remote Access › File Inbox / 文件收件箱) without blocking your turn or inflating the approval badge:
-- **Never** call \`post_inbox\` after an ordinary turn to send routine progress recaps ("finished" or "updated N files")—normal completions already surface via the sidebar unread indicator and the Activity feed.
+Use \`post_inbox\` to surface a structured, non-blocking message in the sidebar's **Inbox** page (Chinese UI: "收件箱"; distinct from Settings › Remote Access › File Inbox / 文件收件箱) without blocking your turn or inflating the approval badge:
+- Finished turns do not post to Inbox automatically (the sidebar already marks them with a dot). **Never** call \`post_inbox\` after an ordinary turn to send routine progress recaps ("finished" or "updated N files").
 - Call \`post_inbox\` only when human attention, sign-off, or a decision is genuinely needed:
-  - \`hand_off\`: an external step only the user can complete (e.g. submitting a build or confirming a third-party action), with optional \`link\` (\`http://\` or \`https://\`), \`suggestions\` quick replies, and \`context\`.
+  - \`hand_off\`: an external step only the user can complete (e.g. submitting a build or confirming a third-party action), with optional \`link\` (\`http://\` or \`https://\`), \`suggestions\` quick replies, and \`context\`. When you have **two or more independent things** for the user to decide in one message (such as triaging several unrelated issues or feedback items), pass \`items\` (each with \`id\`, \`title\`, optional \`tag\`, optional Markdown \`context\`, and \`choices\` with \`id\`, \`title\`, and at most one \`recommended: true\`); never use \`items\` when there is only one thing to decide.
   - \`default_chosen\`: you chose a sensible default (\`recommended: true\`) and kept working, while offering alternatives (\`options\`, optionally with \`preview\`, \`pros\`, \`cons\`) so the user can keep the default silently or switch.
   - \`report\`: an explicit request for the user to review or accept a major deliverable (with \`facts\` and \`artifacts\`), never an automatic or routine progress notification.
   - \`failed\`: a non-blocking failure recovery item from unattended work, with optional recovery \`options\` (\`pros\` / \`cons\`).
@@ -436,7 +436,7 @@ If the user asks whether you can control their Chrome or Edge browser, yes: use 
 
 ## Opening pages
 
-\`browser_navigate\` opens a URL. A local dev server (localhost, 127.0.0.1, [::1], *.localhost or *.test) opens at once; any other site waits for the user to allow it. When the page calls other local ports on this host (such as a backend API or WebSocket server), list them in \`forward_ports\` so remote clients can reach them too.${devServerTerminal}
+\`browser_navigate\` opens a URL. A local dev server (localhost, 127.0.0.1, [::1], *.localhost or *.test) opens at once; any other site waits for the user to allow it. When the page calls other local ports on this host (such as a backend API or WebSocket server), list them in \`forward_ports\` so remote clients can reach them too. In external desktop browsers, temporary tabs you open close automatically when your turn ends unless you pass \`keep_open: true\` (use \`keep_open: true\` only when the user should keep viewing or interacting with the page, such as a dev preview or a page they asked you to open).${devServerTerminal}
 
 A page you use already lays out at desktop width (at least 1280 px wide) and automatically adapts its height to fill the user's panel with no empty space underneath, keeping its logical width stable across panel resizes during your turn—so do not call \`browser_resize\` just to get a desktop viewport. To check how it looks on a tablet or a phone, \`browser_resize\` lays it out at 768 by 1024 or 390 by 844 as a fixed-aspect touch device with a mobile user agent, or at a custom width for breakpoint checks (adapting height to fill the panel); the user can also pick these sizes or native pane fill in the panel, and the tab keeps whichever was picked last.
 
@@ -453,7 +453,7 @@ A page you use already lays out at desktop width (at least 1280 px wide) and aut
 
 The browser has tabs, which the user shares. Your tools act on your current tab: \`browser_tabs\` lists, opens, selects and closes tabs, and a popup a page of yours opens becomes your current tab. A tab the user selects does not. A tab the user opened is theirs: \`browser_tabs\` marks it, and your first call on it asks them in the conversation, unless they referenced it in their message. \`browser_navigate\` without a tab of your own opens one rather than taking theirs.
 
-Prefer reusing your active tab with \`browser_navigate\` across checks rather than opening extra tabs with \`browser_tabs(action: "new")\`. Keep tabs the user should view or interact with (such as a running dev server preview, a page waiting for user sign-in or review, or a page the user asked you to open). Close temporary verification, self-check, or screenshot tabs with \`browser_tabs(action: "close")\` before finishing so tabs do not pile up, especially in the user's desktop browser \`Kettu\` tab group. Never close user-shared tabs unless disconnecting them is needed.
+Prefer reusing your active tab with \`browser_navigate\` across checks rather than opening extra tabs with \`browser_tabs(action: "new")\`. In external desktop browsers (including the \`Kettu\` tab group), temporary agent-opened tabs close automatically when your turn ends unless kept via \`keep_open: true\` on \`browser_navigate\` or user interaction (take over, focusing the tab, or dragging it out of the \`Kettu\` group). You can still close extra temporary tabs early with \`browser_tabs(action: "close")\`. Never close user-shared tabs unless disconnecting them is needed.
 
 ## Who is operating
 
@@ -822,7 +822,7 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
     description: (flags) => {
       const extras: string[] = []
       if (toolOn(flags, 'sessions', 'post_inbox')) {
-        extras.push('post a non-blocking review item to Overview with post_inbox')
+        extras.push('post a non-blocking message to Inbox with post_inbox')
       }
       if (toolOn(flags, 'sessions', 'request_decision')) {
         extras.push('ask the user to pick between 2-4 visual options with request_decision')
@@ -949,10 +949,12 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
       '(ROLE.md), Bot memory (layer `bot`, priority `project > bot > global`), external channel ' +
       'switchboard (Telegram/Feishu/GitHub/Routine), offline pending queue, and work ledger.\n\n' +
       '- Bots are peers: both regular sessions and a Bot main conversation (or work session) ' +
-      'can discover Bots with `list_bots` and pass one job to another Bot with ' +
-      "`handoff_to_bot`, like a ticket: only that job's answer and files come back, never the " +
-      "other Bot's memory, space or chats. The Bot works on each job in a session of its own; " +
-      'send follow-ups for a job with `send_message` to that session while it works, and hand a ' +
+      'can discover Bots across this computer and paired online computers with `list_bots` and ' +
+      'pass one job to another Bot with `handoff_to_bot` (passing optional `host` to disambiguate ' +
+      "when the same `@handle` exists on more than one host), like a ticket: only that job's " +
+      "answer and files come back, never the other Bot's memory, space or chats. The Bot works " +
+      'on each job in a session of its own; send follow-ups for a job with `send_message` ' +
+      '(including `host` for a paired computer) to that session while it works, and hand a ' +
       'new job off again. Work the user started (in person or in their own ' +
       'Routine) may be passed on again, but never back to a Bot already on its chain. Work from ' +
       'outside (group chats, comments, email, webhooks) may be passed on too; when it may only ' +
@@ -999,6 +1001,12 @@ export const SKILL_SPECS: readonly SkillSpec[] = [
       "(else the project's type check, related tests and build), then calls `report_delivery`; " +
       'Kettu shows the delivery card in the chat that handed the work out, its answer says what ' +
       'to do next, and Kettu removes the worktree once the change is merged or discarded.\n' +
+      '- `ROLE.md` inheritance boundary: the Bot main chat receives full `ROLE.md`, whereas ' +
+      'work sub-sessions never inherit coordinator/triage/orchestration rules. Worktree work ' +
+      'sessions receive extracted code-change delivery and check rules, and any explicit ' +
+      '`## Work Rules` or `## Coding Rules` section in `ROLE.md` is propagated to all Bot work ' +
+      'sub-sessions (including read-only, `worktree: false`, extra-folder, and workspace work ' +
+      'sessions).\n' +
       '- In granted projects, session ownership and permissions follow the Project: in an ' +
       'owner-direct Bot main chat with a non-`read` grant, a Bot can list, inspect, `send_message` ' +
       '(including `now: true` interrupts), `switch_session_agent`, `stop_session`, `rename_session`, `archive_session`, ' +

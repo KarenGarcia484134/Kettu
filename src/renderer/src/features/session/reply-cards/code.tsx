@@ -8,8 +8,9 @@ import { createCodePlugin } from '../markdown/code-plugin'
 import { codeThemeInput, useCodeThemes } from '../markdown/code-themes'
 import { useCard } from './card-context'
 import { px } from './measure'
-import { CardText } from './parts'
+import { CardText, WaitRows } from './parts'
 import { readCode } from './read-code'
+import { DataTable } from './table'
 
 function useTokens(code: string, language: string): PreviewToken[][] | null {
   const themes = useCodeThemes()
@@ -45,7 +46,7 @@ const NOTES_WIDTH = 236
 
 /** A few lines of code, and beside the marked ones what each is for. */
 export function Code({ card }: { card: ReplyCard }) {
-  const { width } = useCard()
+  const { width, scale } = useCard()
   const dark = useDark()
   const { lines, notes } = useMemo(() => readCode(card), [card])
   const language =
@@ -54,27 +55,39 @@ export function Code({ card }: { card: ReplyCard }) {
   const tokens = useTokens(lines.map(({ text }) => text).join('\n'), language)
   const [at, setAt] = useState<number | null>(null)
   const beside = width > 620 && notes.length > 0
+  const gutter = Math.max(34, String(Math.max(1, lines.length)).length * 8 + 20)
   const box = useRef<HTMLDivElement>(null)
   const [tops, setTops] = useState<{ at: number[]; height: number }>({ at: [], height: 0 })
   // Each note stands beside its line, or right under the note before when that one is long.
   useLayoutEffect(() => {
     const root = box.current
     if (!root || !beside) return
-    let next = 0
-    const placed = [...root.querySelectorAll<HTMLLIElement>('.rc-code-notes > li')].map((item) => {
-      const line = root.querySelector<HTMLElement>(`.rc-code-line[data-mark='${item.value}']`)
-      const top = Math.max(next, (line?.offsetTop ?? 0) + 1)
-      next = top + item.offsetHeight + 10
-      return top
-    })
-    setTops((old) =>
-      old.height === next &&
-      old.at.length === placed.length &&
-      old.at.every((v, i) => v === placed[i])
-        ? old
-        : { at: placed, height: next },
-    )
-  }, [beside, notes, width])
+    const place = () => {
+      let next = 0
+      const placed = [...root.querySelectorAll<HTMLLIElement>('.rc-code-notes > li')].map(
+        (item) => {
+          const line = root.querySelector<HTMLElement>(`.rc-code-line[data-mark='${item.value}']`)
+          const top = Math.max(next, (line?.offsetTop ?? 0) + 1)
+          next = top + item.offsetHeight + 10
+          return top
+        },
+      )
+      setTops((old) =>
+        old.height === next &&
+        old.at.length === placed.length &&
+        old.at.every((v, i) => v === placed[i])
+          ? old
+          : { at: placed, height: next },
+      )
+    }
+    place()
+    if (typeof ResizeObserver !== 'function') return
+    const observer = new ResizeObserver(place)
+    for (const el of root.querySelectorAll('.rc-code-lines, .rc-code-notes > li')) {
+      observer.observe(el)
+    }
+    return () => observer.disconnect()
+  }, [beside, lines, notes, tokens, width, scale])
   const point = (mark: number | undefined) =>
     mark === undefined
       ? undefined
@@ -92,6 +105,7 @@ export function Code({ card }: { card: ReplyCard }) {
       style={
         {
           '--rc-notes': px(NOTES_WIDTH),
+          '--rc-name': px(gutter),
           minHeight: beside ? `${tops.height}px` : undefined,
         } as CSSProperties
       }
@@ -131,5 +145,40 @@ export function Code({ card }: { card: ReplyCard }) {
         </ol>
       )}
     </div>
+  )
+}
+
+/** Static code block used when reply cards are off, with any notes table kept below it. */
+export function PlainCode({ card }: { card: ReplyCard }) {
+  const raw = (card.raw ?? '').replace(/^\n+|\s+$/g, '')
+  const lines = raw === '' ? [] : raw.split('\n')
+  const hasTable = card.head !== null && card.rows.length > 0
+  const gutter = Math.max(34, String(Math.max(1, lines.length)).length * 8 + 20)
+  return (
+    <>
+      {lines.length > 0 ? (
+        <div
+          className="rc-code"
+          style={
+            {
+              '--rc-name': px(gutter),
+              marginBottom: hasTable ? px(14) : undefined,
+            } as CSSProperties
+          }
+        >
+          <div className="rc-code-lines" data-selectable="">
+            {lines.map((line, i) => (
+              <div key={i} className="rc-code-line">
+                <span aria-hidden>{i + 1}</span>
+                <code>{line || ' '}</code>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : !card.done ? (
+        <WaitRows count={3} height={24} />
+      ) : null}
+      {hasTable && <DataTable card={card} plain />}
+    </>
   )
 }

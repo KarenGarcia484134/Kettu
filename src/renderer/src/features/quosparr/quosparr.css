@@ -356,28 +356,8 @@
 }
 
 .k-q__track {
-  position: relative;
-  height: 7px;
-  width: 100%;
-  border-radius: 999px;
-  background: var(--bg-subtle);
-  overflow: hidden;
-}
-
-.k-q__fill {
-  height: 100%;
-  border-radius: 999px;
-  background: var(--limit-ok);
-  transform-origin: left center;
-  transition: transform var(--duration-base) ease;
-}
-
-.k-q__fill[data-tone='warn'] {
-  background: var(--limit-warn);
-}
-
-.k-q__fill[data-tone='bad'] {
-  background: var(--limit-bad);
+  --bar-height: 7px;
+  --bar-track: var(--bg-subtle);
 }
 
 /* Card footer: reset credits + sparkline */

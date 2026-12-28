@@ -1,3 +1,4 @@
+import type { AtLimitRule, AtLimitSettings } from './at-limit'
 import type { BrowserEngineMode, BrowserIdleDetachMode } from './browser'
 import type { ComputerUseSettings } from './computer-use'
 import {
@@ -16,10 +17,16 @@ import {
 } from './auto-compact'
 import { DEFAULT_BOT_GLOBAL_SETTINGS, type BotGlobalSettings } from './bots'
 import type { IdleArchiveDays } from './idle-archive'
-import type { IdleSessionsSettings } from './idle-release'
+import {
+  DEFAULT_IDLE_COMPACT_LEAD_MINUTES,
+  DEFAULT_IDLE_COMPACT_MIN_PERCENT,
+  type IdleSessionsSettings,
+} from './idle-release'
 import type { KettuBuiltinGroup } from './kettu-builtin'
+import type { ToolLoopAbortCap } from './tool-loop-guard'
 import type { LanguageSetting, Locale } from './locale'
 import type { MarketServer, MarketSkill } from './marketplace'
+import { DEFAULT_MODEL_LINE, type ModelLine } from './model-line'
 import type { ProjectSortMode } from './project-sort'
 import {
   DEFAULT_IN_APP_TOAST_DURATION,
@@ -44,7 +51,11 @@ import {
   type RelayRoutingMode,
 } from './remote/relay'
 import type { ReplyCardMode } from './reply-cards/types'
-import type { CustomShortcutOverrides } from './shortcuts'
+import {
+  DEFAULT_STOP_SESSION_SHORTCUT,
+  type CustomShortcutOverrides,
+  type StopSessionShortcut,
+} from './shortcuts'
 import type { HostWorkspace } from './host-workspaces'
 
 export { MAX_ENABLED_OWN_RELAYS, MAX_SAVED_OWN_RELAYS, type RelayRoutingMode }
@@ -190,8 +201,8 @@ export interface OnboardingState {
 export const NEW_SESSION_LISTS = ['sessions', 'artifacts', 'off'] as const
 export type NewSessionList = (typeof NEW_SESSION_LISTS)[number]
 
-/** What sending while a turn runs does by default: queue it, or steer into the turn. */
-export const RUNNING_SENDS = ['queue', 'steer'] as const
+/** What sending while a turn runs does by default: queue it, steer now, or quick-reply first. */
+export const RUNNING_SENDS = ['queue', 'steer', 'quickReply'] as const
 export type RunningSend = (typeof RUNNING_SENDS)[number]
 
 /** Which tool calls and runs open by default in a session's thread. */
@@ -271,6 +282,27 @@ export function isSessionTitleConstraints(value: unknown): value is string {
 export const ISLAND_STYLES = ['auto', 'notch', 'pill'] as const
 export type IslandStyle = (typeof ISLAND_STYLES)[number]
 
+/**
+ * macOS Dynamic Island target display mode:
+ * - `follow`: follow the focused display (active window / clicks / drags)
+ * - `cursor`: follow whichever display contains the mouse cursor
+ * - `fixed`: pin to a specific macOS CGDirectDisplayID (falls back to `follow` when disconnected)
+ */
+export const ISLAND_DISPLAY_MODES = ['follow', 'cursor', 'fixed'] as const
+export type IslandDisplayMode = (typeof ISLAND_DISPLAY_MODES)[number]
+
+export type IslandDisplay =
+  { mode: 'follow' } | { mode: 'cursor' } | { mode: 'fixed'; displayId: number; name?: string }
+
+export const DEFAULT_ISLAND_DISPLAY: IslandDisplay = { mode: 'follow' }
+
+/** Whether two Dynamic Island display preferences target the same behavior. */
+export function sameIslandDisplay(a: IslandDisplay, b: IslandDisplay): boolean {
+  if (a.mode !== b.mode) return false
+  if (a.mode === 'fixed' && b.mode === 'fixed') return a.displayId === b.displayId
+  return true
+}
+
 export type ReduceMotion = 'system' | 'always'
 
 /** What Reduce motion comes to: power saving stops all motion, whatever the user chose there. */
@@ -348,6 +380,7 @@ export interface SettingsFile {
     archiveInactiveConfirmedDays: IdleArchiveDays | null
     agentPasswords: boolean // agents type passwords and codes the user gave them or the project holds
     strictPermissions: boolean // require confirmation cards for non-dangerous actions (off by default)
+    toolLoopAbortCap: ToolLoopAbortCap | null // opt-in hard abort cap for consecutive identical tool calls (off by default)
     documentProjectFiles: boolean // a document an agent makes in a project is saved there and kept in sync
     replyCards: ReplyCardMode // whether agents draw cards in their replies by themselves
     lightModel: LightModel // replaced whole
@@ -381,6 +414,7 @@ export interface SettingsFile {
   browser: {
     defaultEngine: BrowserEngineMode // built-in by default; sessions may switch on demand
     isolateTabs: boolean // only expose Kettu-created and user-shared external tabs to agents
+    autoCloseTabs: boolean // automatically close temporary agent-opened external tabs when a turn ends
     autoTakeOverOnInteract: boolean // 历史兼容字段（外部浏览器已统一为严格锁屏 + 显式接管，不再自动穿透接管）
     idleDetach: BrowserIdleDetachMode // when to detach external CDP after a turn goes idle
     /** 内置浏览器独立代理配置（默认跟随全局代理，仅作用于内置浏览器会话分区）。 */
@@ -402,6 +436,7 @@ export interface SettingsFile {
     effortStyle: EffortStyle // how the model picker draws adjustable effort levels
     effortGlow: boolean // ambient depth glow at the bottom of the model picker card
     effortTranslated: boolean // effort levels in the interface's language, not as the agent names them
+    modelLine: ModelLine // how a model reads in one line; replaced whole
     uiSize: UiSize // interface text in px (12-16, default 13); every step and row follows it
     textSize: TextSize // the composer in px (12-22, default 15); thread prose a pixel less
     codeSize: CodeSize // code blocks, inline code, editor and diffs in px (10-20, default 12)
@@ -409,6 +444,7 @@ export interface SettingsFile {
     conversationWidth: ConversationWidth // default column width preset for the thread and composer
     codeBlockWrap: boolean // wrap long lines in markdown code blocks by default
     codeBlockExpand: boolean // show long markdown code blocks expanded instead of auto-collapsing
+    newSessionGlow: boolean // the soft light around New session's composer
     reduceMotion: ReduceMotion
     backgroundMotion: boolean // keep animations playing in a visible window without the focus
     // Nothing moves, whatever the two above say, and what an agent writes is drawn in larger steps.
@@ -454,6 +490,8 @@ export interface SettingsFile {
     island: boolean
     // macOS: cutout presentation style — auto-detect, top-attached notch, or floating pill
     islandStyle: IslandStyle
+    // macOS: target display — follow window focus, follow mouse cursor, or pin to a monitor
+    islandDisplay: IslandDisplay
   }
   // 按 Harness 存储：所选可执行文件、默认 Agent 的自定义名称/目录与可见性。
   // name: 默认 Agent 的自定义展示名，缺省时回退为 Harness 原名。
@@ -515,6 +553,8 @@ export interface SettingsFile {
   marketplace: { mcp: MarketServer[]; skills: MarketSkill[]; disabledBuiltinSkills?: string[] }
   // The permission mode each agent's new sessions start in; an agent with none starts as its own.
   startModes: Partial<Record<AgentId, string>>
+  // What each agent's sessions do when its quota runs out; absent agents fall back to legacy flags.
+  atLimit: AtLimitSettings
   // When idle Claude Code sessions let their agent go; outOfView and inView in minutes.
   idleSessions: IdleSessionsSettings
   // 宿主级 Workflow 总开关、并发上限、默认选模型策略与用户自定义模型目录。
@@ -616,6 +656,8 @@ export interface SettingsFile {
     captureArea: string
     // Whether it works while Kettu is in the background too.
     captureAreaGlobal: boolean
+    // Keyboard trigger for stopping a running session ('esc', 'double-esc', 'off', or custom shortcut).
+    stopSession: StopSessionShortcut
   }
   // Client-local saved multi-host workspaces for sidebar switching (not synced across devices).
   hostWorkspaces: HostWorkspace[]
@@ -1438,6 +1480,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     archiveInactiveConfirmedDays: null,
     agentPasswords: false,
     strictPermissions: false,
+    toolLoopAbortCap: null,
     documentProjectFiles: false,
     replyCards: 'auto',
     lightModel: { mode: 'small' },
@@ -1468,6 +1511,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   browser: {
     defaultEngine: 'builtin',
     isolateTabs: true,
+    autoCloseTabs: true,
     autoTakeOverOnInteract: false,
     idleDetach: '60s',
     proxy: { ...DEFAULT_BROWSER_PROXY },
@@ -1485,6 +1529,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     effortStyle: 'morph',
     effortGlow: false,
     effortTranslated: false,
+    modelLine: DEFAULT_MODEL_LINE,
     uiSize: DEFAULT_UI_SIZE,
     textSize: DEFAULT_TEXT_SIZE,
     codeSize: DEFAULT_CODE_SIZE,
@@ -1492,6 +1537,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     conversationWidth: 'standard',
     codeBlockWrap: false,
     codeBlockExpand: false,
+    newSessionGlow: true,
     reduceMotion: 'system',
     backgroundMotion: false,
     powerSaving: false,
@@ -1533,6 +1579,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     badge: true,
     island: true,
     islandStyle: 'auto',
+    islandDisplay: { mode: 'follow' },
   },
   agents: {},
   addedAgents: [],
@@ -1551,7 +1598,17 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   cli: { agents: { ...DEFAULT_CLI_SETTINGS.agents } },
   marketplace: { mcp: [], skills: [] },
   startModes: {},
-  idleSessions: { release: 'auto', outOfView: 5, inView: 30, limit: null, compact: false },
+  atLimit: {},
+  idleSessions: {
+    release: 'auto',
+    outOfView: 5,
+    inView: 30,
+    limit: null,
+    compact: false,
+    compactMinPercent: DEFAULT_IDLE_COMPACT_MIN_PERCENT,
+    compactLeadMinutes: DEFAULT_IDLE_COMPACT_LEAD_MINUTES,
+    compactShortCache: false,
+  },
   workflow: {
     enabled: true,
     maxWorkingSteps: DEFAULT_WORKING_STEPS,
@@ -1611,7 +1668,13 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     stopShortcut: '',
   },
   remoteDesktop: { ...DEFAULT_REMOTE_DESKTOP_SETTINGS },
-  shortcuts: { overrides: {}, toggleWindow: '', captureArea: '', captureAreaGlobal: false },
+  shortcuts: {
+    overrides: {},
+    toggleWindow: '',
+    captureArea: '',
+    captureAreaGlobal: false,
+    stopSession: DEFAULT_STOP_SESSION_SHORTCUT,
+  },
   hostWorkspaces: [],
   cloud: { enabled: true, marketplaceCatalog: false },
   onboarding: { done: false, step: 'welcome' },
@@ -1714,6 +1777,7 @@ export interface SettingsPatch {
   disabledAgents?: AgentId[] // replaced whole
   agentOrder?: AgentId[] // replaced whole
   startModes?: Partial<Record<AgentId, string | null>> // merged by agent; null clears one
+  atLimit?: Partial<Record<AgentId, AtLimitRule | null>> // merged by agent; null clears one
   idleSessions?: Partial<SettingsFile['idleSessions']>
   workflow?: Partial<SettingsFile['workflow']>
   startedSessions?: Partial<SettingsFile['startedSessions']>
@@ -1801,6 +1865,8 @@ export interface HostSettings {
   cli?: CliSettings
   marketplace: SettingsFile['marketplace']
   startModes: SettingsFile['startModes']
+  /** Per-agent quota-exhausted rules; absent from older hosts or test fixtures. */
+  atLimit?: SettingsFile['atLimit']
   idleSessions: SettingsFile['idleSessions']
   workflow: SettingsFile['workflow']
   startedSessions: SettingsFile['startedSessions']
@@ -1835,6 +1901,7 @@ export interface HostSettings {
   agentPasswords: boolean // agents may type passwords and codes, at a terminal's password prompt too
   /** Require confirmation cards for non-dangerous guardrails; defaults to false when omitted. */
   strictPermissions?: boolean
+  toolLoopAbortCap?: ToolLoopAbortCap | null
   documentProjectFiles?: boolean // a new document of an agent's is saved into its project and synced
   lightModel: LightModel // which model Kettu's own requests ask
   localizeUpstreamTitles?: boolean // localize upstream English session titles for non-English UI
@@ -1862,48 +1929,12 @@ export interface HostSettings {
   checkAgentUpdates?: boolean
 }
 
-/**
- * Whether this computer may read the public Kettu Marketplace catalog: always when Kettu cloud
- * is on, or in Local mode when the user turned on the anonymous read-only catalog switch.
- */
-export function marketplaceCatalogEnabled(
-  cloud: Partial<SettingsFile['cloud']> | undefined,
-): boolean {
-  if (!cloud) return true
-  return cloud.enabled !== false || cloud.marketplaceCatalog === true
-}
-
-/**
- * Whether the desktop user has chosen Local or Account mode during first-run onboarding (or
- * already completed onboarding). While false, the desktop app must not contact Kettu's servers
- * or check for updates.
- */
-export function isOnboardingModeSelected(
-  onboarding: Partial<OnboardingState> | undefined,
-): boolean {
-  if (!onboarding) return true
-  return onboarding.done === true || onboarding.step === 'sign-in' || onboarding.step === 'agents'
-}
-
-/**
- * Effective Kettu cloud state for the desktop app: only active once a mode has been selected in
- * onboarding (or onboarding is done) and `cloud.enabled` is true.
- */
-export function effectiveDesktopCloudEnabled(
-  settings: Pick<SettingsFile, 'cloud' | 'onboarding'>,
-): boolean {
-  return isOnboardingModeSelected(settings.onboarding) && settings.cloud.enabled
-}
-
-/**
- * Effective public Marketplace catalog state for the desktop app: stays off until onboarding
- * selects a mode, then follows `marketplaceCatalogEnabled`.
- */
-export function effectiveDesktopMarketplaceCatalogEnabled(
-  settings: Pick<SettingsFile, 'cloud' | 'onboarding'>,
-): boolean {
-  return isOnboardingModeSelected(settings.onboarding) && marketplaceCatalogEnabled(settings.cloud)
-}
+export {
+  effectiveDesktopCloudEnabled,
+  effectiveDesktopMarketplaceCatalogEnabled,
+  isOnboardingModeSelected,
+  marketplaceCatalogEnabled,
+} from './settings-cloud'
 
 /** Whether Kettu injects its managed permission modes into interactive Pi sessions (off by default). */
 export function piPermissionModesEnabled(
@@ -1913,8 +1944,9 @@ export function piPermissionModesEnabled(
 }
 
 /**
- * Context-window share (%) at which Kettu proactively sends `/compact` on idle Antigravity turns.
- * Returns `null` when explicitly disabled (`false`), or the default `85` when omitted.
+ * Context-window share (%) at which Kettu automatically sends `/compact` after a completed
+ * Antigravity turn. Returns `null` when explicitly disabled (`false`), or the default `85` when
+ * omitted.
  */
 export function antigravityAutoCompactThreshold(
   settings:

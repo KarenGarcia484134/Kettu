@@ -129,6 +129,12 @@ class Refusal extends Error {
   }
 }
 
+function checkHtml(input: unknown): string {
+  const check = validateGenUiHtml(input)
+  if (!check.ok) throw new Refusal(`Invalid html: ${check.error}`)
+  return check.value
+}
+
 function reply(text: string, data: Record<string, unknown>): CallToolResult {
   return {
     content: [{ type: 'text', text }],
@@ -289,9 +295,7 @@ export class GenUiTools {
       if (!specCheck.ok) throw new Refusal(`Invalid spec: ${specCheck.error}`)
       spec = specCheck.value
     } else {
-      const htmlCheck = validateGenUiHtml(input.html)
-      if (!htmlCheck.ok) throw new Refusal(`Invalid html: ${htmlCheck.error}`)
-      html = htmlCheck.value
+      html = checkHtml(input.html)
       const heightCheck = validateGenUiHeight(input.height)
       if (!heightCheck.ok) throw new Refusal(`Invalid height: ${heightCheck.error}`)
       height = heightCheck.value
@@ -400,9 +404,7 @@ export class GenUiTools {
       update.spec = specCheck.value
     }
     if (input.html !== undefined) {
-      const htmlCheck = validateGenUiHtml(input.html)
-      if (!htmlCheck.ok) throw new Refusal(`Invalid html: ${htmlCheck.error}`)
-      update.html = htmlCheck.value
+      update.html = checkHtml(input.html)
     }
     if (input.height !== undefined) {
       const heightCheck = validateGenUiHeight(input.height)

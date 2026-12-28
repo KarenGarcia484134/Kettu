@@ -1,5 +1,4 @@
 import { execFile } from 'node:child_process'
-import { watch } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -15,6 +14,7 @@ import type {
   QuosparrReadResult,
   QuosparrSnapshot,
 } from '@shared/quosparr'
+import { watchUntilGone } from '../watch-until-gone'
 
 const SNAPSHOT_FILE = 'widget-snapshot.json'
 const COST_FILE = 'api-equivalent-cost.json'
@@ -22,6 +22,7 @@ const STALE_MS = 60 * 60_000
 const REFRESH_MS = 2500
 const REFRESH_POLL_MS = 250
 const WATCH_DEBOUNCE_MS = 500
+// eslint-disable-next-line kettu/child-env -- local macOS pgrep/open only
 const run = promisify(execFile)
 
 type FileProvider = Omit<QuosparrProvider, 'quota' | 'dailyTokens'> & {
@@ -276,7 +277,7 @@ export function quosparrAntigravityLimits(snapshot: QuosparrSnapshot | null): {
 export function watchQuosparrSnapshot(quosparrDir: string, onChange: () => void): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    const watcher = watch(quosparrDir, { persistent: false }, (_event, filename) => {
+    const watcher = watchUntilGone(quosparrDir, { persistent: false }, (_event, filename) => {
       if (filename !== SNAPSHOT_FILE) return
       clearTimeout(timer)
       timer = setTimeout(onChange, WATCH_DEBOUNCE_MS)

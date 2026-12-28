@@ -508,6 +508,7 @@ function requestCockpit(
   timeoutMs: number,
 ): Promise<Fields> {
   return new Promise((resolve, reject) => {
+    // eslint-disable-next-line kettu/one-way-out -- connects only to local 127.0.0.1 Cockpit Tools IPC
     const socket = new globalThis.WebSocket(`ws://127.0.0.1:${port}`)
     let sent = false
     const close = (): void => {
@@ -827,10 +828,12 @@ export class CockpitAccounts {
         warnings,
         'The Codex account has no saved access token. Sign in again in Cockpit Tools.',
       )
+    } else if (!this.options.fetchFn) {
+      this.warn(warnings, 'Network fetch is unavailable for Codex reset credit redemption')
     } else {
       refreshCredits = true
       try {
-        const response = await (this.options.fetchFn ?? globalThis.fetch)(`${CREDIT_URL}/consume`, {
+        const response = await this.options.fetchFn(`${CREDIT_URL}/consume`, {
           method: 'POST',
           redirect: 'error',
           signal: AbortSignal.timeout(AUTOMATION_MS),
@@ -1231,18 +1234,21 @@ export class CockpitAccounts {
       }
       const readAt = Date.now()
       const gen = this.creditGen.get(card.id) ?? 0
-      try {
-        const response = await (this.options.fetchFn ?? globalThis.fetch)(CREDIT_URL, {
-          method: 'GET',
-          redirect: 'error',
-          signal: AbortSignal.timeout(Math.min(AUTOMATION_MS, remainingMs)),
-          headers: creditHeaders(creditAccessToken, chatgptAccountId),
-        })
-        const result = response.ok ? record(await response.json()) : undefined
-        const rows = result?.credits ?? record(result?.data)?.credits
-        if (Array.isArray(rows)) details = creditDetails(rows, Date.now())
-      } catch {
-        // Keep the quota count when individual credit details cannot be read.
+      const fetchFn = this.options.fetchFn
+      if (fetchFn) {
+        try {
+          const response = await fetchFn(CREDIT_URL, {
+            method: 'GET',
+            redirect: 'error',
+            signal: AbortSignal.timeout(Math.min(AUTOMATION_MS, remainingMs)),
+            headers: creditHeaders(creditAccessToken, chatgptAccountId),
+          })
+          const result = response.ok ? record(await response.json()) : undefined
+          const rows = result?.credits ?? record(result?.data)?.credits
+          if (Array.isArray(rows)) details = creditDetails(rows, Date.now())
+        } catch {
+          // Keep the quota count when individual credit details cannot be read.
+        }
       }
       const latest = this.creditCache.get(card.id)
       if ((this.creditGen.get(card.id) ?? 0) !== gen) {

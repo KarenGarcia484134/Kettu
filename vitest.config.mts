@@ -78,7 +78,11 @@ export default defineConfig({
         extends: true,
         test: {
           name: 'unit',
-          include: ['src/**/*.test.ts', 'tools/lint/eslint-plugin.test.mjs'],
+          include: [
+            'src/**/*.test.ts',
+            'tools/lint/eslint-plugin.test.mjs',
+            'tools/harness-checks/drift-logic.test.mjs',
+          ],
           exclude: [
             '**/node_modules/**',
             '**/.git/**',

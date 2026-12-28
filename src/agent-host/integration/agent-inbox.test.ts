@@ -488,6 +488,7 @@ it('reconciles persisted open auto-failed inbox cards for superseded turns and m
       {
         version: 1,
         legacyAutoReportsArchivedAt: finishedAt - 10_000,
+        inboxOnlySentCleanedAt: finishedAt - 10_000,
         items: [
           {
             id: 'ibx-stale-superseded',
@@ -543,13 +544,18 @@ it('reconciles persisted open auto-failed inbox cards for superseded turns and m
   const openAfter = (await nextWindow.request('agentInbox.list', { status: 'open' })).items
   expect(openAfter.map((item) => item.id)).toEqual(['ibx-keep-handoff'])
 
-  const doneAfter = (await nextWindow.request('agentInbox.list', { status: 'done' })).items
+  const doneAfter = (
+    await nextWindow.request('agentInbox.list', { status: 'done', finished: true })
+  ).items
   expect(doneAfter.find((item) => item.id === 'ibx-stale-superseded')?.done?.outcome).toBe(
     'Superseded by a newer turn',
   )
   expect(doneAfter.find((item) => item.id === 'ibx-stale-missing-task')?.done?.outcome).toBe(
     'Task removed',
   )
+  // Legacy clients without finished: true still see task failures, but not session auto failures.
+  const legacyDoneAfter = (await nextWindow.request('agentInbox.list', { status: 'done' })).items
+  expect(legacyDoneAfter.map((item) => item.id)).toEqual(['ibx-stale-missing-task'])
 })
 
 it('keeps a thousand open items over a restart, in pages and for a client that reads none', async () => {
@@ -612,4 +618,513 @@ it('keeps a thousand open items over a restart, in pages and for a client that r
 
   const reopened = await client.request('agentInbox.reopen', { id: done[0]!.id })
   expect(reopened.item.status).toBe('open')
+})
+
+it('keeps ordinary user sessions out of Inbox while preserving turn-ended notices, sidebar unread, finished: true compatibility, and bidirectional read sync', async () => {
+  const { host, window, id } = await readySession()
+  const modernPhone = host.connect({
+    id: 'ios-inbox-1',
+    name: 'iPhone',
+    imageRefs: true,
+    structuredDiff: true,
+  })
+  const legacyPhone = host.connect({
+    id: 'ios-legacy-1',
+    name: 'Old iPhone',
+    imageRefs: true,
+    structuredDiff: true,
+  })
+  const pairedComputer = host.connect({
+    id: 'mac-peer-1',
+    name: 'Paired Mac',
+    browser: true,
+    imageRefs: true,
+    structuredDiff: true,
+  })
+
+  // Modern clients still send finished: true; legacy clients omit it.
+  expect(await modernPhone.request('agentInbox.list', { status: 'all', finished: true })).toEqual({
+    items: [],
+    muted: [],
+  })
+  expect(
+    await pairedComputer.request('agentInbox.list', { status: 'all', finished: true }),
+  ).toEqual({
+    items: [],
+    muted: [],
+  })
+  expect(await legacyPhone.request('agentInbox.list', { status: 'all' })).toEqual({
+    items: [],
+    muted: [],
+  })
+
+  // 1. Hide the ordinary user session -> finished turn adds NOTHING to Inbox, yet still sets
+  // sidebar unread and emits host:attention('turn-ended').
+  await window.request('sessions.show', { sessionIds: [] })
+  host.sent.length = 0
+  await window.request('sessions.prompt', {
+    sessionId: id,
+    content: [{ type: 'text', text: '/basic-turn' }],
+  })
+  await window.untilStatus(id, 'ready')
+
+  expect(
+    (await modernPhone.request('agentInbox.list', { status: 'all', finished: true })).items,
+  ).toEqual([])
+  expect((await legacyPhone.request('agentInbox.list', { status: 'all' })).items).toEqual([])
+  expect(window.summary(id)?.attention).toBe('unread')
+  expect(
+    host.sent.some(
+      (msg) => msg.type === 'host:attention' && msg.kind === 'turn-ended' && msg.sessionId === id,
+    ),
+  ).toBe(true)
+
+  // 2. Hidden ordinary user session failure also adds NOTHING to Inbox.
+  await window.request('sessions.prompt', {
+    sessionId: id,
+    content: [{ type: 'text', text: '/error' }],
+  })
+  await window.untilStatus(id, 'ready')
+  expect(
+    (await modernPhone.request('agentInbox.list', { status: 'all', finished: true })).items,
+  ).toEqual([])
+
+  // 3. Agent-posted messages via post_inbox appear for both modern and legacy clients and sync
+  // read state bidirectionally without loops.
+  const postedA = await callMcpTool(host, id, 'post_inbox', {
+    kind: 'report',
+    title: 'First deliverable ready',
+  })
+  const firstId = String(postedA.structuredContent?.id)
+  const postedB = await callMcpTool(host, id, 'post_inbox', {
+    kind: 'hand_off',
+    title: 'Submit build to store',
+  })
+  const secondId = String(postedB.structuredContent?.id)
+
+  expect(
+    (await modernPhone.request('agentInbox.list', { status: 'open', finished: true })).items.map(
+      (i) => i.id,
+    ),
+  ).toEqual([secondId, firstId])
+  expect(
+    (await legacyPhone.request('agentInbox.list', { status: 'open' })).items.map((i) => i.id),
+  ).toEqual([secondId, firstId])
+
+  // Opening the session marks all of its inbox messages read.
+  modernPhone.events.length = 0
+  await window.request('sessions.show', { sessionIds: [id], opened: [id] })
+  const afterOpen = (
+    await modernPhone.request('agentInbox.list', { status: 'open', finished: true })
+  ).items
+  expect(afterOpen.every((i) => i.unread === false)).toBe(true)
+  expect(window.summary(id)?.attention).not.toBe('unread')
+
+  // Marking the session unread marks its newest inbox message unread, once.
+  modernPhone.events.length = 0
+  await window.request('sessions.markUnread', { sessionId: id, unread: true })
+  expect(window.summary(id)?.attention).toBe('unread')
+  const afterMarkSessionUnread = (
+    await modernPhone.request('agentInbox.list', { status: 'open', finished: true })
+  ).items
+  const markedItem = afterMarkSessionUnread.find((i) => i.unread === true)
+  expect(markedItem).toBeDefined()
+  const unreadInboxEvents = inboxEvents(modernPhone).filter((e) => e.item?.id === markedItem!.id)
+  expect(unreadInboxEvents).toHaveLength(1)
+
+  // Reading the inbox message clears the session's unread mark without looping back.
+  modernPhone.events.length = 0
+  await modernPhone.request('agentInbox.markRead', { id: markedItem!.id, unread: false })
+  expect(window.summary(id)?.attention).toBe('none')
+  expect(inboxEvents(modernPhone).filter((e) => e.item?.id === markedItem!.id)).toHaveLength(1)
+
+  // Marking the inbox message unread marks the session unread too.
+  await modernPhone.request('agentInbox.markRead', { id: secondId, unread: true })
+  expect(window.summary(id)?.attention).toBe('unread')
+
+  // markAllRead clears both inbox and session unread marks.
+  const allRead = await pairedComputer.request('agentInbox.markAllRead', {})
+  expect(allRead.count).toBeGreaterThanOrEqual(1)
+  expect(window.summary(id)?.attention).toBe('none')
+  expect(
+    (await modernPhone.request('agentInbox.list', { status: 'open', finished: true })).items.every(
+      (i) => i.unread === false,
+    ),
+  ).toBe(true)
+})
+
+it('supports mute, removeSender, restoreSender, and merges/closes routine failures across runs', async () => {
+  const { host, window, id } = await readySession()
+  const phone = host.connect({
+    id: 'ios-mute-1',
+    name: 'iPhone',
+    imageRefs: true,
+    structuredDiff: true,
+  })
+  const peer = host.connect({
+    id: 'mac-mute-1',
+    name: 'Paired Mac',
+    browser: true,
+    imageRefs: true,
+    structuredDiff: true,
+  })
+
+  await phone.request('agentInbox.list', { status: 'all', finished: true })
+  await peer.request('agentInbox.list', { status: 'all', finished: true })
+  await window.request('sessions.show', { sessionIds: [] })
+
+  const sender = { kind: 'session' as const, id }
+
+  // Mute over the phone channel.
+  const mutedRes = await phone.request('agentInbox.mute', { sender, muted: true })
+  expect(mutedRes.muted).toEqual([sender])
+  await peer.until(() =>
+    inboxEvents(peer).some((e) => Array.isArray(e.muted) && e.muted.length === 1),
+  )
+
+  // Hidden turn finishes while muted: no unread dot, no turn-ended host:attention, no auto inbox item.
+  host.sent.length = 0
+  await window.request('sessions.prompt', {
+    sessionId: id,
+    content: [{ type: 'text', text: '/status' }],
+  })
+  await window.untilStatus(id, 'ready')
+
+  expect(window.summary(id)?.attention).toBe('none')
+  expect(
+    host.sent.some(
+      (msg) =>
+        msg.type === 'host:attention' &&
+        (msg.kind === 'turn-ended' || msg.kind === 'error') &&
+        msg.sessionId === id,
+    ),
+  ).toBe(false)
+
+  // Explicit post_inbox while muted is stored as read.
+  await callMcpTool(host, id, 'post_inbox', {
+    kind: 'hand_off',
+    title: 'Muted explicit hand-off',
+  })
+  const afterMutedPost = await phone.request('agentInbox.list', { status: 'open', finished: true })
+  expect(afterMutedPost.items).toHaveLength(1)
+  expect(afterMutedPost.items[0]?.unread).toBe(false)
+
+  // Permission requests are NOT affected by mute.
+  host.sent.length = 0
+  await window.request('sessions.prompt', {
+    sessionId: id,
+    content: [{ type: 'text', text: '/permission' }],
+  })
+  await window.untilStatus(id, 'awaiting_permission')
+  expect(window.summary(id)?.attention).toBe('permission')
+  expect(
+    host.sent.some(
+      (msg) => msg.type === 'host:attention' && msg.kind === 'permission' && msg.sessionId === id,
+    ),
+  ).toBe(true)
+  await window.request('sessions.cancel', { sessionId: id })
+  await window.untilStatus(id, 'ready')
+
+  // Remove and restore sender over the paired computer channel; mute stays intact.
+  const removed = await peer.request('agentInbox.removeSender', { sender })
+  expect(removed.removedIds).toHaveLength(1)
+  expect(removed.undoUntil).toBeGreaterThan(Date.now())
+  expect((await phone.request('agentInbox.list', { status: 'all', finished: true })).items).toEqual(
+    [],
+  )
+  expect((await phone.request('agentInbox.list', { status: 'all', finished: true })).muted).toEqual(
+    [sender],
+  )
+
+  const restored = await peer.request('agentInbox.restoreSender', { sender })
+  expect(restored.items).toHaveLength(1)
+  expect(restored.items[0]?.id).toBe(removed.removedIds[0])
+
+  // Side chat never posts to Inbox even when hidden.
+  const { id: sideId } = await window.request('sessions.sideOpen', { sessionId: id })
+  window.events.length = 0
+  await window.request('sessions.prompt', {
+    sessionId: sideId,
+    content: [{ type: 'text', text: '/status' }],
+  })
+  await window.until(() =>
+    window.events.some(
+      (e) => e.type === 'session.side' && e.summary.id === sideId && e.summary.status === 'ready',
+    ),
+  )
+  const itemsAfterSide = (await phone.request('agentInbox.list', { status: 'all', finished: true }))
+    .items
+  expect(itemsAfterSide.some((i) => i.sessionId === sideId)).toBe(false)
+
+  // Clean routine run posts nothing to Inbox.
+  const createdRoutine = await window.request('routines.create', {
+    name: 'Nightly Inbox Check',
+    agentId: 'fake-agent',
+    projectPath: host.project,
+    prompt: '/status',
+    options: [],
+    trigger: { kind: 'schedule', schedule: { kind: 'every', minutes: 60, from: Date.now() } },
+    scope: { level: 'read', web: false },
+    timeLimitMinutes: 15,
+    keptRunSessions: 10,
+  })
+  const okRun = await window.request('routines.runNow', { routineId: createdRoutine.id })
+  await window.until(() =>
+    window.events.some(
+      (e) => e.type === 'routine.run' && e.run.id === okRun.id && e.run.status === 'succeeded',
+    ),
+  )
+  expect(
+    (await phone.request('agentInbox.list', { status: 'all', finished: true })).items.filter(
+      (i) => i.sender?.kind === 'routine' && i.sender.id === createdRoutine.id,
+    ),
+  ).toEqual([])
+
+  // Three failed runs of the routine merge into one open failure with times: 3; reading clears unread.
+  await window.request('routines.update', {
+    routineId: createdRoutine.id,
+    changes: { prompt: '/error' },
+  })
+  let lastFailRunId = ''
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const failRun = await window.request('routines.runNow', { routineId: createdRoutine.id })
+    lastFailRunId = failRun.id
+    await window.until(() =>
+      window.events.some(
+        (e) => e.type === 'routine.run' && e.run.id === failRun.id && e.run.status === 'failed',
+      ),
+    )
+  }
+  const routineItems = (
+    await phone.request('agentInbox.list', { status: 'open', finished: true })
+  ).items.filter((i) => i.sender?.kind === 'routine' && i.sender.id === createdRoutine.id)
+  expect(routineItems).toHaveLength(1)
+  const routineItem = routineItems[0]!
+  expect(routineItem).toMatchObject({
+    kind: 'failed',
+    times: 3,
+    unread: true,
+    status: 'open',
+  })
+  expect(window.summary(routineItem.sessionId)?.attention).toBe('error')
+
+  const markedRead = await phone.request('agentInbox.markRead', {
+    id: routineItem.id,
+    unread: false,
+  })
+  expect(markedRead.item.unread).toBe(false)
+  const runsAfterRead = await window.request('routines.runs', { routineId: createdRoutine.id })
+  expect(runsAfterRead.runs.find((r) => r.id === lastFailRunId)?.status).toBe('failed')
+
+  // Next good run closes the open failure as Resolved and adds no report.
+  await window.request('routines.update', {
+    routineId: createdRoutine.id,
+    changes: { prompt: '/status' },
+  })
+  const recoverRun = await window.request('routines.runNow', { routineId: createdRoutine.id })
+  await window.until(() =>
+    window.events.some(
+      (e) => e.type === 'routine.run' && e.run.id === recoverRun.id && e.run.status === 'succeeded',
+    ),
+  )
+  expect(
+    (await phone.request('agentInbox.list', { status: 'open', finished: true })).items.filter(
+      (i) => i.sender?.kind === 'routine' && i.sender.id === createdRoutine.id,
+    ),
+  ).toEqual([])
+  const closedFailure = (
+    await phone.request('agentInbox.list', { status: 'done', finished: true })
+  ).items.find((i) => i.id === routineItem.id)
+  expect(closedFailure).toMatchObject({
+    status: 'done',
+    times: 3,
+    done: { answer: 'archive', label: 'Resolved', outcome: 'Resolved by a later run' },
+  })
+})
+
+it('handles multi-item post_inbox with partial answers, combined session prompt, duplicate guard, and legacy text reply', async () => {
+  const { host, window, id } = await readySession()
+
+  const posted = await callMcpTool(host, id, 'post_inbox', {
+    kind: 'hand_off',
+    title: '3 feedback items for you',
+    context: 'Reviewed 41 items; 3 need your call.',
+    items: [
+      {
+        id: 'dst',
+        title: 'Reminder fires early after DST',
+        tag: 'Impact',
+        context: 'In `src/reminders/schedule.ts`.',
+        choices: [
+          { id: 'now', title: 'Fix now', recommended: true },
+          { id: 'later', title: 'Move to 1.5' },
+        ],
+      },
+      {
+        id: 'crash',
+        title: 'Crash importing 5,000 rows',
+        choices: [
+          { id: 'merge', title: 'Merge into #212', recommended: true },
+          { id: 'new', title: 'Open separate issue' },
+        ],
+      },
+      {
+        id: 'weekly',
+        title: 'Weekly view on home',
+        choices: [
+          { id: 'opt', title: 'Make it an option', recommended: true },
+          { id: 'skip', title: 'Skip' },
+        ],
+      },
+    ],
+  })
+  expect(posted.isError).toBeUndefined()
+  const itemId = String(posted.structuredContent?.id)
+
+  const listed = await window.request('agentInbox.list', { status: 'open' })
+  const created = listed.items.find((i) => i.id === itemId)!
+  expect(created.intro).toBe('Reviewed 41 items; 3 need your call.')
+  expect(created.context).toContain('1. **Reminder fires early after DST** (Impact)')
+  expect(created.items).toHaveLength(3)
+
+  // Partial answer of 2 items sends one combined follow-up prompt and keeps the message open.
+  const partialRes = await window.request('agentInbox.answer', {
+    id: itemId,
+    answer: {
+      items: [
+        { itemId: 'dst', choiceId: 'now' },
+        { itemId: 'crash', text: 'Repro with 10k rows first' },
+      ],
+      text: 'Start with DST',
+    },
+  })
+  expect(partialRes.item.status).toBe('open')
+  expect(partialRes.item.items?.[0]?.answered?.label).toBe('Fix now')
+  expect(partialRes.item.items?.[1]?.answered?.label).toBe('Repro with 10k rows first')
+  expect(partialRes.item.items?.[2]?.answered).toBeUndefined()
+
+  await window.until(() =>
+    window.entries(id).some((entry) => {
+      if (entry.kind !== 'user' || entry.from?.event?.kind !== 'inbox_answer') return false
+      const text = entry.content.map((p) => (p.type === 'text' ? p.text : '')).join('\n')
+      return (
+        text.includes('Reminder fires early after DST: Fix now') &&
+        text.includes('Crash importing 5,000 rows: Repro with 10k rows first') &&
+        text.includes('User note: Start with DST')
+      )
+    }),
+  )
+  await window.untilStatus(id, 'ready')
+
+  // Re-answering an already answered sub-item fails with ALREADY_ANSWERED.
+  let dupErr: unknown
+  try {
+    await window.request('agentInbox.answer', {
+      id: itemId,
+      answer: { items: [{ itemId: 'dst', choiceId: 'later' }] },
+    })
+  } catch (caught) {
+    dupErr = caught
+  }
+  expect(dupErr).toBeInstanceOf(PortRequestError)
+  expect((dupErr as PortRequestError).data).toMatchObject({ reason: ALREADY_ANSWERED })
+
+  // Answering the remaining sub-item settles the whole item as done.
+  const finalRes = await window.request('agentInbox.answer', {
+    id: itemId,
+    answer: { items: [{ itemId: 'weekly', choiceId: 'opt' }] },
+  })
+  expect(finalRes.item.status).toBe('done')
+  await window.untilStatus(id, 'ready')
+
+  // Legacy client single-sentence reply settles a multi-item message in one shot.
+  const legacyPosted = await callMcpTool(host, id, 'post_inbox', {
+    kind: 'hand_off',
+    title: '2 quick questions',
+    items: [
+      { id: 'q1', title: 'Q1', choices: [{ id: 'a', title: 'A' }] },
+      { id: 'q2', title: 'Q2', choices: [{ id: 'b', title: 'B' }] },
+    ],
+  })
+  const legacyId = String(legacyPosted.structuredContent?.id)
+  const legacyDone = await window.request('agentInbox.answer', {
+    id: legacyId,
+    answer: { text: 'Go with A and B' },
+  })
+  expect(legacyDone.item.status).toBe('done')
+  await window.untilStatus(id, 'ready')
+
+  // A `report` (or `failed`) with 3 items stays open after answering 1 item and letting the
+  // continuation turn finish, leaving the remaining 2 items answerable.
+  const reportPosted = await callMcpTool(host, id, 'post_inbox', {
+    kind: 'report',
+    title: 'Three follow-ups to decide',
+    context: 'Finished the audit; three choices remain.',
+    items: [
+      {
+        id: 'r1',
+        title: 'First report item',
+        choices: [
+          { id: 'fix', title: 'Fix now', recommended: true },
+          { id: 'later', title: 'Later' },
+        ],
+      },
+      {
+        id: 'r2',
+        title: 'Second report item',
+        choices: [
+          { id: 'keep', title: 'Keep' },
+          { id: 'drop', title: 'Drop' },
+        ],
+      },
+      {
+        id: 'r3',
+        title: 'Third report item',
+        choices: [
+          { id: 'ship', title: 'Ship' },
+          { id: 'hold', title: 'Hold' },
+        ],
+      },
+    ],
+  })
+  expect(reportPosted.isError).toBeUndefined()
+  const reportItemId = String(reportPosted.structuredContent?.id)
+
+  const reportPartial = await window.request('agentInbox.answer', {
+    id: reportItemId,
+    answer: { items: [{ itemId: 'r1', choiceId: 'fix' }] },
+  })
+  expect(reportPartial.item.status).toBe('open')
+
+  // Wait for the continuation turn triggered by the partial answer to run and finish cleanly.
+  await window.until(() =>
+    window.entries(id).some((entry) => {
+      if (entry.kind !== 'user' || entry.from?.event?.kind !== 'inbox_answer') return false
+      return entry.content.some(
+        (part) => part.type === 'text' && part.text.includes('First report item: Fix now'),
+      )
+    }),
+  )
+  await window.untilStatus(id, 'ready')
+
+  // The report must STILL be open with r1 answered and r2/r3 still unanswered and answerable.
+  const openAfterTurn = await window.request('agentInbox.list', { status: 'open' })
+  const stillOpen = openAfterTurn.items.find((entry) => entry.id === reportItemId)
+  expect(stillOpen).toBeDefined()
+  expect(stillOpen?.status).toBe('open')
+  expect(stillOpen?.items?.[0]?.answered?.label).toBe('Fix now')
+  expect(stillOpen?.items?.[1]?.answered).toBeUndefined()
+  expect(stillOpen?.items?.[2]?.answered).toBeUndefined()
+
+  const reportFinal = await window.request('agentInbox.answer', {
+    id: reportItemId,
+    answer: {
+      items: [
+        { itemId: 'r2', choiceId: 'keep' },
+        { itemId: 'r3', choiceId: 'ship' },
+      ],
+    },
+  })
+  expect(reportFinal.item.status).toBe('done')
+  await window.untilStatus(id, 'ready')
 })

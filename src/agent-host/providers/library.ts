@@ -46,10 +46,12 @@ import {
   type ProviderTestResult,
   type ProviderUpdatePatch,
 } from '@shared/providers'
+import { CodexKnownModels, type CodexKnownModelsDeps } from '../codex/known-models'
 import { HostError } from '../errors'
 import { t } from '../i18n'
 import type { Fetch } from '../proxy-fetch'
 import { UnreadableEntries, type UnreadableEntry } from '../unreadable'
+import { sameProviderBalanceContent } from '../agent-manager/status-dedup'
 import { detectProviderBalance, hasBalanceReader, readProviderBalance } from './balance'
 import { probeProviderQuota } from './quota'
 import type { ProviderLibraryService } from './index'
@@ -77,6 +79,7 @@ import {
 } from './model-facts'
 import { ModelFactsFeed } from './model-facts-feed'
 import { fetchProviderModels, testProviderConnection } from './probe'
+import { createProviderProbeFetch } from './probe-fetch'
 import { refuseTakenModelIds } from './model-additions'
 import { markEdits, syncedModels } from './model-edits'
 import {
@@ -94,7 +97,13 @@ import {
   type StoredProvider,
   type StoredProvidersFile,
 } from './stored-file'
-import { mergeUpstreamModels, type MergeUpstreamOptions } from './upstream-models'
+import { withoutRedundantDisguisedIds } from './disguised-ids'
+import {
+  applySyncedModels,
+  mergeUpstreamModels,
+  reconcileModelSync,
+  type MergeUpstreamOptions,
+} from './upstream-models'
 
 /** How long a balance is not asked for again unless the user asks. */
 export const BALANCE_FRESH_MS = 2 * 60_000
@@ -154,6 +163,9 @@ interface ModelsRefreshOutcome {
 
 const UNCHANGED: ModelsRefreshOutcome = { changed: false }
 
+/** Gets the new ids of a provider's models by the old ones. */
+type ModelsRenamedListener = (providerId: string, models: Readonly<Record<string, string>>) => void
+
 interface StoredManifestCache {
   version: 1
   readAt: number
@@ -180,6 +192,8 @@ export interface ProviderLibraryDeps {
   readRetryMs?: readonly number[]
   now?: () => number
   log?: (level: 'info' | 'warn' | 'error', message: string) => void
+  /** Where the installed Codex is asked which models it knows. */
+  codex?: Pick<CodexKnownModelsDeps, 'platform' | 'agents' | 'run'>
 }
 
 function slugifyProviderId(raw: string): string {
@@ -274,6 +288,7 @@ export class ProviderLibrary implements ProviderLibraryService {
   private readonly manifestUrl: string
   private readonly fetchFn: Fetch
   readonly modelFacts: ModelFactsFeed
+  readonly codexModels: CodexKnownModels
   readonly unreadable: UnreadableEntries
   private readonly readRetryMs: readonly number[]
   private readonly now: () => number
@@ -318,6 +333,7 @@ export class ProviderLibrary implements ProviderLibraryService {
   private keysPlainText = false
   private readonly listeners = new Set<() => void>()
   private readonly checkedListeners = new Set<() => void>()
+  private readonly renamedListeners = new Set<ModelsRenamedListener>()
   private writeQueue: Promise<void> = Promise.resolve()
 
   private getConfigGeneration(providerId: string): number {
@@ -354,7 +370,7 @@ export class ProviderLibrary implements ProviderLibraryService {
     this.bundledManifest = deps.bundledManifest ?? loadBundledProviderManifest()
     this.manifestKeys = deps.manifestKeys ?? PROVIDERS_MANIFEST_KEYS
     this.manifestUrl = deps.manifestUrl ?? PROVIDERS_MANIFEST_URL
-    this.fetchFn = deps.fetch ?? hostFetch
+    this.fetchFn = createProviderProbeFetch(deps.fetch ?? hostFetch)
     this.readRetryMs = deps.readRetryMs ?? READ_RETRY_MS
     this.now = deps.now ?? (() => Date.now())
     this.log = deps.log ?? (() => {})
@@ -368,6 +384,15 @@ export class ProviderLibrary implements ProviderLibraryService {
       wanted: () => this.entries.size > 0,
       save: (file, kept) => writeAtomicJson(file, kept),
       changed: () => this.takeUpModelFacts(),
+    })
+    this.codexModels = new CodexKnownModels({
+      platform: deps.codex?.platform ?? process.platform,
+      agents: () => deps.codex?.agents(),
+      ...(deps.codex?.run ? { run: deps.codex.run } : {}),
+      now: this.now,
+      wanted: () =>
+        [...this.entries.values()].some(({ models }) => models.some((one) => one.contextFilled)),
+      changed: () => this.tellChecked(),
     })
   }
 
@@ -763,7 +788,10 @@ export class ProviderLibrary implements ProviderLibraryService {
       quotaSpec: cloneQuotaSpec(stored.quotaSpec),
       budget: stored.budget ? { ...stored.budget } : null,
       status: structuredClone(stored.status),
-      models: structuredClone(stored.models).map((model) => withMakerFacts(model)),
+      models: structuredClone(stored.models).map((model) => ({
+        ...withMakerFacts(model),
+        ...(this.codexModels.keepsWindow(model) ? { codexKeepsWindow: true as const } : {}),
+      })),
       ...(stored.modelsPicked ? { modelsPicked: true } : {}),
       ...(stored.disabled ? { disabled: true } : {}),
       ...(stored.newModels ? { newModels: stored.newModels } : {}),
@@ -787,6 +815,14 @@ export class ProviderLibrary implements ProviderLibraryService {
   trustList(): void {
     if (this.readOnlyReason !== null || this.unreadable.any) return
     this.wholeList = true
+  }
+
+  /**
+   * The saved providers themselves, never to be changed or kept. `list` copies every model of every
+   * provider, which is too much for what is asked with each agent's status and each new process.
+   */
+  current(): readonly Readonly<StoredProvider>[] {
+    return [...this.entries.values()]
   }
 
   list(): ModelProvider[] {
@@ -1408,9 +1444,9 @@ export class ProviderLibrary implements ProviderLibraryService {
 
   async remove(providerId: string): Promise<void> {
     const prev = this.inFlightRemovals.get(providerId)
-    const run = (prev ? prev.catch(() => {}) : Promise.resolve()).then(() =>
-      this.removeOnce(providerId),
-    )
+    const run = prev
+      ? prev.catch(() => {}).then(() => this.removeOnce(providerId))
+      : this.removeOnce(providerId)
     this.inFlightRemovals.set(providerId, run)
     try {
       await run
@@ -1423,22 +1459,21 @@ export class ProviderLibrary implements ProviderLibraryService {
 
   private async removeOnce(providerId: string): Promise<void> {
     this.assertWritable()
-    const existing = this.entries.get(providerId)
-    if (existing) {
-      this.entries.delete(providerId)
-      try {
-        await this.persist()
-      } catch (error) {
-        if (!this.entries.has(providerId)) {
-          this.entries.set(providerId, existing)
-        }
-        throw error
+    await this.runSerializedWrite(async () => {
+      this.assertWritable()
+      const existing = this.entries.get(providerId)
+      if (!existing) return
+      const remaining: StoredProvider[] = []
+      for (const [id, entry] of this.entries) {
+        if (id !== providerId) remaining.push(cloneProvider(entry))
       }
+      await this.writeEntriesSnapshot(remaining)
+      this.entries.delete(providerId)
       this.forgetModelChecks(providerId)
       this.forgetBalanceReads(providerId)
       this.configGeneration.delete(providerId)
       this.pendingRemovalNotify.add(providerId)
-    }
+    })
 
     // Always clear any stored secret even if metadata was already missing.
     await this.deps.saveSecretKey(providerId, null)
@@ -1799,7 +1834,7 @@ export class ProviderLibrary implements ProviderLibraryService {
       probeMode: input.probeMode,
       fetch: this.fetchFn,
     })
-    const listed = result.models
+    const listed = withoutRedundantDisguisedIds(result.models)
     result.models = agentModelsOf(listed).map((model) => withMakerFacts(withPublicContext(model)))
     this.modelFacts.offered(listed, existing?.models)
 
@@ -1972,6 +2007,7 @@ export class ProviderLibrary implements ProviderLibraryService {
           input.probeMode !== 'minimal_request' &&
           input.endpoints === undefined &&
           input.baseUrl === undefined
+        let renamed = {}
         if (updatesModels) {
           const merged = mergeUpstreamModels(nextEntry.models, listed, {
             ...this.mergeOptions(nextEntry, checkedAt),
@@ -1981,9 +2017,11 @@ export class ProviderLibrary implements ProviderLibraryService {
             nextEntry.models = merged.models
             nextEntry.updatedAt = checkedAt
           }
+          renamed = merged.renamed
         }
         await this.writeEntriesSnapshot(this.withEntry(existing.id, nextEntry))
         this.entries.set(existing.id, nextEntry)
+        this.tellRenamed(existing.id, renamed)
         if (updatesModels) {
           this.noteModelsAnswer(existing.id, checkedAt)
           if (result.modelsComplete !== false) this.reconnected.delete(existing.id)
@@ -2098,9 +2136,11 @@ export class ProviderLibrary implements ProviderLibraryService {
         balance?.error && last && (last.total !== null || last.unlimited)
           ? { ...last, error: balance.error }
           : balance
-      await this.writeEntriesSnapshot(this.withEntry(providerId, nextEntry))
+      const contentChanged =
+        detectedSpec !== null || !sameProviderBalanceContent(last, nextEntry.balance)
+      if (contentChanged) await this.writeEntriesSnapshot(this.withEntry(providerId, nextEntry))
       this.entries.set(providerId, nextEntry)
-      return { balance: nextEntry.balance, changed: true }
+      return { balance: nextEntry.balance, changed: contentChanged }
     })
     if (saved.changed) this.notify()
     return saved.balance ? structuredClone(saved.balance) : null
@@ -2138,37 +2178,15 @@ export class ProviderLibrary implements ProviderLibraryService {
 
       const checkedAt = this.now()
       const catalogComplete = probe.modelsComplete !== false
-      const listed = agentModelsOf(probe.models).map((model) => withPublicContext(model))
-      const upstreamIds = new Set(listed.map((model) => model.id))
-      const currentIds = new Set(latest.models.map((model) => model.id))
+      const reconciled = reconcileModelSync(latest.models, probe.models, {
+        complete: catalogComplete,
+        newModels: latest.newModels,
+        checkedAt,
+      })
 
-      const added = listed.filter((model) => !currentIds.has(model.id))
-      const missing: string[] = []
-      const unchanged: string[] = []
-      for (const model of latest.models) {
-        if (upstreamIds.has(model.id)) {
-          unchanged.push(model.id)
-        } else if (catalogComplete) {
-          missing.push(model.id)
-        }
-      }
-
-      // Flag missing models on a clone first so disk write failures leave in-memory state intact.
+      // Apply sync updates on a clone first so disk write failures leave in-memory state intact.
       const nextEntry = cloneProvider(latest)
-      let flaggedChanged = false
-      for (const model of nextEntry.models) {
-        if (upstreamIds.has(model.id)) {
-          if (model.missingUpstream) {
-            delete model.missingUpstream
-            delete model.missingSince
-            flaggedChanged = true
-          }
-        } else if (catalogComplete && !model.missingUpstream) {
-          model.missingUpstream = true
-          model.missingSince = checkedAt
-          flaggedChanged = true
-        }
-      }
+      nextEntry.models = reconciled.models
       // `/v1/models` sync never probes inference routes, so preserve existing per-protocol probe
       // results instead of overwriting verified `unsupported`/`error`/`ok` states.
       nextEntry.status = {
@@ -2180,19 +2198,20 @@ export class ProviderLibrary implements ProviderLibraryService {
         httpStatus: probe.httpStatus ?? 200,
         ...(nextEntry.status.protocols ? { protocols: nextEntry.status.protocols } : {}),
       }
-      if (flaggedChanged) {
+      if (reconciled.modelsChanged) {
         nextEntry.updatedAt = checkedAt
       }
       await this.writeEntriesSnapshot(this.withEntry(providerId, nextEntry))
       this.entries.set(providerId, nextEntry)
+      this.tellRenamed(providerId, reconciled.renamed)
       this.noteModelsAnswer(providerId, checkedAt)
 
       return {
         providerId,
-        upstreamCount: listed.length,
-        added,
-        missing,
-        unchanged,
+        upstreamCount: reconciled.upstreamCount,
+        added: reconciled.added,
+        missing: reconciled.missing,
+        unchanged: reconciled.unchanged,
         modelsComplete: catalogComplete,
       }
     })
@@ -2208,16 +2227,11 @@ export class ProviderLibrary implements ProviderLibraryService {
       if (!current)
         throw new HostError('not_found', `Provider "${input.providerId}" was not found.`)
 
-      const removeSet = new Set(input.remove ?? [])
-      const nextModels = current.models.filter((model) => !removeSet.has(model.id))
-      const existingIds = new Set(nextModels.map((model) => model.id))
-
-      for (const model of input.add ?? []) {
-        if (!existingIds.has(model.id)) {
-          nextModels.push(storedModel(structuredClone(model)))
-          existingIds.add(model.id)
-        }
-      }
+      const { models: nextModels, renamed } = applySyncedModels(
+        current.models,
+        input,
+        current.newModels,
+      )
 
       // Taking away the last ticked model must not offer all the unticked ones instead.
       const lastTickedRemoved =
@@ -2230,6 +2244,7 @@ export class ProviderLibrary implements ProviderLibraryService {
       }
       await this.writeEntriesSnapshot(this.withEntry(input.providerId, nextEntry))
       this.entries.set(input.providerId, nextEntry)
+      this.tellRenamed(input.providerId, renamed)
       return nextEntry
     })
     this.notify()
@@ -2358,11 +2373,10 @@ export class ProviderLibrary implements ProviderLibraryService {
         this.modelsCheckedAt.set(providerId, checkedAt)
         if (probe.modelsComplete !== false) this.reconnected.delete(providerId)
         this.modelsCheckTold.set(providerId, checkedAt)
+        this.tellRenamed(providerId, merged.renamed)
         return { changed: true, shouldTellChecked: false }
       })
-      if (committed.shouldTellChecked) {
-        for (const listener of this.checkedListeners) listener()
-      }
+      if (committed.shouldTellChecked) this.tellChecked()
       if (committed.changed) this.notify()
       return { changed: committed.changed }
     }
@@ -2432,7 +2446,7 @@ export class ProviderLibrary implements ProviderLibraryService {
     }
   }
 
-  /** Hears when providers answered with the models they had, which changes only the time shown. */
+  /** Hears when only what is shown beside the models changed, such as when they were last read. */
   onModelsChecked(listener: () => void): () => void {
     this.checkedListeners.add(listener)
     return () => {
@@ -2440,8 +2454,26 @@ export class ProviderLibrary implements ProviderLibraryService {
     }
   }
 
+  /** Hears when models a provider listed under other ids got their own, once that is saved. */
+  onModelsRenamed(listener: ModelsRenamedListener): () => void {
+    this.renamedListeners.add(listener)
+    return () => {
+      this.renamedListeners.delete(listener)
+    }
+  }
+
+  private tellRenamed(providerId: string, models: Readonly<Record<string, string>>): void {
+    if (Object.keys(models).length === 0) return
+    for (const listener of this.renamedListeners) listener(providerId, models)
+  }
+
   private notify(): void {
     for (const listener of this.listeners) listener()
+    void this.codexModels.refresh()
+  }
+
+  private tellChecked(): void {
+    for (const listener of this.checkedListeners) listener()
   }
 
   private runSerializedWrite<T>(task: () => Promise<T>): Promise<T> {
