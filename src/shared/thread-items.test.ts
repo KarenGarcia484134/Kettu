@@ -418,23 +418,22 @@ describe('SSH commands (#9295)', () => {
 })
 
 describe('rounds that background work sets off (#10219)', () => {
-  it('keeps the reply before the line out of the folded steps, with or without a turn end', () => {
-    for (const signature of ['utabtae', 'utaebtae']) {
+  it('keeps the reply before the round break out of folded steps and hides legacy background-ended dividers', () => {
+    for (const signature of ['utabtae', 'utaebtae', 'utaetae']) {
       const order = [...signature].map((char, i) => `${char}${i}`)
-      const second = signature.indexOf('b')
+      const lastAgent = order[signature.lastIndexOf('a')]!
       const items = buildItems(order, signature, false, true)
       expect(items.map((item) => (item.type === 'entry' ? item.id : item.type))).toEqual([
         'u0',
         'turn_steps',
         'a2',
         'reply',
-        `b${second}`,
         'turn_steps',
-        `a${second + 2}`,
+        lastAgent,
         'reply',
       ])
       const replies = items.flatMap((item) => (item.type === 'reply' ? [item.agentIds] : []))
-      expect(replies).toEqual([['a2'], [`a${second + 2}`]])
+      expect(replies).toEqual([['a2'], [lastAgent]])
     }
   })
 
@@ -598,5 +597,60 @@ describe('finished replies before steered messages', () => {
       'turn_steps',
       'reply',
     ])
+  })
+
+  it('keeps pre-steer partial reply text out of turn_steps even when a trailing thought precedes the steer (#13477)', () => {
+    const partialThenSteer = names('uastae')
+    expect(partialThenSteer.kinds).toEqual(['u0', 'a1', 's2', 'turn_steps', 'a4', 'reply'])
+    expect(partialThenSteer.items[3]).toMatchObject({ type: 'turn_steps', ids: ['t3'] })
+
+    const trailingThought = names('uahstae')
+    expect(trailingThought.kinds).toEqual([
+      'u0',
+      'a1',
+      'turn_steps',
+      's3',
+      'turn_steps',
+      'a5',
+      'reply',
+    ])
+    expect(trailingThought.items[2]).toMatchObject({ type: 'turn_steps', ids: ['h2'] })
+    expect(trailingThought.items[4]).toMatchObject({ type: 'turn_steps', ids: ['t4'] })
+
+    const thoughtTextThought = names('uhahstae')
+    expect(thoughtTextThought.kinds).toEqual([
+      'u0',
+      'turn_steps',
+      'a2',
+      'turn_steps',
+      's4',
+      'turn_steps',
+      'a6',
+      'reply',
+    ])
+    expect(thoughtTextThought.items[1]).toMatchObject({ type: 'turn_steps', ids: ['h1'] })
+    expect(thoughtTextThought.items[3]).toMatchObject({ type: 'turn_steps', ids: ['h3'] })
+
+    // Commentary before an earlier tool still folds, while the later partial reply before a
+    // trailing thought and steer stays visible in the main stream.
+    const commentaryThenPartialAndThought = names('uhatahstae')
+    expect(commentaryThenPartialAndThought.kinds).toEqual([
+      'u0',
+      'turn_steps',
+      'a4',
+      'turn_steps',
+      's6',
+      'turn_steps',
+      'a8',
+      'reply',
+    ])
+    expect(commentaryThenPartialAndThought.items[1]).toMatchObject({
+      type: 'turn_steps',
+      ids: ['h1', 'a2', 't3'],
+    })
+    expect(commentaryThenPartialAndThought.items[3]).toMatchObject({
+      type: 'turn_steps',
+      ids: ['h5'],
+    })
   })
 })

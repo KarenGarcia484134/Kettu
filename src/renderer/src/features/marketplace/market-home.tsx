@@ -26,6 +26,7 @@ import { EntryCard } from './market-entries'
 import { StepsRow, ThemeWindow } from './market-pictures'
 import { useReaderSteps } from './listing-flow'
 import { Shelf } from './market-ui'
+import { MarketSponsors } from './market-sponsors'
 import { opens } from './market-rows'
 import { NativePluginIcon } from './native-plugin-icon'
 import { CommunitySampleThumb } from './pack-faces'
@@ -79,6 +80,7 @@ export function HomePage({ src, trouble }: { src: DiscoverSources; trouble?: Rea
   return (
     <>
       {trouble}
+      <MarketSponsors />
       <div className="mkt-kinds">
         {SHOWN.map(([kind, mark]) => (
           <div
@@ -179,6 +181,7 @@ function KindArt({
           here={here}
           tab={kind}
           index={0}
+          above
           className="mkt-art-item--w mkt-art-item--back"
         >
           <ThemeWindow colors={dark.theme?.preview.dark} mode="dark" />
@@ -190,6 +193,7 @@ function KindArt({
           here={here}
           tab={kind}
           index={1}
+          above
           className="mkt-art-item--w"
         >
           <ThemeWindow colors={light.theme?.preview.light} mode="light" />
@@ -263,6 +267,7 @@ function ArtItem({
 }) {
   const { t, i18n } = useTranslation('marketplace')
   const { useMarketplaceStore } = useHostScope()
+  const desc = entryDescription(entry, i18n.language)
   return (
     <Tooltip>
       <TooltipTrigger
@@ -284,12 +289,12 @@ function ArtItem({
       >
         {children}
       </TooltipTrigger>
-      <TooltipContent side={above ? 'top' : 'bottom'} className="mkt-told">
+      <TooltipContent side={above ? 'top' : 'bottom'} sideOffset={8} className="mkt-told">
         <b>
           {entry.title}
           {here.has(entry) && <small>{t('market.is.installed')}</small>}
         </b>
-        <span>{entryDescription(entry, i18n.language)}</span>
+        {desc && <span>{desc}</span>}
       </TooltipContent>
     </Tooltip>
   )

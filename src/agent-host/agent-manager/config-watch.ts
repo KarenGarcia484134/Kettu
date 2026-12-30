@@ -1,16 +1,23 @@
 import { realpath, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { signsInWithKeyOnly } from '@shared/agents'
+import { antigravityAuthWatchTargets } from '../antigravity-token'
 import { antigravityLimitsExpectMultipleModels } from '../vendor-usage/antigravity'
 import { validAgyModelChoices } from '../acp/agy-model'
 import type { OptionsRefresh } from '@shared/agent-host'
-import type { AgentId } from '@shared/thread'
-import { zcodeProviderConfigFile } from '../zcode/credentials'
+import { resolveEffectiveAgentProxy, type HostSettings } from '@shared/settings'
+import type { AgentId, ConfigOption } from '@shared/thread'
+import { hermesConfigWatchTargets } from '../acp/hermes-config'
+import { mergeInitConfig } from '../acp/init-models'
+import { dshAuthWatchTargets } from '../dsh/credentials'
+import { glmCredentialsFile } from '../glm/credentials'
+import { zcodeCredentialsFile, zcodeProviderConfigFile } from '../zcode/credentials'
 import {
   fingerprintClaudeProjectConfig,
   fingerprintClaudeUserConfig,
 } from '../claude/config-fingerprint'
-import { fingerprintCodexCatalog } from '../codex/originator'
+import { fingerprintCodexCatalog, readCodexLocalAuth } from '../codex/originator'
 import { binaryProgramOf } from '../catalog'
 import type { AgentConnection } from '../connection'
 import { notFound } from '../errors'
@@ -28,17 +35,30 @@ import type {
   Slot,
   OpenCodeConfigCheck,
   CodexConfigCheck,
+  CodexLocalSyncOptions,
+  CodexLocalSyncResult,
   ClaudeConfigCheck,
   GenericOptionsCheck,
 } from './slot'
 import type { AgentTimings, AgentSessionHooks, AgentManagerDeps, AgentRuntime } from './deps'
+import { sameEffectiveAgentProxy } from './accounts'
 import { activeSessionCount, busySessionCount, liveSessionCount } from './hidden-activity'
+import {
+  claudeAuthWatchTargets,
+  type ClaudeConfiguredSyncOptions,
+  type ClaudeConfiguredSyncResult,
+} from './claude-auth-sync'
+import { cursorAuthWatchTargets } from '../vendor-usage/cursor'
+import { codebuddyAuthWatchTargets, type CodebuddyLocalSyncResult } from './harness-auth-sync'
+import { runsOnOldAccount } from './limits-owner'
 import { CursorModels } from './cursor-models'
 import { ModelLists, retryWait } from './model-lists'
 import {
   isGenericOptionsFreshness,
   optionsFreshnessOf,
+  type OptionsFreshnessCheck,
   type OptionsFreshnessContext,
+  type OptionsFreshnessMode,
 } from './options-freshness'
 import { MAX_CONCURRENT_STALE_OPTIONS_READS, OPENCODE_WATCH_DEBOUNCE_MS } from './timings'
 import type { UsageLimits } from './limits'
@@ -64,8 +84,23 @@ export interface ConfigWatchHost {
   detect(h: Harness): Promise<void>
   afterOpenings(slot: Slot): Promise<void>
   refreshProviders(slot: Slot, force: boolean): Promise<void>
+  refreshBalance(slot: Slot, force: boolean): Promise<void>
+  dshFolder(slot: Slot): string
+  readGlmSignIn(slot: Slot): Promise<void>
   chosenFolder(slot: Slot): string | null
+  codexHome(slot: Slot, env: Env): string
+  claudeHome(env: Env): string
+  syncCodexLocalAccount(slot: Slot, options?: CodexLocalSyncOptions): Promise<CodexLocalSyncResult>
+  syncClaudeConfiguredAccount(
+    slot: Slot,
+    options?: ClaudeConfiguredSyncOptions,
+  ): Promise<ClaudeConfiguredSyncResult>
+  readClaudeAuthStatus(
+    slot: Slot,
+    options?: { force?: boolean; reportSignedOut?: boolean },
+  ): Promise<void>
   readZCodeSignIn(slot: Slot): Promise<void>
+  syncCodebuddyLocalCredentials(slot: Slot): Promise<CodebuddyLocalSyncResult>
   emit(slot: Slot): void
 }
 
@@ -358,6 +393,81 @@ export class ConfigWatch {
   }
 
   /**
+   * Records `initialize`-advertised config options (such as Grok's `_meta.modelState`) without
+   * opening a hidden session, preserving richer options learned from earlier live sessions.
+   */
+  async recordInitOptions(
+    slot: Slot,
+    runtime: AgentRuntime,
+    folder: string | undefined,
+    check: OptionsFreshnessCheck | null,
+  ): Promise<ConfigOption[] | null> {
+    const initial = runtime.init.initialConfig
+    if (!initial || initial.length === 0) return null
+    const existing = this.host.hooks().optionsMeta?.(slot.id)?.config
+    const config = mergeInitConfig(existing, initial)
+    const dir = folder ?? this.host.deps.reportsDir
+    this.host.hooks().optionsSeen(slot.id, config, dir, undefined, undefined, { keepChoices: true })
+    await optionsFreshnessOf(slot.def).record?.(
+      this.freshnessContext(),
+      slot,
+      folder,
+      check,
+      config,
+    )
+    return config
+  }
+
+  /** Populates options from `initialize` right after a signed-in start when hidden probes are off. */
+  async recordStartupInitOptions(slot: Slot, runtime: AgentRuntime): Promise<void> {
+    if (
+      slot.signIn === 'required' ||
+      runtime.connection.unpromptedSessions ||
+      this.host.hooks().optionsKnown(slot.id)
+    ) {
+      return
+    }
+    await this.recordInitOptions(slot, runtime, undefined, null)
+  }
+
+  /** Uses `initialize` options when hidden probing is unavailable, else marks options unsupported. */
+  async readInitOrMarkUnread(
+    slot: Slot,
+    runtime: AgentRuntime,
+    folder: string | undefined,
+    check: OptionsFreshnessCheck | null,
+    mode: OptionsFreshnessMode,
+  ): Promise<ConfigOption[] | null> {
+    const fromInit = await this.recordInitOptions(slot, runtime, folder, check)
+    if (fromInit) return fromInit
+    await optionsFreshnessOf(slot.def).unread?.(
+      this.freshnessContext(),
+      slot,
+      check,
+      'unsupported',
+      mode,
+    )
+    return null
+  }
+
+  /** Whether a running agent can report options either via hidden sessions or `initialize`. */
+  canReadRuntimeOptions(runtime: AgentRuntime): boolean {
+    return runtime.connection.unpromptedSessions || Boolean(runtime.init.initialConfig?.length)
+  }
+
+  /** Whether completing sign-in should schedule a follow-up options refresh. */
+  shouldRefreshAfterSignIn(slot: Slot, runtime: AgentRuntime): boolean {
+    if (slot.optionsRun) return false
+    if (
+      (slot.def.id === 'codebuddy' || slot.def.id === 'devin') &&
+      runtime.connection.unpromptedSessions
+    ) {
+      return true
+    }
+    return Boolean(runtime.init.initialConfig?.length) && !this.host.hooks().optionsKnown(slot.id)
+  }
+
+  /**
    * Triggers non-blocking option refreshes for slots with changed external configs or stale cached
    * model lists. Agents that have to start for it take turns, a few at a time.
    */
@@ -439,13 +549,158 @@ export class ConfigWatch {
       if (slot.h.detection?.state !== 'available' || !slot.h.detection.spec) continue
       if (slot.def.id === 'zcode') {
         const ctx = this.host.usageLimits.zcodeConfigContext(slot)
-        const file = zcodeProviderConfigFile(ctx.env, ctx.home, ctx.platform)
+        const configFile = zcodeProviderConfigFile(ctx.env, ctx.home, ctx.platform)
+        const credsFile = zcodeCredentialsFile(ctx.env, ctx.home, ctx.platform)
         const p = ctx.platform === 'win32' ? path.win32 : path.posix
+        const grouped = new Map<string, string[]>()
+        for (const file of [configFile, credsFile]) {
+          const dir = p.dirname(file)
+          const name = p.basename(file)
+          const names = grouped.get(dir) ?? []
+          if (!names.includes(name)) names.push(name)
+          grouped.set(dir, names)
+        }
+        const targets = [...grouped.entries()].map(([dir, names]) => ({ dir, names }))
+        const unwatch = watchSettings(
+          targets,
+          () => {
+            if (this.host.stopped() || this.host.isDisabled(slot.id)) return
+            void this.onZCodeProviderConfigChanged(slot)
+          },
+          OPENCODE_WATCH_DEBOUNCE_MS,
+          (message) => this.host.deps.diagnostics.log('warn', `${slot.name}: ${message}`),
+        )
+        this.openCodeWatchers.set(slot.id, unwatch)
+        continue
+      }
+      if (slot.def.id === 'glm') {
+        const env = this.host.deps.env.agentEnv(slot.id)
+        const home = this.host.deps.homeDir ?? os.homedir()
+        const file = glmCredentialsFile(env, home, this.host.deps.platform)
+        const p = this.host.deps.platform === 'win32' ? path.win32 : path.posix
         const unwatch = watchSettings(
           [{ dir: p.dirname(file), names: [p.basename(file)] }],
           () => {
             if (this.host.stopped() || this.host.isDisabled(slot.id)) return
-            void this.onZCodeProviderConfigChanged(slot)
+            void this.host.readGlmSignIn(slot).catch(() => {})
+          },
+          OPENCODE_WATCH_DEBOUNCE_MS,
+          (message) => this.host.deps.diagnostics.log('warn', `${slot.name}: ${message}`),
+        )
+        this.openCodeWatchers.set(slot.id, unwatch)
+        continue
+      }
+      if (slot.def.id === 'deepseek') {
+        const targets = dshAuthWatchTargets(this.host.dshFolder(slot))
+        const unwatch = watchSettings(
+          targets,
+          () => {
+            if (this.host.stopped() || this.host.isDisabled(slot.id)) return
+            void this.host.refreshBalance(slot, true).catch(() => {})
+          },
+          OPENCODE_WATCH_DEBOUNCE_MS,
+          (message) => this.host.deps.diagnostics.log('warn', `${slot.name}: ${message}`),
+        )
+        this.openCodeWatchers.set(slot.id, unwatch)
+        continue
+      }
+      if (slot.def.id === 'hermes') {
+        const targets = hermesConfigWatchTargets(this.host.usageLimits.hermesConfigOptions(slot))
+        if (targets.length > 0) {
+          const unwatch = watchSettings(
+            targets,
+            () => {
+              if (this.host.stopped() || this.host.isDisabled(slot.id)) return
+              void this.onHermesConfigChanged(slot)
+            },
+            OPENCODE_WATCH_DEBOUNCE_MS,
+            (message) => this.host.deps.diagnostics.log('warn', `${slot.name}: ${message}`),
+          )
+          this.openCodeWatchers.set(slot.id, unwatch)
+        }
+        continue
+      }
+      if (slot.def.id === 'codex') {
+        const env = this.openCodeEnv(slot)
+        const codexHome = this.host.codexHome(slot, env)
+        const unwatch = watchSettings(
+          [{ dir: codexHome, names: ['config.toml', 'auth.json'] }],
+          () => {
+            if (this.host.stopped() || this.host.isDisabled(slot.id)) return
+            void this.onCodexConfigOrAuthChanged(slot)
+          },
+          OPENCODE_WATCH_DEBOUNCE_MS,
+          (message) => this.host.deps.diagnostics.log('warn', `${slot.name}: ${message}`),
+        )
+        this.openCodeWatchers.set(slot.id, unwatch)
+        continue
+      }
+      if (slot.def.id === 'claude-code') {
+        const env = this.openCodeEnv(slot)
+        const targets = claudeAuthWatchTargets({
+          env,
+          home: this.host.claudeHome(env),
+          platform: this.host.deps.platform,
+          chosen: this.host.chosenFolder(slot),
+        })
+        const unwatch = watchSettings(
+          targets,
+          () => {
+            if (this.host.stopped() || this.host.isDisabled(slot.id)) return
+            void this.onClaudeConfigOrAuthChanged(slot)
+          },
+          OPENCODE_WATCH_DEBOUNCE_MS,
+          (message) => this.host.deps.diagnostics.log('warn', `${slot.name}: ${message}`),
+        )
+        this.openCodeWatchers.set(slot.id, unwatch)
+        continue
+      }
+      if (slot.def.id === 'antigravity') {
+        const { home } = this.host.usageLimits.antigravityHome(slot)
+        const targets = antigravityAuthWatchTargets(home, this.host.deps.platform)
+        const unwatch = watchSettings(
+          targets,
+          () => {
+            if (this.host.stopped() || this.host.isDisabled(slot.id)) return
+            void this.onAntigravityAuthChanged(slot)
+          },
+          OPENCODE_WATCH_DEBOUNCE_MS,
+          (message) => this.host.deps.diagnostics.log('warn', `${slot.name}: ${message}`),
+        )
+        this.openCodeWatchers.set(slot.id, unwatch)
+        continue
+      }
+      if (slot.def.id === 'codebuddy' && !signsInWithKeyOnly(slot.id)) {
+        const env = this.host.deps.env.agentEnv(slot.id)
+        const targets = codebuddyAuthWatchTargets({
+          env,
+          home: this.host.deps.homeDir ?? os.homedir(),
+          platform: this.host.deps.platform,
+        })
+        const unwatch = watchSettings(
+          targets,
+          () => {
+            if (this.host.stopped() || this.host.isDisabled(slot.id)) return
+            void this.onCodebuddyAuthChanged(slot)
+          },
+          OPENCODE_WATCH_DEBOUNCE_MS,
+          (message) => this.host.deps.diagnostics.log('warn', `${slot.name}: ${message}`),
+        )
+        this.openCodeWatchers.set(slot.id, unwatch)
+        continue
+      }
+      if (slot.def.id === 'cursor') {
+        const env = this.host.deps.env.agentEnv(slot.id)
+        const targets = cursorAuthWatchTargets({
+          env,
+          home: this.host.deps.homeDir ?? os.homedir(),
+          platform: this.host.deps.platform,
+        })
+        const unwatch = watchSettings(
+          targets,
+          () => {
+            if (this.host.stopped() || this.host.isDisabled(slot.id)) return
+            void this.onCursorAuthChanged(slot)
           },
           OPENCODE_WATCH_DEBOUNCE_MS,
           (message) => this.host.deps.diagnostics.log('warn', `${slot.name}: ${message}`),
@@ -479,11 +734,157 @@ export class ConfigWatch {
     }
   }
 
+  private async onCodexConfigOrAuthChanged(slot: Slot): Promise<void> {
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    const hadRuntime = Boolean(slot.runtime && !slot.runtime.connection.isClosed)
+    const sync = await this.host.syncCodexLocalAccount(slot, {
+      reconcileRuntime: true,
+      skipAutoLimitsRefresh: true,
+    })
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    if (slot.codexRestartPending && slot.runtime) {
+      return
+    }
+    if (sync.runtimeRestarted && sync.gateway === null && sync.auth?.account === null) {
+      // External logout or opaque credential change stopped the stale app-server: start a fresh
+      // one to verify the live auth state before deciding whether limits apply.
+      await this.host.ensureReady(slot.id).catch(() => {})
+      if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+      if (
+        slot.signIn !== 'required' &&
+        slot.account?.kind === 'account' &&
+        this.host.usageLimits.hasLimits(slot.id)
+      ) {
+        await this.host.usageLimits
+          .refreshLimits(slot.id, { force: false, skipCooldown: true, probePlan: false })
+          .catch(() => {})
+      }
+    } else if (
+      (sync.changed || sync.runtimeRestarted) &&
+      sync.gateway === null &&
+      slot.account?.kind === 'account' &&
+      this.host.usageLimits.hasLimits(slot.id)
+    ) {
+      await this.host.usageLimits
+        .refreshLimits(slot.id, { force: false, skipCooldown: true, probePlan: false })
+        .catch(() => {})
+    }
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    if (slot.signIn === 'required') return
+    if (!hadRuntime && !slot.runtime && !this.host.hooks().optionsKnown(slot.id)) return
+    if (await this.hasStaleConfigOptions(slot.id)) {
+      await this.host.readOptions(slot.id)
+    }
+  }
+
+  private async onClaudeConfigOrAuthChanged(slot: Slot): Promise<void> {
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    const hadRuntime = Boolean(slot.runtime && !slot.runtime.connection.isClosed)
+    const wasSignedInSubscription = slot.account?.kind === 'account' && slot.signIn === 'signed-in'
+    const synced = await this.host.syncClaudeConfiguredAccount(slot, {
+      clearWhenRemoved: true,
+      reconcileRuntime: true,
+    })
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    if (!synced.configured) {
+      const epochBefore = slot.accountEpoch
+      const reportSignedOut = wasSignedInSubscription || synced.cleared
+      await this.host.readClaudeAuthStatus(slot, { force: true, reportSignedOut }).catch(() => {})
+      if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+      const switched = slot.accountEpoch !== epochBefore
+      if (switched) {
+        await this.host.hooks().accountChanged(slot.id)
+      }
+      if (
+        (switched || synced.cleared || synced.changed) &&
+        slot.signIn !== 'required' &&
+        slot.account?.kind === 'account' &&
+        this.host.usageLimits.hasLimits(slot.id)
+      ) {
+        await this.host.usageLimits
+          .refreshLimits(slot.id, { force: false, skipCooldown: true })
+          .catch(() => {})
+      }
+    }
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    if (slot.signIn === 'required') return
+    if (!hadRuntime && !slot.runtime && !this.host.hooks().optionsKnown(slot.id)) return
+    if (await this.hasStaleConfigOptions(slot.id)) {
+      await this.host.readOptions(slot.id)
+    }
+  }
+
+  private async onAntigravityAuthChanged(slot: Slot): Promise<void> {
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    const sync = await this.host.usageLimits.syncAntigravityIdentity(slot).catch(() => null)
+    if (!sync || this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) {
+      return
+    }
+    if (sync.accountSwitched) {
+      await this.host.usageLimits.releaseAfterAntigravitySwitch(slot)
+      if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+      if (
+        slot.signIn !== 'required' &&
+        this.host.usageLimits.hasLimits(slot.id) &&
+        !this.host.usageLimits.antigravityHasNoPlan(slot, sync.method)
+      ) {
+        await this.host.usageLimits
+          .refreshLimits(slot.id, { force: false, skipCooldown: true })
+          .catch(() => {})
+      }
+    }
+  }
+
+  private async onCodebuddyAuthChanged(slot: Slot): Promise<void> {
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    const sync = await this.host.syncCodebuddyLocalCredentials(slot).catch(() => null)
+    if (!sync || this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) {
+      return
+    }
+    if (sync.renewed && !sync.usesEnvKey && this.host.usageLimits.hasLimits(slot.id)) {
+      await this.host.usageLimits
+        .refreshLimits(slot.id, { force: false, skipCooldown: true })
+        .catch(() => {})
+    }
+  }
+
+  private async onCursorAuthChanged(slot: Slot): Promise<void> {
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    const epochBefore = slot.accountEpoch
+    const signIn = await this.host.usageLimits.readCursorSignIn(slot).catch(() => null)
+    if (
+      !signIn ||
+      this.host.stopped() ||
+      !this.host.has(slot.id) ||
+      this.host.isDisabled(slot.id)
+    ) {
+      return
+    }
+    if (
+      slot.accountEpoch !== epochBefore &&
+      slot.signIn !== 'required' &&
+      this.host.usageLimits.hasLimits(slot.id)
+    ) {
+      await this.host.usageLimits
+        .refreshLimits(slot.id, { force: false, skipCooldown: true })
+        .catch(() => {})
+    }
+  }
+
+  private async onHermesConfigChanged(slot: Slot): Promise<void> {
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    if (slot.runtime && liveSessionCount(slot, this.host.hooks()) === 0) {
+      await this.host.stopProcess(slot)
+    }
+    if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
+    if (slot.signIn === 'required') return
+    if (!slot.runtime && !this.host.hooks().optionsKnown(slot.id)) return
+    await this.host.readOptions(slot.id)
+  }
+
   private async onZCodeProviderConfigChanged(slot: Slot): Promise<void> {
     if (this.host.stopped() || !this.host.has(slot.id) || this.host.isDisabled(slot.id)) return
-    if (slot.signIn === 'required') {
-      await this.host.readZCodeSignIn(slot).catch(() => {})
-    }
+    await this.host.readZCodeSignIn(slot).catch(() => {})
     if ((slot.signIn as string) === 'required') return
     if (!slot.runtime && !this.host.hooks().optionsKnown(slot.id)) return
     await this.host.readOptions(slot.id)
@@ -498,6 +899,8 @@ export class ConfigWatch {
 
   clearCodexRuntimeState(slot: Slot): void {
     slot.codexRuntimeFingerprint = null
+    slot.codexRuntimeAuthKey = null
+    slot.codexRuntimeAuthCredHash = null
     slot.codexRestartPending = false
     slot.codexProbedFingerprint = null
   }
@@ -708,10 +1111,17 @@ export class ConfigWatch {
 
   async inspectCodexConfig(slot: Slot): Promise<CodexConfigCheck> {
     const env = this.openCodeEnv(slot)
-    const snapshot = await fingerprintCodexCatalog(env, {
+    const home = this.openCodeHome(env)
+    const codexHome = this.host.codexHome(slot, env)
+    const opts = {
       platform: this.host.deps.platform,
-      home: this.openCodeHome(env),
-    })
+      home,
+      codexHome,
+    }
+    const [snapshot, auth] = await Promise.all([
+      fingerprintCodexCatalog(env, opts),
+      readCodexLocalAuth(env, opts),
+    ])
     const meta = this.host.hooks().optionsMeta?.(slot.id) ?? null
 
     let optionsChanged = false
@@ -734,22 +1144,40 @@ export class ConfigWatch {
       slot.codexOptionsFingerprint = snapshot.fingerprint
     }
 
+    let configRuntimeChanged = false
+    let authRuntimeChanged = false
     let runtimeStale = false
     if (slot.runtime) {
-      const runtimeChanged =
+      configRuntimeChanged =
         slot.codexRuntimeFingerprint !== null &&
         snapshot.fingerprint !== slot.codexRuntimeFingerprint
-      runtimeStale = slot.codexRestartPending || slot.codexOptionsDirty || runtimeChanged
+      const authIdentityChanged =
+        auth.authKey !== null &&
+        slot.codexRuntimeAuthKey !== null &&
+        auth.authKey !== slot.codexRuntimeAuthKey
+      const authCredentialRenewed =
+        (slot.credentialExpired || slot.signIn === 'required') &&
+        auth.credentialHash !== null &&
+        auth.credentialHash !== slot.codexRuntimeAuthCredHash
+      authRuntimeChanged = authIdentityChanged || authCredentialRenewed
+      runtimeStale =
+        slot.codexRestartPending ||
+        slot.codexOptionsDirty ||
+        configRuntimeChanged ||
+        authRuntimeChanged
     }
 
     const stale = optionsChanged || runtimeStale || slot.codexOptionsDirty
     const list = await this.lists.check(slot)
     return {
       snapshot,
+      auth,
+      authRuntimeChanged,
+      configRuntimeChanged,
       optionsChanged,
       runtimeStale,
       stale,
-      probeKey: `${snapshot.fingerprint}:${list.program ?? ''}`,
+      probeKey: `${snapshot.fingerprint}:${auth.authKey ?? ''}:${list.program ?? ''}`,
       list,
       needsRead: stale || list.stale,
     }
@@ -777,6 +1205,52 @@ export class ConfigWatch {
       return
     }
     slot.proxyRestartPending = true
+  }
+
+  /** Recycles idle processes (and defers busy ones) whose effective proxy changed in settings. */
+  async reconcileSettingsProxyChanges(
+    previous: HostSettings,
+    next: HostSettings,
+    skip: ReadonlySet<AgentId>,
+  ): Promise<void> {
+    const affected = [...this.host.slots.values()].filter((slot) => {
+      if (skip.has(slot.id) || this.host.isDisabled(slot.id)) return false
+      const before = resolveEffectiveAgentProxy(previous.proxy, previous.agentProxies?.[slot.id])
+      const after = resolveEffectiveAgentProxy(next.proxy, next.agentProxies?.[slot.id])
+      return !sameEffectiveAgentProxy(before, after)
+    })
+    await Promise.all(affected.map((slot) => this.reconcileProxyRuntime(slot)))
+  }
+
+  /** Recycles idle processes (and defers busy ones) that follow the OS system proxy after a change. */
+  async reconcileSystemProxyChange(): Promise<void> {
+    if (this.host.stopped()) return
+    const affected = [...this.host.slots.values()].filter(
+      (slot) =>
+        !this.host.isDisabled(slot.id) &&
+        slot.runtime !== null &&
+        this.host.deps.env.followsSystemProxy(slot.id),
+    )
+    await Promise.all(affected.map((slot) => this.reconcileProxyRuntime(slot)))
+  }
+
+  /**
+   * Before reusing an idle process that follows the OS system proxy, checks whether the system
+   * proxy changed (e.g. VPN connected or disconnected) and recycles the stale process if so.
+   */
+  async checkSystemProxyBeforeReuse(slot: Slot): Promise<boolean> {
+    if (
+      !slot.runtime ||
+      this.host.stopped() ||
+      !this.host.deps.env.followsSystemProxy(slot.id) ||
+      liveSessionCount(slot, this.host.hooks()) > 0
+    ) {
+      return false
+    }
+    const changed = await this.host.deps.env.refreshSystemProxy()
+    if (!changed || !slot.runtime) return !slot.runtime
+    await this.reconcileProxyRuntime(slot)
+    return !slot.runtime
   }
 
   scheduleProxyPendingFlush(slot: Slot): void {
@@ -869,15 +1343,37 @@ export class ConfigWatch {
           await this.host.hooks().dropPrepared?.(slot.id)
         }
         if (liveSessionCount(slot, this.host.hooks()) > 0) return
-        slot.codexOptionsDirty = true
+        const wasRequired = slot.signIn === 'required'
+        const needsAccountOrLimits = wasRequired || slot.limitsPending || runsOnOldAccount(slot)
+        if (!needsAccountOrLimits) slot.codexOptionsDirty = true
         if (slot.runtime) await this.host.stopProcess(slot)
         if (this.host.stopped() || this.host.isDisabled(slot.id)) return
-        const wasRequired = slot.signIn === 'required'
-        // The process that said so is gone, and a sign-in may be what the restart waited for.
-        if (wasRequired) await this.host.ensureReady(slot.id).catch(() => {})
+        if (needsAccountOrLimits) {
+          const sync = await this.host.syncCodexLocalAccount(slot, {
+            reconcileRuntime: false,
+            skipAutoLimitsRefresh: true,
+          })
+          if (this.host.stopped() || this.host.isDisabled(slot.id)) return
+          if (sync.gateway === null && slot.account?.kind !== 'api_key') {
+            // The process that reported the old auth state is gone; start fresh to verify auth
+            // and immediately load the switched account's plan limits.
+            if (wasRequired || slot.account === null || slot.account.kind === 'none') {
+              await this.host.ensureReady(slot.id).catch(() => {})
+            }
+            if (
+              !this.host.stopped() &&
+              !this.host.isDisabled(slot.id) &&
+              slot.signIn !== 'required' &&
+              slot.account?.kind === 'account' &&
+              this.host.usageLimits.hasLimits(slot.id)
+            ) {
+              await this.host.usageLimits
+                .refreshLimits(slot.id, { force: false, skipCooldown: true, probePlan: false })
+                .catch(() => {})
+            }
+          }
+        }
         if (this.host.stopped() || slot.signIn === 'required') return
-        // The process just started has the current configuration; no second restart.
-        if (wasRequired) slot.codexOptionsDirty = false
         if (liveSessionCount(slot, this.host.hooks()) > 0) return
         if (this.host.hooks().optionsKnown(slot.id) || slot.codexOptionsDirty) {
           await this.host.readOptions(slot.id)

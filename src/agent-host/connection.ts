@@ -222,6 +222,11 @@ export interface ConnectionHooks {
    * Returns whether that was done; a report nothing acted on is made again.
    */
   unresponsive?(reason: string): boolean
+  /**
+   * Called when an agent reports a likely network/proxy stall (for example, Codex `account/read`
+   * stalling while the process itself stays responsive), prompting a system proxy refresh.
+   */
+  networkTrouble?(): void
   /** Codex refused to resume a thread that another process has loaded; who does is only logged. */
   threadHeld?(threadId: string, codexHome: string): void
   log(level: 'info' | 'warn' | 'error', message: string, data?: Record<string, unknown>): void
@@ -301,6 +306,11 @@ export interface AgentInit {
     prompt: PromptCapabilities
   }
   authMethods: AuthMethodInfo[]
+  /**
+   * Initial session config options advertised directly in `initialize._meta` (such as Grok's
+   * `_meta.modelState`), usable when hidden-session probing is unavailable.
+   */
+  initialConfig?: ConfigOption[]
   /** The capabilities as the agent sent them, for diagnostics. */
   raw: unknown
 }
@@ -1270,7 +1280,7 @@ export interface AgentConnection {
    * The current use of the agent's plan limits, answered by the agent itself. Without it the host
    * runs the agent's report command in a hidden session.
    */
-  readLimits?(): Promise<PlanLimit[]>
+  readLimits?(options?: { fresh?: boolean }): Promise<PlanLimit[]>
   /**
    * Reads refreshed account plan limits in-process over an already-running session connection
    * (e.g. `agy acp` 1.5.31+ `/usage`) without spawning a second CLI subprocess.

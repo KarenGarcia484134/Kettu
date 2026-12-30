@@ -54,6 +54,7 @@ import {
   followPageVisibility,
   followWindowFocus,
   isWindowUnfocused,
+  setHostWindowHidden,
   subscribeWindowBlurred,
 } from '@renderer/lib/page-visibility'
 import { setWindowFullScreen } from '@renderer/lib/window-fullscreen'
@@ -894,8 +895,10 @@ let lastShownBot: { botId: string | null; chat: string | null } = { botId: null,
 // Keep main-window hidden state so minimized/hidden windows do not report foreground sessions.
 let windowHidden = false
 
-/** Syncs main-window hidden/visible state and refreshes foreground session reporting. */
-export function setWindowHidden(hidden: boolean): void {
+/** Syncs main-window hidden/visible state, page visibility pause, and foreground session reporting. */
+export function setWindowHidden(hidden: boolean, options?: { blurredOnly?: boolean }): void {
+  const surfaceHidden = hidden && options?.blurredOnly !== true
+  setHostWindowHidden(surfaceHidden)
   if (windowHidden === hidden) return
   windowHidden = hidden
   showFront(true)
@@ -921,10 +924,11 @@ function visibleFrontSessionIds(): string[] {
   )
 }
 
-/** With the side chats whose windows are open over them, as far as `sessions.show` takes them. */
+/** With the side chats currently visible over them, as far as `sessions.show` takes them. */
 function withSides(sessionIds: string[]): string[] {
   const sides = shownSides(sessionIds)
-  return sides.length > 0 ? [...sessionIds, ...sides].slice(0, MAX_PANES) : sessionIds
+  if (sides.length === 0) return sessionIds
+  return [...new Set([...sessionIds, ...sides])].slice(0, MAX_PANES)
 }
 
 /** The sessions and the task the user opened since the last call, which ends their unread marks. */
@@ -1343,6 +1347,9 @@ export function bootstrap(): Promise<unknown> {
     reportWindowContent()
     reportPageLoad()
   }
+  void import('@renderer/lib/perf-monitor')
+    .then(({ startRendererPerfMonitor }) => startRendererPerfMonitor())
+    .catch((error: unknown) => console.warn('Could not start perf monitor', error))
   if (isHosted) void initAccount()
   initTerminals()
   // The terminal command exiting is the only signal a sign-in finished. Read the account again,

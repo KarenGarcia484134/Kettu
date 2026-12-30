@@ -116,7 +116,7 @@
     "addFiles": "添加文件或照片",
     "addMenu": "打开 + 菜单",
     "captureArea": "截取区域到输入框",
-    "stashPrompt": "暂存草稿或展开暂存列表",
+    "stashPrompt": "暂存草稿或打开暂存箱",
     "toggleTerminal": "显示或隐藏终端",
     "newTerminal": "新建终端",
     "askSelection": "询问选中的内容",
@@ -131,7 +131,8 @@
       "terminal": "终端",
       "git": "Git"
     },
-    "sideChat": "打开或收起侧聊"
+    "sideChat": "收起或放回侧聊浮窗",
+    "newSideChat": "新侧聊"
   },
   "topBar": {
     "showSidebar": "显示侧边栏",
@@ -154,7 +155,7 @@
       "search": "搜索",
       "activity": "活动",
       "new-session": "新建会话",
-      "overview": "收件箱",
+      "overview": "总览",
       "all-history": "历史记录",
       "terminal": "终端",
       "settings": "设置"
@@ -173,7 +174,7 @@
     },
     "places": {
       "newSession": "新建会话",
-      "overview": "收件箱",
+      "overview": "总览",
       "usage": "用量",
       "accounts": "账号",
       "routines": "定时任务",
@@ -204,12 +205,14 @@
   },
   "surfaces": {
     "tabs": "侧边面板的标签",
-    "add": "在侧边面板里打开",
+    "add": "新标签页",
+    "newTab": "新标签页",
     "recording": "正在录屏",
     "kinds": {
       "terminal": "终端",
       "browser": "网页",
       "devices": "设备",
+      "side": "侧聊",
       "panes": "面板"
     },
     "empty": {
@@ -218,6 +221,7 @@
     },
     "cards": {
       "noChanges": "没有改动",
+      "resumeSide": "继续之前的侧聊",
       "off": {
         "noProject": "未选项目",
         "firstMessage": "先发消息",
@@ -234,6 +238,7 @@
     "list": {
       "terminal": "终端",
       "browser": "网页",
+      "side": "侧聊",
       "devices": "移动设备",
       "files": "文件",
       "git": "Git",

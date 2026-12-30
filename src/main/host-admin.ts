@@ -394,6 +394,8 @@ export interface AdminDiagnostics {
   status(): DiagnosticsStatus
   startRecording?(): DiagnosticsStatus
   stopRecording?(): DiagnosticsStopRecordingResult
+  startPerfRecording?(): DiagnosticsStatus
+  stopPerfRecording?(): DiagnosticsStopRecordingResult
   clearVerbose?(): Promise<void>
   restartNormally?(): void
 }
@@ -712,6 +714,7 @@ export class HostAdmin {
           : {}),
         ...(message.allowOnce ? { allowOnce: message.allowOnce } : {}),
         ...(message.reminder ? { reminder: message.reminder, soundScenario: 'approval' } : {}),
+        ...(message.inboxItemId ? { inboxItemId: message.inboxItemId } : {}),
       }
     }
     this.deps.send({ type: 'attention', attention }, null)
@@ -917,8 +920,12 @@ export class HostAdmin {
         return null
       }
       case 'settings.removeAgent': {
-        const { agentId, trash } = fields(params)
-        await agentFolders.remove(agentId, trash)
+        const { agentId, trash, permanent } = fields(params)
+        await agentFolders.remove(
+          agentId,
+          trash,
+          permanent === undefined ? undefined : { permanent },
+        )
         return null
       }
       case 'settings.setAgentBinary': {
@@ -1402,6 +1409,18 @@ export class HostAdmin {
           throw new AdminError('unavailable', t('hostAdmin.noRecording'))
         }
         return this.deps.diagnostics.stopRecording()
+      }
+      case 'diagnostics.startPerfRecording': {
+        if (!this.deps.diagnostics?.startPerfRecording) {
+          throw new AdminError('unavailable', t('hostAdmin.noPerfRecording'))
+        }
+        return this.deps.diagnostics.startPerfRecording()
+      }
+      case 'diagnostics.stopPerfRecording': {
+        if (!this.deps.diagnostics?.stopPerfRecording) {
+          throw new AdminError('unavailable', t('hostAdmin.noPerfRecording'))
+        }
+        return this.deps.diagnostics.stopPerfRecording()
       }
       case 'diagnostics.clearVerbose': {
         if (!this.deps.diagnostics?.clearVerbose) {

@@ -24,6 +24,7 @@ import type { Platform } from '@shared/platform'
 import {
   defaultProviderModelId,
   freeProviderName,
+  isModelMissingUpstream,
   providerModelsCleared,
   type ModelProvider,
   type ProviderProtocol,
@@ -56,7 +57,12 @@ import {
 } from './adapters'
 import { noteLightLaunch, runLightLaunch, type LightLaunchParams } from './light-launches'
 import type { ProviderUserContext } from './acp-launch'
-import { managedProviderKey, validateModelId } from './backup'
+import {
+  managedProviderKey,
+  resolveManagedModelBinding,
+  stripManagedProviderPrefix,
+  validateModelId,
+} from './backup'
 import { codexWindow, resolveBindingContextWindow } from './binding-window'
 import { listedModelId } from './disguised-ids'
 import { geminiProviderHome } from './gemini-home'
@@ -364,7 +370,8 @@ export class AgentProviderManager {
       const candidateId = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length).trim() : trimmed
       if (!candidateId) return null
       const modelMeta = provider.models.find(
-        (m) => m.id === candidateId && (!requireEnabled || (m.enabled && !m.missingUpstream)),
+        (m) =>
+          m.id === candidateId && (!requireEnabled || (m.enabled && !isModelMissingUpstream(m))),
       )
       if (!modelMeta) return null
       if (resolveProviderRoute(harnessId, provider, binding, modelMeta).kind === 'unavailable') {
@@ -391,6 +398,21 @@ export class AgentProviderManager {
       }
     }
     return null
+  }
+
+  /** Resolves a synthetic `kettu_<slug>/<model>` identifier to its bound provider and bare model. */
+  resolveManagedModelKeySync(
+    agentId: AgentId,
+    rawModel: string,
+  ): { providerId: string; model: string } | null {
+    const harnessId = this.deps.agents.harnessOf(agentId)
+    if (!harnessId || !supportsModelProviders(harnessId)) return null
+    return resolveManagedModelBinding({
+      harnessId,
+      rawModel,
+      bindings: this.getConfig(agentId).bindings,
+      getProviderSync: this.port.getProviderSync?.bind(this.port),
+    })
   }
 
   /**
@@ -759,9 +781,9 @@ export class AgentProviderManager {
     if (fromBinding) return fromBinding
 
     const orderedModels = [
-      ...provider.models.filter((m) => m.enabled && !m.missingUpstream),
-      ...provider.models.filter((m) => !m.enabled && !m.missingUpstream),
-      ...provider.models.filter((m) => m.missingUpstream),
+      ...provider.models.filter((m) => m.enabled && !isModelMissingUpstream(m)),
+      ...provider.models.filter((m) => !m.enabled && !isModelMissingUpstream(m)),
+      ...provider.models.filter((m) => isModelMissingUpstream(m)),
     ]
     for (const model of orderedModels) {
       const hit = attempt(model.id)
@@ -1661,8 +1683,11 @@ export class AgentProviderManager {
       providerId: params.providerId,
       mainModel: params.model,
     }
+    const normalizedParamModel = params.model
+      ? stripManagedProviderPrefix(params.providerId, params.model)
+      : ''
     const resolvedModel =
-      params.model ||
+      normalizedParamModel ||
       binding.mainModel ||
       provider.models.find((m) => m.enabled)?.id ||
       provider.models[0]?.id ||

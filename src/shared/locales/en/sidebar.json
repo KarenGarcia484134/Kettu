@@ -16,7 +16,7 @@
   "nav": {
     "label": "Projects and sessions",
     "newSession": "New session",
-    "overview": "Inbox",
+    "overview": "Overview",
     "search": "Search",
     "activity": "Activity",
     "activityBack": "Click again to return to projects",
@@ -78,8 +78,8 @@
     "collapseAllProjects": "Collapse all projects",
     "expandAllProjects": "Expand all projects",
     "signals": {
-      "overviewWaiting_one": "{{count}} for you to do",
-      "overviewWaiting_other": "{{count}} for you to do",
+      "overviewWaiting_one": "{{count}} waiting for you",
+      "overviewWaiting_other": "{{count}} waiting for you",
       "overviewUnread_one": "{{count}} unread",
       "overviewUnread_other": "{{count}} unread",
       "routinesRunning_one": "{{count}} running",
@@ -1416,8 +1416,21 @@
     "open": "Open Network topology"
   },
   "hostBar": {
+    "thisMac": "This Mac",
+    "thisPc": "This PC",
+    "thisComputer": "This computer"
+  },
+  "computers": {
+    "title": "Computers",
+    "menuLabel": "Choose computer",
+    "totalCount_one": "{{count}}",
+    "totalCount_other": "{{count}}",
     "count_one": "{{count}} computer",
     "count_other": "{{count}} computers",
+    "online_one": "{{count}} online",
+    "online_other": "{{count}} online",
+    "waitingElsewhere_one": "{{count}} waiting elsewhere",
+    "waitingElsewhere_other": "{{count}} waiting elsewhere",
     "labelAll": "Computers: {{name}}",
     "labelOne": "Computer: {{name}}",
     "nudge": ", another computer is waiting for you",
@@ -1426,9 +1439,14 @@
     "running_one": "Running {{count}}",
     "running_other": "Running {{count}}",
     "showAll": "Show all",
-    "thisMac": "This Mac",
-    "thisPc": "This PC",
-    "thisComputer": "This computer"
+    "remoteAccess": "Remote access",
+    "remoteDeviceOnline": "{{name}} online",
+    "remoteOnline_one": "{{count}} online",
+    "remoteOnline_other": "{{count}} online",
+    "remoteOn": "On",
+    "remoteOff": "Off",
+    "remoteStarting": "Starting…",
+    "remoteFailed": "Failed"
   },
   "hostHover": {
     "state": {

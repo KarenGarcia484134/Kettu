@@ -297,6 +297,7 @@ export const HOST_METHODS_OPEN = {
     'sessions.import',
     'sessions.importBatch',
     'sessions.prompt',
+    'sessions.send',
     'sessions.cancel',
     'sessions.goalAction',
     'sessions.stopTask',
@@ -784,6 +785,7 @@ export const HOST_METHODS_CLOSED = {
     'migration.cancelScan',
     'migration.inspectOffline',
     'migration.apply',
+    'migration.cancelApply',
   ],
   trust: [
     'cockpit.accounts.redeemResetCredit',

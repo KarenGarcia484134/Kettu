@@ -18,6 +18,7 @@ import type { BotGrantLevel } from '@shared/bots'
 import type { PermissionScope } from '@shared/routines'
 import type {
   AgentId,
+  CompactionTrigger,
   ConfigOption,
   FromDevice,
   FromSession,
@@ -121,7 +122,7 @@ export function elapsedCancelMs(start: number, end: number): number {
 export function resetWaitSegment(
   turn: Turn,
   now: number,
-  options?: { spontaneous?: boolean },
+  options?: { spontaneous?: boolean; ownerReportTurn?: boolean },
 ): void {
   turn.segmentStartedAt = now
   turn.settledByWait = false
@@ -129,9 +130,39 @@ export function resetWaitSegment(
   turn.reportedByWait = false
   turn.waitingTurnEndId = null
   turn.hadOutput = false
-  if (options?.spontaneous !== true) turn.userAttended = false
+  if (options?.spontaneous !== true) {
+    turn.userAttended = false
+    turn.ownerReportTurn = options?.ownerReportTurn === true
+  }
   turn.waitSpontaneousWake =
     options?.spontaneous === true && (turn.waitReported?.size ?? 0) > 0 ? true : undefined
+}
+
+/** Captures the active model, provider, and agent when a turn dispatches its prompt. */
+export function noteTurnModel(
+  live: Live,
+  turn: Turn,
+  model: string | null,
+  codexModel: string | null,
+): void {
+  const activeModel = live.record.provider?.model ?? model ?? live.record.model ?? null
+  turn.ranModel = activeModel?.trim() ? activeModel : null
+  turn.ranProviderId = live.record.provider?.providerId ?? null
+  turn.ranAgentId = live.record.agentId
+  if (codexModel !== null) turn.codexModel = codexModel
+}
+
+/** Optional model/provider/agent fields persisted onto `turn_end` entries. */
+export function turnEndModelFields(turn: Pick<Turn, 'ranModel' | 'ranProviderId' | 'ranAgentId'>): {
+  model?: string
+  providerId?: string
+  agentId?: AgentId
+} {
+  return {
+    ...(turn.ranModel ? { model: turn.ranModel } : {}),
+    ...(turn.ranProviderId ? { providerId: turn.ranProviderId } : {}),
+    ...(turn.ranAgentId ? { agentId: turn.ranAgentId } : {}),
+  }
 }
 
 /** The level a message from outside runs at, with Kettu's gate for it and the one it replaced. */
@@ -193,6 +224,12 @@ export interface Turn {
   endedFromWait?: boolean
   /** 本轮正常结束后保持已读（不置未读与提醒）；若期间出现人工输入、审批阻塞或报错则失效。 */
   markReadOnEnd?: boolean
+  /** True once a human user sent or steered a message during this running turn. */
+  userInterrupted?: boolean
+  /** True when finishTurn scheduled an agent-requested auto-archive after a clean turn end. */
+  autoArchiveScheduled?: boolean
+  /** Callback registered by `endTurn` to emit one completion notice once auto-archive settles. */
+  autoArchiveNotify?: (outcome: 'archived' | 'failed', inboxItemId?: string) => void
   /** The window or device that sent the message, which a failed turn gives it back to. */
   portId: string | null
   ended: boolean
@@ -251,6 +288,8 @@ export interface Turn {
   hadOutput: boolean
   /** True once the human user directly steered a message in Kettu during this turn. */
   userAttended?: boolean
+  /** True when this turn was woken by a completion report from the owner's own work/subsession. */
+  ownerReportTurn?: boolean
   /** True once this turn explicitly posted a `failed` item via `post_inbox`. */
   postedFailedInbox?: boolean
   /** Told once it has ended, as an edit from a message waits for the turn it stops. */
@@ -263,6 +302,10 @@ export interface Turn {
   providerTurnId: string | null
   /** Codex model active when this turn dispatched its prompt, for compaction recovery tracking. */
   codexModel?: string | null
+  /** Model, provider, and agent active when this turn dispatched its prompt. */
+  ranModel?: string | null
+  ranProviderId?: string | null
+  ranAgentId?: AgentId
   /** Snapshot and observed events for post-turn prompt cache hit-drop evaluation. */
   cacheCheck: TurnCacheCheck
   /** Kettu-initiated automatic `/compact` turn triggered to recover from context overflow. */
@@ -465,6 +508,12 @@ export interface Live {
   counter: number
   scope: TurnScope
   replaying: boolean
+  /**
+   * True while an external-sync replay runs over an already-cached thread: suppresses
+   * `status: 'starting'` and buffers `[thread.reset, ...]` patches until replay settles so
+   * watchers render the updated thread atomically without flashing an empty skeleton.
+   */
+  silentReplay: boolean
   turn: Turn | null
   /** For a subagent: whether its own work is running, from its last state. */
   childRunning: boolean
@@ -546,6 +595,8 @@ export interface Live {
   closing: boolean
   /** Set while a native branch switch is in progress for this session. */
   switchingBranch?: boolean
+  /** Permission rank ceiling carried from a pre-send at-limit switch on `sessions.create`. */
+  createMaxRank?: ModeRank | null
   /** Set as it is deleted, or its project removed, so a start it interrupts fails `not_found`. */
   removing: boolean
   /** Each entry's position in the stored thread, which pages are read by. */
@@ -632,6 +683,10 @@ export interface Live {
   > | null
   /** Linked plan step session ids snapshotted before a replay reset so step-to-child links survive replay. */
   replayPlanItems: PlanItem[] | null
+  /** Compaction trigger/summary metadata snapshotted by user-turn index before a replay reset. */
+  replayCompactions: { turn: number; trigger?: CompactionTrigger; summary: string }[] | null
+  /** Count of non-shown user entries seen so far during the active replay. */
+  replayUserTurns: number
   checkpointTimer: ReturnType<typeof setTimeout> | null
   /** Something was sent or set since it went live; one only opened to read is let go sooner. */
   used: boolean
@@ -818,12 +873,14 @@ export interface Live {
   lastBreakdown: ContextBreakdown | null
   /** Latest completed main-thread request, preserved when checkpointing mid-request. */
   lastCompletedRequest: SessionLastRequest | null
-  /** The agent that asked for this session to be archived once its running turn ends. */
-  archiveAfterTurn: string | null
+  /** Pending agent-requested archive once this running turn ends cleanly. */
+  archiveAfterTurn: { byAgent: string; inboxItemId?: string; turnId?: string } | null
   /** Send now stopped the running turn, so the queue's first prompt goes when the turn ends. */
   sendNext: boolean
   /** Urgent inter-session `send_message(..., now: true)` stopped the turn and goes first next. */
   sendNextInterSession: boolean
+  /** True while `endTurn` is handing off a `sendNext` cancel directly into the queued follow-up turn. */
+  handoffSendNext?: boolean
   /** Inter-session reports and tool messages waiting outside the user-visible composer queue. */
   pendingInterSession: QueuedPrompt[]
   /** Micro-batch timer coalescing simultaneous inter-session reports into one delivery. */

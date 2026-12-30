@@ -10,7 +10,7 @@
 // k SSH command that succeeded (folds with the ones next to it), K SSH command that runs, failed or
 // was stopped (a row of its own, never folded),
 // i agent/extension info notice (folds alongside turn work, stays top-level when standalone),
-// b line that opens a round set off by background work that ended,
+// b legacy background-ended notice (splits rounds in turnsOf, renders no divider row),
 // o anything else (warnings, errors, Kettu notices, questions, cards -- never folded).
 
 const HIDDEN = /[nvxd]/g
@@ -210,8 +210,13 @@ function collapseCompletedTurns(
     const segments = subStarts.map((segStart, n) => {
       const segEnd = subStarts[n + 1] ?? turnEnd
       let segLastWork = -1
+      let segLastNonThoughtWork = -1
       for (let i = segStart; i < segEnd; i++) {
-        if (isWork(signature[i])) segLastWork = i
+        const ch = signature[i]
+        if (isWork(ch)) {
+          segLastWork = i
+          if (ch !== 'h') segLastNonThoughtWork = i
+        }
       }
       let segFirstAnswer = segEnd
       for (let i = Math.max(segStart, segLastWork + 1); i < segEnd; i++) {
@@ -224,6 +229,7 @@ function collapseCompletedTurns(
         start: segStart,
         end: segEnd,
         lastWork: segLastWork,
+        lastNonThoughtWork: segLastNonThoughtWork,
         firstAnswer: segFirstAnswer,
       }
     })
@@ -253,6 +259,9 @@ function collapseCompletedTurns(
         segIndex++
       }
       const seg = segments[segIndex]!
+      // When a pre-steer segment ended with a trailing thought instead of a later reply, only
+      // fold prose that preceded actual non-thought tool work; keep partial reply text visible.
+      const agentCutoff = seg.firstAnswer < seg.end ? seg.lastWork : seg.lastNonThoughtWork
       const collapsible =
         // An SSH command that did not succeed stays in sight.
         (item.type === 'run' && item.signature !== 'K') ||
@@ -260,7 +269,7 @@ function collapseCompletedTurns(
           (item.char === 'r' ||
             item.char === 'p' ||
             (item.char === 'i' && start < seg.firstAnswer) ||
-            (item.char === 'a' && hasFinalAnswer && start < seg.lastWork)))
+            (item.char === 'a' && hasFinalAnswer && start < agentCutoff)))
       if (collapsible) {
         buffer.push(rangedItem)
       } else {
@@ -375,6 +384,12 @@ function buildSegmentItems(
         if (closing) push(closing, i, i + 1)
         continue
       }
+    }
+    // Legacy background-ended notices still divide rounds in turnsOf(), but render no divider row.
+    if (signature[i] === 'b') {
+      const closing = after.get(i)
+      if (closing) push(closing, i, i + 1)
+      continue
     }
     // Compactions in a row read as one divider: the latest stands for them all.
     if (signature[i] === 'p' && signature[i + 1] === 'p') continue

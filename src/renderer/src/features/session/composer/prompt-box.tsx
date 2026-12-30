@@ -193,6 +193,7 @@ import {
   keepsCompletedSlash,
   orderSlashMatches,
   slashAt,
+  slashMatchName,
   SlashPopoverTracker,
   type CompletedSlash,
 } from './slash'
@@ -204,6 +205,7 @@ import {
   useBotGrantedSessions,
   useRegularMentionableSessions,
 } from './session-mentions'
+import { useStashPreview } from './stash-preview'
 import { useAttachmentRemoval } from './use-attachment-removal'
 import { useGitHubRefPicker } from './use-github-ref-picker'
 import { useMentionList } from './use-mention-list'
@@ -326,6 +328,7 @@ export const PromptBox = memo(function PromptBox({
     editor,
     setCaret,
   } = box
+  const stashPreview = useStashPreview(source)
   // The `/` whose list Esc or leaving the box closed.
   const [slashDismissed, setSlashDismissed] = useState<number | null>(null)
   // The slash token just chosen from the list, kept suppressed if selection lands on its edge or
@@ -1585,7 +1588,7 @@ export const PromptBox = memo(function PromptBox({
     else if (slash) {
       const current = editor.current?.text() ?? source.text
       const next = applySlashChoice(current, slash, item, commands)
-      setCompletedSlash({ start: next.start, name: item.name })
+      setCompletedSlash({ start: next.start, name: next.name })
       setSlashDismissed(next.start)
       slashTracker.reset(draft, next.text, next.caret)
       update(next.text, next.caret)
@@ -2095,6 +2098,7 @@ export const PromptBox = memo(function PromptBox({
             label={label}
             placeholder={placeholder}
             suggestion={suggestion}
+            preview={stashPreview}
             disabled={disabled}
             chipContext={chips.chipContext}
             size={size}
@@ -2792,6 +2796,7 @@ export const PromptBox = memo(function PromptBox({
                           <SlashItem
                             id={optionId(index)}
                             command={item}
+                            displayName={slash ? slashMatchName(item, slash.query) : item.name}
                             agentId={agentId}
                             hostId={hostId}
                             highlighted={index === active}

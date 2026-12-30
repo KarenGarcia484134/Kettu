@@ -15,11 +15,13 @@
 @import './session.css';
 @import './control.css';
 @import './composer-tray.css';
+@import './prompt-stash.css';
 @import './git.css';
 @import './providers.css';
 @import './genui.css';
 @import './decision.css';
 @import '../features/inbox/inbox.css';
+@import '../features/overview/overview.css';
 @import './answer-pause.css';
 @import './sync-settings.css';
 @import './session-import.css';
@@ -349,6 +351,7 @@
   [data-kettu-slot='dialog'],
   [data-kettu-slot='toast'],
   .kettu-pop,
+  .kettu-computers-pop,
   .ui-as-menu,
   .ui-as-popover {
     backdrop-filter: blur(var(--blur-surface));
@@ -408,6 +411,7 @@
   [data-kettu-slot='popover'],
   [data-kettu-slot='dialog'],
   .kettu-pop,
+  .kettu-computers-pop,
   .ui-as-menu,
   .ui-as-popover:not(.ui-as-user-pop),
   .ui-as-user-pop :is(.ui-pmc__card, .kettu-plan-pop, [data-kc='menu.account']) {

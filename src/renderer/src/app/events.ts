@@ -10,6 +10,7 @@ export type AppEvent =
   | { kind: 'focus-browser-address'; sessionId: string } // Mod+L typed in a session's browser page
   | { kind: 'ask-selection' } // Mod+L with text selected in the terminal
   | { kind: 'new-terminal'; panel?: string }
+  | { kind: 'rename-side-tab'; panel: string; sideId: string }
   | { kind: 'close-side-tab' } // Mod+W with the side panel used last
   | { kind: 'close-bottom-terminal-tab' } // Mod+W with the bottom terminal dock used last
   | { kind: 'close-host-file-browser' } // Mod+W while the remote host file browser dialog is open
@@ -78,9 +79,9 @@ export type AppEvent =
   // A captured area of the screen: the composer in use passes `take` what it does with it.
   | { kind: 'attach-capture'; file: File; take: (decide: () => CaptureAnswer) => void }
   | { kind: 'open-add-menu' } // Mod+Shift+A: the composer's plus menu
-  | { kind: 'stash-prompt' } // Alt+Shift+S: stash focused draft or toggle its composer's stash tray
+  | { kind: 'stash-prompt' } // Alt+Shift+S: stash focused draft or toggle its composer's stash menu
   | {
-      kind: 'stash-tray'
+      kind: 'stash-menu'
       scopeKey: string
       paneId: string | null
       action: 'toggle' | 'open' | 'close'

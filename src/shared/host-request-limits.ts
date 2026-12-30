@@ -256,6 +256,7 @@ export const HOST_REQUEST_LIMITS: Readonly<Record<HostMethod, number | null>> = 
   'sessions.unwatch': HOST_MS,
   'sessions.show': HOST_MS,
   'sessions.prompt': AGENT_MS,
+  'sessions.send': AGENT_MS,
   'sessions.checkSend': HOST_MS,
   'sessions.attachEarly': AGENT_MS,
   'sessions.cancel': AGENT_MS,
@@ -879,6 +880,7 @@ export const HOST_REQUEST_LIMITS: Readonly<Record<HostMethod, number | null>> = 
   'migration.cancelScan': HOST_MS,
   'migration.inspectOffline': AGENT_MS,
   'migration.apply': NONE,
+  'migration.cancelApply': HOST_MS,
 }
 
 /** How long to wait for `method`'s answer; null to wait as long as it takes. */

@@ -147,6 +147,81 @@ describe('what started a chat turn', () => {
     })
   })
 
+  it('captures turn_end stopReason and post-steer reply metadata in chatTurnOf (#13477)', () => {
+    const agent = (id: string, markdown: string): ThreadEntry => ({
+      kind: 'agent',
+      id,
+      markdown,
+      attachments: [],
+      streaming: false,
+      at: 150,
+    })
+    const end = (id: string, stopReason: 'end_turn' | 'cancelled'): ThreadEntry => ({
+      kind: 'turn_end',
+      id,
+      stopReason,
+      durationMs: 10,
+    })
+
+    // Genuine cancel without steer.
+    expect(
+      chatTurnOf([
+        user('u1', { channel: fromTg() }),
+        agent('a1', 'partial'),
+        end('e1', 'cancelled'),
+      ]),
+    ).toMatchObject({
+      reply: 'partial',
+      stopReason: 'cancelled',
+    })
+
+    // Steered turn cancelled before any post-steer reply was emitted.
+    expect(
+      chatTurnOf([
+        user('u1', { channel: fromTg() }),
+        agent('a1', 'pre-steer'),
+        user('s2', { steered: true, at: 200 }),
+        end('e1', 'cancelled'),
+      ]),
+    ).toMatchObject({
+      stopReason: 'cancelled',
+      steered: true,
+      repliedAfterSteer: false,
+    })
+
+    // Steered turn that produced a reply after the steer despite an intermediate cancelled marker.
+    expect(
+      chatTurnOf([
+        user('u1', { channel: fromTg() }),
+        agent('a1', 'pre-steer'),
+        user('s2', { steered: true, at: 200 }),
+        agent('a2', 'post-steer reply'),
+        end('e1', 'cancelled'),
+      ]),
+    ).toMatchObject({
+      reply: 'post-steer reply',
+      stopReason: 'cancelled',
+      steered: true,
+      repliedAfterSteer: true,
+    })
+
+    // Fallback cancel followed by a completed follow-up channel turn.
+    expect(
+      chatTurnOf([
+        user('u1', { channel: fromTg({ messageId: 'm-1' }) }),
+        agent('a1', 'pre-steer'),
+        end('e1', 'cancelled'),
+        user('u2', { channel: fromTg({ messageId: 'm-2' }), at: 300 }),
+        agent('a2', 'follow-up done'),
+        end('e2', 'end_turn'),
+      ]),
+    ).toMatchObject({
+      origin: { kind: 'channel', channel: { messageId: 'm-2' } },
+      reply: 'follow-up done',
+      stopReason: 'end_turn',
+    })
+  })
+
   it('tells a report of handed-out work from the owner typing in Kettu', () => {
     const report = user('r1', {
       from: {
@@ -270,6 +345,9 @@ describe('channel chats of a Bot', () => {
   /** What the sessions of handed-out work say of themselves. */
   let refs: Map<string, BotSessionRef>
   let proactiveSendHandler: ((payload: Record<string, unknown>) => Promise<PluginHookReply>) | null
+  /** What a reply's listeners answer, and how each reply reached the plugin. */
+  let replyAnswer: PluginHookReply
+  let replyWays: ('deliver' | 'hook')[]
   let proactiveSentPayloads: Record<string, unknown>[]
   /** Whether the Telegram plugin declares that it sends files, and those it was given. */
   let sendsFiles: boolean
@@ -338,6 +416,7 @@ describe('channel chats of a Bot', () => {
         deliver: async (_pluginId, _trigger, event, payload) => {
           if (event === PLUGIN_BOT_CHANNEL_EVENTS.reply) {
             delivered.push(payload as Record<string, unknown>)
+            replyWays.push('deliver')
           }
         },
         hook: async (_pluginId, _trigger, event, payload) => {
@@ -358,7 +437,8 @@ describe('channel chats of a Bot', () => {
           }
           if (event === PLUGIN_BOT_CHANNEL_EVENTS.reply) {
             delivered.push(payload as Record<string, unknown>)
-            return { answers: [], errors: [] }
+            replyWays.push('hook')
+            return replyAnswer
           }
           return {
             answers: [{ ok: true, identity: { id: '111', label: 'Dev bot' } }],
@@ -391,6 +471,8 @@ describe('channel chats of a Bot', () => {
     logged = []
     proactiveSendHandler = null
     proactiveSentPayloads = []
+    replyAnswer = { answers: [], errors: [] }
+    replyWays = []
     sendsFiles = true
     lent = []
     manager = makeManager()
@@ -790,6 +872,53 @@ describe('channel chats of a Bot', () => {
     expect(entries.get(entryId)).toMatchObject({ state: 'sent', by: 'owner', edited: true })
     expect((await manager.get(botId)).channelReplies).toHaveLength(0)
     await expect(manager.answerChannelReply(botId, card.replyId, 'send')).rejects.toBeDefined()
+  })
+
+  it('keeps a reply the plugin refused for the owner to send again', async () => {
+    const ctx = await joinedGroup()
+    const { botId, chat } = ctx
+    const opening = await askedByLi(ctx)
+    const sessionId = chat.sessionId!
+    turns.set(sessionId, {
+      origin: { kind: 'channel', channel: opening.channel!, text: 'look at staging', at: now },
+      reply: 'Staging is up.',
+    })
+    await turnEnds(sessionId)
+    const [entryId, card] = [...entries.entries()].at(-1)!
+    replyWays = []
+
+    replyAnswer = { answers: [], errors: ['Channel unavailable'] }
+    for (let press = 0; press < 2; press++) {
+      // The second press reaches the plugin again: the first one did not stay "being sent".
+      await expect(manager.answerChannelReply(botId, card.replyId, 'send')).rejects.toThrow(
+        'Channel unavailable',
+      )
+    }
+    expect(entries.get(entryId)).toMatchObject({
+      state: 'waiting',
+      error: expect.stringContaining('Channel unavailable'),
+    })
+    expect((await manager.get(botId)).channelReplies).toHaveLength(1)
+
+    replyAnswer = { answers: [], errors: [] }
+    await manager.answerChannelReply(botId, card.replyId, 'send')
+    expect(replyWays).toEqual(['hook', 'hook', 'hook'])
+    expect(entries.get(entryId)).toMatchObject({ state: 'sent', by: 'owner', error: undefined })
+    expect((await manager.get(botId)).channelReplies).toHaveLength(0)
+  })
+
+  it('only hands a reply over to the plugin when nobody reviewed it', async () => {
+    const { botId, chat } = await joinedGroup()
+    await manager.bindChannel(botId, TG_KEY, { replyMode: 'auto' })
+    const sessionId = chat.sessionId!
+    const opening = sent.find((item) => item.sessionId === sessionId)!
+    replyWays = []
+    turns.set(sessionId, {
+      origin: { kind: 'channel', channel: opening.channel!, text: 'look at staging', at: now },
+      reply: 'Staging is up.',
+    })
+    await turnEnds(sessionId)
+    expect(replyWays).toEqual(['deliver'])
   })
 
   it("quotes the message a group's reply answers, even its latest", async () => {
@@ -1675,5 +1804,150 @@ describe('channel chats of a Bot', () => {
     const audit = manager.recentChannelOutboundAudit(botId)
     expect(audit.filter((a) => a.ok)).toHaveLength(2)
     expect(group).toBeTypeOf('function')
+  })
+
+  describe('steered fallback cancel channel reply delivery (#13477)', () => {
+    it('stays armed and keeps attached files across an intermediate cancelled update while the steered follow-up runs', async () => {
+      sendsFiles = true
+      const { botId, say } = await botWithTelegram()
+      await say('first ask')
+      const chat = (await chatsOf(botId)).find((item) => item.kind === 'channel')!
+      const sessionId = chat.sessionId!
+      const channel = sent.at(-1)!.channel!
+      const folder = path.join(tmpDir, 'bots', botId, 'workspace')
+      await mkdir(folder, { recursive: true })
+      await writeFile(path.join(folder, 'report.txt'), 'steered artifact')
+
+      // Arm the channel turn and attach a file.
+      turns.set(sessionId, {
+        origin: { kind: 'channel', channel, text: 'first ask', at: now },
+        reply: 'partial',
+        stopReason: 'cancelled',
+      })
+      running.add(sessionId)
+      await manager.onLocalSessionUpdate({ sessionId, status: 'running', permissionCount: 0 })
+      await manager.attachReplyFiles(sessionId, ['report.txt'])
+
+      // Intermediate cancel from promptRequired fallback arrives while the follow-up turn is already running.
+      delivered = []
+      await manager.onLocalSessionUpdate({
+        sessionId,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnReason: 'cancelled',
+      })
+      expect(delivered).toHaveLength(0)
+
+      // Follow-up turn completes normally without re-emitting running: chat is still armed and files remain intact.
+      running.delete(sessionId)
+      turns.set(sessionId, {
+        origin: { kind: 'channel', channel, text: 'steered ask', at: now },
+        reply: 'Final steered answer.',
+        stopReason: 'end_turn',
+      })
+      await manager.onLocalSessionUpdate({
+        sessionId,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnReason: 'end_turn',
+      })
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0]).toMatchObject({
+        chatId: 'dm-1',
+        payload: {
+          body: 'Final steered answer.',
+          files: [expect.objectContaining({ name: 'report.txt' })],
+        },
+      })
+    })
+
+    it('delivers a completed channel reply when a stale cancelled update arrives after the follow-up ended with end_turn', async () => {
+      const { botId, say } = await botWithTelegram()
+      await say('first ask')
+      const chat = (await chatsOf(botId)).find((item) => item.kind === 'channel')!
+      const sessionId = chat.sessionId!
+      const channel = sent.at(-1)!.channel!
+
+      await manager.onLocalSessionUpdate({ sessionId, status: 'running', permissionCount: 0 })
+      turns.set(sessionId, {
+        origin: { kind: 'channel', channel, text: 'steered ask', at: now },
+        reply: 'Completed after fallback.',
+        stopReason: 'end_turn',
+      })
+      delivered = []
+      await manager.onLocalSessionUpdate({
+        sessionId,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnReason: 'cancelled',
+      })
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0]).toMatchObject({
+        chatId: 'dm-1',
+        payload: { body: 'Completed after fallback.' },
+      })
+    })
+
+    it('delivers a steered turn reply despite an intermediate cancelled reason, while genuine stops stay silent', async () => {
+      const { botId, say } = await botWithTelegram()
+      await say('first ask')
+      const chat = (await chatsOf(botId)).find((item) => item.kind === 'channel')!
+      const sessionId = chat.sessionId!
+      const channel = sent.at(-1)!.channel!
+
+      // 1. Genuine user cancel (not steered, stopReason cancelled) stays silent.
+      await manager.onLocalSessionUpdate({ sessionId, status: 'running', permissionCount: 0 })
+      turns.set(sessionId, {
+        origin: { kind: 'channel', channel, text: 'first ask', at: now },
+        reply: 'Cut-off partial.',
+        stopReason: 'cancelled',
+      })
+      delivered = []
+      await manager.onLocalSessionUpdate({
+        sessionId,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnReason: 'cancelled',
+      })
+      expect(delivered).toHaveLength(0)
+
+      // 2. Steered turn stopped before any post-steer reply stays silent.
+      await manager.onLocalSessionUpdate({ sessionId, status: 'running', permissionCount: 0 })
+      turns.set(sessionId, {
+        origin: { kind: 'channel', channel, text: 'first ask', at: now },
+        reply: 'Pre-steer partial.',
+        stopReason: 'cancelled',
+        steered: true,
+        repliedAfterSteer: false,
+      })
+      await manager.onLocalSessionUpdate({
+        sessionId,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnReason: 'cancelled',
+      })
+      expect(delivered).toHaveLength(0)
+
+      // 3. Steered turn that already answered after the steer delivers even if lastTurnReason is cancelled.
+      await manager.onLocalSessionUpdate({ sessionId, status: 'running', permissionCount: 0 })
+      turns.set(sessionId, {
+        origin: { kind: 'channel', channel, text: 'steered ask', at: now },
+        reply: 'Steered reply delivered.',
+        stopReason: 'cancelled',
+        steered: true,
+        repliedAfterSteer: true,
+      })
+      await manager.onLocalSessionUpdate({
+        sessionId,
+        status: 'ready',
+        permissionCount: 0,
+        lastTurnReason: 'cancelled',
+      })
+      expect(delivered).toHaveLength(1)
+      expect(delivered[0]).toMatchObject({
+        chatId: 'dm-1',
+        payload: { body: 'Steered reply delivered.' },
+      })
+    })
   })
 })

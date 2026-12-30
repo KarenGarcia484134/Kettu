@@ -18,7 +18,7 @@ import { HugeiconsIcon } from '@hugeicons/react'
 import { useTranslation } from 'react-i18next'
 import { findCard } from '@shared/market-cards'
 import {
-  isReplyCardKind,
+  isBuiltInReplyCardKind,
   listOf,
   parseReplyCard,
   replyCardMarkdown,
@@ -42,7 +42,7 @@ import { AppCard } from './app'
 import { Ask } from './ask'
 import { CardContext, useCard, type CardPlace } from './card-context'
 import { Chart } from './chart'
-import { Checks } from './checks'
+import { Checks, ChecksSum } from './checks'
 import { Choice } from './choice'
 import { Code, PlainCode } from './code'
 import { Compare } from './compare'
@@ -105,7 +105,7 @@ export default function ReplyCardView({
   plain = false,
   page,
 }: ReplyCardProps) {
-  const cards = useReplyCards(sessionId, !plain && !isReplyCardKind(name))
+  const cards = useReplyCards(sessionId, !plain && !isBuiltInReplyCardKind(name))
   const card = useMemo(
     () => parseReplyCard(name, source, done, (said) => findCard(cards ?? [], said)?.ref ?? null),
     [name, source, done, cards],
@@ -264,7 +264,13 @@ function CardSection({
   if (card.text) {
     if (card.text.length === 0 && !card.set.title) return null
     return (
-      <section ref={box} data-block-frame="" className="rc" data-card="text" data-framed="">
+      <section
+        ref={box}
+        data-block-frame=""
+        className="rc"
+        data-card="text"
+        data-framed={!plain || undefined}
+      >
         <CardContext value={place}>
           {card.set.title && (
             <header className="rc-head">
@@ -291,7 +297,7 @@ function CardSection({
       data-block-frame={large ? undefined : ''}
       className="rc"
       data-card={type.includes('/') ? 'market' : type}
-      data-framed={(type !== 'stats' && !large) || undefined}
+      data-framed={(type !== 'stats' && !plain && !large) || undefined}
       data-narrow={place.narrow || undefined}
       data-live={live || undefined}
       data-folded={folded || undefined}
@@ -396,6 +402,8 @@ function Aside({ card }: { card: ReplyCard }): ReactNode {
       const states = stepStates(card)
       return `${states.filter((state) => state === 'ok').length} / ${states.length}`
     }
+    case 'checks':
+      return <ChecksSum card={card} beside />
     case 'files':
       return <FilesTotal card={card} />
     case 'timeline':

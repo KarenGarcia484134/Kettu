@@ -33,6 +33,7 @@ import {
 } from '@shared/git'
 import { parseBotDelivery, type BotDelivery } from '@shared/bot-delivery'
 import { parsePendingIdleReports, type PendingIdleReport } from './sessions/idle-reports'
+import { parseStoredArchiveFields, type SessionAutoArchived } from './sessions/auto-archive'
 import { BOT_ROLE_ID } from '@shared/bot-channel-roles'
 import { storedDelivery } from '@shared/routine-delivery'
 import { isRoutineHold } from '@shared/routine-hold'
@@ -115,7 +116,8 @@ import type { StorageWriteOutcome } from './disk-full'
 import { LAST_TURN_REASONS } from './sessions/last-turn-reasons'
 import { movedChatFields, type MovedBotChat } from './sessions/moved-chat-record'
 import { withoutCommands } from './sessions/prompt-sender'
-import { sideRecordOf, type SideRecord } from './sessions/side-record'
+import { earlierOf, sideRecordOf, type EarlierAgent, type SideRecord } from './sessions/side-record'
+export type { EarlierAgent }
 import { isTurnOrigin, type TurnOrigin } from './turn-origin'
 import { UnreadableEntries, type UnreadableEntry } from './unreadable'
 import { isVersion } from './versions'
@@ -762,6 +764,7 @@ export interface SessionRecord {
   pinnedAt?: number // when the user pinned it, which orders pinned sessions
   pinScope?: SessionPinScope // 'project' keeps it at top of its project; omitted means global Pinned group
   archivedAt?: number // when the user archived it; off the sidebar while set
+  autoArchived?: SessionAutoArchived
   /** When it was last restored or imported, from which its time without activity counts anew. */
   unarchivedAt?: number
   /** Who holds an unsent draft for it: paired devices by id, `local` for this computer's windows. */
@@ -957,21 +960,6 @@ export interface PendingCarry {
   fallbackValues?: Record<string, string | boolean>
   /** Server-authoritative permission ceiling enforced when the takeover opens (from tool switches). */
   maxRank?: ModeRank
-}
-
-/** An agent that had a session before another took it over, and its own session for it. */
-export interface EarlierAgent {
-  agentId: AgentId
-  /** Its own session id; empty once it no longer resumes, as in a fork. */
-  acpSessionId: string
-  configDir?: string
-  /**
-   * Model API provider the native session ran under; `null` for the agent's official/native
-   * provider, and omitted on legacy records written before this field existed.
-   */
-  provider?: SessionProviderView | null
-  /** The takeover entry that ended its turns, so it has seen every entry before it. */
-  endedAt: string
 }
 
 export interface SessionsFile {
@@ -1741,36 +1729,6 @@ function botRefOf(value: unknown): { bot?: BotSessionRef } {
   }
 }
 
-function earlierProviderOf(value: unknown): { provider?: SessionProviderView | null } {
-  if (value === null) return { provider: null }
-  return sessionProviderOf(value)
-}
-
-/** The earlier agents a session lists; one that does not read is dropped, not the session. */
-function earlierOf(value: unknown): { earlier?: EarlierAgent[] } {
-  if (!Array.isArray(value)) return {}
-  const earlier = value.flatMap((item): EarlierAgent[] =>
-    isRecord(item) &&
-    isAgentId(item.agentId) &&
-    isString(item.acpSessionId) &&
-    isString(item.endedAt) &&
-    item.endedAt !== ''
-      ? [
-          {
-            agentId: item.agentId as AgentId,
-            acpSessionId: item.acpSessionId,
-            ...(isString(item.configDir) && item.configDir !== ''
-              ? { configDir: item.configDir }
-              : {}),
-            ...earlierProviderOf(item.provider),
-            endedAt: item.endedAt,
-          },
-        ]
-      : [],
-  )
-  return earlier.length > 0 ? { earlier } : {}
-}
-
 function configValuesOf(value: unknown): { config?: Record<string, string | boolean> } {
   if (!isRecord(value)) return {}
   const config = Object.fromEntries(
@@ -2266,10 +2224,9 @@ export function parseSessionsFile(
         : isTime(item.pinnedAt) && item.pinScope === 'sidebar'
           ? { pinScope: 'sidebar' as const }
           : {}),
-      ...(isTime(item.archivedAt) ? { archivedAt: item.archivedAt } : {}),
+      ...parseStoredArchiveFields(item.archivedAt, item.autoArchived, item.unarchivedAt),
       ...sideRecordOf(item.side),
       ...(origin === 'bot_main' ? movedChatFields(item.movedChat, item.archivedAt) : {}),
-      ...(isTime(item.unarchivedAt) ? { unarchivedAt: item.unarchivedAt } : {}),
       ...(Array.isArray(item.draftedOn) && item.draftedOn.length > 0
         ? { draftedOn: item.draftedOn.filter(isString) }
         : {}),
@@ -2281,7 +2238,7 @@ export function parseSessionsFile(
       ...(isString(item.configDir) && item.configDir !== '' ? { configDir: item.configDir } : {}),
       ...pullRequestsOf(item.pullRequests),
       ...dismissedReferencesOf(item.dismissedReferences),
-      ...earlierOf(item.earlier),
+      ...earlierOf(item.earlier, sessionProviderOf),
       ...carryOf(item.carry),
       ...worktreeOf(item.worktree),
       ...agentWorktreeOf(item.agentWorktree),

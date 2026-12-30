@@ -100,7 +100,7 @@
   "src/shared/bots.ts": 5350,
   "src/shared/genui.ts": 2200,
   "src/shared/ipc.ts": 2350,
-  "src/shared/settings-catalog.ts": 4550,
+  "src/shared/settings-catalog.ts": 4600,
   "src/shared/theme-tweaks.ts": 2200,
   "src/shared/themes.ts": 3150,
   "src/shared/thread.ts": 5950,

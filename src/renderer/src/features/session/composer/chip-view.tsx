@@ -4,7 +4,7 @@ import {
   Alert02Icon,
   BrowserIcon,
   BubbleChatIcon,
-  BubbleChatQuestionIcon,
+  Chatting01Icon,
   Cancel01Icon,
   ComputerTerminal01Icon,
   SmartPhone01Icon,
@@ -98,6 +98,7 @@ export function ChipView({
         // instead of shifting it out of the line box with `-top-px`, so `Clamp` (`overflow-hidden`)
         // never clips the top edge and inset hairlines keep all four strokes inside the box.
         'relative inline-flex items-center align-middle text-ui leading-5 whitespace-nowrap text-primary transition-[background-color,border-color,box-shadow] duration-(--duration-fast)',
+        !surface && chip.kind === 'file' && !missing && 'cursor-pointer',
         chip.kind === 'command' && !chip.stackable
           ? 'max-w-65 gap-1.25 font-medium text-control-on'
           : chip.kind === 'quote'
@@ -199,7 +200,7 @@ function QuoteBody({ chip }: { chip: Extract<Chip, { kind: 'quote' }> }) {
   return (
     <>
       <Glyph
-        icon={chip.quote.side ? BubbleChatQuestionIcon : QuoteDownIcon}
+        icon={chip.quote.side ? Chatting01Icon : QuoteDownIcon}
         className="size-3 shrink-0 text-tertiary"
       />
       <span className="min-w-0 truncate">{chip.label}</span>
@@ -374,8 +375,10 @@ function ModelBody({
   const dot = useAgentDot(chip.model.agentId, targetHostId)
   const modeId = chip.model.mode ?? null
   const modeLabel = chip.model.modeLabel ?? modeId
-  const look = modeId ? modeLook(modeId) : null
-  const modeIsFull = Boolean(modeId && (look === 'full' || isFullAccessMode(modeId)))
+  const look = modeId ? modeLook(modeId, chip.model.agentId) : null
+  const modeIsFull = Boolean(
+    modeId && (look === 'full' || isFullAccessMode(modeId, chip.model.agentId)),
+  )
   const levelName = useLevelName()
   const effort = chip.model.effort ?? chip.model.effortLabel
   const effortLabel = effort ? levelName(effort, chip.model.effortLabel) : null

@@ -76,6 +76,8 @@ export const INTEGRATION_TESTS = [
   'src/renderer/src/smoke/find-marks.test.ts',
   // Changes the process's time zone, which only takes effect outside a worker thread.
   'src/renderer/src/stores/usage-isolation.test.ts',
+  // A worker thread's larger stack can hide an argument overflow when exporting 150,000 cells.
+  'src/shared/sheet-csv.test.ts',
   'src/terminal-host/shell.test.ts',
 ]
 
@@ -114,6 +116,7 @@ export const ISOLATED_UNIT_TESTS = [
   'src/daemon/daemon.test.ts',
   'src/daemon/forked-host.test.ts',
   'src/daemon/package-download.test.ts',
+  'src/daemon/perf.test.ts',
   // Sets the proxy of the whole process.
   'src/daemon/proxy.test.ts',
   'src/device-host/host.test.ts',
@@ -153,6 +156,7 @@ export const ISOLATED_UNIT_TESTS = [
   'src/main/onboarding-network.test.ts',
   'src/main/open-file.test.ts',
   'src/main/page-recovery.test.ts',
+  'src/main/perf.test.ts',
   'src/main/quit.test.ts',
   'src/main/remote-host.test.ts',
   'src/main/remote-update-flow.test.ts',
@@ -202,6 +206,7 @@ export const ISOLATED_UNIT_TESTS = [
   'src/renderer/src/web/exports.test.ts',
   'src/renderer/src/web/host-pool.test.ts',
   'src/renderer/src/web/hosted/hosts.test.ts',
+  'src/renderer/src/web/hosted/relay-regions.test.ts',
   'src/renderer/src/web/media.test.ts',
   'src/renderer/src/web/notification-sound.test.ts',
   'src/renderer/src/web/notifications.test.ts',
@@ -211,6 +216,7 @@ export const ISOLATED_UNIT_TESTS = [
   'src/renderer/src/web/sandbox-shim.test.ts',
   'src/shared/artifact-runtime/runtime.test.ts',
   'src/shared/log/debug-inspector.test.ts',
+  'src/shared/log/perf-node.test.ts',
   'src/shared/log/process-log.test.ts',
   'src/shared/log/requests.test.ts',
   'src/shared/random-id.test.ts',

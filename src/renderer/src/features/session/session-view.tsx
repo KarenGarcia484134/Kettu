@@ -8,7 +8,6 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react'
-import { AnimatePresence } from 'motion/react'
 import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import { isActivelyRunning, type SessionSummary } from '@shared/agent-host'
@@ -35,13 +34,14 @@ import { SHEET_INSIDE_RADIUS } from '@renderer/features/shell/sheet'
 import { BarGroup, BarRoom, TopBar } from '@renderer/features/shell/top-bar'
 import { useSideChat } from '@renderer/features/side-window/side-context'
 import { useLoadedSides } from '@renderer/features/side-window/use-sides'
-import { EachVisit } from '@renderer/features/split/each-visit'
+import { EachVisit, VisitPresence } from '@renderer/features/split/each-visit'
 import { PaneContext, usePane } from '@renderer/features/split/pane-context'
 import { StepSentBack } from '@renderer/features/tasks/step-crumb'
 import { ProjectConfigSkippedBanner } from './project-config-banner'
 import { RestartBanner } from './restart-banner'
 import { useScrollbarGutter } from '@renderer/hooks/use-scrollbar-gutter'
 import { errorMessage, host, resolveSessionHost } from '@renderer/lib/host'
+import { dispatchGoalAction } from '@renderer/lib/remote-session-compat'
 import { scheduleAfterPaintIdle } from '@renderer/lib/idle-defer'
 import { isMac, isWeb } from '@renderer/lib/platform'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
@@ -780,7 +780,8 @@ function SessionBody({
                         )
                       ) : isBotWork ? (
                         <BotWorkBar summary={summary} />
-                      ) : sessionIsArchived ? (
+                      ) : sessionIsArchived &&
+                        (archivedBar !== undefined || summary.botMoved === true) ? (
                         archivedBar !== undefined ? (
                           archivedBar
                         ) : (
@@ -793,7 +794,12 @@ function SessionBody({
                         <WorktreeGoneComposer />
                       ) : session ? (
                         // Its menus and its tray, grown upward, open over the thread above it.
-                        <div className="relative z-10 flex min-h-0 flex-col has-aria-expanded:z-20">
+                        // Keeping <Composer key={sessionId}> mounted across auto-archive and manual
+                        // archive preserves half-typed drafts and prevents scroll/focus jumps.
+                        <div className="relative z-10 flex min-h-0 flex-col gap-2 has-aria-expanded:z-20">
+                          {sessionIsArchived && summary.autoArchived == null && (
+                            <ArchivedComposer key="archived-bar" sessionId={sessionId} />
+                          )}
                           {/* An agent removed or turned off: the session goes on with another one. */}
                           {hasCustomComposer ? (
                             composer
@@ -803,8 +809,9 @@ function SessionBody({
                               sessionId={sessionId}
                               agentName={name}
                               mustSwitch={agentRemoved || agentOff}
+                              archivedRestore={sessionIsArchived}
                               swarmWorker={swarmDirect && swarmMember ? swarmMember : undefined}
-                              trayState={stateRow}
+                              trayState={sessionIsArchived ? null : stateRow}
                               trayAgentId={summary.agentId}
                               trayHostId={hostId}
                               trayShowComputer={computer}
@@ -831,7 +838,7 @@ function SessionBody({
             </div>
           </FloatingBoardStage>
         </PaneContext>
-        <AnimatePresence>
+        <VisitPresence>
           {lit && (
             <SurfaceLight
               key="computer"
@@ -840,7 +847,7 @@ function SessionBody({
               radius={SHEET_INSIDE_RADIUS}
             />
           )}
-        </AnimatePresence>
+        </VisitPresence>
         <EachVisit>
           <Announcer summary={summary} name={name} />
         </EachVisit>
@@ -851,19 +858,21 @@ function SessionBody({
   )
 }
 
-const SideWindow = lazyPart(() => import('@renderer/features/side-window/side-window'))
+const SideFloats = lazyPart(() => import('@renderer/features/side-window/side-floats'))
 
-/** The side chats of the session on screen, and their window while it is open. */
+/** The side chats of the session on screen, and their floating windows while any are open. */
 function SideChats({ sessionId, connected }: { sessionId: string; connected: boolean }) {
   useLoadedSides(sessionId, connected)
-  const open = useSideWindow(sessionId, (window) => window.open)
-  if (!open) return null
+  const hasOpen = useSideWindow(
+    sessionId,
+    (window) =>
+      window.floats.length > 0 || window.pending.length > 0 || window.cannotAskHome === 'float',
+  )
+  if (!hasOpen) return null
   return (
-    <div className="ks-side-area">
-      <PartBoundary>
-        <SideWindow sessionId={sessionId} />
-      </PartBoundary>
-    </div>
+    <PartBoundary>
+      <SideFloats sessionId={sessionId} />
+    </PartBoundary>
   )
 }
 
@@ -1008,7 +1017,7 @@ function useEscapeToCancel({
       // One Stop key does one thing: this one is not also taken as leaving the sidebar's Activity.
       event.preventDefault()
       if (activeGoal && useSessionsStore.getState().byId[sessionId]?.goal?.status === 'active') {
-        void host('sessions.goalAction', { sessionId, action: 'pause' }).catch(onError)
+        void dispatchGoalAction(sessionId, 'pause').catch(onError)
         return
       }
       if (!running) return

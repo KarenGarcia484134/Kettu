@@ -71,8 +71,10 @@ import type { ThreadStore } from '../threads/store'
 import type { RoutineCallName, RoutineCalls, RoutineRunStats } from './calls'
 import {
   clearRunsForDelete,
+  clearUnseenForDisabledRoutines,
   deleteRoutineSessions,
   disableRoutineForDelete,
+  haltPendingRunsForBot,
   haltPendingRunsForDelete,
 } from './delete'
 import { isDone, isWorking, messageOf, pauseView, routineName, schedulerRoutine } from './helpers'
@@ -97,6 +99,7 @@ import {
   savedTurnRunEnd,
   settleWaitingRoutineRun,
   type SavedRoutineTurn,
+  type SettledWaitingOutcome,
 } from './subsessions'
 import {
   armRunLimit,
@@ -210,6 +213,8 @@ export interface RoutineBotBridge {
   notifyRunEnded(botId: string, routine: Routine, run: RoutineRun): Promise<void>
   /** Whether the Bot routine run still has open `report: true` child work. */
   hasOpenChildWork?(botId: string, runId: string): boolean
+  /** Outcome derived from the Bot routine parent ledger or settled child work. */
+  settledChildWorkOutcome?(botId: string, runId: string): SettledWaitingOutcome | null
   /** Sends all of a run's result to the chat the owner picked; resolves with what became of it. */
   deliverResult?(
     routine: Routine & { deliverTo: RoutineDelivery },
@@ -842,6 +847,7 @@ export class RoutinesManager {
       next = withKeptRuns(next, changes.keepAllRunSessions === true ? 'all' : kept)
     }
     const turnedOn = changes.enabled === true && !routine.enabled
+    const turnedOff = changes.enabled === false && routine.enabled
     if (changes.enabled !== undefined) next.enabled = changes.enabled
     if (turnedOn && next.trigger.schedule.kind === 'once') {
       this.assertValidSchedule(next.trigger.schedule, now)
@@ -865,8 +871,8 @@ export class RoutinesManager {
         }
       }
     }
-    // Fewer kept sessions take effect at once, as the confirmation before it said.
     if (keepsFewerRuns(keptRunsOf(next), keptRunsOf(routine))) void this.trim(routineId)
+    if (turnedOff) await this.clearUnseen([routineId])
     const view = await this.viewOf(next)
     // Deleted while it was counted: its removal is sent, and the view would bring it back.
     this.presentOf(routineId)
@@ -902,24 +908,15 @@ export class RoutinesManager {
       this.save()
       this.scheduler.refresh()
     }
-    // Synchronously dequeue queued runs and abort pre-session starting runs for this Bot
-    // before settling any of them, so `startNext()` cannot launch another run of the same Bot.
-    const queuedToCancel: LiveRun[] = []
-    for (const [runId, live] of [...this.runs]) {
-      if (!boundIds.has(live.run.routineId)) continue
-      if (live.run.status === 'queued') {
-        this.dequeue(runId)
-        queuedToCancel.push(live)
-      } else if (live.run.status === 'starting' && !live.run.sessionId) {
-        live.intent = 'cancelled'
-        live.abort?.abort()
-        this.stopClock(live)
-      }
-    }
+    const queuedToCancel = haltPendingRunsForBot(this.runs, boundIds, {
+      dequeue: (runId) => this.dequeue(runId),
+      stopClock: (live) => this.stopClock(live),
+    })
     for (const live of queuedToCancel) {
       this.finish(live, 'cancelled', {})
     }
     if (disabledIds.length > 0) {
+      await this.clearUnseen(disabledIds)
       await this.deps.file.flush()
       await Promise.allSettled(disabledIds.map((id) => this.publish(id)))
     }
@@ -1507,7 +1504,12 @@ export class RoutinesManager {
       intent: live.intent,
       sessionIdleOrGone: isSessionIdleOrGone(this.deps.sessions, sessionId),
       sessionArchived: summary?.archivedAt != null,
+      sessionStatus: summary?.status ?? null,
       hasOpenChildWork: this.hasOpenRoutineChildren(routine, live, sessionId),
+      childOutcome:
+        routine?.botId != null
+          ? (this.deps.bots?.settledChildWorkOutcome?.(routine.botId, live.run.id) ?? null)
+          : null,
       lastTurn: live.lastTurn,
     })
     if (settled) this.finish(live, settled.status, settled.end)
@@ -2277,6 +2279,11 @@ export class RoutinesManager {
   private assertValidSchedule(schedule: Schedule, now: number): void {
     const problem = validateSchedule(schedule, now, this.timeZone())
     if (problem) throw new HostError('invalid_params', scheduleProblemMessage(problem))
+  }
+
+  private clearUnseen(routineIds: readonly string[]): Promise<void> {
+    const mark = this.deps.threads ? (id: string) => this.call('markSeen', { routineId: id }) : null
+    return clearUnseenForDisabledRoutines(mark, routineIds)
   }
 
   private call<K extends RoutineCallName>(

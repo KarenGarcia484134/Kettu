@@ -32,7 +32,6 @@ import { matchLocale, resolveLocale, type Locale } from '@shared/locale'
 import type { MarketAccount, MarketCall } from '@shared/market-publish'
 import {
   ARTIFACT_RECORDS,
-  type DiagnosticsStatus,
   type HostAttention,
   type HostUpdatesUnavailableReason,
 } from '@shared/remote/host-admin'
@@ -142,6 +141,7 @@ import {
 } from './deep-link'
 import { findKettuDeepLinkInArgv } from '@shared/provider-links'
 import { broadcast, sendCommand } from './events'
+import { createMainDiagnostics } from './perf'
 import { fullDiskAccessStatus } from './file-access'
 import { AreaCapture } from './area-capture'
 import { GlobalShortcut, toggleMainWindow } from './global-shortcut'
@@ -1316,8 +1316,7 @@ async function start(): Promise<void> {
   // Every host signed in to an account says its plan limit notices; this computer says each once.
   const repeatedNotices = new RepeatedNotices()
   const colorMode = (): 'light' | 'dark' => (nativeTheme.shouldUseDarkColors ? 'dark' : 'light')
-  // The notch island: macOS only, managed as Tier 3 native plugin, started once the first window shows.
-  // The read-only sanitized JSON snapshot runs across all desktop platforms via the same multi-host feed.
+  // Notch island helper is macOS-only; sanitized JSON snapshot exports across all desktop platforms.
   const islandSnapshot = new IslandSnapshotWriter({
     filePath: islandSnapshotPath(userDataPath),
     log: islandLog,
@@ -1327,6 +1326,7 @@ async function start(): Promise<void> {
       process.platform === 'darwin' &&
       nativePlugins.isEnabled(DYNAMIC_ISLAND_PLUGIN_ID) &&
       settings.get().notifications.island,
+    snapshotEnabled: () => true,
     allowed: (kind) =>
       kind === 'update'
         ? settings.get().notifications.updates
@@ -3173,13 +3173,18 @@ async function start(): Promise<void> {
   })
   betaVerificationRef = betaVerification
 
-  const diagnosticsStatus = (): DiagnosticsStatus => ({
-    recording: reports.recordingState(),
-    debug: debugStatus(),
-    canRecord: true,
-    canClearVerbose: true,
-    canRestartNormally: true,
+  const mainDiagnosticsApi = createMainDiagnostics({
+    reports,
+    debugStatus,
+    clearVerbose: () => clearVerboseRecords(),
+    restartNormally: () => {
+      // Defer one tick so the RPC response reaches the remote host before shutdown begins.
+      setImmediate(() => quitFlow.restart(() => prepareRelaunch(false)))
+    },
+    onChanged: (status) => hostAdmin?.diagnosticsChanged(status),
+    onPerfRecorded: (span) => sendCommand({ kind: 'report-problem', span, perf: true }),
   })
+  const diagnosticsStatus = mainDiagnosticsApi.status
   onDebugChanged(() => hostAdmin?.diagnosticsChanged(diagnosticsStatus()))
 
   const storageCleanup = createStorageCleanupService({
@@ -3275,22 +3280,7 @@ async function start(): Promise<void> {
     runningWork: () => quitFlow.runningWork(),
     computerStatus: computerUseStatus,
     remoteDesktopSupported,
-    diagnostics: {
-      status: diagnosticsStatus,
-      startRecording: () => {
-        reports.startRecording('remote')
-        return diagnosticsStatus()
-      },
-      stopRecording: () => {
-        const span = reports.stopRecording('remote')
-        return { status: diagnosticsStatus(), span }
-      },
-      clearVerbose: () => clearVerboseRecords(),
-      restartNormally: () => {
-        // Defer one tick so the RPC response reaches the remote host before shutdown begins.
-        setImmediate(() => quitFlow.restart(() => prepareRelaunch(false)))
-      },
-    },
+    diagnostics: mainDiagnosticsApi.admin,
     storage: storageCleanup,
     themes,
     marketKeys,
@@ -3951,13 +3941,12 @@ async function start(): Promise<void> {
     startDeferredServices()
   }, 10_000)
   deferredServicesTimer.unref?.()
-  if (window.isVisible()) {
-    startDeferredServices()
-  }
-  window.once('show', () => {
+  const onFirstShown = (): void => {
     startDeferredServices()
     void nativePluginsReady.finally(() => island.firstWindowShown())
-  })
+  }
+  if (window.isVisible()) onFirstShown()
+  else window.once('show', onFirstShown)
   ready = true
   deepLinks.markReady()
 
