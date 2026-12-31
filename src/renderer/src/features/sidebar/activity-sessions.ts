@@ -934,12 +934,23 @@ export function runningSidebarItems(
     if (task.archivedAt === null && task.status === 'running') activeTasks[id] = task
   }
   return activityItems(byId, activeTasks, projects, options)
-    .filter(
-      (item) =>
+    .filter((item) => {
+      if (item.kind === 'task') {
+        const heldIdle =
+          item.bucket !== 'waiting' &&
+          item.task.steps.some((s) => s.heldByUser !== undefined) &&
+          !item.task.running &&
+          !item.status.running &&
+          !item.status.starting &&
+          item.status.background === null
+        return !heldIdle && isRunningSidebarBucket(item.bucket)
+      }
+      return (
         isRunningSidebarBucket(item.bucket) ||
-        (item.kind === 'session' &&
-          (item.status.background !== null || hasRunningSubagent(item.node))),
-    )
+        item.status.background !== null ||
+        hasRunningSubagent(item.node)
+      )
+    })
     .sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 }
 

@@ -77,7 +77,6 @@ import { AntigravityLoginManager } from './antigravity-login'
 import {
   AGY_FILE_TOKEN_ENV,
   AGY_ISOLATION_MIN_VERSION,
-  AgyLocalSignInRemovalError,
   antigravityUsageProbeHome,
   isAgyTransientNetworkError,
   probeAntigravityFolder,
@@ -167,6 +166,7 @@ import {
 } from './claude/user-settings'
 import { defaultMode as harnessDefaultMode, isRanked } from './started-mode'
 import {
+  cancelOpenCodeAccounts,
   clearUnverifiableSignInRequired,
   prepareSlotForRemoval,
   releaseSlotRemoval,
@@ -176,6 +176,7 @@ import {
 import { clearCodebuddyLocalCredentials } from './codebuddy/credentials'
 import { readCodebuddySite, shellOverrides, writeCodebuddySite } from './codebuddy/user-settings'
 import { readAutoCompact, writeAutoCompact, type CompactPlace } from './auto-compact/settings'
+import { readAutoCompactPolicy, type AutoCompactPolicy } from './auto-compact/effective-window'
 import { readCodexDefaultMode, resolveCodexHome, withCodexOriginator } from './codex/originator'
 import type { CodexRequest } from './codex/rpc'
 import { holderText, threadHolder } from './codex/thread-holder'
@@ -259,7 +260,17 @@ import { RefusedLightModels } from './light-refusals'
 import { installOffer, npmConfigKeys, parseNpmConfig, type NpmConfig } from './install-offer'
 import { CliVersions, type CliProbeOptions, type CliVersion } from './installed-cli'
 import { installManifestBinary, manifestUpdateCommand } from './manifest-binary-update'
-import { openCodeClientFor } from './agent-manager/opencode'
+import {
+  mergeOpenCodeProvider,
+  openCodeAccountsBlocked,
+  openCodeAccountSignal,
+  openCodeClientFor,
+  openCodeExecutable,
+  openCodeInUse,
+  stopOpenCodeAccounts,
+  waitForOpenCodeRelease,
+  waitForOpenCodeUnlock,
+} from './agent-manager/opencode'
 import type { OpenCodeClient } from './opencode/client'
 import { fingerprintOpenCodeUserConfig } from './opencode/config-fingerprint'
 import { OpenCodeFolders } from './opencode/folders'
@@ -365,7 +376,6 @@ import {
   accountSnapshot,
   accountIdentityChanged,
   accountModelsMayHaveChanged,
-  sameOpenCodeAccounts,
 } from './agent-manager/accounts'
 import {
   IDLE_ANTIGRAVITY_STALE_MS,
@@ -373,7 +383,13 @@ import {
   REMOVAL_WAIT_MS,
   SIGN_IN_CHECK_MS,
 } from './agent-manager/timings'
-import { agentError, agentGone, handsOverPage } from './agent-manager/errors'
+import {
+  agentError,
+  agentGone,
+  agyLocalLogoutError,
+  agyRemoteLogoutError,
+  handsOverPage,
+} from './agent-manager/errors'
 import { UsageLimits } from './agent-manager/limits'
 import { mergeObserved } from './agent-manager/observed-limits'
 import { agentStatusBroadcastKey } from './agent-manager/status-dedup'
@@ -639,15 +655,30 @@ export class AgentManager {
     else await this.stopSlotForRemoval(slot)
   }
 
-  private stopSlotForRemoval(slot: Slot): Promise<void> {
-    return prepareSlotForRemoval(
+  private async stopSlotForRemoval(slot: Slot): Promise<void> {
+    const waitForUnlock =
+      this.deps.platform === 'win32' &&
+      slot.def.id === 'opencode' &&
+      openCodeInUse([slot], this.accountServers)
+    await prepareSlotForRemoval(
       {
         cancelAgyLogin: (id) => this.agyLogin.cancel(id),
         stopProcess: (target) => this.stopProcess(target),
+        stopAccountServers: (target) => this.stopAccountServers([target]),
         cancelAntigravityUsage: (target) => this.usageLimits.cancelAntigravityUsage(target),
       },
       slot,
     )
+    if (waitForUnlock && !this.givenUpRuns(slot)) {
+      await waitForOpenCodeUnlock(openCodeExecutable(slot.h), {
+        inUse: () => {
+          const agents = this.agentsOf(slot.h)
+          return (
+            openCodeInUse(agents, this.accountServers) || agents.some((s) => this.givenUpRuns(s))
+          )
+        },
+      })
+    }
   }
 
   /** Rejects with `agent_unavailable` while the agent is turned off. */
@@ -912,6 +943,7 @@ export class AgentManager {
     h.installedCli = installedCli
     h.installPlans = plans
     h.cliMethod = route.method
+    h.cliInstallTarget = route.target ?? null
     h.cliGlobal = route.global
     h.cliBrewCask = route.brewCask
     h.cliExternallyManaged = route.externallyManaged
@@ -1022,6 +1054,7 @@ export class AgentManager {
       const brewCask = method === 'brew' ? brewCaskOf(installs, file, platform) : null
       return {
         method,
+        target: file,
         global: global?.manager === method ? withProject(global, file) : null,
         brewCask,
         externallyManaged: false,
@@ -1266,6 +1299,7 @@ export class AgentManager {
    * agents removed.
    */
   async settingsChanged(previous: HostSettings, next: HostSettings): Promise<AgentId[]> {
+    this.autoCompactPolicies.clear()
     const previousSlots = new Map(this.slots)
     const removed = this.syncAgents(next.addedAgents, next.agents)
     for (const h of this.harnesses.values()) {
@@ -1443,8 +1477,8 @@ export class AgentManager {
         ) {
           return current
         }
-      } else if (slot.starting || detected || slot.state === 'failed') {
-        const runtime = await (slot.starting ?? this.start(slot, startSpec(slot, this.stopped)))
+      } else if (slot.starting) {
+        const runtime = await slot.starting
         if (
           !slot.stopAfterSwitchPromise &&
           this.connectionEpochs.get(runtime.connection) === slot.credentialsEpoch
@@ -1452,6 +1486,20 @@ export class AgentManager {
           return runtime
         }
       } else {
+        // A background options read may have started before the update took the slot.
+        if (slot.def.id === 'opencode' && openCodeAccountsBlocked(slot, this.deps.platform)) {
+          throw new HostError('busy', t('agent.busyTask', { agent: h.def.name }))
+        }
+        if (detected || slot.state === 'failed') {
+          const runtime = await this.start(slot, startSpec(slot, this.stopped))
+          if (
+            !slot.stopAfterSwitchPromise &&
+            this.connectionEpochs.get(runtime.connection) === slot.credentialsEpoch
+          ) {
+            return runtime
+          }
+          continue
+        }
         if (h.detection?.state !== 'available' || (await this.chosenLeft(h))) await this.detect(h)
         detected = true
       }
@@ -2455,6 +2503,12 @@ export class AgentManager {
       },
       stop: (child, tools) => this.stopChild(slot, child, tools),
     }
+  }
+
+  private stopAccountServers(slots: Slot[]): Promise<void> {
+    return stopOpenCodeAccounts(slots, this.accountServers, (slot, child) =>
+      this.stopChild(slot, child, this.tools()),
+    )
   }
 
   /** Stops a process a run in the host spawned as `stopProcess` stops an agent's own. */
@@ -4158,6 +4212,8 @@ export class AgentManager {
   async updateCli(agentId: AgentId): Promise<void> {
     const { h } = this.slot(agentId)
     await this.detectAll()
+    // Detection can change while the plan is built or account processes are stopping.
+    const executable = openCodeExecutable(h)
     const plan = await this.cliUpdatePlan(h)
     if (!plan || (!plan.run && !plan.manifest)) {
       throw invalidParams(
@@ -4209,7 +4265,7 @@ export class AgentManager {
         plan.command,
         async (signal, onOutput) => {
           if (platform === 'win32') {
-            await this.stopRunningForWindowsCliUpdate(h)
+            await this.stopRunningForWindowsCliUpdate(h, executable, signal)
             if (signal.aborted) return
           }
           diagnostics.event(h.def.id, 'update', plan.command)
@@ -4240,7 +4296,7 @@ export class AgentManager {
       plan.command,
       async (signal, onOutput) => {
         if (platform === 'win32') {
-          await this.stopRunningForWindowsCliUpdate(h)
+          await this.stopRunningForWindowsCliUpdate(h, executable, signal)
           if (signal.aborted) return
         }
         diagnostics.event(h.def.id, 'update', plan.command)
@@ -4280,32 +4336,49 @@ export class AgentManager {
    * idle/prepared sessions and stop any running processes for `h` first; refuse while active
    * sessions still hold the process.
    */
-  private async stopRunningForWindowsCliUpdate(h: Harness): Promise<void> {
+  private async stopRunningForWindowsCliUpdate(
+    h: Harness,
+    executable = openCodeExecutable(h),
+    signal?: AbortSignal,
+  ): Promise<void> {
     const agents = this.agentsOf(h)
+    const accounts = new Set(this.accountServers.values())
     const hasRunning = agents.some((slot) =>
-      Boolean(slot.launched || slot.starting || this.givenUpRuns(slot)),
+      Boolean(
+        slot.launched ||
+        slot.starting ||
+        slot.stopping ||
+        accounts.has(slot) ||
+        this.givenUpRuns(slot),
+      ),
     )
-    if (!hasRunning) return
-    const busyCountOf = (slot: Slot): number => busySessionCount(slot, this.hooks)
-    if (agents.some((slot) => busyCountOf(slot) > 0)) {
-      throw new HostError('busy', t('agent.closeSessionsFirst', { agent: h.def.name }))
-    }
-    for (const slot of agents) {
-      if (this.hooks.liveSessions(slot.id) > 0) {
-        await this.hooks.accountChanged(slot.id)
+    if (hasRunning) {
+      if (agents.some((slot) => busySessionCount(slot, this.hooks) > 0)) {
+        throw new HostError('busy', t('agent.closeSessionsFirst', { agent: h.def.name }))
       }
-      if (this.hooks.liveSessions(slot.id) > 0 && this.hooks.dropPrepared) {
-        await this.hooks.dropPrepared(slot.id)
+      for (const slot of agents) {
+        if (this.hooks.liveSessions(slot.id) > 0) {
+          await this.hooks.accountChanged(slot.id)
+        }
+        if (this.hooks.liveSessions(slot.id) > 0 && this.hooks.dropPrepared) {
+          await this.hooks.dropPrepared(slot.id)
+        }
+      }
+      if (this.liveSessionsOf(h) > 0) {
+        throw new HostError('busy', t('agent.closeSessionsFirst', { agent: h.def.name }))
       }
     }
-    if (this.liveSessionsOf(h) > 0) {
-      throw new HostError('busy', t('agent.closeSessionsFirst', { agent: h.def.name }))
+    if (signal?.aborted) return
+    cancelOpenCodeAccounts(agents)
+    if (hasRunning) {
+      await this.stopAutoUpdate(h)
+      await Promise.all(agents.map((slot) => this.stopProcess(slot)))
     }
-    await this.stopAutoUpdate(h)
-    await Promise.all(agents.map((slot) => this.stopProcess(slot)))
+    await this.stopAccountServers(agents)
     if (agents.some((slot) => this.givenUpRuns(slot))) {
       throw new HostError('busy', t('agent.stillRunning', { agent: h.def.name }))
     }
+    await waitForOpenCodeRelease(agents, this.deps.platform, executable, signal)
   }
 
   /** The update the user's program takes, the way it was installed; null when that is unknown. */
@@ -4314,6 +4387,7 @@ export class AgentManager {
     // The updater of a program another manager installed would put a second copy beside it.
     if (h.detection?.cliCustomLauncher || h.cliExternallyManaged || h.cliOtherManager) return null
     const mine = this.userProgram(h)
+    const { cliMethod: method, cliGlobal: global, cliBrewCask } = h
     const reinstall = programBroken(h)
     // Without a version there is none to keep to a range the harness needs.
     if (!mine || (reinstall && this.ownRange(h))) return null
@@ -4325,7 +4399,6 @@ export class AgentManager {
       installs.npmTag = channel
     }
     const platform = this.deps.platform
-    const method = h.cliMethod
     if (
       h.cliLatest !== null &&
       mine.version &&
@@ -4345,7 +4418,6 @@ export class AgentManager {
         ? targetVersion
         : null
     if (method) {
-      const global = h.cliGlobal
       // A copy npm installed outside a global prefix, such as into a project, is not what
       // `npm install -g` updates. Claude Code's legacy `~/.claude/local` wrapper updates itself
       // via `claude update`.
@@ -4387,7 +4459,7 @@ export class AgentManager {
         program: mine.path,
         npmPrefix: method === 'npm' ? (global?.dir ?? null) : null,
         globalDir: method === 'npm' ? null : (global?.dir ?? null),
-        brewCask: method === 'brew' ? h.cliBrewCask : null,
+        brewCask: method === 'brew' ? cliBrewCask : null,
         ...(version ? { version } : {}),
       })
       if (plan) return plan
@@ -4923,7 +4995,8 @@ export class AgentManager {
         this.deps.diagnostics.event(h.def.id, `${kind} failed`, message)
         const network = isDownloadError(error) ? { network: true } : {}
         h.task = { kind, state: 'failed', command, method, error: message, ...network }
-        throw new HostError('agent_error', message, { agentId: h.def.id })
+        const busy = kind === 'update' && error instanceof HostError && error.code === 'busy'
+        throw new HostError(busy ? 'busy' : 'agent_error', message, { agentId: h.def.id })
       } finally {
         h.taskAbort = null
         this.emit(this.home(h))
@@ -7546,21 +7619,26 @@ export class AgentManager {
   }
 
   private async refreshProviders(slot: Slot, force: boolean): Promise<void> {
+    // An update may finish while detection or the config check is still pending.
+    const { platform } = this.deps
+    const signal = openCodeAccountSignal(slot, platform)
+    const cancelled = () =>
+      this.stopped || signal.aborted || openCodeAccountsBlocked(slot, platform)
+    if (cancelled()) return
     await this.detectAll()
     if (!slot.runtime) await slot.h.binaryVersionAsked
-    if (slot.h.detection?.state !== 'available' || !slot.h.detection.spec) return
+    if (cancelled() || slot.h.detection?.state !== 'available' || !slot.h.detection.spec) return
     if (slot.providersRun) return slot.providersRun
-    if (!force && Date.now() < slot.providersNextReadAt) {
-      if (await this.configWatch.hasStaleConfigOptions(slot.id)) await this.readOptions(slot.id)
-      return
+    if (force || Date.now() >= slot.providersNextReadAt) {
+      slot.providersRun = this.usageLimits
+        .limitedRead(slot, this.readProviders(slot, force))
+        .finally(() => {
+          slot.providersRun = null
+        })
+      await slot.providersRun
     }
-    slot.providersRun = this.usageLimits
-      .limitedRead(slot, this.readProviders(slot, force))
-      .finally(() => {
-        slot.providersRun = null
-      })
-    await slot.providersRun
-    if (await this.configWatch.hasStaleConfigOptions(slot.id)) await this.readOptions(slot.id)
+    if (cancelled() || !(await this.configWatch.hasStaleConfigOptions(slot.id))) return
+    if (!cancelled()) await this.readOptions(slot.id)
   }
 
   private codebuddySyncHost(): CodebuddySyncHost {
@@ -7592,64 +7670,14 @@ export class AgentManager {
   private async readProviders(slot: Slot, force = false): Promise<void> {
     const before = accountSnapshot(slot)
     const beforeConnectedKey = openCodeConnectedAccountsKey(slot.providers)
+    let client: OpenCodeClient | undefined
     try {
       const display = this.display(slot)
       const coldStart = slot.providersReadAt === 0
-      const providers = (await this.openCodeClient(slot).providers()).map((provider) => {
-        const previous = slot.providers.find((p) => p.id === provider.id)
-        const sameAccounts = previous
-          ? sameOpenCodeAccounts(previous.accounts, provider.accounts)
-          : false
-        // 当新快照未查凭证表而省略 `active` 时，只要凭证列表一致就延续上次已知的 `active`，避免在 true/undefined 间反复抖动。
-        const accounts =
-          sameAccounts && previous
-            ? provider.accounts.map((account, index) =>
-                account.active === undefined && previous.accounts[index]?.active !== undefined
-                  ? { ...account, active: previous.accounts[index]!.active }
-                  : account,
-              )
-            : provider.accounts
-        if (provider.usage?.state === 'error' && previous?.usage && sameAccounts) {
-          return {
-            ...provider,
-            accounts,
-            // The numbers stay with what they are of and when they were read.
-            usage: { ...previous.usage, state: 'error' as const, error: provider.usage.error },
-          }
-        }
-        // On cold start, `slot.providers` is empty while persisted limits are already restored in
-        // `slot.limits`; preserve matching historical limits on a transient usage read error.
-        if (
-          provider.usage?.state === 'error' &&
-          !previous &&
-          coldStart &&
-          accounts.some((account) => !account.needsAuth)
-        ) {
-          const prefix = `${provider.id}:`
-          const labelPrefix = `${provider.name} · `
-          const restoredLimits = [...slot.limits.values()]
-            .filter((limit) => limit.window.startsWith(prefix))
-            .map((limit) => ({
-              ...limit,
-              window: limit.window.slice(prefix.length),
-              label: limit.label.startsWith(labelPrefix)
-                ? limit.label.slice(labelPrefix.length)
-                : limit.label,
-            }))
-          if (restoredLimits.length > 0) {
-            return {
-              ...provider,
-              accounts,
-              usage: {
-                ...provider.usage,
-                limits: restoredLimits,
-                observedAt: Math.max(...restoredLimits.map((limit) => limit.observedAt)),
-              },
-            }
-          }
-        }
-        return accounts === provider.accounts ? provider : { ...provider, accounts }
-      })
+      client = this.openCodeClient(slot)
+      const current = await client.providers()
+      if (client.cancelled) return
+      const providers = current.map((provider) => mergeOpenCodeProvider(slot, provider, coldStart))
       const officialDisabled = this.isOfficialDisabled(slot.id)
       slot.providers = providers.map((provider) => ({
         ...provider,
@@ -7706,6 +7734,7 @@ export class AgentManager {
       }
       if (wasRequired && connected.length > 0) this.hooks.signedIn(slot.id)
     } catch {
+      if (client?.cancelled) return
       slot.providersError = t('agent.providersFailed')
       throw new HostError('agent_unavailable', slot.providersError)
     } finally {
@@ -8327,7 +8356,7 @@ export class AgentManager {
           changed = true
         }
         if (changed) this.emit(slot)
-        throw this.agyLocalLogoutError(slot, error, { remoteLogoutSucceeded, remoteLogoutError })
+        throw agyLocalLogoutError(slot.name, error, { remoteLogoutSucceeded, remoteLogoutError })
       }
       slot.proxyAuthGuardSeq++
       slot.proxySuppressedAuth = false
@@ -8351,7 +8380,7 @@ export class AgentManager {
       await this.hooks.accountChanged(agentId)
       await this.stopIdleAgyAfterRelease(slot)
       if (remoteLogoutError !== null) {
-        throw this.agyRemoteLogoutError(slot, remoteLogoutError)
+        throw agyRemoteLogoutError(slot.name, remoteLogoutError)
       }
       return
     }
@@ -8412,62 +8441,6 @@ export class AgentManager {
     ) {
       await this.stopProcess(slot)
     }
-  }
-
-  private agyLocalLogoutError(
-    slot: Slot,
-    error: unknown,
-    remote: { remoteLogoutSucceeded: boolean; remoteLogoutError: unknown },
-  ): HostError {
-    const failedPaths =
-      error instanceof AgyLocalSignInRemovalError
-        ? error.failures.map((failure) => failure.path)
-        : []
-    const detail =
-      error instanceof AgyLocalSignInRemovalError
-        ? error.failures
-            .map((failure) =>
-              failure.code
-                ? `${failure.path} (${failure.code})`
-                : `${failure.path} (${failure.message})`,
-            )
-            .join(', ')
-        : error instanceof Error
-          ? error.message
-          : String(error)
-    const data = {
-      ...(failedPaths.length > 0 ? { failedPaths } : {}),
-      remoteLogoutSucceeded: remote.remoteLogoutSucceeded,
-    }
-    if (remote.remoteLogoutSucceeded) {
-      return new HostError(
-        'agent_error',
-        t('agent.agyLocalLogoutFailedAfterRemote', { agent: slot.name, detail }),
-        data,
-      )
-    }
-    if (remote.remoteLogoutError !== null) {
-      const remoteError = agentError(remote.remoteLogoutError).message
-      return new HostError(
-        'agent_error',
-        t('agent.agyLocalLogoutFailedWithRemote', { agent: slot.name, remoteError, detail }),
-        data,
-      )
-    }
-    return new HostError(
-      'agent_error',
-      t('agent.agyLocalLogoutFailed', { agent: slot.name, detail }),
-      data,
-    )
-  }
-
-  private agyRemoteLogoutError(slot: Slot, error: unknown): HostError {
-    const remoteError = agentError(error).message
-    return new HostError(
-      'agent_error',
-      t('agent.agyRemoteLogoutFailedAfterLocal', { agent: slot.name, remoteError }),
-      { localRemoved: true, remoteLogoutSucceeded: false },
-    )
   }
 
   /** Whether Kettu supports explicit local credential cleanup for this slot right now. */
@@ -8962,6 +8935,8 @@ export class AgentManager {
     return slot
   }
 
+  private readonly autoCompactPolicies = new Map<AgentId, AutoCompactPolicy | null>()
+
   // When an agent's harness compacts on its own.
 
   /** The agent's auto-compact setting, from its harness's own configuration. */
@@ -8973,6 +8948,24 @@ export class AgentManager {
     return readAutoCompact(await this.compactPlace(agentId, config, codex))
   }
 
+  /**
+   * Cached effective auto-compact policy for a file-based harness (excluding Claude Code, Codex,
+   * and Pi, whose connections resolve their own session-scoped thresholds natively).
+   */
+  async autoCompactPolicy(agentId: AgentId): Promise<AutoCompactPolicy | null> {
+    if (this.autoCompactPolicies.has(agentId)) {
+      return this.autoCompactPolicies.get(agentId) ?? null
+    }
+    const slot = this.slots.get(agentId)
+    if (!slot || !takesAutoCompact(agentId)) return null
+    const harness = slot.def.id
+    if (harness === 'claude-code' || harness === 'codex' || harness === 'pi') return null
+    const file = await this.existingSettingsFile(slot).catch(() => null)
+    const policy = file ? await readAutoCompactPolicy(harness, file) : null
+    this.autoCompactPolicies.set(agentId, policy)
+    return policy
+  }
+
   /** Writes one value there; a session opened later reads it. */
   async setAutoCompact(
     agentId: AgentId,
@@ -8980,6 +8973,7 @@ export class AgentManager {
     codex: () => Promise<CodexRequest>,
   ): Promise<void> {
     await writeAutoCompact(await this.compactPlace(agentId, undefined, codex), change)
+    this.autoCompactPolicies.delete(agentId)
     this.deps.diagnostics.event(agentId, 'auto-compact', change.model === null ? 'all' : 'model')
   }
 

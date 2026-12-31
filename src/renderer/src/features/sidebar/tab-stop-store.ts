@@ -36,7 +36,9 @@ export function setSidebarTabStopKey(stopKey: string): void {
 
 function keyOf(row: HTMLElement): string {
   const { rowStop, sidebarGroup } = row.dataset
-  return rowStop !== undefined ? `session:${rowStop}` : `group:${sidebarGroup}`
+  if (rowStop === undefined) return `group:${sidebarGroup}`
+  const prefix = row.closest('[data-sidebar-running-group]') ? 'running-session' : 'session'
+  return `${prefix}:${rowStop}`
 }
 
 /**
