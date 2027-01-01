@@ -63,7 +63,6 @@ import { SidebarFold } from './sidebar-fold'
 import { ThemedRowMenu } from './themed-row-menu'
 import { statusFields } from './themed-rows'
 import { retryHostState } from '@renderer/app/bootstrap'
-import { RemoteDesktopMenuItem } from '@renderer/features/remote-desktop/remote-desktop-entry'
 import {
   ContextMenu,
   ContextMenuContent,
@@ -258,6 +257,11 @@ const BetaVerifyCard = lazyPart(() =>
 const UpdateCardView = lazyPart(() =>
   import('@renderer/features/updates/update-card').then((module) => ({
     default: module.UpdateCardView,
+  })),
+)
+const RemoteDesktopMenuItem = lazyPart(() =>
+  import('@renderer/features/remote-desktop/remote-desktop-entry').then((module) => ({
+    default: module.RemoteDesktopMenuItem,
   })),
 )
 
@@ -1619,7 +1623,11 @@ export const HostSection = memo(function HostSection({
             : t('settings:hosts.page.ssh.disconnect')}
         </DropdownMenuItem>
       )}
-      {hostId !== null && <RemoteDesktopMenuItem hostId={hostId} hostName={label} online={!away} />}
+      {hostId !== null && (
+        <PartBoundary>
+          <RemoteDesktopMenuItem hostId={hostId} hostName={label} online={!away} />
+        </PartBoundary>
+      )}
       <DropdownMenuItem onClick={() => openComputerSettings(hostId)}>
         <MenuGlyph icon={Settings02Icon} />
         {t('rowMenu.hostSettings')}
